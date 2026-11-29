@@ -1,12 +1,13 @@
-import { useCallback, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useMemo, useRef, useState, type ReactNode } from 'react';
 import { TriangleAlert, CircleCheck, Info, X, type LucideIcon } from 'lucide-react';
-import { ToastContext, type ToastVariant, type ToastRecord, type ToastAction, type ToastOptions } from './toast-context';
+import { ToastContext, ToastHistoryContext, type ToastVariant, type ToastRecord, type ToastAction, type ToastOptions } from './toast-context';
 
 interface Toast {
   id: number;
   message: string;
   variant: ToastVariant;
   action?: ToastAction;
+  duration: number;
 }
 
 const HISTORY_CAP = 50;
@@ -34,10 +35,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     if (activeKeys.current.has(key)) return;
     const id = ++counter.current;
     activeKeys.current.set(key, id);
-    setToasts((prev) => [...prev, { id, message, variant, action: opts?.action }]);
+    const duration = opts?.duration ?? (variant === 'error' ? 7000 : 4000);
+    setToasts((prev) => [...prev, { id, message, variant, action: opts?.action, duration }]);
     setHistory((prev) => [{ id, message, variant, at: new Date().toISOString() }, ...prev].slice(0, HISTORY_CAP));
     if (variant === 'error') setUnseen((n) => n + 1);
-    const duration = opts?.duration ?? (variant === 'error' ? 7000 : 4000);
     window.setTimeout(() => remove(id), duration);
   }, [remove]);
 
@@ -46,14 +47,27 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const markSeen = useCallback(() => setUnseen(0), []);
   const clearHistory = useCallback(() => { setHistory([]); setUnseen(0); }, []);
 
+  // The actions value must keep its identity between renders: pages put `toast`
+  // into useCallback deps of their fetchers, and usePolling refetches whenever
+  // the fetcher changes. A fresh object per render (or one that included the
+  // history) made every toast trigger an immediate reload, so an undoable
+  // delete reappeared at once.
+  const actions = useMemo(() => ({ push, error, success }), [push, error, success]);
+  const historyValue = useMemo(
+    () => ({ history, unseen, markSeen, clearHistory }),
+    [history, unseen, markSeen, clearHistory],
+  );
+
   return (
-    <ToastContext.Provider value={{ push, error, success, history, unseen, markSeen, clearHistory }}>
+    <ToastContext.Provider value={actions}>
+      <ToastHistoryContext.Provider value={historyValue}>
       {children}
       <div className="pointer-events-none fixed bottom-4 right-4 z-[100] flex w-full max-w-sm flex-col gap-2">
         {toasts.map((t) => (
           <ToastItem key={t.id} toast={t} onClose={() => remove(t.id)} />
         ))}
       </div>
+      </ToastHistoryContext.Provider>
     </ToastContext.Provider>
   );
 }
@@ -69,7 +83,7 @@ function ToastItem({ toast, onClose }: { toast: Toast; onClose: () => void }) {
   return (
     <div
       role={toast.variant === 'error' ? 'alert' : 'status'}
-      className={`animate-toast-in pointer-events-auto flex items-start gap-3 rounded-lg border px-4 py-3 shadow-pop ${s.box}`}
+      className={`animate-toast-in pointer-events-auto relative flex items-start gap-3 overflow-hidden rounded-lg border px-4 py-3 shadow-pop ${s.box}`}
     >
       <s.Icon className="mt-0.5 h-5 w-5 flex-shrink-0" aria-hidden="true" />
       <p className="flex-1 break-words text-sm">{toast.message}</p>
@@ -84,6 +98,15 @@ function ToastItem({ toast, onClose }: { toast: Toast; onClose: () => void }) {
       <button onClick={onClose} aria-label="Dismiss" className="-mr-1 -mt-0.5 rounded p-1 opacity-70 hover:opacity-100">
         <X className="h-4 w-4" />
       </button>
+      {toast.action && (
+        // Visible countdown for undoable actions: the operation commits when the
+        // bar runs out.
+        <span
+          aria-hidden="true"
+          className="animate-toast-countdown absolute bottom-0 left-0 h-0.5 w-full origin-left bg-current opacity-60"
+          style={{ animationDuration: `${toast.duration}ms` }}
+        />
+      )}
     </div>
   );
 }

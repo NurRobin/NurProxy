@@ -2,14 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { Bell } from 'lucide-react';
-import { useToast } from './toast-context';
+import { useToastHistory } from './toast-context';
 import { formatRelativeTime } from '../lib/utils';
 
 const dotColor = { error: 'bg-danger', success: 'bg-success', info: 'bg-info' } as const;
 
 export default function NotificationBell() {
   const { t } = useTranslation();
-  const { history, unseen, markSeen, clearHistory } = useToast();
+  const { history, unseen, markSeen, clearHistory } = useToastHistory();
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState({ top: 0, right: 0 });
   const btnRef = useRef<HTMLButtonElement>(null);

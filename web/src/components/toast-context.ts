@@ -21,10 +21,19 @@ export interface ToastOptions {
   duration?: number;
 }
 
+/**
+ * Actions only. The value is referentially stable for the provider's lifetime,
+ * so pages can list `toast` in hook dependencies without refetching every time
+ * a toast appears.
+ */
 export interface ToastContextValue {
   push: (message: string, variant?: ToastVariant, opts?: ToastOptions) => void;
   error: (message: string) => void;
   success: (message: string) => void;
+}
+
+/** Notification-centre state; changes on every toast, so kept apart. */
+export interface ToastHistoryValue {
   /** Recent notifications (newest first), retained after the transient toast fades. */
   history: ToastRecord[];
   /** Count of unseen errors since the notification center was last opened. */
@@ -34,10 +43,17 @@ export interface ToastContextValue {
 }
 
 export const ToastContext = createContext<ToastContextValue | null>(null);
+export const ToastHistoryContext = createContext<ToastHistoryValue | null>(null);
 
 export function useToast(): ToastContextValue {
   const ctx = useContext(ToastContext);
   if (!ctx) throw new Error('useToast must be used within ToastProvider');
+  return ctx;
+}
+
+export function useToastHistory(): ToastHistoryValue {
+  const ctx = useContext(ToastHistoryContext);
+  if (!ctx) throw new Error('useToastHistory must be used within ToastProvider');
   return ctx;
 }
 

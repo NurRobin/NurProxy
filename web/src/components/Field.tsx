@@ -1,26 +1,43 @@
 import { useState, type InputHTMLAttributes, type SelectHTMLAttributes, type TextareaHTMLAttributes, type ReactNode } from 'react';
 import { Eye, EyeOff } from 'lucide-react';
 import HelpTip from './HelpTip';
+import { cn } from '../lib/cn';
 
+export type ControlSize = 'sm' | 'md';
+
+// Inputs sit one step darker than the card they are on (bg vs. surface) and use
+// --border-input, so a field is recognisable without focus. md is 38px tall,
+// the same as md buttons; sm is 32px like sm buttons. Text is 16px below the sm
+// breakpoint so iOS does not zoom into a focused field.
 const fieldBase =
-  'block w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-faint transition-colors focus:border-accent focus-visible:outline-none focus:ring-2 focus:ring-accent/30 disabled:cursor-not-allowed disabled:opacity-50';
+  'block w-full rounded-lg border border-border-input bg-bg px-3 text-base text-fg placeholder:text-fg-faint transition-colors sm:text-sm ' +
+  'focus:border-accent focus-visible:outline-none focus:ring-2 focus:ring-accent/30 ' +
+  'disabled:cursor-not-allowed disabled:border-border disabled:bg-surface-2 disabled:text-fg-faint ' +
+  'aria-[invalid=true]:border-danger';
 
-export function Input({ className = '', ...rest }: InputHTMLAttributes<HTMLInputElement>) {
-  return <input className={`${fieldBase} ${className}`} {...rest} />;
+const heights: Record<ControlSize, string> = {
+  sm: 'h-8',
+  md: 'h-[38px]',
+};
+
+type SizeProp = { controlSize?: ControlSize };
+
+export function Input({ className, controlSize = 'md', ...rest }: InputHTMLAttributes<HTMLInputElement> & SizeProp) {
+  return <input className={cn(fieldBase, heights[controlSize], className)} {...rest} />;
 }
 
 /** Password/secret input with a built-in show/hide toggle (consistent SVG eye). */
-export function PasswordInput({ className = '', ...rest }: Omit<InputHTMLAttributes<HTMLInputElement>, 'type'>) {
+export function PasswordInput({ className, ...rest }: Omit<InputHTMLAttributes<HTMLInputElement>, 'type'> & SizeProp) {
   const [show, setShow] = useState(false);
   return (
     <div className="relative">
-      <Input type={show ? 'text' : 'password'} className={`pr-10 ${className}`} {...rest} />
+      <Input type={show ? 'text' : 'password'} className={cn('pr-10', className)} {...rest} />
       <button
         type="button"
         onClick={() => setShow((v) => !v)}
         aria-label={show ? 'Hide' : 'Show'}
         title={show ? 'Hide' : 'Show'}
-        className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1.5 text-fg-faint transition-colors hover:text-fg"
+        className="absolute right-1 top-1/2 -translate-y-1/2 rounded-md p-2 text-fg-muted transition-colors hover:text-fg"
       >
         {show ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
       </button>
@@ -28,13 +45,18 @@ export function PasswordInput({ className = '', ...rest }: Omit<InputHTMLAttribu
   );
 }
 
-export function Textarea({ className = '', ...rest }: TextareaHTMLAttributes<HTMLTextAreaElement>) {
-  return <textarea className={`${fieldBase} ${className}`} {...rest} />;
+export function Textarea({ className, ...rest }: TextareaHTMLAttributes<HTMLTextAreaElement>) {
+  return <textarea className={cn(fieldBase, 'py-2', className)} {...rest} />;
 }
 
-export function Select({ className = '', children, ...rest }: SelectHTMLAttributes<HTMLSelectElement> & { children: ReactNode }) {
+/**
+ * Styled native select: the browser arrow is replaced by a themed chevron
+ * (`.np-select` in index.css) and the text starts at the same 12px inset as
+ * inputs.
+ */
+export function Select({ className, controlSize = 'md', children, ...rest }: SelectHTMLAttributes<HTMLSelectElement> & SizeProp & { children: ReactNode }) {
   return (
-    <select className={`${fieldBase} ${className}`} {...rest}>
+    <select className={cn(fieldBase, heights[controlSize], 'np-select appearance-none pr-9', className)} {...rest}>
       {children}
     </select>
   );
@@ -51,10 +73,10 @@ interface FieldProps {
 }
 
 /** A labelled field row with an optional inline help affordance and hint text. */
-export function Field({ label, htmlFor, hint, help, children, className = '' }: FieldProps) {
+export function Field({ label, htmlFor, hint, help, children, className }: FieldProps) {
   return (
     <div className={className}>
-      <div className="mb-1 flex items-center gap-1.5">
+      <div className="mb-1.5 flex items-center gap-1.5">
         <label htmlFor={htmlFor} className="text-sm font-medium text-fg">
           {label}
         </label>
@@ -66,20 +88,26 @@ export function Field({ label, htmlFor, hint, help, children, className = '' }: 
   );
 }
 
-export function Checkbox({ className = '', label, disabled, ...rest }: InputHTMLAttributes<HTMLInputElement> & { label: ReactNode }) {
+/**
+ * Checkbox with its label as the hit area. The box is vertically centred on the
+ * first text line, and a disabled checkbox dims its label instead of fading the
+ * whole row.
+ */
+export function Checkbox({ className, label, disabled, ...rest }: InputHTMLAttributes<HTMLInputElement> & { label: ReactNode }) {
   return (
     <label
-      className={`flex items-center gap-2 text-sm text-fg ${
-        disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
-      }`}
+      className={cn(
+        'flex min-h-8 items-start gap-2.5 py-1 text-sm',
+        disabled ? 'cursor-not-allowed text-fg-faint' : 'cursor-pointer text-fg',
+      )}
     >
       <input
         type="checkbox"
         disabled={disabled}
-        className={`h-4 w-4 rounded border-border accent-[var(--accent)] ${disabled ? 'cursor-not-allowed' : ''} ${className}`}
+        className={cn('mt-0.5 h-4 w-4 flex-shrink-0 rounded', disabled && 'cursor-not-allowed', className)}
         {...rest}
       />
-      {label}
+      <span className="min-w-0">{label}</span>
     </label>
   );
 }

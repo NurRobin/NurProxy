@@ -1,4 +1,12 @@
 {
+  "banner": {
+    "dryRun": "Testmodus (Dry-run): {{scope}}-Aufrufe werden nur simuliert. Diese Instanz sendet keine externen Anfragen.",
+    "and": " + ",
+    "dns": "DNS",
+    "acme": "ACME",
+    "discovery": "Discovery",
+    "caUnreachable": "Die ACME-CA ist vom Orchestrator aus nicht erreichbar. Zertifikate können weder ausgestellt noch erneuert werden."
+  },
   "common": {
     "cancel": "Abbrechen",
     "close": "Schließen",

@@ -1,4 +1,12 @@
 {
+  "banner": {
+    "dryRun": "Dry-run mode: {{scope}} calls are simulated. No external requests leave this instance.",
+    "and": " + ",
+    "dns": "DNS",
+    "acme": "ACME",
+    "discovery": "discovery",
+    "caUnreachable": "ACME CA unreachable from the orchestrator. Certificate issuance and renewal are failing."
+  },
   "common": {
     "cancel": "Cancel",
     "close": "Close",

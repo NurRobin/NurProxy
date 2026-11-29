@@ -8,11 +8,17 @@ interface ModalProps {
   description?: string;
   children: ReactNode;
   wide?: boolean;
+  /**
+   * Action row pinned to the bottom of the dialog (Cancel / Save ...). Kept
+   * outside the scrolling body so the buttons stay reachable in long dialogs and
+   * every dialog lays out its actions the same way.
+   */
+  footer?: ReactNode;
 }
 
 const FOCUSABLE = 'a[href], button:not([disabled]), textarea, input, select, [tabindex]:not([tabindex="-1"])';
 
-export default function Modal({ open, onClose, title, description, children, wide }: ModalProps) {
+export default function Modal({ open, onClose, title, description, children, wide, footer }: ModalProps) {
   const overlayRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   // Keep the latest onClose without making it an effect dependency — otherwise
@@ -61,10 +67,13 @@ export default function Modal({ open, onClose, title, description, children, wid
 
   if (!open) return null;
 
+  // The dialog is anchored near the top instead of vertically centred: centred
+  // dialogs jump up and down whenever their height changes (tab switches,
+  // wizard steps, validation messages).
   return (
     <div
       ref={overlayRef}
-      className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-[oklch(0.15_0.01_60_/_0.55)] p-4 backdrop-blur-[2px]"
+      className="animate-fade-in fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-[oklch(0.15_0.01_60_/_0.55)] px-4 pb-4 pt-[8vh] backdrop-blur-[2px]"
       onClick={(e) => { if (e.target === overlayRef.current) onClose(); }}
     >
       <div
@@ -72,22 +81,27 @@ export default function Modal({ open, onClose, title, description, children, wid
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className={`animate-pop-in w-full ${wide ? 'max-w-2xl' : 'max-w-md'} max-h-[90vh] overflow-y-auto rounded-xl border border-border bg-surface shadow-pop`}
+        className={`animate-pop-in flex w-full ${wide ? 'max-w-2xl' : 'max-w-md'} max-h-[84vh] flex-col rounded-xl border border-border bg-surface shadow-pop`}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-border px-6 py-4">
-          <div>
+        <div className="flex flex-shrink-0 items-start justify-between gap-4 border-b border-border px-6 py-4">
+          <div className="min-w-0">
             <h2 className="text-lg font-semibold text-fg">{title}</h2>
-            {description && <p className="mt-0.5 text-sm text-fg-muted">{description}</p>}
+            {description && <p className="mt-0.5 break-words text-sm text-fg-muted">{description}</p>}
           </div>
           <button
             onClick={onClose}
             aria-label="Close"
-            className="-mr-2 rounded-lg p-1.5 text-fg-faint transition-colors hover:bg-surface-2 hover:text-fg"
+            className="-mr-2 flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
-        <div className="px-6 py-5">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">{children}</div>
+        {footer && (
+          <div className="flex flex-shrink-0 flex-wrap items-center justify-end gap-2 rounded-b-xl border-t border-border bg-surface-2/50 px-6 py-3">
+            {footer}
+          </div>
+        )}
       </div>
     </div>
   );
