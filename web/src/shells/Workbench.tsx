@@ -1,4 +1,4 @@
-import { BrowserRouter, NavLink } from 'react-router-dom';
+import { NavLink } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { HelpCircle, LogOut } from 'lucide-react';
 import { ThemeToggle } from '../lib/theme';
@@ -24,7 +24,7 @@ export default function WorkbenchShell({ onLogout }: { onLogout: () => void }) {
   const { t } = useTranslation();
   useAttentionTitle();
   return (
-    <BrowserRouter>
+    <>
       {/* Below md the document scrolls as usual. From md up the shell fills the
           space under the dry-run banner exactly and only the content column
           scrolls, so the sidebar (and Logout at its foot) always fits. */}
@@ -77,6 +77,6 @@ export default function WorkbenchShell({ onLogout }: { onLogout: () => void }) {
       </div>
       <MobileNav onLogout={onLogout} hideFrom="md" />
       <CommandPalette />
-    </BrowserRouter>
+    </>
   );
 }

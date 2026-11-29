@@ -1,10 +1,9 @@
 import { useCallback, useState, type ChangeEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { Copy, RefreshCw, Upload } from 'lucide-react';
+import { Copy, Download, KeyRound, RefreshCw, Upload } from 'lucide-react';
 import { api } from '../lib/api';
-import type { CertificateInfo } from '../lib/types';
-import { canRenew, daysLeft, formatDay, formatWhen, isFuture } from '../lib/certificates';
+import { canRenew, daysLeft, formatDay, formatWhen, isFuture, isImported, isUntrusted, type CertificateView } from '../lib/certificates';
 import { describeReason } from '../lib/reasons';
 import { copyText } from '../lib/clipboard';
 import { usePolling } from '../lib/usePolling';
@@ -14,9 +13,9 @@ import DiskCertificates from './DiskCertificates';
 import LoadError from './LoadError';
 import Button, { Spinner } from './Button';
 import Callout from './Callout';
-import { Field, Textarea } from './Field';
+import { Checkbox, Field, Textarea } from './Field';
 import { useToast, errMessage } from './toast-context';
-import { useRenewCertificate } from './useRenewCertificate';
+import { useCertificateDownload, useRenewCertificate } from './useRenewCertificate';
 
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -43,7 +42,7 @@ function CopyPath({ path }: { path: string }) {
 }
 
 /** Last failure of the host: translated cause, next step, and the raw text on demand. */
-export function CertErrorCallout({ cert }: { cert: CertificateInfo }) {
+export function CertErrorCallout({ cert }: { cert: CertificateView }) {
   const { t, i18n } = useTranslation();
   const [open, setOpen] = useState(false);
   if (!cert.last_error) return null;
@@ -131,7 +130,9 @@ function UploadForm({ domainId, onDone, onCancel }: { domainId: number; onDone: 
  */
 export default function CertificateSection({ domainId, onChanged }: { domainId: number; onChanged?: () => void }) {
   const { t, i18n } = useTranslation();
-  const [cert, setCert] = useState<CertificateInfo | null>(null);
+  const toast = useToast();
+  const [cert, setCert] = useState<CertificateView | null>(null);
+  const [keepSaving, setKeepSaving] = useState(false);
   const [loadError, setLoadError] = useState<unknown>(null);
   const [uploading, setUploading] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
@@ -148,7 +149,27 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
     setReloadKey((k) => k + 1);
     onChanged?.();
   }, [load, onChanged]);
-  const { renew, busy } = useRenewCertificate(changed);
+  const { renew, busy, dialog: renewDialog } = useRenewCertificate(changed);
+  const { download, dialog: downloadDialog } = useCertificateDownload();
+
+  const setKeep = async (keep: boolean) => {
+    if (!cert) return;
+    const before = cert;
+    setCert({ ...cert, keep_imported: keep });
+    setKeepSaving(true);
+    try {
+      await api.setCertificateKeep(domainId, keep);
+      toast.success(keep
+        ? t('certs.keepOn', { host: cert.host })
+        : t('certs.keepOff', { host: cert.host, date: cert.expires_at ? formatDay(new Date(Date.parse(cert.expires_at) - 30 * 86400000).toISOString(), i18n.language) : '' }));
+      changed();
+    } catch (err) {
+      setCert(before);
+      toast.error(`${t('certs.keepFailed')}: ${describeReason(t, errMessage(err, '')).text}`);
+    } finally {
+      setKeepSaving(false);
+    }
+  };
 
   if (!cert) {
     if (loadError) return <LoadError error={loadError} onRetry={load} what={t('certs.loadFailed')} />;
@@ -164,7 +185,9 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
   const issuer = cert.issuer === 'self-signed' ? t('certs.selfSigned') : cert.issuer;
   const sourceLabel = cert.source ? t(`certs.source.${cert.source}`) : '';
   const adoptedAgent = cert.adopted_from?.split(':')[0];
-  const renewLabel = cert.expires_at ? t('certs.renewNow') : t('certs.issueNow');
+  const imported = isImported(cert);
+  const renewLabel = imported ? t('certs.replaceWithLe') : cert.expires_at ? t('certs.renewNow') : t('certs.issueNow');
+  const hasCert = !!cert.expires_at;
 
   return (
     <div className="space-y-4">
@@ -178,7 +201,7 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
           )}
           <Button variant="secondary" size="sm" loading={busy === cert.host} disabled={!canRenew(cert)}
             title={cert.next_attempt_at ? t('certs.renewBlocked', { time: formatWhen(cert.next_attempt_at, i18n.language) }) : undefined}
-            onClick={() => renew(cert.host)}>
+            onClick={() => renew(cert)}>
             {busy !== cert.host && <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}{renewLabel}
           </Button>
         </div>
@@ -186,6 +209,7 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
 
       <CertErrorCallout cert={cert} />
       {cert.staging && <Callout tone="warning">{t('certs.stagingWarning')}</Callout>}
+      {isUntrusted(cert) && <Callout tone="warning">{t('certs.selfSignedWarning')}</Callout>}
       {cert.state === 'pending' && (
         <p className="text-sm text-fg-muted">
           {cert.adoption_hold_until ? t('certs.holdText', { time: formatWhen(cert.adoption_hold_until, i18n.language) }) : t('certs.pendingText')}
@@ -203,7 +227,21 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
             <span className="text-fg-muted"> · {formatDay(cert.expires_at, i18n.language)}</span>
           </Row>
         )}
-        {cert.renew_after && isFuture(cert.renew_after) && (cert.state === 'valid' || cert.state === 'expiring') && (
+        {imported && hasCert ? (
+          <Row label={t('certs.fieldRenewal')}>
+            <span className={cn(cert.keep_imported && cert.state === 'expiring' && 'text-warning-fg')}>
+              {cert.keep_imported
+                ? t('certs.keptRenewal', { date: formatDay(cert.expires_at!, i18n.language) })
+                : cert.renew_after && isFuture(cert.renew_after)
+                  ? t('certs.replacedFrom', { date: formatDay(cert.renew_after, i18n.language) })
+                  : t('certs.replacedNext')}
+            </span>
+            <span className="mt-1.5 block">
+              <Checkbox label={t('certs.keep')} checked={!!cert.keep_imported} disabled={keepSaving}
+                onChange={(e) => void setKeep(e.target.checked)} />
+            </span>
+          </Row>
+        ) : cert.renew_after && isFuture(cert.renew_after) && (cert.state === 'valid' || cert.state === 'expiring') && (
           <Row label={t('certs.fieldRenews')}>{formatDay(cert.renew_after, i18n.language)}</Row>
         )}
         {issuer && <Row label={t('certs.fieldIssuer')}>{issuer}</Row>}
@@ -225,6 +263,19 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
           </>
         )}
       </dl>
+
+      {hasCert && (
+        <div className="flex flex-wrap gap-2">
+          <Button variant="ghost" size="sm" onClick={() => download(domainId, cert.host, 'fullchain')}>
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />{t('certs.downloadChain')}
+          </Button>
+          <Button variant="ghost" size="sm" onClick={() => download(domainId, cert.host, 'key')}>
+            <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />{t('certs.downloadKey')}
+          </Button>
+        </div>
+      )}
+      {renewDialog}
+      {downloadDialog}
 
       {!wildcardConsumer && (
         <DiskCertificates domainId={domainId} adoptedFrom={cert.adopted_from} reloadKey={reloadKey}

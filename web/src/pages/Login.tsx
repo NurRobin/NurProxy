@@ -5,6 +5,7 @@ import Button, { Spinner } from '../components/Button';
 import { Field, PasswordInput } from '../components/Field';
 import Callout from '../components/Callout';
 import BrandMark from '../components/BrandMark';
+import LoadError from '../components/LoadError';
 import { CommandBlock } from '../components/CommandBlock';
 import { serverErrorText } from '../lib/server-errors';
 
@@ -23,15 +24,25 @@ export default function Login({ onAuth }: LoginProps) {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [statusError, setStatusError] = useState<unknown>(null);
 
   const loadStatus = useCallback(() => {
     setMode('loading');
     api.authStatus()
       .then((s) => setMode(s.setup_required ? 'setup' : 'login'))
-      .catch(() => setMode('error'));
+      .catch((err) => { setStatusError(err); setMode('error'); });
   }, []);
 
   useEffect(() => { loadStatus(); }, [loadStatus]);
+
+  // The unreachable card says "retrying": keep asking quietly until it answers.
+  useEffect(() => {
+    if (mode !== 'error') return;
+    const id = setInterval(() => {
+      api.authStatus().then((s) => setMode(s.setup_required ? 'setup' : 'login')).catch(() => {});
+    }, 5000);
+    return () => clearInterval(id);
+  }, [mode]);
 
   const setupRequired = mode === 'setup';
 
@@ -84,24 +95,11 @@ export default function Login({ onAuth }: LoginProps) {
           <h1 className="mt-4 font-display text-2xl font-bold tracking-tight text-fg">
             {setupRequired ? t('login.welcome') : 'NurProxy'}
           </h1>
-          {mode !== 'error' && (
-            <p className="mt-1.5 text-sm text-fg-muted">
-              {setupRequired ? t('login.createSub') : t('login.signInSub')}
-            </p>
-          )}
+          {setupRequired && <p className="mt-1.5 text-sm text-fg-muted">{t('login.createSub')}</p>}
         </div>
 
         {mode === 'error' ? (
-          <div className="space-y-5 rounded-xl border border-border-strong bg-surface p-6 shadow-card">
-            <div role="alert">
-              <Callout tone="danger" title={t('login.unreachableTitle')}>
-                {t('login.unreachableBody')}
-              </Callout>
-            </div>
-            <Button onClick={loadStatus} className="w-full">
-              {t('common.retry')}
-            </Button>
-          </div>
+          <LoadError error={statusError} onRetry={loadStatus} />
         ) : (
           <form onSubmit={handleSubmit} className="rounded-xl border border-border-strong bg-surface p-6 shadow-card">
             {/* Password managers pair a password with a username; there is a

@@ -232,8 +232,8 @@ export default function Topology() {
 
   // Accessible names (the connector SVG is decorative, so relationships live here).
   const agentLabel = (a: Agent) => t('topology.agentAria', { name: a.name, status: t(`status.${a.status}`), count: serversOf(a.id).length });
-  const serverLabel = (s: Server) => { const a = agentOf(s); return t('topology.serverAria', { name: s.name, address: s.address, agent: a ? ` on agent ${a.name}` : '', count: domainsOfServer(s.id).length }); };
-  const domainLabel = (d: Domain) => { const s = allServers.find((x) => x.id === d.server_id); const a = s ? agentOf(s) : undefined; return t('topology.domainAria', { fqdn: fqdn(d), status: t(`status.${shownStatus(d)}`), target: s ? formatTarget(s.address, d.port) : `port ${d.port}`, agent: a ? ` on agent ${a.name}` : '' }); };
+  const serverLabel = (s: Server) => { const a = agentOf(s); return t('topology.serverAria', { name: s.name, address: s.address, agent: a ? t('topology.onAgent', { name: a.name }) : '', count: domainsOfServer(s.id).length }); };
+  const domainLabel = (d: Domain) => { const s = allServers.find((x) => x.id === d.server_id); const a = s ? agentOf(s) : undefined; return t('topology.domainAria', { fqdn: fqdn(d), status: t(`status.${shownStatus(d)}`), target: s ? formatTarget(s.address, d.port) : t('topology.portOnly', { port: d.port }), agent: a ? t('topology.onAgent', { name: a.name }) : '' }); };
 
   if (loading) return <div className="py-12 text-center text-sm text-fg-muted">{t('topology.loading')}</div>;
   // Nothing ever loaded: an empty graph would read as "nothing set up".
@@ -268,12 +268,8 @@ export default function Topology() {
           <div className="min-w-0 flex-1 space-y-3">
             {/* Aggregate health + filter */}
             <div className="flex flex-wrap items-center justify-between gap-3">
-              {/* Counts and problems live in the summary above; only the right-click hint stays here. */}
-              <p className="hidden text-sm text-fg-muted md:block">
-                {t('topology.hint')}
-                {stale && <span className="text-danger-fg"> · {t('overview.staleNote')}</span>}
-              </p>
-              {stale && <p className="text-sm text-danger-fg md:hidden">{t('overview.staleNote')}</p>}
+              {/* Counts and problems live in the summary above. */}
+              {stale ? <p className="text-sm text-danger-fg">{t('overview.staleNote')}</p> : <span />}
               <div className="relative">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-muted" />
                 <Input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder={t('topology.filter')} aria-label={t('topology.filterAria')}
@@ -299,7 +295,7 @@ export default function Topology() {
                   <NodeCard innerRef={setNodeRef('internet')} ariaLabel={t('topology.internetAria')} selected={selected?.kind === 'internet'}
                     onClick={() => setSelected({ kind: 'internet', id: 'internet' })}
                     onContextMenu={(e) => openMenu(e, { kind: 'internet', id: 'internet' })}
-                    icon={<GlobeIcon />} title={t('topology.internet')} sub={t('topology.inbound')} subMono={false} />
+                    icon={<GlobeIcon />} title={t('topology.colInternet')} />
                 </Column>
 
                 <Column title={t('topology.colAgents')}>

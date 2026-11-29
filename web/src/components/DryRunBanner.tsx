@@ -1,8 +1,7 @@
 import { useLayoutEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { FlaskConical, TriangleAlert } from 'lucide-react';
-import { useAttention, caFailure } from '../lib/attention';
-import { describeReason } from '../lib/reasons';
+import { useAttention, caFailure, caCause, clockTime } from '../lib/attention';
 
 // DryRunBanner renders a persistent strip across the top of the dashboard while
 // the orchestrator runs in sandbox mode (#93), so an operator can never mistake a
@@ -15,15 +14,6 @@ import { describeReason } from '../lib/reasons';
 // Its height is published as the CSS variable --banner-h on <html>, so shells
 // can size full-height layouts (min-h / sidebars / fixed toolbars) to the space
 // below the banner instead of overflowing the viewport by its height.
-/** "14:20" today, otherwise "28.11., 14:20": a point in time, not "12m ago" that goes stale on screen. */
-function clockTime(iso: string) {
-  const d = new Date(iso);
-  const sameDay = d.toDateString() === new Date().toDateString();
-  return sameDay
-    ? d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
-    : d.toLocaleString(undefined, { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
-}
-
 export default function DryRunBanner() {
   const { t } = useTranslation();
   const { health } = useAttention();
@@ -50,7 +40,7 @@ export default function DryRunBanner() {
   // stops it from masquerading as per-domain issuance flakiness.
   const caCheck = caFailure(health);
   const caSince = health.since?.acme_ca;
-  const caReason = caCheck ? describeReason(t, caCheck) : undefined;
+  const cause = caCheck ? caCause(caCheck) : undefined;
 
   const parts: string[] = [];
   if (health.dns_dry_run) parts.push(t('banner.dns'));
@@ -76,7 +66,7 @@ export default function DryRunBanner() {
           <span className="min-w-0 truncate" title={caCheck}>
             {t('banner.caDown')}
             {caSince && <> · {t('banner.since', { time: clockTime(caSince) })}</>}
-            {caReason?.text && <> · {caReason.text}</>}
+            {cause && cause !== 'other' && <> · {t(`attention.caCause.${cause}`)}</>}
           </span>
         </div>
       )}

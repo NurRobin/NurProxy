@@ -24,7 +24,8 @@ export default function Wallboard() {
 
   const health = agents.map(agentHealth);
   const online = health.filter((h) => h === 'online' || h === 'degraded').length;
-  const healthy = a.total === 0 && agents.length > 0;
+  const healthy = a.total === 0 && !a.notSetUp;
+  const pendingAgent = a.pendingAgentId ? agents.find((x) => x.id === a.pendingAgentId) : undefined;
   // What each domain shows: a domain on a down agent is "not served", however its own status reads.
   const byId = new Map(agents.map((x) => [x.id, x]));
   const domains = stored.map((d) => ({ ...d, status: effectiveDomainStatus(d, domainServing(d, (sid) => byId.get(serverAgent[sid] ?? ''))) }));
@@ -44,7 +45,7 @@ export default function Wallboard() {
   let banner: { tone: string; dot: string; title: string };
   if (failing) {
     banner = { tone: 'border-border-strong bg-surface-2', dot: 'bg-fg-faint', title: t('attention.statusUnknown') };
-  } else if (agents.length === 0) {
+  } else if (a.notSetUp) {
     banner = { tone: 'border-border bg-surface', dot: 'bg-fg-faint', title: t('attention.notSetUp') };
   } else if (healthy) {
     banner = { tone: 'border-success-border bg-success-soft', dot: 'bg-success', title: t('wallboard.allNormal') };
@@ -63,14 +64,17 @@ export default function Wallboard() {
           <p className="text-sm text-fg-muted">
             {failing
               ? <><LoadErrorText error={error} /> · {lastOk ? t('attention.lastUpdate', { time: formatRelativeTime(lastOk) }) : t('attention.noData')}</>
-              : agents.length === 0 ? t('overview.noAgentsBody')
-              : t('wallboard.summaryOnline', { online, agents: agents.length, active, domains: domains.length })}
+              : a.notSetUp ? (a.pendingAgents > 0 ? t('overview.waitingApproval', { count: a.pendingAgents }) : t('overview.noAgentsBody'))
+              // Domains are counted once, in their tile below.
+              : t('wallboard.summaryAgents', { online, count: agents.length })}
           </p>
         </div>
-        {!failing && agents.length === 0 && (
-          <Link to="/agents?add=1" className={buttonClass('primary')}>{t('overview.connectAgent')}</Link>
+        {!failing && a.notSetUp && (
+          pendingAgent ? <Link to={`/agents?agent=${encodeURIComponent(pendingAgent.id)}`} className={buttonClass('primary')}>{t('overview.approveAgent', { name: pendingAgent.name || pendingAgent.fqdn })}</Link>
+            : a.pendingAgents > 0 ? <Link to="/agents" className={buttonClass('primary')}>{t('overview.reviewPending', { count: a.pendingAgents })}</Link>
+              : <Link to="/agents?add=1" className={buttonClass('primary')}>{t('overview.connectAgent')}</Link>
         )}
-        {lastOk && !failing && agents.length > 0 && (
+        {lastOk && !failing && !a.notSetUp && (
           <p className="text-xs text-fg-muted">{t('wallboard.updated', { time: formatRelativeTime(lastOk) })}</p>
         )}
         {a.total > 0 && <div className="basis-full sm:pl-8"><AttentionChips attention={a} dim={failing} size="lg" /></div>}
@@ -81,7 +85,6 @@ export default function Wallboard() {
         {/* Aggregate tile first, so it stays in the same spot however many agents follow. */}
         <div className="rounded-2xl border border-border bg-surface p-5 shadow-card">
           <p className="text-lg font-semibold text-fg">{t('wallboard.domains')}</p>
-          <p className="mt-0.5 text-xs text-fg-muted">{t('counts.domains', { count: domains.length })}</p>
           <p className="mt-4 font-display text-3xl font-bold tabular-nums tracking-tight text-fg">
             {active}<span className="text-lg font-medium text-fg-muted">{t('wallboard.ofActive', { total: domains.length })}</span>
           </p>

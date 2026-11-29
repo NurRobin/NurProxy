@@ -136,12 +136,48 @@ export function isBridgeInterface(name?: string): boolean {
   return !!name && (BRIDGE_RE.test(name) || /br\d+$/.test(name));
 }
 
+/** isPrivateIPv4 tells whether an IPv4 address or CIDR lies in an RFC 1918 range. */
+export function isPrivateIPv4(addr: string): boolean {
+  const m = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}(\/\d+)?$/.exec(addr.trim());
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
 /**
  * sortNetworks orders the networks an agent detected for the add-server
- * shortcuts: real LAN/VPN interfaces first, bridges and virtual links last,
- * IPv4 before IPv6 within each group; otherwise the agent's order.
+ * shortcuts: real interfaces first (private IPv4 LANs, then other IPv4 such
+ * as VPN ranges, then IPv6), bridges and virtual links last; otherwise the
+ * agent's order.
  */
 export function sortNetworks(nets: DiscoveredNetwork[]): DiscoveredNetwork[] {
-  const rank = (n: DiscoveredNetwork) => (isBridgeInterface(n.interface) ? 2 : 0) + (n.network.includes(':') ? 1 : 0);
+  const rank = (n: DiscoveredNetwork) =>
+    (isBridgeInterface(n.interface) ? 3 : 0) + (n.network.includes(':') ? 2 : isPrivateIPv4(n.network) ? 0 : 1);
   return nets.map((n, i) => ({ n, i })).sort((a, b) => rank(a.n) - rank(b.n) || a.i - b.i).map((x) => x.n);
+}
+
+/** Where a server came from, read from the note the import or suggestion wrote. */
+export type ServerOrigin =
+  | { kind: 'proxmox'; guest: 'vm' | 'container'; id: string; node: string }
+  | { kind: 'nginx'; names: string };
+
+// The note an nginx suggestion stores; the dashboard shows it translated.
+const NGINX_NOTE = 'Discovered in nginx config; referenced by ';
+
+/** nginxNote is the note stored for a server added from an nginx suggestion. */
+export function nginxNote(names: string[]): string {
+  return NGINX_NOTE + names.join(', ');
+}
+
+/**
+ * serverOrigin recognises the notes NurProxy writes itself (Proxmox import:
+ * "Proxmox VM 101 on pve1", nginx suggestion: see nginxNote) so they can be
+ * shown in the UI language. Anything else is the operator's own note: null.
+ */
+export function serverOrigin(notes?: string): ServerOrigin | null {
+  const n = notes?.trim() ?? '';
+  const pve = /^Proxmox (VM|container) (\S+) on (\S+)$/.exec(n);
+  if (pve) return { kind: 'proxmox', guest: pve[1] === 'VM' ? 'vm' : 'container', id: pve[2], node: pve[3] };
+  if (n.startsWith(NGINX_NOTE) && n.length > NGINX_NOTE.length) return { kind: 'nginx', names: n.slice(NGINX_NOTE.length) };
+  return null;
 }

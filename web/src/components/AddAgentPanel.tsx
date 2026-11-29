@@ -30,8 +30,6 @@ interface AddAgentBodyProps {
   onRefresh: () => void;
   /** Opens the approve dialog for a pending agent. */
   onApprove: (agent: Agent) => void;
-  /** Hides the waiting line, e.g. once the wizard has an approved agent. */
-  hideWaiting?: boolean;
 }
 
 /**
@@ -40,7 +38,7 @@ interface AddAgentBodyProps {
  * the install command, then a live wait until the new agent registers and can
  * be approved.
  */
-export function AddAgentBody({ agents, zones, onRefresh, onApprove, hideWaiting }: AddAgentBodyProps) {
+export function AddAgentBody({ agents, zones, onRefresh, onApprove }: AddAgentBodyProps) {
   const { t } = useTranslation();
   const { openHelp } = useHelp();
   const [orchestratorUrl, setOrchestratorUrl] = useState(window.location.origin);
@@ -144,7 +142,7 @@ export function AddAgentBody({ agents, zones, onRefresh, onApprove, hideWaiting 
               </li>
             ))}
           </ul>
-        ) : copied && !hideWaiting && (
+        ) : copied && (
           <div role="status" className="rounded-lg border border-dashed border-border-strong px-4 py-3">
             <p className="flex items-center gap-3 text-sm text-fg">
               <Spinner className="h-4 w-4 shrink-0 text-accent" />
@@ -175,7 +173,7 @@ export function AddAgentBody({ agents, zones, onRefresh, onApprove, hideWaiting 
   );
 }
 
-interface AddAgentPanelProps extends Omit<AddAgentBodyProps, 'hideWaiting'> {
+interface AddAgentPanelProps extends AddAgentBodyProps {
   open: boolean;
   onClose: () => void;
 }

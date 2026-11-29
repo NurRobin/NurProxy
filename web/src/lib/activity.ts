@@ -20,6 +20,10 @@ export interface ActivityGroup {
   /** Readable subject, when the server could resolve one. */
   name?: string;
   parts: ActivityPart[];
+  /** How many entries besides the headline the group holds; 0 for a run of identical repeats. */
+  more: number;
+  /** All entries are the same event repeated ("· 3×"). */
+  repeats: boolean;
   /** Where the object lives in the dashboard; absent when it is gone. */
   link?: string;
 }
@@ -35,7 +39,59 @@ const RANK: Record<Severity, number> = { info: 0, warn: 1, error: 2 };
 const STANDALONE = new Set(['status_change', 'caddy_state', 'cert_ca_unreachable', 'safe_auto_repair', 'log_tail_start', 'log_tail_stop', 'auto_upgrade']);
 
 // What a person (or a script) did to an object; preferred as the headline.
-const LIFECYCLE: Set<string> = new Set(['create', 'update', 'delete', 'adopt', 'reject', 'register', 'edit', 'rollback', 'reset', 'reset_to_model', 'accept', 'update_config', 'reset_config', 'tls_wildcard_set', 'delete_cascade_requested']);
+const LIFECYCLE: Set<string> = new Set(['create', 'update', 'delete', 'adopt', 'reject', 'register', 'edit', 'rollback', 'reset', 'reset_to_model', 'accept', 'update_config', 'reset_config', 'tls_wildcard_set', 'delete_cascade_requested', 'cert_renew_requested']);
+
+// Read-only events: someone looked at something (a log tail, a discovery run
+// whose findings are audited on their own). Kept out of the default feed; the
+// server filters them with ?access=exclude, this is the same list.
+export const ACCESS_ACTIONS: ReadonlySet<string> = new Set(['log_tail_start', 'log_tail_stop', 'discovery_run']);
+
+export function isAccess(e: Pick<AuditLogEntry, 'action'>): boolean {
+  return ACCESS_ACTIONS.has(e.action);
+}
+
+// Entries that never make a line: the wizard's own "setup complete" flag is
+// already the "Setup completed" event.
+function hidden(e: AuditLogEntry): boolean {
+  return e.entity_type === 'setting' && e.entity_id === 'setup_complete';
+}
+
+// Actions that end an open problem of the same object, by the problem's action.
+// Anything else that happens to the object later (a log closed, a DNS record
+// refreshed) leaves the problem open.
+const RESOLVED_BY: Record<string, string[]> = {
+  went_offline: ['back_online'],
+  proxy_stopped: ['proxy_running'],
+  issue_failed: ['cert_issued', 'renewed', 'cert_imported', 'cert_adopted'],
+  renew_failed: ['cert_issued', 'renewed', 'cert_imported', 'cert_adopted'],
+  cert_rate_limited: ['cert_issued', 'renewed', 'cert_imported', 'cert_adopted'],
+  cert_ca_unreachable: ['cert_issued', 'renewed', 'cert_imported', 'cert_adopted'],
+  dns_error: ['dns_error_cleared', 'dns_created', 'dns_updated'],
+  dns_create_failed: ['dns_created', 'dns_updated', 'dns_error_cleared'],
+  dns_update_failed: ['dns_updated', 'dns_created', 'dns_error_cleared'],
+  dns_delete_failed: ['dns_deleted'],
+  dns_takeover_failed: ['dns_takeover', 'dns_created', 'dns_updated'],
+  apply_failed: ['apply'],
+  route_push_failed: ['route_pushed', 'apply'],
+  drifted: ['drift_resolved', 'drift_fixed', 'accept', 'reset', 'reset_to_model', 'rollback'],
+  drift_detected: ['drift_resolved', 'drift_fixed', 'accept', 'reset', 'reset_to_model', 'rollback'],
+  upgrade_failed: ['upgrade_done'],
+  upgrade_rolled_back: ['upgrade_done'],
+  discovery_failed: ['discovery_run'],
+  detected: ['resolved'],
+  reactivated: ['resolved'],
+};
+
+/**
+ * The action an entry stands for, with state reports split by what they say:
+ * an agent's status_change is "went_offline" or "back_online", a caddy_state
+ * "proxy_stopped" or "proxy_running".
+ */
+export function effectiveAction(e: Pick<AuditLogEntry, 'action' | 'details'>): string {
+  if (e.action === 'status_change') return /offline/i.test(e.details ?? '') ? 'went_offline' : 'back_online';
+  if (e.action === 'caddy_state') return /=false/.test(e.details ?? '') ? 'proxy_stopped' : 'proxy_running';
+  return e.action;
+}
 const USER_SOURCES = new Set(['ui', 'api', 'mcp']);
 
 export function severityOf(e: Pick<AuditLogEntry, 'severity' | 'action'>): Severity {
@@ -109,8 +165,9 @@ export function linkFor(e: AuditLogEntry, entries: AuditLogEntry[] = [e]): strin
  * entries about the same object within a minute of each other become one
  * group, headed by the most severe entry, else by what a person did.
  */
-export function groupActivity(entries: AuditLogEntry[]): ActivityGroup[] {
+export function groupActivity(all: AuditLogEntry[]): ActivityGroup[] {
   type Open = { key: string; object: string; entries: AuditLogEntry[]; newest: number; byUser: boolean };
+  const entries = all.filter((e) => !hidden(e));
   const groups: Open[] = [];
   const open = new Map<string, Open>();
   // Oldest first: follow-up events (DNS, certificate, config) join the action
@@ -128,7 +185,13 @@ export function groupActivity(entries: AuditLogEntry[]): ActivityGroup[] {
     const lifeOf = (a: string) => (a === 'create' || a === 'register' ? 'start' : a === 'delete' || a === 'deleted' ? 'end' : '');
     const life = lifeOf(e.action);
     const clash = !!life && !!g?.entries.some((x) => { const l = lifeOf(x.action); return l !== '' && l !== life; });
-    if (g && t - g.newest <= WINDOW_MS && !(byUser && g.byUser && key !== 'setting') && !clash) {
+    // Two different problems are two lines: a drift never hides inside an
+    // earlier DNS failure. The same problem again folds.
+    const problem = severityOf(e) !== 'info';
+    const otherProblem = problem && !!g?.entries.some((x) => severityOf(x) !== 'info' && effectiveAction(x) !== effectiveAction(e));
+    // A manual renewal is its own line, so it can be found after the fact.
+    const ownLine = e.action === 'cert_renew_requested';
+    if (g && t - g.newest <= WINDOW_MS && !(byUser && g.byUser && key !== 'setting') && !clash && !otherProblem && !ownLine) {
       g.entries.unshift(e);
       g.newest = t;
       g.byUser ||= byUser;
@@ -146,22 +209,32 @@ export function groupActivity(entries: AuditLogEntry[]): ActivityGroup[] {
     const parts = [...new Set(es.filter((e) => e !== primary).map(partOf).filter((p): p is ActivityPart => !!p && p !== own))];
     const name = es.find((e) => e.entity_type === 'domain' && e.entity_name)?.entity_name
       ?? primary.entity_name ?? es.find((e) => e.entity_name)?.entity_name;
-    return { key, object, entries: es, primary, severity, at: es[0].created_at, name: name || undefined, parts, link: linkFor(primary, es) };
+    const repeats = es.length > 1 && es.every((e) => e.action === primary.action && e.details === primary.details);
+    return {
+      key, object, entries: es, primary, severity, at: es[0].created_at, name: name || undefined, parts,
+      more: repeats ? 0 : es.length - 1, repeats, link: linkFor(primary, es),
+    };
   });
 }
 
 /**
  * Problems of the last day first, then the rest by time; for the Overview
- * preview. A problem that a later event of the same object followed (the agent
- * came back, the certificate was issued after all) is not pulled up.
+ * preview. Read-only events (a log opened) are left out. A problem stays
+ * pulled up until its own counter-event follows (the agent came back, the
+ * certificate was issued after all), not just any later event of the object.
  */
 export function overviewGroups(groups: ActivityGroup[], max: number, now = Date.now()): ActivityGroup[] {
   const recent = (g: ActivityGroup) => now - new Date(g.at).getTime() < 24 * 3600_000;
-  // groups are newest first: the first group seen per object is its latest word.
-  const latest = new Map<string, ActivityGroup>();
-  for (const g of groups) if (!latest.has(g.object)) latest.set(g.object, g);
-  const problems = groups.filter((g) => g.severity !== 'info' && recent(g) && latest.get(g.object) === g);
-  const rest = groups.filter((g) => !problems.includes(g));
+  const shown = groups.filter((g) => !g.entries.every(isAccess));
+  // groups are newest first: a problem is over when a newer group of the same
+  // object holds one of its resolving actions, or the object was removed.
+  const resolved = (g: ActivityGroup, i: number) => {
+    const ends = RESOLVED_BY[effectiveAction(g.primary)] ?? [];
+    return shown.slice(0, i).some((n) => n.object === g.object
+      && n.entries.some((e) => ends.includes(effectiveAction(e)) || e.action === 'delete' || e.action === 'deleted'));
+  };
+  const problems = shown.filter((g, i) => g.severity !== 'info' && recent(g) && !resolved(g, i));
+  const rest = shown.filter((g) => !problems.includes(g));
   return [...problems, ...rest].slice(0, max);
 }
 

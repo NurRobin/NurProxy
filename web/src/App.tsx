@@ -1,6 +1,6 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, createContext, useContext } from 'react';
 import { useTranslation } from 'react-i18next';
-import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, RouterProvider, createBrowserRouter } from 'react-router-dom';
 import { api, onUnauthorized } from './lib/api';
 import { useUIVariant } from './lib/ui-variant-context';
 import { Spinner } from './components/Button';
@@ -12,6 +12,7 @@ import WorkbenchShell from './shells/Workbench';
 import WallboardShell from './shells/Wallboard';
 import SpreadsheetShell from './shells/Spreadsheet';
 import DryRunBanner from './components/DryRunBanner';
+import { UnsavedGuardProvider } from './lib/useUnsavedGuard';
 
 const SHELLS = {
   classic: ClassicShell,
@@ -20,12 +21,42 @@ const SHELLS = {
   spreadsheet: SpreadsheetShell,
 } as const;
 
+// Logout reaches the shell through context, so the router (created once per
+// sign-in) never has to be rebuilt when the callback changes.
+const LogoutContext = createContext<() => void>(() => {});
+
+/** The shell for the chosen layout, with the unsaved-changes guard around it. */
+function ShellRoot() {
+  const { variant } = useUIVariant();
+  const onLogout = useContext(LogoutContext);
+  const Shell = SHELLS[variant] ?? ClassicShell;
+  return (
+    <UnsavedGuardProvider>
+      <Shell onLogout={onLogout} />
+    </UnsavedGuardProvider>
+  );
+}
+
+/**
+ * The signed-in app runs on a data router, because only a data router can
+ * hold back back/forward and programmatic navigation (useBlocker) while a page
+ * has unsaved edits. Each shell renders its pages as descendant <Routes>.
+ * Login and the setup wizard keep their plain BrowserRouter.
+ */
+function AuthenticatedApp({ onLogout }: { onLogout: () => void }) {
+  const [router] = useState(() => createBrowserRouter([{ path: '*', element: <ShellRoot /> }]));
+  return (
+    <LogoutContext.Provider value={onLogout}>
+      <RouterProvider router={router} />
+    </LogoutContext.Provider>
+  );
+}
+
 type AuthState = 'loading' | 'error' | 'setup_required' | 'unauthenticated' | 'needs_setup_wizard' | 'authenticated';
 
 function App() {
   const [authState, setAuthState] = useState<AuthState>('loading');
   const [loadError, setLoadError] = useState<unknown>(null);
-  const { variant } = useUIVariant();
   const { t } = useTranslation();
 
   const checkSetupWizard = useCallback(async () => {
@@ -60,10 +91,10 @@ function App() {
     return () => onUnauthorized(null);
   }, []);
 
-  async function handleLogout() {
+  const handleLogout = useCallback(async () => {
     try { await api.logout(); } catch { /* ignore */ }
     setAuthState('unauthenticated');
-  }
+  }, []);
 
   if (authState === 'loading') {
     return (
@@ -103,13 +134,12 @@ function App() {
     );
   }
 
-  const Shell = SHELLS[variant] ?? ClassicShell;
   // The banner sits in normal flow above the shell and publishes its height as
   // --banner-h; shells size their full-height layouts to 100dvh minus that.
   return (
     <>
       <DryRunBanner />
-      <Shell onLogout={handleLogout} />
+      <AuthenticatedApp onLogout={handleLogout} />
     </>
   );
 }

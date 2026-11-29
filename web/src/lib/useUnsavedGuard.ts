@@ -1,22 +1,91 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { createContext, createElement, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useBlocker, type BlockerFunction } from 'react-router-dom';
+
+interface GuardEntry { dirty: boolean }
+
+interface GuardContextValue {
+  register: (id: string, entry: GuardEntry) => () => void;
+  /** The guard that asks about the navigation that is held back right now. */
+  askingId: string | null;
+  proceed: () => void;
+  stay: () => void;
+}
+
+const GuardContext = createContext<GuardContextValue | null>(null);
+
+/**
+ * The one navigation blocker of the authenticated app. React Router supports a
+ * single active blocker per router, so every useUnsavedGuard registers here and
+ * this provider decides: a navigation is held back while any registered guard
+ * is dirty, and the most recently registered dirty guard shows its prompt.
+ *
+ * Held back: a move to another page (links, the palette's navigate(), browser
+ * back/forward) and back/forward between query states of the same page (a
+ * dialog's ?edit= going away). Not held back: a hash change (section anchors)
+ * and a page rewriting its own query with a push (tabs, filters).
+ *
+ * Must render inside a data router (createBrowserRouter), see App.tsx.
+ */
+export function UnsavedGuardProvider({ children }: { children: ReactNode }) {
+  // A registry, not render state: guards add and remove themselves in effects.
+  const [entries] = useState(() => new Map<string, GuardEntry>());
+  const [askingId, setAskingId] = useState<string | null>(null);
+
+  const shouldBlock = useCallback<BlockerFunction>(({ currentLocation, nextLocation, historyAction }) => {
+    if (![...entries.values()].some((e) => e.dirty)) return false;
+    if (currentLocation.pathname !== nextLocation.pathname) return true;
+    return historyAction === 'POP' && currentLocation.search !== nextLocation.search;
+  }, [entries]);
+  const blocker = useBlocker(shouldBlock);
+
+  useEffect(() => {
+    if (blocker.state !== 'blocked') return;
+    // One tick later, so a page that saved and then navigated in the same
+    // handler has published its clean state before anyone is asked.
+    const timer = setTimeout(() => {
+      const dirty = [...entries.entries()].filter(([, e]) => e.dirty);
+      if (dirty.length === 0) { blocker.proceed(); return; }
+      setAskingId(dirty[dirty.length - 1][0]);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [blocker, entries]);
+
+  const register = useCallback((id: string, entry: GuardEntry) => {
+    entries.set(id, entry);
+    return () => { entries.delete(id); };
+  }, [entries]);
+
+  const proceed = useCallback(() => {
+    setAskingId(null);
+    if (blocker.state === 'blocked') blocker.proceed();
+  }, [blocker]);
+  const stay = useCallback(() => {
+    setAskingId(null);
+    if (blocker.state === 'blocked') blocker.reset();
+  }, [blocker]);
+
+  const value = useMemo(() => ({ register, askingId: blocker.state === 'blocked' ? askingId : null, proceed, stay }), [register, askingId, blocker.state, proceed, stay]);
+  return createElement(GuardContext.Provider, { value }, children);
+}
 
 /**
  * Keeps unsaved edits from vanishing silently while `dirty` is true:
  * - closing or reloading the tab triggers the browser's own "leave site?" prompt;
- * - clicking an in-app link (the shell nav, any <a href="/…">) is held back and
- *   `pending` is set, so the page can ask first. `proceed()` follows the link,
- *   `stay()` drops it.
+ * - any in-app navigation away (nav links, the command palette, browser
+ *   back/forward) is held back and `pending` is set, so the page can ask first.
+ *   `proceed()` continues the navigation, `stay()` cancels it and keeps the edits.
  *
- * The app uses a plain BrowserRouter, where react-router's useBlocker is not
- * available, so links are intercepted in the capture phase instead.
- * Programmatic navigate() calls are not intercepted.
+ * Outside UnsavedGuardProvider (login, setup wizard) only the reload prompt works.
  */
 export function useUnsavedGuard(dirty: boolean) {
-  const navigate = useNavigate();
-  const [pending, setPending] = useState<string | null>(null);
-  const dirtyRef = useRef(dirty);
-  useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
+  const ctx = useContext(GuardContext);
+  const id = useId();
+  const entry = useRef<GuardEntry>({ dirty });
+
+  useEffect(() => { entry.current.dirty = dirty; }, [dirty]);
+
+  const register = ctx?.register;
+  useEffect(() => register?.(id, entry.current), [register, id]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -29,30 +98,10 @@ export function useUnsavedGuard(dirty: boolean) {
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [dirty]);
 
-  useEffect(() => {
-    const onClick = (e: MouseEvent) => {
-      if (!dirtyRef.current || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-      const a = (e.target as Element | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
-      if (!a || a.target === '_blank' || a.hasAttribute('download')) return;
-      const url = new URL(a.href, window.location.href);
-      if (url.origin !== window.location.origin) return;
-      // Same page, other anchor (the section nav): nothing is lost.
-      if (url.pathname === window.location.pathname && url.search === window.location.search) return;
-      e.preventDefault();
-      e.stopPropagation();
-      setPending(url.pathname + url.search + url.hash);
-    };
-    document.addEventListener('click', onClick, true);
-    return () => document.removeEventListener('click', onClick, true);
-  }, []);
-
-  const proceed = useCallback(() => {
-    const to = pending;
-    setPending(null);
-    dirtyRef.current = false;
-    if (to) navigate(to);
-  }, [navigate, pending]);
-  const stay = useCallback(() => setPending(null), []);
-
-  return { pending: pending !== null, proceed, stay };
+  const noop = useCallback(() => {}, []);
+  return {
+    pending: !!ctx && ctx.askingId === id,
+    proceed: ctx?.proceed ?? noop,
+    stay: ctx?.stay ?? noop,
+  };
 }

@@ -2,6 +2,7 @@ import { useEffect, useSyncExternalStore } from 'react';
 // Explicit .ts extensions keep this module loadable by the node test runner (test/attention.test.ts).
 import { api, ApiError, type HealthResponse } from './api.ts';
 import { agentHealth, domainServing, proxyDown } from './status.ts';
+import type { TFunction } from 'i18next';
 import type { Agent, CertificateInfo, ConfigArtifact, Domain, Server } from './types';
 
 /**
@@ -37,15 +38,21 @@ export interface Attention {
   applyFailedId?: string;
   /** Certificates that failed, wait in backoff or have expired. */
   certsFailing: number;
+  /** Of certsFailing, the ones already expired (the chip then says "problems", not "failed"). */
+  certsExpired: number;
   /** Certificates valid for less than 14 days. */
   certsExpiring: number;
   /** The orchestrator cannot reach the ACME CA: no issuance or renewal works. */
   caUnreachable: boolean;
   /** No ACME email while domains need certificates from NurProxy: none are issued. */
   noAcmeEmail: boolean;
+  /** Old DNS records the orchestrator keeps failing to delete (agent anchors and released domain records). */
+  dnsCleanupFailing: number;
   /** Agents waiting for approval: an action, not a fault, so not part of `total`. */
   pendingAgents: number;
-  /** No agent at all: nothing to be healthy about yet. */
+  /** The single pending agent, so the overview can offer "Approve edge9". */
+  pendingAgentId?: string;
+  /** No approved agent yet (none at all, or only pending ones): nothing is served, so nothing is "normal". */
   notSetUp: boolean;
   /** Number of problems (everything above except the domain counts that explain an agent, pending and notSetUp). */
   total: number;
@@ -89,6 +96,56 @@ export function caFailure(health?: HealthResponse | null): string | undefined {
   return c && c !== 'ok' ? c : undefined;
 }
 
+export type CaCause = 'timeout' | 'dns' | 'refused' | 'tls' | 'network' | 'config' | 'other';
+
+/** The short cause behind a failing CA check ("timeout", "DNS lookup failed", ...). */
+export function caCause(raw: string): CaCause {
+  if (/invalid acme directory url/i.test(raw)) return 'config';
+  if (/timeout|deadline exceeded|timed out/i.test(raw)) return 'timeout';
+  if (/no such host|lookup |server misbehaving/i.test(raw)) return 'dns';
+  if (/connection refused/i.test(raw)) return 'refused';
+  if (/x509|certificate|tls:/i.test(raw)) return 'tls';
+  if (/unreachable|no route to host|connection reset/i.test(raw)) return 'network';
+  return 'other';
+}
+
+/** "14:20" today, otherwise "28.11., 14:20": a point in time, not "12m ago" that goes stale on screen. */
+export function clockTime(iso: string, now = new Date()): string {
+  const d = new Date(iso);
+  return d.toDateString() === now.toDateString()
+    ? d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleString(undefined, { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
+/**
+ * The CA outage as title + what is known beyond it ("since 21:50 · timeout")
+ * + what to check. Every surface uses these parts, so none repeats the title
+ * as its own "reason".
+ */
+export function caProblem(t: TFunction, health?: HealthResponse | null): { title: string; detail: string; hint: string } | undefined {
+  const raw = caFailure(health);
+  if (!raw) return undefined;
+  const cause = caCause(raw);
+  const since = health?.since?.acme_ca;
+  const detail = [
+    since ? t('banner.since', { time: clockTime(since) }) : '',
+    cause !== 'other' ? t(`attention.caCause.${cause}`) : '',
+  ].filter(Boolean).join(' · ');
+  return { title: t('attention.caUnreachable'), detail, hint: t(cause === 'config' ? 'attention.caHintConfig' : 'reasons.caUnreachableHint') };
+}
+
+/** Failing old-record DNS cleanups from /health ("3 ... queued for deletion, 2 failing"), summed. */
+export function dnsCleanupFailures(health?: HealthResponse | null): number {
+  let failing = 0;
+  for (const key of ['agent_dns_cleanup', 'domain_dns_cleanup']) {
+    const v = health?.checks?.[key];
+    if (!v || v.startsWith('ok')) continue;
+    const nums = v.match(/\d+/g)?.map(Number) ?? [];
+    failing += nums[1] ?? 1;
+  }
+  return failing;
+}
+
 export function computeAttention({
   agents, domains, artifacts, serverAgent = {}, health, acmeEmailSet, certificates = [], diagnostics = {}, failing = false,
 }: AttentionInput): Attention {
@@ -121,21 +178,54 @@ export function computeAttention({
     applyFailed: failed.length,
     applyFailedId: failed.length === 1 ? failed[0].id : undefined,
     certsFailing: certificates.filter((c) => c.state === 'failed' || c.state === 'backoff' || c.state === 'expired').length,
+    certsExpired: certificates.filter((c) => c.state === 'expired').length,
     certsExpiring: certificates.filter((c) => c.state === 'expiring').length,
     caUnreachable: !!caFailure(health),
     // Simulated ACME issues without an email, so only a real CA makes this a problem.
     noAcmeEmail: acmeEmailSet === false && !!health && !health.acme_dry_run && live.some(usesCentralTLS),
+    dnsCleanupFailing: dnsCleanupFailures(health),
     pendingAgents: health_.filter((h) => h === 'pending').length,
-    notSetUp: agents.length === 0,
+    pendingAgentId: undefined,
+    notSetUp: !agents.some((ag) => ag.status !== 'pending'),
     total: 0,
     severe: false,
     unknown: failing,
   };
   const severe = a.domainErrors + a.agentsOffline + a.agentsProxyDown + a.agentErrors + a.agentsWithIssues
     + a.applyFailed + a.certsFailing + (a.caUnreachable ? 1 : 0);
-  a.total = severe + a.domainDegraded + a.agentsDegraded + a.drifted + a.certsExpiring + (a.noAcmeEmail ? 1 : 0);
+  const pending = agents.filter((ag) => ag.status === 'pending');
+  if (pending.length === 1) a.pendingAgentId = pending[0].id;
+  a.total = severe + a.domainDegraded + a.agentsDegraded + a.drifted + a.certsExpiring + (a.noAcmeEmail ? 1 : 0) + a.dnsCleanupFailing;
   a.severe = severe > 0;
   return a;
+}
+
+/**
+ * The objects with an open problem right now, as "entity_type:entity_id" the
+ * way the audit log names them. The overview's activity preview keeps the
+ * events about these on top, whatever unrelated event came later.
+ */
+export function openProblemRefs({
+  agents, domains, artifacts, serverAgent = {}, certificates = [], diagnostics = {},
+}: Pick<AttentionInput, 'agents' | 'domains' | 'artifacts' | 'serverAgent' | 'certificates' | 'diagnostics'>): Set<string> {
+  const refs = new Set<string>();
+  const byId = new Map(agents.map((a) => [a.id, a]));
+  for (const ag of agents) {
+    const h = agentHealth(ag);
+    if (h === 'offline' || h === 'error' || h === 'degraded' || (diagnostics[ag.id] ?? 0) > 0) refs.add(`agent:${ag.id}`);
+  }
+  for (const d of domains) {
+    if (d.status === 'deleting') continue;
+    const serving = domainServing(d, (sid) => byId.get(serverAgent[sid] ?? ''));
+    if (d.status === 'error' || d.status === 'degraded' || serving !== 'served') refs.add(`domain:${d.id}`);
+  }
+  for (const x of artifacts) {
+    if (x.enabled && (x.apply_state === 'apply_failed' || x.apply_state === 'drifted' || x.drifted)) refs.add(`config_artifact:${x.id}`);
+  }
+  for (const c of certificates) {
+    if (c.state === 'failed' || c.state === 'backoff' || c.state === 'expired' || c.state === 'expiring') refs.add(`certificate:${c.host}`);
+  }
+  return refs;
 }
 
 /** "(3) NurProxy" while something needs a look, "(?) NurProxy" while the status is unknown. */

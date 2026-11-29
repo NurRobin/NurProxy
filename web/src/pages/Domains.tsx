@@ -1,11 +1,14 @@
-import { useState, useCallback, useEffect, useRef, useId } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { useState, useCallback, useEffect, useRef, useId, type MouseEvent } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import i18n from '../lib/i18n';
 import { usePolling } from '../lib/usePolling';
+import { useUnsavedGuard } from '../lib/useUnsavedGuard';
 import { useTranslation } from 'react-i18next';
-import { ArrowDown, ArrowUp, ArrowUpDown, ExternalLink, HelpCircle, Pencil, Plus, RotateCw, Search, Trash2, X } from 'lucide-react';
+import { ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Check, ExternalLink, HelpCircle, Pencil, Plus, RotateCw, Search, Trash2, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
-import { proxyConfigChanges, wildcardEligible, pathRouteEdit, type PathRouteEdit } from '../lib/proxy-config';
+import { proxyConfigChanges, wildcardEligible, pathRouteEdit, splitTypedName, type PathRouteEdit, type ProxyConfigUpdate } from '../lib/proxy-config';
+import { accessDraftFromConfig, accessPatch, accessErrors, accessDirty, accessErrorFromApi, type AccessDraft } from '../lib/access';
+import DomainAccessPanel from '../components/DomainAccessPanel';
 import type { Domain, Agent, Server, Zone, Provider, ProxyCapabilities, DNSTakeoverPlan, CertificateInfo, ConfigArtifact } from '../lib/types';
 import { formatRelativeTime, domainFqdn } from '../lib/utils';
 import { cn } from '../lib/cn';
@@ -22,8 +25,8 @@ import Callout from '../components/Callout';
 import HelpTip from '../components/HelpTip';
 import CertificateChip from '../components/CertificateChip';
 import CertificateSection from '../components/CertificateSection';
-import DomainFailoverPanel from '../components/DomainFailoverPanel';
-import { Field, Input, Select, Textarea, Checkbox } from '../components/Field';
+import DomainFailoverPanel, { MAX_BACKUPS } from '../components/DomainFailoverPanel';
+import { Field, Input, Select, Checkbox } from '../components/Field';
 import { useToast, errMessage } from '../components/toast-context';
 import { useUndoableDelete } from '../lib/undo';
 
@@ -103,6 +106,12 @@ function usesCentralTLS(d: Domain): boolean {
   return d.ssl_mode !== 'off' && d.proxy_config?.tls_policy !== 'self-acme' && d.proxy_config?.tls_policy !== 'off';
 }
 
+// The address a visitor would open: https unless the domain serves no TLS at all.
+function siteUrl(d: Domain, fqdn: string): string {
+  const plain = !usesCentralTLS(d) && d.proxy_config?.tls_policy !== 'self-acme';
+  return `${plain ? 'http' : 'https'}://${fqdn}/`;
+}
+
 type ErrorCause ='dns_conflict' | 'dns_auth' | 'apply' | 'other';
 
 // Sorts a domain's error into the fix the dialog offers next to "Try again".
@@ -145,10 +154,16 @@ function validPort(text: string): boolean {
   return Number.isInteger(n) && n >= 1 && n <= 65535 && String(n) === text.trim();
 }
 
-type EditTab = 'general' | 'headers' | 'routes' | 'failover' | 'certificate' | 'advanced';
-const EDIT_TABS: EditTab[] = ['general', 'headers', 'routes', 'failover', 'certificate', 'advanced'];
-// Cert-only domains serve no vhost, so only these tabs mean anything there.
-const CERT_ONLY_TABS: EditTab[] = ['general', 'certificate', 'advanced'];
+type EditTab = 'general' | 'headers' | 'routes' | 'access' | 'failover' | 'certificate' | 'advanced';
+const EDIT_TABS: EditTab[] = ['general', 'headers', 'routes', 'access', 'failover', 'certificate', 'advanced'];
+// Cert-only domains serve no vhost and have no generated proxy config, so
+// only the server and the certificate mean anything there.
+const CERT_ONLY_TABS: EditTab[] = ['general', 'certificate'];
+const tabsOf = (d: Domain): EditTab[] => (d.cert_only ? CERT_ONLY_TABS : EDIT_TABS);
+// What a cert-only domain is about is its certificate, so it opens there.
+const defaultTab = (d: Domain): EditTab => (d.cert_only ? 'certificate' : 'general');
+// How long the inline "Saved" stays next to the Save button.
+const SAVED_NOTE_MS = 5000;
 type FormTab = 'general' | 'headers' | 'routes' | 'advanced';
 type ProxiedChoice = 'keep' | 'on' | 'off';
 
@@ -297,18 +312,28 @@ export default function Domains() {
   const [editPort, setEditPort] = useState('');
   const [editScheme, setEditScheme] = useState('');
   const [editBaseline, setEditBaseline] = useState<Record<FormTab, string> | null>(null);
-  const [editRawConfig, setEditRawConfig] = useState('');
-  // The raw config as loaded, or null until the Advanced tab has loaded it.
-  const [rawBaseline, setRawBaseline] = useState<string | null>(null);
-  const [failoverDirty, setFailoverDirty] = useState(false);
+  // Failover backups and access settings are drafts of the same dialog: they
+  // count as unsaved edits and go out with the one footer Save.
+  const [editBackups, setEditBackups] = useState<string[]>([]);
+  const [backupsBaseline, setBackupsBaseline] = useState<string[]>([]);
+  const [accessDraft, setAccessDraft] = useState<AccessDraft | null>(null);
+  const [accessBaseline, setAccessBaseline] = useState<AccessDraft | null>(null);
+  // A field the API refused on the last Save; cleared by the next edit there.
+  const [accessApiErrors, setAccessApiErrors] = useState<Record<string, string>>({});
+  const [failoverReload, setFailoverReload] = useState(0);
+  // Inline confirmation next to Save; the dialog stays open after saving.
+  const [savedNote, setSavedNote] = useState<{ text: string; at: number } | null>(null);
   const [discardConfirm, setDiscardConfirm] = useState(false);
   const [resetConfirm, setResetConfirm] = useState(false);
   // Guards the async manual-config probe against a dialog reopened for another domain.
   const openDomainId = useRef<number | null>(null);
-  const [editConfigBackend, setEditConfigBackend] = useState('caddy');
   const [configManual, setConfigManual] = useState(false);
-  const [advancedError, setAdvancedError] = useState('');
   const [editLoading, setEditLoading] = useState(false);
+  // The last "Try again" of the open domain; checked once the retry had time to run.
+  const [retry, setRetry] = useState<{ id: number; at: number; checked: boolean } | null>(null);
+  // "+ Add server" from the create dialog when some entries would not survive the trip.
+  const [addServerConfirm, setAddServerConfirm] = useState(false);
+  const navigate = useNavigate();
   const [takeoverPlan, setTakeoverPlan] = useState<DNSTakeoverPlan | null>(null);
   const [takeoverLoading, setTakeoverLoading] = useState(false);
   const [takeoverError, setTakeoverError] = useState('');
@@ -414,6 +439,10 @@ export default function Domains() {
     const srv = getServerInfo(serverId);
     return srv ? agents.find((a) => a.id === srv.agent_id) : undefined;
   };
+  const agentServesZone = (agentId: string, zoneId: string) => {
+    const zs = agents.find((a) => a.id === agentId)?.zones;
+    return !zs || zs.some((z) => z.id === zoneId);
+  };
   const certByDomain = new Map<number, CertificateInfo>();
   for (const c of certs) for (const id of c.domain_ids ?? []) certByDomain.set(id, c);
   const artifactByDomain = new Map<number, ConfigArtifact>();
@@ -446,9 +475,14 @@ export default function Domains() {
     let reason = backendReason ? describeReason(t, backendReason).text : undefined;
     // Central TLS without a certificate serves plain HTTP only: limited, not active.
     const noCert = status === 'active' && usesCentralTLS(d) && (cert?.state === 'missing' || cert?.state === 'pending');
+    // An expired certificate makes browsers refuse the site: limited as well.
+    const certExpired = status === 'active' && !d.cert_only && cert?.state === 'expired';
     if (noCert) {
       status = 'degraded';
       reason = t('domains.reasonNoCert');
+    } else if (certExpired) {
+      status = 'degraded';
+      reason = t('domains.reasonCertExpired');
     }
     if (status === 'not_served' && servingAgent) {
       reason = serving === 'proxy_down'
@@ -466,7 +500,8 @@ export default function Domains() {
       status,
       reason,
       reasonRaw: backendReason,
-      noCert,
+      // The HTTPS chip next to the status already says both.
+      certInChip: noCert || certExpired,
       cert,
       pinned,
       live,
@@ -478,6 +513,26 @@ export default function Domains() {
   type RowInfo = ReturnType<typeof rowInfo>;
   const infoById = new Map(domains.map((d) => [d.id, rowInfo(d)] as const));
   const infoOf = (d: Domain): RowInfo => infoById.get(d.id) ?? rowInfo(d);
+
+  // While the open domain is pending (just saved, moved or retried) the
+  // header follows it every 2 s instead of waiting for the regular poll.
+  const detailStatus = liveDomain ? infoOf(liveDomain).status : undefined;
+  useEffect(() => {
+    if (detailStatus !== 'pending') return;
+    const id = window.setTimeout(() => { void fetchData(); }, 2000);
+    return () => window.clearTimeout(id);
+  }, [detailStatus, domains, fetchData]);
+
+  // The result of "Try again": fixed → a toast and the callout goes away;
+  // still failing → the callout says when it was last tried.
+  const retriedStatus = retry ? (() => { const d = domains.find((x) => x.id === retry.id); return d ? infoOf(d).status : undefined; })() : undefined;
+  useEffect(() => {
+    if (!retry?.checked) return;
+    if (retriedStatus === 'active') {
+      toast.success(t('domains.retryFixed'));
+      setRetry(null);
+    }
+  }, [retry?.checked, retriedStatus, toast, t]);
 
   const needle = query.trim().toLowerCase();
   const scoped = domains.filter((d) => {
@@ -556,17 +611,16 @@ export default function Domains() {
     setCreateWildcard(false); setCreateStripped('');
   }
 
-  // "app.example.com" typed into the subdomain field with zone example.com
-  // selected means "app": drop the suffix and say so under the field.
+  // "app.example.com" typed into the subdomain field means "app" in zone
+  // example.com: pick that zone, drop the suffix and say so under the field.
+  // The selected zone is tried first, so a pick the user made wins.
   function applySubdomain(raw: string, zoneId: string) {
-    const zone = getZoneName(zoneId).toLowerCase();
-    const v = raw.trim();
-    if (zone && v.toLowerCase().endsWith('.' + zone) && v.length > zone.length + 1) {
-      setCreateSub(v.slice(0, v.length - zone.length - 1));
-      setCreateStripped(zone);
-    } else if (zone && v.toLowerCase() === zone) {
-      setCreateSub('@');
-      setCreateStripped(zone);
+    const selected = zones.filter((z) => z.id === zoneId);
+    const split = splitTypedName(raw, selected) ?? splitTypedName(raw, zones);
+    if (split) {
+      setCreateSub(split.sub);
+      setCreateZone(split.zoneId);
+      setCreateStripped(getZoneName(split.zoneId));
     } else {
       setCreateSub(raw);
       if (raw !== createSub) setCreateStripped('');
@@ -574,6 +628,21 @@ export default function Domains() {
   }
 
   const createDirty = showCreate && (!!createSub || !!createServer || createPort !== '80' || createCertOnly || createWebsocket || createWildcard);
+  // The name is taken when the loaded list already has it in that zone; the
+  // server would refuse it too, but only after Create.
+  const createDuplicate = createZone && createSub.trim()
+    ? domains.find((d) => d.zone_id === createZone && d.subdomain.toLowerCase() === createSub.trim().toLowerCase())
+    : undefined;
+  // "+ Add server" carries what the server form can hand back; the rest of
+  // the form is lost on the way, so only then does it ask first.
+  const addServerHref = (() => {
+    const p = new URLSearchParams({ add: '1', next: 'domain' });
+    if (createSub.trim()) p.set('subdomain', createSub.trim());
+    if (createZone) p.set('zone', createZone);
+    if (!createCertOnly && createPort !== '80' && validPort(createPort)) p.set('port', createPort);
+    return `/servers?${p.toString()}`;
+  })();
+  const addServerLoses = createCertOnly || createWebsocket || createWildcard;
   function closeCreate() {
     setCreateDiscard(false);
     setShowCreate(false);
@@ -584,16 +653,18 @@ export default function Domains() {
     else closeCreate();
   }
 
-  function openCreate(prefill?: { server?: string; port?: string; subdomain?: string }) {
+  function openCreate(prefill?: { server?: string; port?: string; subdomain?: string; zone?: string }) {
     setCreateError('');
     // Without an email no certificate can be issued, so forcing HTTPS would
     // redirect visitors to a site that cannot answer on HTTPS.
     if (!createSub && !createServer) setCreateForceHttps(acmeConfigured || dryRun);
-    // With only one zone there is nothing to choose.
-    if (!createZone && zones.length === 1) setCreateZone(zones[0].id);
+    // The zone comes as id or name; with only one zone there is nothing to choose.
+    const wantZone = prefill?.zone ? zones.find((z) => z.id === prefill.zone || z.name === prefill.zone)?.id : undefined;
+    const zone = wantZone ?? (createZone || (zones.length === 1 ? zones[0].id : ''));
+    if (zone) setCreateZone(zone);
     if (prefill?.server && allServers.some((s) => s.id === prefill.server)) setCreateServer(prefill.server);
     if (prefill?.port && validPort(prefill.port)) setCreatePort(prefill.port);
-    if (prefill?.subdomain && !createSub) applySubdomain(prefill.subdomain, createZone || (zones.length === 1 ? zones[0].id : ''));
+    if (prefill?.subdomain && !createSub) applySubdomain(prefill.subdomain, zone);
     setShowCreate(true);
   }
 
@@ -622,7 +693,9 @@ export default function Domains() {
     }
   }
 
-  function openDetail(d: Domain, tab: EditTab = 'general') {
+  // Fills every draft of the dialog from a domain and makes that the saved
+  // state. keepBackups leaves an unsaved backup list alone (a partial save).
+  function initForm(d: Domain, keepBackups = false) {
     const form: EditForm = {
       serverId: d.server_id,
       port: d.cert_only ? '' : String(d.port || ''),
@@ -639,18 +712,6 @@ export default function Domains() {
         : [],
       routes: (d.proxy_config?.routes ?? []).map(pathRouteEdit),
     };
-    const allowed = d.cert_only ? CERT_ONLY_TABS : EDIT_TABS;
-    const startTab = allowed.includes(tab) ? tab : 'general';
-    setDetailDomain(d);
-    setEditTab(startTab);
-    // The open dialog lives in the URL (?edit=<id>&tab=…), so a reload or a
-    // shared link lands on the same place.
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev);
-      next.set('edit', String(d.id));
-      if (startTab === 'general') next.delete('tab'); else next.set('tab', startTab);
-      return next;
-    }, { replace: true });
     setEditWebsocket(form.websocket);
     setEditForceHttps(form.forceHttps);
     setEditMaxBody(form.maxBody);
@@ -664,23 +725,42 @@ export default function Domains() {
     setEditPort(form.port);
     setEditScheme(form.scheme);
     setEditBaseline(formFingerprint(form));
-    setEditRawConfig('');
-    setRawBaseline(null);
-    setEditConfigBackend('caddy');
+    const backups = d.backup_server_ids ?? [];
+    setBackupsBaseline(backups);
+    if (!keepBackups) setEditBackups(backups);
+    const access = accessDraftFromConfig(d.proxy_config ?? {});
+    setAccessDraft(access);
+    setAccessBaseline(access);
+    setAccessApiErrors({});
+  }
+
+  function openDetail(d: Domain, tab?: EditTab) {
+    const startTab = tab && tabsOf(d).includes(tab) ? tab : defaultTab(d);
+    setDetailDomain(d);
+    setEditTab(startTab);
+    // The open dialog lives in the URL (?edit=<id>&tab=…), so a reload or a
+    // shared link lands on the same place.
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.set('edit', String(d.id));
+      if (startTab === defaultTab(d)) next.delete('tab'); else next.set('tab', startTab);
+      return next;
+    }, { replace: true });
+    initForm(d);
     setConfigManual(d.manual_config || !!d.manual_artifact);
-    setFailoverDirty(false);
-    setAdvancedError('');
+    setSavedNote(null);
     setTakeoverPlan(null);
     setTakeoverError('');
     // The list flag misses some ways a domain becomes manual (accepted drift,
     // a pinned rollback); the config endpoint knows them all.
     openDomainId.current = d.id;
-    api.getDomainConfig(d.id)
+    // Cert-only domains have no generated config to ask about.
+    if (!d.cert_only) api.getDomainConfig(d.id)
       .then((cfg) => { if (openDomainId.current === d.id) setConfigManual(cfg.manual); })
       .catch(() => { /* keep the list flag */ });
   }
 
-  // Deep links: ?new=1 (optionally &server=<id>&port=<n>&subdomain=<label>) opens the create
+  // Deep links: ?new=1 (optionally &server=<id>&port=<n>&subdomain=<label>&zone=<id|name>) opens the create
   // dialog and is dropped after use. ?edit=<domainId>[&tab=<tab>] opens that
   // domain's settings once the list has loaded and stays in the URL while the
   // dialog is open, so reload and Back behave.
@@ -692,10 +772,11 @@ export default function Domains() {
         server: searchParams.get('server') ?? undefined,
         port: searchParams.get('port') ?? undefined,
         subdomain: searchParams.get('subdomain') ?? undefined,
+        zone: searchParams.get('zone') ?? undefined,
       });
       setSearchParams((prev) => {
         const next = new URLSearchParams(prev);
-        ['new', 'server', 'port', 'subdomain'].forEach((k) => next.delete(k));
+        ['new', 'server', 'port', 'subdomain', 'zone'].forEach((k) => next.delete(k));
         return next;
       }, { replace: true });
     }
@@ -705,12 +786,12 @@ export default function Domains() {
       return;
     }
     if (detailDomain && String(detailDomain.id) === wantEdit) {
-      const tab = (wantTab ?? 'general') as EditTab;
-      if (tab !== editTab && EDIT_TABS.includes(tab)) setEditTab(tab);
+      const tab = (wantTab ?? defaultTab(detailDomain)) as EditTab;
+      if (tab !== editTab && tabsOf(detailDomain).includes(tab)) setEditTab(tab);
       return;
     }
     const target = domains.find((d) => String(d.id) === wantEdit);
-    if (target) openDetail(target, (wantTab ?? 'general') as EditTab);
+    if (target) openDetail(target, (wantTab ?? undefined) as EditTab | undefined);
     else {
       toast.error(t('domains.linkNotFound'));
       setSearchParams((prev) => {
@@ -725,7 +806,7 @@ export default function Domains() {
 
   function selectTab(tab: EditTab) {
     setEditTab(tab);
-    setParam('tab', tab === 'general' ? '' : tab);
+    setParam('tab', detailDomain && tab === defaultTab(detailDomain) ? '' : tab);
   }
 
   const currentForm = formFingerprint({
@@ -740,18 +821,25 @@ export default function Domains() {
   const routeProblems = editRoutes.map((r) => routePathProblem(r, editRoutes));
   const routePortInvalid = editRoutes.map((r) => r.port.trim() !== '' && !validPort(r.port));
   const routesInvalid = routeProblems.some(Boolean) || routePortInvalid.some(Boolean);
-  const advancedDirty = rawBaseline !== null && editRawConfig !== rawBaseline;
-  const unsavedLabels = [
-    ...dirtyTabs,
-    ...(failoverDirty ? ['failover' as const] : []),
-    ...(advancedDirty && !dirtyTabs.includes('advanced') ? ['advanced' as const] : []),
-  ];
+  const backupsDirty = editBackups.join(',') !== backupsBaseline.join(',');
+  const accessChanged = !!accessDraft && !!accessBaseline && accessDirty(accessDraft, accessBaseline);
+  const accessProblems = accessDraft ? accessErrors(accessDraft) : {};
+  const accessInvalid = Object.keys(accessProblems).length > 0;
+  // Every tab with an unsaved edit, in tab order, for the footer and the dots.
+  const unsavedLabels: EditTab[] = EDIT_TABS.filter((tab) =>
+    (dirtyTabs as EditTab[]).includes(tab) || (tab === 'failover' && backupsDirty) || (tab === 'access' && accessChanged));
+  const detailDirty = !!detailDomain && unsavedLabels.length > 0;
+  const saveBlocked = portInvalid || bodyInvalid || routesInvalid || accessInvalid;
+  // Links inside the dialog (Edit in Config, Open agent, …) ask first while
+  // something is unsaved.
+  const guard = useUnsavedGuard(detailDirty);
 
   function closeDetail() {
     openDomainId.current = null;
     setDiscardConfirm(false);
-    setFailoverDirty(false);
     setDetailDomain(null);
+    setSavedNote(null);
+    setRetry(null);
     setSearchParams((prev) => {
       if (!prev.has('edit') && !prev.has('tab')) return prev;
       const next = new URLSearchParams(prev);
@@ -770,6 +858,7 @@ export default function Domains() {
       case 'general': return t('domains.tabGeneral');
       case 'headers': return t('domains.tabHeaders');
       case 'routes': return t('domains.tabRoutes');
+      case 'access': return t('domains.tabAccess');
       case 'failover': return t('failover.tab');
       case 'certificate': return t('domains.tabCertificate');
       default: return t('domains.tabAdvanced');
@@ -819,129 +908,108 @@ export default function Domains() {
     return d.dns_managed ? t('domains.dnsManaged') : t('domains.dnsAdopted');
   }
 
+  // One Save for the whole dialog: the form tabs and Access go out in one
+  // PUT, a changed backup list right after it. The dialog stays open, takes
+  // the saved state as its new baseline and shows the live status.
   async function handleSaveDetail() {
     if (!detailDomain) return;
     const certOnly = !!detailDomain.cert_only;
     if (!certOnly && !validPort(editPort)) { selectTab('general'); return; }
     if (bodyInvalid) { selectTab('advanced'); return; }
     if (routesInvalid) { selectTab('routes'); return; }
+    if (accessInvalid) { selectTab('access'); return; }
+    const id = detailDomain.id;
+    const formChanged = dirtyTabs.length > 0 || accessChanged;
+    const serverChanged = !!editServer && editServer !== detailDomain.server_id;
+    const movedTo = serverChanged && moveTarget ? moveTarget.agentName : '';
+    let formSaved = false;
     setEditLoading(true);
     try {
-      const proxiedChanged = !certOnly && zoneSupportsProxy(detailDomain.zone_id) &&
-        editProxied !== proxiedChoice(detailDomain.proxied);
-      const serverChanged = !!editServer && editServer !== detailDomain.server_id;
-      const port = Number(editPort);
-      const portChanged = !certOnly && port !== detailDomain.port;
-      const schemeChanged = !certOnly && editScheme !== (detailDomain.proxy_config?.upstream_scheme === 'https' ? 'https' : '');
-      const proxyConfig = {
-        ...proxyConfigChanges(detailDomain.proxy_config, {
+      if (formChanged) {
+        const proxiedChanged = !certOnly && zoneSupportsProxy(detailDomain.zone_id) &&
+          editProxied !== proxiedChoice(detailDomain.proxied);
+        const port = Number(editPort);
+        const portChanged = !certOnly && port !== detailDomain.port;
+        const schemeChanged = !certOnly && editScheme !== (detailDomain.proxy_config?.upstream_scheme === 'https' ? 'https' : '');
+        const proxyConfig: ProxyConfigUpdate = {
+          ...proxyConfigChanges(detailDomain.proxy_config, {
+            websocket: editWebsocket, force_https: editForceHttps,
+            max_body_size: editMaxBody, custom_request_headers: editHeaders,
+            access_log: editAccessLog, error_log_level: editErrorLogLevel,
+            routes: certOnly ? undefined : editRoutes,
+            tls_wildcard: editWildcard,
+          }),
+          ...(schemeChanged ? { upstream_scheme: editScheme || null } : {}),
+          ...(accessChanged && accessDraft && accessBaseline ? accessPatch(accessDraft, accessBaseline) as ProxyConfigUpdate : {}),
+        };
+        await api.updateDomain(id, {
+          ...(serverChanged ? { server_id: editServer } : {}),
+          ...(portChanged ? { port } : {}),
+          ...(proxiedChanged ? { proxied: proxiedValue(editProxied) } : {}),
           websocket: editWebsocket, force_https: editForceHttps,
-          max_body_size: editMaxBody, custom_request_headers: editHeaders,
-          access_log: editAccessLog, error_log_level: editErrorLogLevel,
-          routes: certOnly ? undefined : editRoutes,
-          tls_wildcard: editWildcard,
-        }),
-        ...(schemeChanged ? { upstream_scheme: editScheme || null } : {}),
-      };
-      await api.updateDomain(detailDomain.id, {
-        ...(serverChanged ? { server_id: editServer } : {}),
-        ...(portChanged ? { port } : {}),
-        ...(proxiedChanged ? { proxied: proxiedValue(editProxied) } : {}),
-        websocket: editWebsocket, force_https: editForceHttps,
-        proxy_config: Object.keys(proxyConfig).length > 0 ? proxyConfig : undefined,
-      });
-      const movedTo = serverChanged && moveTarget ? moveTarget.agentName : '';
-      if (configManual) toast.push(t('domains.updatedManual'), 'info');
-      else if (movedTo) toast.success(t('domains.updatedMoved', { agent: movedTo }));
-      else toast.success(t('domains.updated'));
-      closeDetail();
-      fetchData();
-      void refreshAttention();
-    } catch (err) {
-      toast.error(errMessage(err, t('domains.saveFailed')));
-    } finally {
-      setEditLoading(false);
-    }
-  }
-
-  async function loadRawConfig(domainId: number) {
-    setAdvancedError('');
-    try {
-      const cfg = await api.getDomainConfig(domainId);
-      if (openDomainId.current !== domainId) return;
-      const backend = cfg.backend || 'caddy';
-      setEditConfigBackend(backend);
-      setConfigManual(cfg.manual);
-      // Caddy config is a JSON object; nginx/apache configs are native text.
-      const text = typeof cfg.config === 'string' ? cfg.config : JSON.stringify(cfg.config, null, 2);
-      setEditRawConfig(text);
-      setRawBaseline(text);
-    } catch (err) {
-      setAdvancedError(errMessage(err, t('domains.loadConfigFailed')));
-    }
-  }
-
-  // The raw config is loaded the first time the Advanced tab shows, and again
-  // after a reset.
-  const detailId = detailDomain?.id;
-  useEffect(() => {
-    if (editTab === 'advanced' && detailId !== undefined && rawBaseline === null) void loadRawConfig(detailId);
-    // loadRawConfig only sets state.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editTab, detailId, rawBaseline]);
-
-  async function handleSaveAdvanced() {
-    if (!detailDomain) return;
-    let payload: unknown;
-    if (editConfigBackend === 'caddy') {
-      try {
-        payload = JSON.parse(editRawConfig);
-      } catch (e) {
-        setAdvancedError(t('domains.invalidJson', { msg: e instanceof Error ? e.message : 'could not parse' }));
-        return;
+          proxy_config: Object.keys(proxyConfig).length > 0 ? proxyConfig : undefined,
+        });
+        formSaved = true;
       }
-    } else {
-      // nginx/apache: the override is native config text, sent as a JSON string.
-      payload = editRawConfig;
-    }
-    setAdvancedError('');
-    setEditLoading(true);
-    try {
-      const domainId = detailDomain.id;
-      await api.updateDomainConfig(domainId, payload);
-      toast.success(t('domains.manualSaved'));
-      closeDetail();
+      if (backupsDirty) await api.setDomainBackups(id, editBackups);
+      const fresh = await api.getDomain(id).catch(() => null);
+      if (openDomainId.current === id && fresh) {
+        setDetailDomain(fresh);
+        initForm(fresh);
+      }
+      setFailoverReload((n) => n + 1);
+      setSavedNote({ text: movedTo ? t('domains.savedMoving', { agent: movedTo }) : t('domains.savedInline'), at: Date.now() });
+      if (configManual && formChanged) toast.push(t('domains.updatedManual'), 'info');
       fetchData();
       void refreshAttention();
-      // The agent ACKs the apply asynchronously (pending → active/error), so
-      // refetch once more shortly after — and surface the error if it failed.
-      window.clearTimeout(ackRefetchTimer.current);
-      ackRefetchTimer.current = window.setTimeout(() => {
-        fetchData();
-        api.getDomain(domainId)
-          .then((d) => { if (d.status === 'error' && d.error_msg) toast.error(d.error_msg); })
-          .catch(() => { /* the regular poll catches up */ });
-      }, 3000);
     } catch (err) {
-      setAdvancedError(errMessage(err, t('domains.saveConfigFailed')));
+      // A refused access field is shown at the field, on its tab.
+      const accessErr = formSaved ? undefined : accessErrorFromApi(err);
+      if (accessErr) {
+        setAccessApiErrors(accessErr);
+        selectTab('access');
+      }
+      toast.error(errMessage(err, backupsDirty && (formSaved || !formChanged) ? t('failover.saveFailed') : t('domains.saveFailed')));
+      // The settings went through but the backups did not: take the saved
+      // settings as the new baseline and keep the backup list unsaved.
+      if (formSaved) {
+        const fresh = await api.getDomain(id).catch(() => null);
+        if (openDomainId.current === id && fresh) {
+          setDetailDomain(fresh);
+          initForm(fresh, true);
+        }
+        fetchData();
+      }
     } finally {
       setEditLoading(false);
     }
   }
+
+  // The inline "Saved" fades after a few seconds or with the next edit.
+  useEffect(() => {
+    if (!savedNote) return;
+    const id = window.setTimeout(() => setSavedNote(null), SAVED_NOTE_MS);
+    return () => window.clearTimeout(id);
+  }, [savedNote]);
+  useEffect(() => { if (detailDirty) setSavedNote(null); }, [detailDirty]);
 
   // Runs the domain's push, DNS pass and certificate issuance again now. The
-  // dialog stays open; the next polls show whether the error went away.
+  // dialog stays open; a few seconds later the callout says whether the
+  // problem is still there, or a toast says it is fixed.
   async function handleRetry(d: Domain) {
     setRetrying(true);
     try {
       const res = await api.retryDomain(d.id);
       if (res.pushed.length === 0 && (res.offline?.length ?? 0) > 0) {
         toast.push(t('domains.retryOffline', { agents: res.offline!.join(', ') }), 'info');
-      } else {
-        toast.push(t('domains.retryStarted'), 'info');
       }
+      setRetry({ id: d.id, at: Date.now(), checked: false });
       window.clearTimeout(ackRefetchTimer.current);
-      ackRefetchTimer.current = window.setTimeout(() => { fetchData(); void refreshAttention(); }, 3000);
+      ackRefetchTimer.current = window.setTimeout(async () => {
+        await fetchData();
+        void refreshAttention();
+        setRetry((r) => (r && r.id === d.id ? { ...r, checked: true } : r));
+      }, 4000);
       fetchData();
     } catch (err) {
       toast.error(errMessage(err, t('domains.retryFailed')));
@@ -960,14 +1028,10 @@ export default function Domains() {
       await api.resetDomainConfig(detailDomain.id);
       toast.success(t('domains.configReset'));
       setConfigManual(false);
-      setRawBaseline(null);
-      setEditRawConfig('');
       fetchData();
       void refreshAttention();
     } catch (err) {
-      const msg = errMessage(err, t('domains.resetFailed'));
-      setAdvancedError(msg);
-      if (editTab !== 'advanced') toast.error(msg);
+      toast.error(errMessage(err, t('domains.resetFailed')));
     } finally {
       setEditLoading(false);
     }
@@ -1074,11 +1138,20 @@ export default function Domains() {
   // mode issues self-signed ones without it, so the warning stays away there.
   const showAcmeWarning = !acmeConfigured && !dryRun && domains.some(usesCentralTLS);
 
+  // With everything in one status the chips would only repeat the count.
+  const showStatusChips = statusFilter !== 'all' || STATUS_FILTERS.filter((s) => s !== 'all' && statusCount(s) > 0).length > 1;
   const allSelected = filtered.length > 0 && filtered.every((d) => selected.has(d.id));
   const toggleAll = (on: boolean) => setSelected(on ? new Set(filtered.map((d) => d.id)) : new Set());
   const serverFilterInfo = serverFilter ? getServerInfo(serverFilter) : undefined;
 
   const chip = 'inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium';
+  // A small "open the site" icon next to a name; cert-only domains serve nothing here.
+  const openSite = (d: Domain, fqdn: string) => (d.cert_only ? null : (
+    <a href={siteUrl(d, fqdn)} target="_blank" rel="noreferrer" aria-label={t('domains.openSiteAria', { fqdn })} title={t('domains.openSite')}
+      className="inline-flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-md text-fg-faint transition-colors hover:bg-surface-2 hover:text-fg">
+      <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+    </a>
+  ));
   const nameExtras = (d: Domain, info: RowInfo) => (
     <>
       {d.proxied === true && (
@@ -1110,7 +1183,7 @@ export default function Domains() {
   // have to open every red row to learn why.
   const statusCell = (info: RowInfo) => {
     // "No certificate" already shows in the HTTPS chip next to it.
-    const reason = info.noCert ? undefined : info.reason;
+    const reason = info.certInChip ? undefined : info.reason;
     return (
       <div className="min-w-0">
         <StatusBadge status={info.status} />
@@ -1121,6 +1194,13 @@ export default function Domains() {
         )}
       </div>
     );
+  };
+  // A click anywhere on a row opens its dialog, except on the row's own
+  // controls (checkbox, links, buttons).
+  const openFromRow = (e: MouseEvent, d: Domain) => {
+    if ((e.target as HTMLElement).closest('a, button, input, label, select')) return;
+    if (window.getSelection()?.toString()) return;
+    openDetail(d);
   };
   const rowActions = (d: Domain, fqdn: string) => (
     <div className="flex items-center justify-end gap-1">
@@ -1169,7 +1249,6 @@ export default function Domains() {
   ].filter(Boolean) as string[];
   const createPortInvalid = !createCertOnly && !validPort(createPort);
 
-  const formTabActive = (FORM_TABS as EditTab[]).includes(editTab);
   const manualActive = configManual || !!liveDomain?.manual_config || !!liveDomain?.manual_artifact;
   const detailInfo = liveDomain ? infoOf(liveDomain) : undefined;
   const servingSince = detailInfo?.servingAgent?.last_seen;
@@ -1244,7 +1323,8 @@ export default function Domains() {
               )}
             </div>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-              <div className="flex flex-wrap gap-1.5" role="group" aria-label={t('domains.colStatus')}>
+              {showStatusChips && (
+              <div className="-mx-4 flex gap-1.5 overflow-x-auto px-4 sm:mx-0 sm:flex-wrap sm:overflow-visible sm:px-0" role="group" aria-label={t('domains.colStatus')}>
                 {STATUS_FILTERS.map((s) => {
                   const active = statusFilter === s;
                   const count = statusCount(s);
@@ -1252,7 +1332,7 @@ export default function Domains() {
                   return (
                     <button key={s} type="button" onClick={() => setStatusFilter(s)} aria-pressed={active}
                       className={cn(
-                        'inline-flex h-10 items-center gap-1.5 rounded-lg border px-3 text-sm font-medium transition-colors sm:h-8',
+                        'inline-flex h-10 flex-shrink-0 items-center gap-1.5 rounded-lg border px-3 text-sm font-medium transition-colors sm:h-8',
                         active
                           ? 'border-accent bg-accent-soft text-fg'
                           : 'border-border bg-surface text-fg-muted hover:bg-surface-2 hover:text-fg',
@@ -1264,6 +1344,7 @@ export default function Domains() {
                   );
                 })}
               </div>
+              )}
               {selectedRows.length > 0 && (
                 <div className="ml-auto flex items-center gap-2">
                   <span className="text-sm text-fg-muted">{t('domains.selected', { count: selectedRows.length })}</span>
@@ -1289,36 +1370,45 @@ export default function Domains() {
             />
           ) : (
             <>
-              {/* Phones: one card per domain, so status and actions stay visible. */}
-              <ul className="space-y-3 sm:hidden">
+              {/* Phones: one compact card per domain; tapping it opens the dialog. */}
+              <ul className="space-y-2 sm:hidden">
                 {filtered.map((d) => {
                   const info = infoOf(d);
                   const isSel = selected.has(d.id);
                   return (
-                    <li key={d.id} className={cn('rounded-xl border bg-surface shadow-card', isSel ? 'border-accent' : 'border-border')}>
-                      <div className="flex items-start gap-1 py-2 pl-1 pr-4">
+                    <li key={d.id} onClick={(e) => openFromRow(e, d)}
+                      className={cn('cursor-pointer rounded-xl border bg-surface shadow-card', isSel ? 'border-accent' : 'border-border')}>
+                      <div className="flex items-start gap-0.5 py-1 pl-0.5 pr-0.5">
                         <label className="flex h-10 w-10 flex-shrink-0 cursor-pointer items-center justify-center">
                           <input type="checkbox" className="block h-4 w-4" checked={isSel} onChange={() => toggleSelected(d.id)}
                             aria-label={t('domains.selectOne', { fqdn: info.fqdn })} />
                         </label>
-                        <div className="min-w-0 flex-1 pt-2">
-                          <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1">
-                            <button type="button" onClick={() => openDetail(d)} className="min-w-0 break-words text-left font-medium text-fg hover:underline">
-                              {info.fqdn}
-                            </button>
+                        <div className="min-w-0 flex-1 py-2">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-0.5">
+                              <button type="button" onClick={() => openDetail(d)} className="min-w-0 break-words text-left font-medium text-fg hover:underline">
+                                {info.fqdn}
+                              </button>
+                              {openSite(d, info.fqdn)}
+                            </div>
                             {statusCell(info)}
                           </div>
-                          <p className="mt-1 break-all font-mono text-xs text-fg-muted" title={info.targetTitle}>{info.target}</p>
-                          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-muted">
-                            <span>{info.agentName}</span>
+                          <p className="mt-0.5 truncate text-xs text-fg-muted" title={info.targetTitle}>
+                            {info.target !== '—' && <><span className="font-mono">{info.target}</span> · </>}{info.agentName}
+                          </p>
+                          <div className="mt-1 flex items-center gap-1.5 overflow-x-auto whitespace-nowrap text-xs text-fg-muted">
                             {agentExtras(info)}
                             {nameExtras(d, info)}
                             <CertificateChip cert={info.cert} compact />
-                            {!d.cert_only && <span className="text-fg-faint">· {seen(d.last_synced)}</span>}
+                            {!d.cert_only && <span className="text-fg-faint">{seen(d.last_synced)}</span>}
                           </div>
                         </div>
+                        <button type="button" onClick={() => setDeleteTarget(d)}
+                          aria-label={t('domains.deleteAria', { fqdn: info.fqdn })} title={t('domains.deleteAria', { fqdn: info.fqdn })}
+                          className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-lg text-fg-faint transition-colors hover:bg-danger-soft hover:text-danger-fg">
+                          <Trash2 className="h-4 w-4" aria-hidden="true" />
+                        </button>
                       </div>
-                      <div className="border-t border-border px-4 py-2">{rowActions(d, info.fqdn)}</div>
                     </li>
                   );
                 })}
@@ -1348,7 +1438,8 @@ export default function Domains() {
                       const info = infoOf(d);
                       const isSel = selected.has(d.id);
                       return (
-                        <tr key={d.id} className={cn('transition-colors', isSel ? 'bg-accent-soft/50' : 'hover:bg-surface-2')}>
+                        <tr key={d.id} onClick={(e) => openFromRow(e, d)}
+                          className={cn('cursor-pointer transition-colors', isSel ? 'bg-accent-soft/50' : 'hover:bg-surface-2')}>
                           <td className="p-0 align-middle">
                             <label className="flex h-12 w-12 cursor-pointer items-center justify-center">
                               <input type="checkbox" className="block h-4 w-4" checked={isSel} onChange={() => toggleSelected(d.id)}
@@ -1357,9 +1448,12 @@ export default function Domains() {
                           </td>
                           <td className="px-4 py-2 align-middle">
                             <div className="flex flex-wrap items-center gap-2">
-                              <button type="button" onClick={() => openDetail(d)} className="text-left font-medium text-fg hover:underline">
-                                {info.fqdn}
-                              </button>
+                              <span className="inline-flex items-center gap-0.5">
+                                <button type="button" onClick={() => openDetail(d)} className="text-left font-medium text-fg hover:underline">
+                                  {info.fqdn}
+                                </button>
+                                {openSite(d, info.fqdn)}
+                              </span>
                               {nameExtras(d, info)}
                             </div>
                           </td>
@@ -1396,7 +1490,7 @@ export default function Domains() {
             )}
             <div className="ml-auto flex flex-shrink-0 gap-2">
               <Button variant="secondary" onClick={requestCloseCreate}>{t('common.cancel')}</Button>
-              <Button onClick={handleCreate} loading={createLoading} disabled={createMissing.length > 0 || createPortInvalid}>{t('domains.create')}</Button>
+              <Button onClick={handleCreate} loading={createLoading} disabled={createMissing.length > 0 || createPortInvalid || !!createDuplicate}>{t('domains.create')}</Button>
             </div>
           </>
         }
@@ -1426,10 +1520,16 @@ export default function Domains() {
             })}
           </div>
           <Field label={t('domains.subdomain')} htmlFor="create-subdomain"
-            hint={createStripped
+            hint={createDuplicate ? (
+              <span className="text-danger-fg">
+                {t('domains.duplicate', { fqdn: domainFqdn(createSub.trim(), getZoneName(createZone)) })}{' '}
+                <button type="button" className="font-medium underline underline-offset-2 hover:no-underline"
+                  onClick={() => { const dup = createDuplicate; closeCreate(); openDetail(dup); }}>{t('domains.duplicateOpen')}</button>
+              </span>
+            ) : createStripped
               ? <span className="text-info-fg">{t('domains.zoneStripped', { zone: createStripped })}</span>
               : createSub && createZone ? t('domains.fqdnPreview', { fqdn: domainFqdn(createSub, getZoneName(createZone)) }) : t('domains.subdomainApexHint')}>
-            <Input id="create-subdomain" value={createSub} onChange={(e) => applySubdomain(e.target.value, createZone)} placeholder={t('domains.subdomainPh')} />
+            <Input id="create-subdomain" value={createSub} aria-invalid={!!createDuplicate} onChange={(e) => applySubdomain(e.target.value, createZone)} placeholder={t('domains.subdomainPh')} />
           </Field>
           <Field label={t('domains.zone')} help="zone" htmlFor="create-zone">
             <Select id="create-zone" value={createZone} onChange={(e) => { setCreateZone(e.target.value); if (createSub) applySubdomain(createSub, e.target.value); }}>
@@ -1441,7 +1541,8 @@ export default function Domains() {
             {serverOptions.length === 0 ? (
               <p className="flex flex-wrap items-center gap-x-2 text-sm text-fg-muted">
                 {t('domains.noServersYet')}
-                <Link to="/servers?add=1&next=domain" className="inline-flex items-center gap-1 font-medium text-accent hover:underline">
+                <Link to={addServerHref} className="inline-flex items-center gap-1 font-medium text-accent hover:underline"
+                  onClick={(e) => { if (addServerLoses) { e.preventDefault(); setAddServerConfirm(true); } }}>
                   <Plus className="h-3.5 w-3.5" aria-hidden="true" />{t('domains.addServer')}
                 </Link>
               </p>
@@ -1501,6 +1602,15 @@ export default function Domains() {
       </Modal>
 
       <ConfirmDialog
+        open={addServerConfirm}
+        onClose={() => setAddServerConfirm(false)}
+        onConfirm={() => { setAddServerConfirm(false); navigate(addServerHref); }}
+        title={t('domains.discardTitle')}
+        message={t('domains.addServerLoses')}
+        confirmLabel={t('domains.addServerContinue')}
+      />
+
+      <ConfirmDialog
         open={createDiscard}
         onClose={() => setCreateDiscard(false)}
         onConfirm={closeCreate}
@@ -1514,26 +1624,38 @@ export default function Domains() {
       <Modal
         open={detailDomain !== null}
         onClose={requestCloseDetail}
-        title={t('domains.settingsTitle')}
-        description={liveDomain ? fqdnOf(liveDomain) : undefined}
+        title={liveDomain ? fqdnOf(liveDomain) : ''}
+        description={liveDomain && !liveDomain.cert_only ? (
+          <a href={siteUrl(liveDomain, fqdnOf(liveDomain))} target="_blank" rel="noreferrer"
+            className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline">
+            {t('domains.openSite')}
+            <ExternalLink className="h-3 w-3" aria-hidden="true" />
+          </a>
+        ) : undefined}
         wide
         footer={liveDomain && (
           <>
             <Button variant="danger-ghost" className="mr-auto" onClick={() => setDeleteTarget(liveDomain)}>
               <Trash2 className="h-4 w-4" aria-hidden="true" />
-              {t('common.delete')}
+              <span className="hidden sm:inline">{t('common.delete')}</span>
             </Button>
-            {(formTabActive || dirtyTabs.length > 0) && (
-              <div className="ml-auto flex min-w-0 items-center gap-3">
-                {dirtyTabs.length > 0 && (
-                  <span className="min-w-0 text-right text-xs text-fg-muted" aria-live="polite">
-                    {t('domains.unsavedIn', { tabs: dirtyTabs.map(tabLabel).join(', ') })}
-                  </span>
-                )}
+            <div className="ml-auto flex min-w-0 items-center gap-3">
+              <span className="min-w-0 text-right text-xs text-fg-muted" aria-live="polite">
+                {unsavedLabels.length > 0
+                  ? t('domains.unsavedIn', { tabs: unsavedLabels.map(tabLabel).join(', ') })
+                  : savedNote && (
+                    <span className="inline-flex items-center gap-1 text-success-fg">
+                      <Check className="h-3.5 w-3.5" aria-hidden="true" />{savedNote.text}
+                    </span>
+                  )}
+              </span>
+              {/* The Certificate tab acts at once (renew, upload); Save only shows
+                  there when another tab holds edits. */}
+              {(editTab !== 'certificate' || unsavedLabels.length > 0) && (
                 <Button className="flex-shrink-0" onClick={handleSaveDetail} loading={editLoading}
-                  disabled={dirtyTabs.length === 0 || portInvalid || bodyInvalid || routesInvalid}>{t('domains.saveChanges')}</Button>
-              </div>
-            )}
+                  disabled={unsavedLabels.length === 0 || saveBlocked}>{t('domains.saveChanges')}</Button>
+              )}
+            </div>
           </>
         )}
       >
@@ -1549,8 +1671,17 @@ export default function Domains() {
           const configLink = `/config?artifact=dom-${d.id}`;
           const actionLink = 'inline-flex items-center gap-1 font-medium underline underline-offset-2 hover:no-underline';
           const dnsBadge = !d.dns_record_id ? t('domains.dnsBadgeNone') : d.dns_managed ? t('domains.dnsBadgeManaged') : t('domains.dnsBadgeAdopted');
-          const tabs = d.cert_only ? CERT_ONLY_TABS : EDIT_TABS;
+          const tabs = tabsOf(d);
           const eligible = wildcardEligible(d.subdomain, d.ssl_mode, d.proxy_config?.tls_policy);
+          // Not served: servers on other online agents that serve this zone
+          // are a way out, as the new target or as a backup.
+          const otherServers = info.status === 'not_served' && info.servingAgent && !d.cert_only
+            ? serverOptions.filter((s) => s.agent_id !== info.servingAgent!.id && domainServing({ server_id: s.id }, agentOfServer) === 'served'
+              && agentServesZone(s.agent_id, d.zone_id))
+            : [];
+          const canAddBackup = otherServers.length > 0 && editBackups.length < MAX_BACKUPS
+            && otherServers.some((s) => !editBackups.some((b) => getServerInfo(b)?.agent_id === s.agent_id));
+          const retried = retry && retry.id === d.id && retry.checked ? retry : null;
           return (
           <div className="space-y-5">
             <div className="space-y-3">
@@ -1564,10 +1695,12 @@ export default function Domains() {
                   <button type="button" onClick={previewTakeover} disabled={takeoverLoading}
                     className="text-xs font-medium text-accent hover:underline disabled:opacity-60">{t('domains.takeoverPreview')}</button>
                 )}
-                <Link to={configLink} className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline">
-                  {t('domains.configHistory')}
-                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                </Link>
+                {!d.cert_only && (
+                  <Link to={configLink} className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline">
+                    {t('domains.configHistory')}
+                    <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                  </Link>
+                )}
               </div>
 
               {problem && (
@@ -1579,11 +1712,28 @@ export default function Domains() {
                     )}
                   </p>
                   {described.hint && <p className="mt-0.5 text-xs opacity-90">{described.hint}</p>}
+                  {retried && (
+                    <p className="mt-0.5 text-xs font-medium" role="status">
+                      {t('domains.retriedStillFailing', { time: seen(new Date(retried.at).toISOString()) })}
+                    </p>
+                  )}
                   <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-sm">
                     {info.serving !== 'agent_offline' && (
-                      <button type="button" onClick={() => handleRetry(d)} disabled={retrying} className={cn(actionLink, 'disabled:opacity-60')}>
-                        <RotateCw className={cn('h-3.5 w-3.5', retrying && 'animate-spin')} aria-hidden="true" />
+                      <button type="button" onClick={() => handleRetry(d)} disabled={retrying || (!!retry && retry.id === d.id && !retry.checked)} className={cn(actionLink, 'disabled:opacity-60')}>
+                        <RotateCw className={cn('h-3.5 w-3.5', (retrying || (!!retry && retry.id === d.id && !retry.checked)) && 'animate-spin')} aria-hidden="true" />
                         {t('domains.retry')}
+                      </button>
+                    )}
+                    {otherServers.length > 0 && (
+                      <button type="button" className={actionLink}
+                        onClick={() => { selectTab('general'); window.setTimeout(() => document.getElementById('domain-target-server')?.focus(), 0); }}>
+                        {t('domains.moveToAgent')}
+                      </button>
+                    )}
+                    {canAddBackup && (
+                      <button type="button" className={actionLink}
+                        onClick={() => { selectTab('failover'); window.setTimeout(() => document.getElementById('failover-add')?.focus(), 0); }}>
+                        {t('domains.addBackup')}
                       </button>
                     )}
                     {info.status === 'not_served' && info.servingAgent && (
@@ -1607,17 +1757,17 @@ export default function Domains() {
                 </Callout>
               )}
 
-              {info.drifted && (
+              {info.drifted && editTab !== 'advanced' && (
                 <p className="flex flex-wrap items-center gap-x-2 rounded-lg bg-warning-soft px-3 py-2 text-sm text-warning-fg">
                   {t('domains.driftLine', { agent: info.servingAgent?.name ?? info.agentName })}
                   <Link to={configLink} className={actionLink}>{t('domains.driftReview')}</Link>
                 </p>
               )}
 
-              {manualActive && (
+              {manualActive && editTab !== 'advanced' && (
                 <p className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-info-soft px-3 py-2 text-sm text-info-fg">
                   <span>{info.live ? t('domains.pinnedLineLive', { target: info.live }) : t('domains.manualLine')}</span>
-                  <Link to={configLink} className={actionLink}>{t('domains.viewConfig')}</Link>
+                  <Link to={`${configLink}&edit=1`} className={actionLink}>{t('domains.editInConfig')}</Link>
                   <button type="button" onClick={() => setResetConfirm(true)} disabled={editLoading} className={actionLink}>{t('domains.resetAuto')}</button>
                 </p>
               )}
@@ -1647,11 +1797,16 @@ export default function Domains() {
               )}
             </div>
 
-            {/* Tabs */}
-            <div role="tablist" aria-label={t('domains.settingsTitle')} className="-mx-1 flex overflow-x-auto border-b border-border px-1">
+            {/* Tabs: a select on phones, where seven tabs do not fit in a row. */}
+            <Select aria-label={t('domains.tabsLabel')} value={editTab} onChange={(e) => selectTab(e.target.value as EditTab)} className="sm:hidden">
+              {tabs.map((tab) => (
+                <option key={tab} value={tab}>{tabLabel(tab)}{unsavedLabels.includes(tab) ? ' •' : ''}</option>
+              ))}
+            </Select>
+            <div role="tablist" aria-label={t('domains.tabsLabel')} className="-mx-1 hidden overflow-x-auto border-b border-border px-1 sm:flex">
               {tabs.map((tab) => {
                 const active = editTab === tab;
-                const dirty = (dirtyTabs as EditTab[]).includes(tab) || (tab === 'advanced' && advancedDirty) || (tab === 'failover' && failoverDirty);
+                const dirty = unsavedLabels.includes(tab);
                 return (
                   <button key={tab} type="button" role="tab" aria-selected={active}
                     onClick={() => selectTab(tab)}
@@ -1770,25 +1925,27 @@ export default function Domains() {
                   </div>
                 )}
 
-                <section className={cn('space-y-2', !d.cert_only && 'border-t border-border pt-4')}>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <h3 className="text-sm font-medium text-fg">{t('domains.manualConfig')}</h3>
-                    <TextTip label={t('domains.manualConfig')} text={t('domains.manualConfigBody')} />
-                    <span className="ml-auto rounded bg-surface-2 px-1.5 py-0.5 font-mono text-xs text-fg-muted" title={t('domains.configBackend', { backend: editConfigBackend })}>{editConfigBackend}</span>
-                  </div>
-                  {advancedError && <Callout tone="danger">{advancedError}</Callout>}
-                  <Textarea
-                    value={editRawConfig}
-                    onChange={(e) => { setEditRawConfig(e.target.value); setAdvancedError(''); }}
-                    aria-label={t('domains.manualConfig')}
-                    className="h-64 resize-y font-mono text-xs leading-5 sm:text-xs"
-                    spellCheck={false}
-                  />
-                  <div className="flex flex-wrap items-center justify-end gap-2">
-                    {configManual && <Button variant="secondary" size="sm" onClick={() => setResetConfirm(true)} loading={editLoading}>{t('domains.resetAuto')}</Button>}
-                    <Button variant="secondary" size="sm" onClick={handleSaveAdvanced} loading={editLoading} disabled={!advancedDirty}>{t('domains.saveManual')}</Button>
-                  </div>
-                </section>
+                {/* The proxy config itself is edited on the Config page, which
+                    validates it and keeps its history; here only its state. */}
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-border pt-4 text-sm">
+                  <span className="text-fg-muted">{t('domains.proxyConfig')}</span>
+                  {info.drifted ? (
+                    <span title={t('domains.driftChipTitle')} className={cn(chip, 'bg-warning-soft text-warning-fg')}>{t('domains.driftChip')}</span>
+                  ) : manualActive ? (
+                    <span className={cn(chip, 'bg-info-soft text-info-fg')}>{t('domains.manualChip')}</span>
+                  ) : (
+                    <span className={cn(chip, 'bg-surface-2 text-fg-muted')}>{t('domains.configGenerated')}</span>
+                  )}
+                  {manualActive && <TextTip label={t('domains.manualChip')} text={info.live ? t('domains.pinnedLineLive', { target: info.live }) : t('domains.manualLine')} />}
+                  <Link to={`${configLink}&edit=1`} className="inline-flex items-center gap-1 font-medium text-accent hover:underline">
+                    {t('domains.editInConfig')}
+                    <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </Link>
+                  {manualActive && (
+                    <button type="button" onClick={() => setResetConfirm(true)} disabled={editLoading}
+                      className="font-medium text-accent hover:underline disabled:opacity-60">{t('domains.resetAuto')}</button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -1829,7 +1986,12 @@ export default function Domains() {
             )}
 
             {editTab === 'failover' && (
-              <DomainFailoverPanel domain={d} servers={allServers} agents={agents} onSaved={() => { fetchData(); void refreshAttention(); }} onDirtyChange={setFailoverDirty} />
+              <DomainFailoverPanel domain={d} servers={allServers} agents={agents} value={editBackups} onChange={setEditBackups} reloadKey={failoverReload} />
+            )}
+
+            {editTab === 'access' && accessDraft && (
+              <DomainAccessPanel value={accessDraft} errors={{ ...accessApiErrors, ...accessProblems }} disabled={editLoading} caps={caps}
+                onChange={(next) => { setAccessDraft(next); setAccessApiErrors({}); }} />
             )}
 
             {editTab === 'routes' && (
@@ -1938,6 +2100,16 @@ export default function Domains() {
         open={discardConfirm}
         onClose={() => setDiscardConfirm(false)}
         onConfirm={closeDetail}
+        title={t('domains.discardTitle')}
+        message={t('domains.discardMsg', { tabs: unsavedLabels.map(tabLabel).join(', ') })}
+        confirmLabel={t('domains.discardConfirm')}
+        danger
+      />
+
+      <ConfirmDialog
+        open={guard.pending}
+        onClose={guard.stay}
+        onConfirm={guard.proceed}
         title={t('domains.discardTitle')}
         message={t('domains.discardMsg', { tabs: unsavedLabels.map(tabLabel).join(', ') })}
         confirmLabel={t('domains.discardConfirm')}

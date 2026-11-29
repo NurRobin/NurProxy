@@ -1,4 +1,4 @@
-import { BrowserRouter, NavLink, useLocation } from 'react-router-dom';
+import { NavLink, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { LayoutDashboard, LogOut } from 'lucide-react';
 import { ThemeToggle } from '../lib/theme';
@@ -13,7 +13,7 @@ import { useNavBadges } from './navBadges';
 import { useAttentionTitle } from '../lib/attention';
 
 const BOARD_NAV = [
-  { to: '/', label: 'nav.board', icon: <LayoutDashboard className="h-5 w-5" /> },
+  { to: '/', label: 'nav.overview', icon: <LayoutDashboard className="h-5 w-5" /> },
   ...NAV.slice(1),
 ];
 
@@ -31,10 +31,10 @@ function navClass({ isActive }: { isActive: boolean }) {
  */
 export default function WallboardShell({ onLogout }: { onLogout: () => void }) {
   return (
-    <BrowserRouter>
+    <>
       <WallboardLayout onLogout={onLogout} />
       <CommandPalette />
-    </BrowserRouter>
+    </>
   );
 }
 

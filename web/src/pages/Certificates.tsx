@@ -1,18 +1,19 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type MouseEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { RefreshCw, Search, ShieldCheck } from 'lucide-react';
+import { Download, KeyRound, MoreHorizontal, RefreshCw, Search, ShieldCheck } from 'lucide-react';
 import { api } from '../lib/api';
-import type { CertificateInfo } from '../lib/types';
 import {
-  canRenew, certNeedsAttention, daysLeft, formatDay, formatWhen, matchesCertFilter, sortCertificates, type CertFilter,
+  canRenew, certNeedsAttention, daysLeft, formatDay, formatWhen, isImported, matchesCertFilter, renewDue, sortCertificates,
+  type CertFilter, type CertificateView,
 } from '../lib/certificates';
 import { describeReason } from '../lib/reasons';
 import { usePolling } from '../lib/usePolling';
 import { cn } from '../lib/cn';
 import CertificateChip from '../components/CertificateChip';
 import { CertErrorCallout } from '../components/CertificateSection';
-import { useRenewCertificate } from '../components/useRenewCertificate';
+import { useCertificateDownload, useRenewCertificate } from '../components/useRenewCertificate';
+import ContextMenu, { type MenuState } from '../components/ContextMenu';
 import LoadError from '../components/LoadError';
 import EmptyState from '../components/EmptyState';
 import Button, { Spinner } from '../components/Button';
@@ -29,7 +30,7 @@ function domainHref(id: number) {
 }
 
 /** "in 54 days" + the date; red once expired. */
-function Expiry({ cert }: { cert: CertificateInfo }) {
+function Expiry({ cert }: { cert: CertificateView }) {
   const { t, i18n } = useTranslation();
   const days = daysLeft(cert);
   if (!cert.expires_at || days === null) return <span className="text-fg-faint">—</span>;
@@ -42,10 +43,12 @@ function Expiry({ cert }: { cert: CertificateInfo }) {
   );
 }
 
-function Issuer({ cert }: { cert: CertificateInfo }) {
+function Issuer({ cert }: { cert: CertificateView }) {
   const { t } = useTranslation();
   const issuer = cert.issuer === 'self-signed' ? t('certs.selfSigned') : cert.issuer;
-  const source = cert.source ? t(`certs.source.${cert.source}`) : '';
+  // ACME and test mode go without saying (the dry-run banner covers the
+  // latter); only an uploaded or adopted certificate names its source.
+  const source = isImported(cert) ? t(`certs.source.${cert.source}`) : '';
   if (!issuer && !source) return <span className="text-fg-faint">—</span>;
   return (
     <span className="block min-w-0">
@@ -56,7 +59,7 @@ function Issuer({ cert }: { cert: CertificateInfo }) {
 }
 
 /** The domains a certificate serves, linked to their certificate tab. */
-function Domains({ cert }: { cert: CertificateInfo }) {
+function Domains({ cert }: { cert: CertificateView }) {
   const { t } = useTranslation();
   const shown = cert.domain_ids.slice(0, 3);
   const extra = cert.domain_ids.length - shown.length;
@@ -73,7 +76,7 @@ function Domains({ cert }: { cert: CertificateInfo }) {
 }
 
 /** One line under a row with a problem: the cause in plain words, and when it retries. */
-function ErrorLine({ cert }: { cert: CertificateInfo }) {
+function ErrorLine({ cert }: { cert: CertificateView }) {
   const { t, i18n } = useTranslation();
   if (!cert.last_error) return null;
   const reason = describeReason(t, cert.last_error);
@@ -85,17 +88,53 @@ function ErrorLine({ cert }: { cert: CertificateInfo }) {
   );
 }
 
-function RenewButton({ cert, busy, onRenew }: { cert: CertificateInfo; busy: string; onRenew: (host: string) => void }) {
+/**
+ * Renew now: labelled where a renewal is due or something is wrong, an icon
+ * with a tooltip elsewhere. An uploaded certificate says it gets replaced.
+ */
+/** The error line of a row with its Details expander (cause, hint, next try, raw text). */
+function DetailsToggle({ cert, open, onToggle }: { cert: CertificateView; open: boolean; onToggle: () => void }) {
+  const { t } = useTranslation();
+  if (!cert.last_error) return null;
+  return (
+    <div>
+      {open ? <div className="mt-1"><CertErrorCallout cert={cert} /></div> : <ErrorLine cert={cert} />}
+      <button type="button" onClick={onToggle} aria-expanded={open}
+        className="mt-0.5 text-xs font-medium text-fg-muted underline-offset-2 hover:text-fg hover:underline">
+        {open ? t('certs.hideDetails') : t('certs.details')}
+      </button>
+    </div>
+  );
+}
+
+function RenewButton({ cert, busy, onRenew }: { cert: CertificateView; busy: string; onRenew: (cert: CertificateView) => void }) {
   const { t, i18n } = useTranslation();
   const loading = busy === cert.host;
   // While the CA holds the host back the row already says when it retries.
   if (cert.state === 'backoff') return null;
+  const label = isImported(cert) ? t('certs.replaceWithLe') : cert.expires_at ? t('certs.renewNow') : t('certs.issueNow');
+  const labelled = renewDue(cert) && !isImported(cert);
   return (
     <Button variant="ghost" size="sm" loading={loading} disabled={!canRenew(cert) || (busy !== '' && !loading)}
-      title={cert.next_attempt_at ? t('certs.renewBlocked', { time: formatWhen(cert.next_attempt_at, i18n.language) }) : undefined}
-      onClick={() => onRenew(cert.host)}>
+      title={cert.next_attempt_at ? t('certs.renewBlocked', { time: formatWhen(cert.next_attempt_at, i18n.language) }) : labelled ? undefined : label}
+      aria-label={labelled ? undefined : label}
+      className={labelled ? undefined : 'w-8 px-0'}
+      onClick={() => onRenew(cert)}>
       {!loading && <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
-      {cert.expires_at ? t('certs.renewNow') : t('certs.issueNow')}
+      {labelled && label}
+    </Button>
+  );
+}
+
+/** "⋯" with the row's downloads; only for hosts with a certificate on file. */
+function RowMenu({ cert, onOpen }: { cert: CertificateView; onOpen: (e: MouseEvent<HTMLButtonElement>, cert: CertificateView) => void }) {
+  const { t } = useTranslation();
+  if (!cert.expires_at || cert.domain_ids.length === 0) return null;
+  const label = t('certs.actions', { host: cert.host });
+  return (
+    <Button variant="ghost" size="sm" className="w-8 px-0" aria-label={label} title={label} aria-haspopup="menu"
+      onClick={(e) => onOpen(e, cert)}>
+      <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
     </Button>
   );
 }
@@ -103,7 +142,7 @@ function RenewButton({ cert, busy, onRenew }: { cert: CertificateInfo; busy: str
 export default function Certificates() {
   const { t, i18n } = useTranslation();
   const [params, setParams] = useSearchParams();
-  const [certs, setCerts] = useState<CertificateInfo[] | null>(null);
+  const [certs, setCerts] = useState<CertificateView[] | null>(null);
   const [loadError, setLoadError] = useState<unknown>(null);
   const [lastOkAt, setLastOkAt] = useState<number | null>(null);
   const [query, setQuery] = useState('');
@@ -122,7 +161,32 @@ export default function Certificates() {
       .catch((err) => setLoadError(err));
   }, []);
   usePolling(load, 30000);
-  const { renew, busy } = useRenewCertificate(load);
+  const { renew, busy, renewed, dialog: renewDialog } = useRenewCertificate(load);
+  const { download, dialog: downloadDialog } = useCertificateDownload();
+  const [menu, setMenu] = useState<MenuState | null>(null);
+  const openMenu = (e: MouseEvent<HTMLButtonElement>, c: CertificateView) => {
+    e.stopPropagation();
+    const r = e.currentTarget.getBoundingClientRect();
+    const id = c.domain_ids[0];
+    setMenu({
+      x: r.right - 220, y: r.bottom + 4,
+      items: [
+        { label: t('certs.downloadChain'), icon: <Download className="h-4 w-4" />, onSelect: () => download(id, c.host, 'fullchain') },
+        { label: t('certs.downloadKeyMenu'), icon: <KeyRound className="h-4 w-4" />, onSelect: () => download(id, c.host, 'key') },
+      ],
+    });
+  };
+
+  // A renewed row moves to its new place in the expiry order; bring it into
+  // view while it is highlighted.
+  useEffect(() => {
+    if (!renewed) return;
+    const id = window.setTimeout(() => {
+      document.querySelectorAll<HTMLElement>(`[data-cert-host="${CSS.escape(renewed)}"]`)
+        .forEach((el) => { if (el.offsetParent) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); });
+    }, 300);
+    return () => window.clearTimeout(id);
+  }, [renewed, certs]);
 
   const sorted = useMemo(() => sortCertificates(certs ?? []), [certs]);
   const q = query.trim().toLowerCase();
@@ -136,7 +200,7 @@ export default function Certificates() {
       <div className="space-y-6">
         {header}
         {loadError
-          ? <LoadError error={loadError} onRetry={load} what={t('certs.title')} />
+          ? <LoadError error={loadError} onRetry={load} what={t('certs.listWhat')} />
           : <div className="flex justify-center py-16 text-fg-muted"><Spinner /></div>}
       </div>
     );
@@ -197,7 +261,9 @@ export default function Certificates() {
           {/* Phone: one card per certificate. */}
           <ul className="space-y-2 sm:hidden">
             {visible.map((c) => (
-              <li key={c.host} className={cn('space-y-2 rounded-xl border bg-surface p-3 shadow-card', certNeedsAttention(c) ? 'border-border-strong' : 'border-border')}>
+              <li key={c.host} data-cert-host={c.host} className={cn('space-y-2 rounded-xl border p-3 shadow-card transition-colors duration-700',
+                renewed === c.host ? 'border-success-border bg-success-soft' : 'bg-surface',
+                renewed !== c.host && (certNeedsAttention(c) ? 'border-border-strong' : 'border-border'))}>
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     {c.domain_ids.length === 1
@@ -207,11 +273,14 @@ export default function Certificates() {
                   </div>
                   <CertificateChip cert={c} compact />
                 </div>
-                <ErrorLine cert={c} />
+                <DetailsToggle cert={c} open={expanded === c.host} onToggle={() => setExpanded(expanded === c.host ? null : c.host)} />
                 {(c.expires_at || canRenew(c)) && (
                   <div className="flex items-center justify-between gap-2 text-sm">
                     <span className="min-w-0">{c.expires_at && <Expiry cert={c} />}</span>
-                    <RenewButton cert={c} busy={busy} onRenew={renew} />
+                    <span className="flex flex-shrink-0 items-center gap-1">
+                      <RenewButton cert={c} busy={busy} onRenew={renew} />
+                      <RowMenu cert={c} onOpen={openMenu} />
+                    </span>
                   </div>
                 )}
                 {(c.issuer || c.source) && <div className="text-sm"><Issuer cert={c} /></div>}
@@ -234,26 +303,26 @@ export default function Certificates() {
                 {visible.map((c) => {
                   const open = expanded === c.host;
                   return (
-                    <tr key={c.host} className="align-top transition-colors hover:bg-surface-2">
+                    <tr key={c.host} data-cert-host={c.host}
+                      className={cn('align-top transition-colors duration-700', renewed === c.host ? 'bg-success-soft' : 'hover:bg-surface-2')}>
                       <td className="max-w-md px-4 py-3">
                         {c.domain_ids.length === 1
                           ? <Link to={domainHref(c.domain_ids[0])} className="break-all font-medium text-fg hover:underline">{c.host}</Link>
                           : <span className="break-all font-medium text-fg">{c.host}</span>}
                         <Domains cert={c} />
-                        {c.last_error && (
-                          <div className="mt-1">
-                            {open ? <div className="mt-1"><CertErrorCallout cert={c} /></div> : <ErrorLine cert={c} />}
-                            <button type="button" onClick={() => setExpanded(open ? null : c.host)} aria-expanded={open}
-                              className="mt-0.5 text-xs font-medium text-fg-muted underline-offset-2 hover:text-fg hover:underline">
-                              {open ? t('certs.hideDetails') : t('certs.details')}
-                            </button>
-                          </div>
-                        )}
+                        <div className="mt-1 empty:hidden">
+                          <DetailsToggle cert={c} open={open} onToggle={() => setExpanded(open ? null : c.host)} />
+                        </div>
                       </td>
                       <td className="px-4 py-3"><CertificateChip cert={c} compact /></td>
                       <td className="px-4 py-3"><Expiry cert={c} /></td>
                       <td className="max-w-56 px-4 py-3"><Issuer cert={c} /></td>
-                      <td className="px-4 py-2 text-right"><RenewButton cert={c} busy={busy} onRenew={renew} /></td>
+                      <td className="px-4 py-2 text-right">
+                        <span className="inline-flex items-center gap-1">
+                          <RenewButton cert={c} busy={busy} onRenew={renew} />
+                          <RowMenu cert={c} onOpen={openMenu} />
+                        </span>
+                      </td>
                     </tr>
                   );
                 })}
@@ -262,6 +331,9 @@ export default function Certificates() {
           </div>
         </>
       )}
+      <ContextMenu menu={menu} onClose={() => setMenu(null)} />
+      {renewDialog}
+      {downloadDialog}
     </div>
   );
 }

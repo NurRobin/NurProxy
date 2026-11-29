@@ -106,3 +106,26 @@ export function wildcardEligible(subdomain: string, sslMode?: string, tlsPolicy?
   if (tlsPolicy === 'self-acme' || tlsPolicy === 'off') return false;
   return tlsPolicy === 'central' || sslMode !== 'off';
 }
+
+/**
+ * Splits a typed name that ends in one of the known zones into that zone and
+ * the label in front of it: "app.example.com" with zone example.com gives
+ * { zoneId, sub: "app" }, the bare zone gives sub "@". The longest matching
+ * zone wins, so "a.dev.example.com" picks dev.example.com over example.com.
+ * Returns null when no zone matches.
+ */
+export function splitTypedName<Z extends { id: string; name: string }>(typed: string, zones: Z[]): { zoneId: string; sub: string } | null {
+  const v = typed.trim().replace(/\.$/, '');
+  const lower = v.toLowerCase();
+  let best: Z | undefined;
+  for (const z of zones) {
+    const name = z.name.toLowerCase().replace(/\.$/, '');
+    if (!name) continue;
+    if (lower === name || (lower.endsWith('.' + name) && lower.length > name.length + 1)) {
+      if (!best || name.length > best.name.length) best = z;
+    }
+  }
+  if (!best) return null;
+  const name = best.name.replace(/\.$/, '');
+  return { zoneId: best.id, sub: lower === name.toLowerCase() ? '@' : v.slice(0, v.length - name.length - 1) };
+}

@@ -258,6 +258,24 @@ function VersionLine({ agent, orchestratorVersion }: { agent: Agent; orchestrato
   );
 }
 
+type RolloutRowState = UpgradeRolloutAgent['state'] | 'requested';
+
+/**
+ * The state of a failed rollout row after a retry: the agent's own latest
+ * upgrade, when it started after the rollout row failed. null keeps "failed".
+ */
+function retryState(agent: Agent | undefined, rollout: UpgradeRollout, requested: boolean): RolloutRowState | null {
+  const up = agent?.upgrade;
+  const since = rollout.finished_at || rollout.started_at;
+  const bare = (v: string) => v.replace(/^v/, '');
+  if (up && bare(up.target_version) === bare(rollout.target_version) && new Date(up.created_at) > new Date(since)) {
+    if (up.state === 'done') return 'done';
+    if (up.state === 'failed' || up.state === 'rolled_back') return 'failed';
+    return up.state === 'requested' ? 'requested' : 'upgrading';
+  }
+  return requested ? 'requested' : null;
+}
+
 function RolloutAgentIcon({ state }: { state: UpgradeRolloutAgent['state'] }) {
   switch (state) {
     case 'upgrading': return <Spinner className="h-4 w-4 flex-shrink-0 text-fg" />;
@@ -284,6 +302,9 @@ export function UpgradeRolloutPanel({ rollout, agents = [], onDismiss, onChanged
   const { t } = useTranslation();
   const toast = useToast();
   const [retrying, setRetrying] = useState<string | null>(null);
+  // Agents a retry was requested for: their row shows the new attempt right away,
+  // before the agent list catches up, and cannot be retried twice.
+  const [retried, setRetried] = useState<Set<string>>(new Set());
   const finished = rollout.agents.filter((a) => a.state === 'done').length;
   const skipped = rollout.agents.filter((a) => a.state === 'skipped').length;
   const total = rollout.agents.length - skipped;
@@ -293,6 +314,7 @@ export function UpgradeRolloutPanel({ rollout, agents = [], onDismiss, onChanged
     setRetrying(a.agent_id);
     try {
       await api.upgradeAgent(a.agent_id, rollout.target_version, isPrerelease(rollout.target_version));
+      setRetried((prev) => new Set(prev).add(a.agent_id));
       toast.success(t('agents.upgrade.requested', { name: a.name }));
       void refreshAttention();
       onChanged?.();
@@ -342,15 +364,19 @@ export function UpgradeRolloutPanel({ rollout, agents = [], onDismiss, onChanged
       {rollout.agents.length > 0 && (
         <ul className="mt-3 space-y-1.5">
           {rollout.agents.map((a) => {
-            const failed = a.state === 'failed';
+            const current = agents.find((x) => x.id === a.agent_id);
+            // After a retry the agent's own upgrade record is newer than the rollout row.
+            const retryRow = a.state === 'failed' ? retryState(current, rollout, retried.has(a.agent_id)) : null;
+            const state = retryRow ?? a.state;
+            const failed = state === 'failed';
             return (
               <li key={a.agent_id} className="text-sm">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <RolloutAgentIcon state={a.state} />
+                  <RolloutAgentIcon state={state === 'requested' ? 'upgrading' : state} />
                   <Link to={agentLink(a)} className={`min-w-0 truncate hover:text-accent hover:underline ${a.state === 'skipped' ? 'text-fg-muted' : 'text-fg'}`}>{a.name}</Link>
                   <span className="font-mono text-xs text-fg-faint">{a.from_version}</span>
                   <span className={`ml-auto text-xs ${failed ? 'text-danger-fg' : 'text-fg-muted'}`}>
-                    {t(`agents.upgrade.rollout.agentState.${a.state}`)}
+                    {t(`agents.upgrade.rollout.agentState.${state}`)}
                   </span>
                   {failed && rollout.state !== 'running' && (
                     <Button size="sm" variant="secondary" loading={retrying === a.agent_id} onClick={() => retry(a)}>
@@ -358,7 +384,8 @@ export function UpgradeRolloutPanel({ rollout, agents = [], onDismiss, onChanged
                     </Button>
                   )}
                 </div>
-                {a.error && <p className={`mt-0.5 break-words pl-6 text-xs ${failed ? 'text-danger-fg' : 'text-fg-muted'}`}>{a.error}</p>}
+                {a.error && !retryRow && <p className={`mt-0.5 break-words pl-6 text-xs ${failed ? 'text-danger-fg' : 'text-fg-muted'}`}>{a.error}</p>}
+                {failed && current && <LogLinks agent={current} kinds={['agent']} className="mt-1.5 flex pl-6" />}
               </li>
             );
           })}

@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { KeyRound, Pencil, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
-import type { DiscoverySource } from '../lib/types';
+import type { Agent, DiscoverySource } from '../lib/types';
 import { SYNC_INTERVALS } from '../lib/discovery';
 import Modal from './Modal';
 import ConfirmDialog from './ConfirmDialog';
@@ -12,6 +12,7 @@ import LoadError from './LoadError';
 import SettingsSection from './SettingsSection';
 import { Checkbox, Field, Input, PasswordInput, Select, Textarea } from './Field';
 import { useToast, errMessage } from './toast-context';
+import DiscoverImportModal from './DiscoverImportModal';
 
 interface Form {
   name: string;
@@ -63,6 +64,8 @@ export default function DiscoverySources({ id }: { id?: string }) {
   const [skipTest, setSkipTest] = useState(false);
   const [running, setRunning] = useState<string | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  // "Import…" after a run: the source to import from and the agents to pick.
+  const [importFrom, setImportFrom] = useState<{ sourceId: string; agents: Agent[] } | null>(null);
 
   const load = useCallback(async () => {
     try { setSources(await api.listDiscoverySources()); setLoadError(null); }
@@ -122,10 +125,22 @@ export default function DiscoverySources({ id }: { id?: string }) {
     setRunning(id);
     try {
       const v = await api.runDiscovery(id);
-      toast.success(t('discovery.runDone', { count: v.candidates.length }));
+      // The run's natural next step is the import: offer it right in the toast.
+      toast.push(t('discovery.runDone', { count: v.candidates.length }), 'success', v.candidates.length > 0 ? {
+        action: { label: t('discovery.importAction'), onClick: () => { void openImport(id); } },
+        duration: 10000,
+      } : undefined);
     } catch (err) {
       toast.error(errMessage(err, t('discovery.runFailed')));
     } finally { setRunning(null); load(); }
+  }
+
+  async function openImport(sourceId: string) {
+    try {
+      setImportFrom({ sourceId, agents: await api.listAgents() });
+    } catch (err) {
+      toast.error(errMessage(err, t('discovery.loadFailed')));
+    }
   }
 
   async function handleDelete() {
@@ -277,6 +292,18 @@ export default function DiscoverySources({ id }: { id?: string }) {
         confirmLabel={t('common.delete')}
         danger
       />
+
+      {importFrom && (
+        <DiscoverImportModal
+          open
+          onClose={() => setImportFrom(null)}
+          agent={null}
+          agents={importFrom.agents}
+          sources={sources}
+          sourceId={importFrom.sourceId}
+          onImported={load}
+        />
+      )}
     </SettingsSection>
   );
 }

@@ -142,3 +142,58 @@ test('a removal is headed by the domain, not its certificate; settings saved tog
   ]);
   assert.equal(s.length, 1);
 });
+
+test('an offline agent stays pulled up after unrelated later events of the same agent', () => {
+  const groups = groupActivity([
+    e(400, 'agent', 'a2', 'log_tail_stop', { source: 'ui' }),
+    e(390, 'agent', 'a2', 'log_tail_start', { source: 'ui' }),
+    e(300, 'server', 's9', 'create', { source: 'ui' }),
+    e(200, 'agent', 'a2', 'caddy_state', { details: 'caddy_running=true' }),
+    e(100, 'agent', 'a2', 'status_change', { details: 'marked offline: no heartbeat', severity: 'warn' }),
+  ]);
+  const top = overviewGroups(groups, 5, new Date(at(500)).getTime());
+  assert.equal(top[0].primary.action, 'status_change');
+  assert.ok(!top.some((g) => g.primary.action.startsWith('log_tail')), 'log open/close is not in the preview');
+});
+
+test('a problem is resolved only by its own counter-event', () => {
+  const groups = groupActivity([
+    e(900, 'certificate', 'c.test', 'renewed', { entity_name: 'c.test' }),
+    e(500, 'certificate', 'c.test', 'renew_failed', { entity_name: 'c.test', severity: 'error' }),
+  ]);
+  const top = overviewGroups(groups, 5, new Date(at(950)).getTime());
+  assert.equal(top[0].primary.action, 'renewed', 'renewed after the failure ends it');
+});
+
+test('different problems of one object are separate lines; the same one folds', () => {
+  const g = groupActivity([
+    e(30, 'config_artifact', 'dom-1', 'drifted', { entity_name: 'app1.test', severity: 'warn' }),
+    e(20, 'domain', '1', 'dns_update_failed', { entity_name: 'app1.test', severity: 'error' }),
+    e(10, 'domain', '1', 'dns_update_failed', { entity_name: 'app1.test', severity: 'error' }),
+  ]);
+  assert.deepEqual(g.map((x) => [x.primary.action, x.entries.length]), [['drifted', 1], ['dns_update_failed', 2]]);
+});
+
+test('a manual renewal gets its own line, even right after the creation', () => {
+  const host = 'r.test';
+  const g = groupActivity([
+    e(12, 'certificate', host, 'renewed', { entity_name: host }),
+    e(10, 'certificate', host, 'cert_renew_requested', { entity_name: host, source: 'ui' }),
+    e(2, 'certificate', host, 'cert_issued', { entity_name: host }),
+    e(0, 'domain', '9', 'create', { entity_name: host, source: 'ui' }),
+  ]);
+  assert.deepEqual(g.map((x) => x.primary.action), ['cert_renew_requested', 'create']);
+  assert.equal(g[0].entries.length, 2);
+  assert.equal(g[1].more, 1);
+});
+
+test('the setup_complete flag never makes a line; repeats are counted', () => {
+  const g = groupActivity([
+    e(5, 'setting', 'setup_complete', 'update', { source: 'ui', entity_name: 'setup_complete' }),
+    e(4, 'agent', 'a1', 'caddy_state', { details: 'caddy_running=true' }),
+    e(3, 'agent', 'a1', 'caddy_state', { details: 'caddy_running=true' }),
+  ]);
+  assert.equal(g.length, 1);
+  assert.equal(g[0].repeats, true);
+  assert.equal(g[0].more, 0);
+});

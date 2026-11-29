@@ -1,13 +1,15 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ChevronDown, Pencil, Plus, ScanSearch, Server as ServerIcon, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, Pencil, Plus, ScanSearch, Search, Server as ServerIcon, Trash2, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import type { Agent, Server, Domain, DiscoveredNetwork, DiscoverySource, Zone } from '../lib/types';
-import { domainFqdn } from '../lib/utils';
+import { domainFqdn, formatRelativeTime } from '../lib/utils';
+import { usePolling } from '../lib/usePolling';
+import { domainServing, effectiveDomainStatus } from '../lib/status';
 import { cn } from '../lib/cn';
 import { refreshAttention } from '../lib/attention';
-import { cleanPastedAddress, parseAddr, serverAddressProblem, sortNetworks } from '../lib/discovery';
+import { cleanPastedAddress, nginxNote, parseAddr, serverAddressProblem, serverOrigin, sortNetworks, type ServerOrigin } from '../lib/discovery';
 import StatusBadge from '../components/StatusBadge';
 import Modal from '../components/Modal';
 import ConfirmDialog from '../components/ConfirmDialog';
@@ -36,6 +38,11 @@ function prefillFromNetwork(n: DiscoveredNetwork): string {
 
 // How many detected networks the add-server form shows before "show more".
 const NETS_VISIBLE = 4;
+// From this many servers the page offers a search field.
+const SEARCH_FROM = 10;
+// Refresh interval: domain states on the rows stay current while the page is open.
+const POLL_MS = 15000;
+const POLL_REMOVING_MS = 4000;
 
 // canonHost normalizes a host so the same backend in a different spelling keys
 // the same: it lowercases, strips IPv6 brackets, and unifies the loopback names
@@ -65,8 +72,8 @@ function subdomainOf(serverName?: string): string | undefined {
   return /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(first) ? first : undefined;
 }
 
-/** A domain that uses a server, named by its full hostname. */
-interface DomainRef { id: number; name: string }
+/** A domain that uses a server, named by its full hostname, with the port it proxies to. */
+interface DomainRef { id: number; name: string; port?: number }
 
 // What removing a server would touch. in_use can be resolved by moving its
 // domains to another server or by deleting them with it (cascade); path_routes
@@ -101,7 +108,20 @@ interface Suggestion {
 interface OtherRef { domain: Domain; kind: 'route' | 'backup'; path?: string }
 
 /** Where the add form came from, carried on to "Create domain". */
-interface DomainHint { port?: number; subdomain?: string }
+interface DomainHint { port?: number; subdomain?: string; zone?: string }
+
+/** The domains of a server that need attention, by effective status. */
+interface ServerHealth { total: number; error: number; notServed: number; limited: number }
+
+// Statuses that make a server row red (error) or amber (limited).
+function healthOf(statuses: string[]): ServerHealth {
+  return {
+    total: statuses.length,
+    error: statuses.filter((st) => st === 'error').length,
+    notServed: statuses.filter((st) => st === 'not_served').length,
+    limited: statuses.filter((st) => st === 'degraded').length,
+  };
+}
 
 export default function Servers() {
   const { t } = useTranslation();
@@ -110,6 +130,13 @@ export default function Servers() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [agents, setAgents] = useState<Agent[]>([]);
   const [serversByAgent, setServersByAgent] = useState<Record<string, Server[]>>({});
+  // Agents whose server list failed on the last load. A card with earlier data
+  // keeps it (marked not current); one without shows the error, never "no servers".
+  const [agentErrors, setAgentErrors] = useState<Record<string, unknown>>({});
+  // Set when a refresh failed: the page keeps what it has and says since when.
+  const [stale, setStale] = useState(false);
+  const [lastOkAt, setLastOkAt] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
   const [domains, setDomains] = useState<Domain[]>([]);
   const [zones, setZones] = useState<Zone[]>([]);
   const [loading, setLoading] = useState(true);
@@ -135,6 +162,11 @@ export default function Servers() {
   const [thenDomain, setThenDomain] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  // The API refused the name: another server on the agent has it.
+  const [nameTaken, setNameTaken] = useState('');
+  // The agent was chosen before the dialog opened (card "Add"): focus starts on the name.
+  const [agentPreset, setAgentPreset] = useState(false);
+  const [showNets, setShowNets] = useState(false);
   const [showAllNets, setShowAllNets] = useState(false);
   const [discardAsk, setDiscardAsk] = useState(false);
 
@@ -162,35 +194,43 @@ export default function Servers() {
       ]);
       setAgents(a); setDomains(d); setZones(z); setSources(src);
       const managed = a.filter((ag) => ag.status === 'adopted' || ag.status === 'offline');
-      const entries = await Promise.all(managed.map(async (ag) => {
-        try { return [ag.id, await api.listServers(ag.id)] as const; }
-        catch { return [ag.id, [] as Server[]] as const; }
+      const results = await Promise.all(managed.map(async (ag) => {
+        try { return { id: ag.id, servers: await api.listServers(ag.id) as Server[] | null, err: null as unknown }; }
+        catch (err) { return { id: ag.id, servers: null, err }; }
       }));
-      setServersByAgent(Object.fromEntries(entries));
+      const errs: Record<string, unknown> = {};
+      for (const r of results) if (!r.servers) errs[r.id] = r.err;
+      setServersByAgent((prev) => {
+        const next: Record<string, Server[]> = {};
+        for (const r of results) {
+          // Keep what a failed agent's card showed before; a blip must not empty it.
+          const list = r.servers ?? prev[r.id];
+          if (list) next[r.id] = list;
+        }
+        return next;
+      });
+      setAgentErrors(errs);
       setLoaded(true);
       loadedRef.current = true;
       setLoadError(null);
+      setStale(false);
+      setLastOkAt(new Date().toISOString());
     } catch (err) {
       setLoadError(err);
-      if (loadedRef.current) toast.error(err instanceof ApiError ? errMessage(err, t('servers.loadFailed')) : t('auth.cantReachBody'));
+      if (loadedRef.current) setStale(true);
     } finally {
       setLoading(false);
     }
-  }, [toast, t]);
-
-  useEffect(() => { fetchData(); }, [fetchData]);
+  }, []);
 
   // A server is being removed when the API says so (a cascade is pending in
   // the reconciler), or when this tab just started one.
   const isRemoving = useCallback((s: Server) => !!s.removing || removing.has(s.id), [removing]);
   const anyRemoving = allServers.some(isRemoving);
 
-  // A cascade delete finishes in the reconciler; poll until the server is gone.
-  useEffect(() => {
-    if (!anyRemoving) return;
-    const id = setInterval(fetchData, 4000);
-    return () => clearInterval(id);
-  }, [anyRemoving, fetchData]);
+  // Poll so the domain states on the rows stay current; faster while a cascade
+  // delete runs in the reconciler, until the server is gone.
+  usePolling(fetchData, anyRemoving ? POLL_REMOVING_MS : POLL_MS);
   useEffect(() => {
     const present = new Set(Object.values(serversByAgent).flat().map((sv) => sv.id));
     setRemoving((prev) => {
@@ -199,13 +239,16 @@ export default function Servers() {
     });
   }, [serversByAgent]);
 
-  function openForm(server: Server | null, agentId: string, prefill: { name?: string; address?: string; notes?: string } = {}, domainHint: DomainHint = {}) {
+  function openForm(server: Server | null, agentId: string, prefill: { name?: string; address?: string; notes?: string } = {}, domainHint: DomainHint = {}, preset = false) {
     const init = { name: prefill.name ?? '', address: prefill.address ?? '', notes: prefill.notes ?? '' };
     setEditing(server);
     setFormAgent(agentId);
+    setAgentPreset(preset);
     setName(init.name); setAddress(init.address); setNotes(init.notes);
     setInitial(init);
     setError('');
+    setNameTaken('');
+    setShowNets(false);
     setHint(domainHint);
     setPastedPort(undefined);
     setThenDomain(false);
@@ -214,7 +257,7 @@ export default function Servers() {
   }
 
   function openAdd(agentId?: string, prefill?: { name?: string; address?: string; notes?: string }, domainHint?: DomainHint) {
-    openForm(null, agentId ?? eligible[0]?.id ?? '', prefill, domainHint);
+    openForm(null, agentId ?? eligible[0]?.id ?? '', prefill, domainHint, !!agentId);
   }
 
   function openEdit(server: Server) {
@@ -240,12 +283,19 @@ export default function Servers() {
       const target = Object.values(serversByAgent).flat().find((sv) => sv.id === wantEdit);
       if (target) openEdit(target);
     } else if (eligible.length > 0) {
-      openAdd();
+      // A domain form that sent the operator here passes on what was typed
+      // there, so "Create domain" afterwards starts where they left off.
+      const port = Number(searchParams.get('port'));
+      openAdd(undefined, undefined, {
+        subdomain: searchParams.get('subdomain') || undefined,
+        zone: searchParams.get('zone') || undefined,
+        port: Number.isInteger(port) && port > 0 && port < 65536 ? port : undefined,
+      });
       setThenDomain(searchParams.get('next') === 'domain');
     }
     setSearchParams((prev) => {
       const p = new URLSearchParams(prev);
-      p.delete('add'); p.delete('next'); p.delete('edit');
+      ['add', 'next', 'edit', 'subdomain', 'zone', 'port'].forEach((k) => p.delete(k));
       return p;
     }, { replace: true });
     // openAdd/openEdit only read state that is current at this point.
@@ -276,10 +326,19 @@ export default function Servers() {
   // scheme / path), so the form says so before submitting.
   const addressProblem = serverAddressProblem(address);
   const addressInvalid = addressProblem !== null;
-  const missingRequired = !formAgent || !name.trim() || !address.trim();
+  const missingFields = [
+    !formAgent && t('servers.agent'),
+    !name.trim() && t('common.name'),
+    !address.trim() && t('common.address'),
+  ].filter(Boolean) as string[];
+  const missingRequired = missingFields.length > 0;
   const unchanged = !!editing && name.trim() === editing.name && address.trim() === editing.address && notes === (editing.notes ?? '');
   // Another server on the same agent with the same host: allowed (two names
   // for one box), but usually a slip.
+  const nameClash = name.trim() === '' ? undefined
+    : (serversByAgent[formAgent] ?? []).find((s) => s.id !== editing?.id && s.name.trim().toLowerCase() === name.trim().toLowerCase());
+  const nameError = nameClash ? t('servers.nameTaken', { name: nameClash.name })
+    : nameTaken && nameTaken.toLowerCase() === name.trim().toLowerCase() ? t('servers.nameTaken', { name: nameTaken }) : '';
   const duplicate = address.trim() !== '' && !addressInvalid
     ? (serversByAgent[formAgent] ?? []).find((s) => s.id !== editing?.id && canonHost(parseAddr(s.address).host) === canonHost(address))
     : undefined;
@@ -288,11 +347,12 @@ export default function Servers() {
     const p = new URLSearchParams({ new: '1', server: serverId });
     if (h.port) p.set('port', String(h.port));
     if (h.subdomain) p.set('subdomain', h.subdomain);
+    if (h.zone) p.set('zone', h.zone);
     return `/domains?${p.toString()}`;
   }
 
   async function handleSave() {
-    if (missingRequired || addressInvalid) return;
+    if (missingRequired || addressInvalid || nameError) return;
     setSaving(true); setError('');
     const domainHint: DomainHint = { ...hint, port: pastedPort ?? hint.port };
     try {
@@ -315,7 +375,9 @@ export default function Servers() {
       fetchData();
       void refreshAttention();
     } catch (err) {
-      setError(errMessage(err, editing ? t('servers.saveFailed') : t('servers.addFailed')));
+      const reason = err instanceof ApiError && err.status === 409 ? (err.data as { reason?: string } | undefined)?.reason : undefined;
+      if (reason === 'name_taken') setNameTaken(name.trim());
+      else setError(errMessage(err, editing ? t('servers.saveFailed') : t('servers.addFailed')));
     } finally {
       setSaving(false);
     }
@@ -323,7 +385,7 @@ export default function Servers() {
 
   const zoneName = (id: string) => zones.find((z) => z.id === id)?.name ?? '';
   const fqdn = (d: Domain) => domainFqdn(d.subdomain, zoneName(d.zone_id));
-  const ref = (d: Domain): DomainRef => ({ id: d.id, name: fqdn(d) });
+  const ref = (d: Domain): DomainRef => ({ id: d.id, name: fqdn(d), port: d.cert_only ? undefined : d.port });
 
   // usage lists every domain that refers to a server: as its upstream, through
   // a path route, or as a failover backup.
@@ -333,12 +395,47 @@ export default function Servers() {
     backups: domains.filter((d) => d.server_id !== sid && (d.backup_server_ids ?? []).includes(sid)),
   });
 
+  // The status each domain shows on the Domains page (an offline agent or a
+  // stopped proxy makes it "Not served"), so both pages tell the same story.
+  const agentOfServer = (sid: string) => {
+    const srv = allServers.find((sv) => sv.id === sid);
+    return srv ? agents.find((a) => a.id === srv.agent_id) : undefined;
+  };
+  const healthFor = (sid: string): ServerHealth =>
+    healthOf(domains
+      .filter((d) => d.server_id === sid && d.status !== 'deleting')
+      .map((d) => effectiveDomainStatus(d, domainServing(d, agentOfServer))));
+
+  // Same backend host on other agents ("also on edge2"): one box, several ways in.
+  const alsoOn = (s: Server): string[] => {
+    const host = canonHost(parseAddr(s.address).host);
+    return [...new Set(allServers
+      .filter((o) => o.agent_id !== s.agent_id && canonHost(parseAddr(o.address).host) === host)
+      .map((o) => agents.find((a) => a.id === o.agent_id)?.name ?? o.agent_id))];
+  };
+
+  const originText = (o: ServerOrigin) => o.kind === 'proxmox'
+    ? t(o.guest === 'vm' ? 'servers.originProxmoxVm' : 'servers.originProxmoxCt', { id: o.id, node: o.node })
+    : t('servers.originNginx', { names: o.names });
+
   const otherRefs = (sid: string): OtherRef[] => {
     const u = usage(sid);
     return [
       ...u.routes.flatMap((d) => (d.proxy_config?.routes ?? []).filter((r) => r.server_id === sid).map((r) => ({ domain: d, kind: 'route' as const, path: r.path }))),
       ...u.backups.map((d) => ({ domain: d, kind: 'backup' as const })),
     ];
+  };
+
+  // The 409 names domains without their port; add it from the loaded list.
+  const withPorts = (plan: RemovalPlan | null): RemovalPlan | null => {
+    if (!plan || plan.kind === 'free') return plan;
+    const fill = (rs: DomainRef[]) => rs.map((r) => {
+      const d = domains.find((x) => x.id === r.id);
+      return d ? ref(d) : r;
+    });
+    return plan.kind === 'in_use'
+      ? { ...plan, domains: fill(plan.domains), backups: fill(plan.backups) }
+      : { ...plan, domains: fill(plan.domains) };
   };
 
   function startRemove(server: Server) {
@@ -370,7 +467,7 @@ export default function Servers() {
       void refreshAttention();
     } catch (err) {
       // The list was stale: the API names what still uses the server.
-      const next = err instanceof ApiError && err.status === 409 ? planFromConflict(err.data) : null;
+      const next = err instanceof ApiError && err.status === 409 ? withPorts(planFromConflict(err.data)) : null;
       if (next && (next.kind !== plan.kind || !cascade)) {
         setRemoval({ server, plan: next });
         fetchData();
@@ -412,7 +509,7 @@ export default function Servers() {
       toast.success(t('servers.movedAndRemoved', { count: plan.domains.length, target: target?.name ?? '', name: server.name }));
       setRemoval(null);
     } catch (err) {
-      const next = err instanceof ApiError && err.status === 409 ? planFromConflict(err.data) : null;
+      const next = err instanceof ApiError && err.status === 409 ? withPorts(planFromConflict(err.data)) : null;
       if (next) setRemoval({ server, plan: next });
       else toast.error(errMessage(err, t('servers.removeFailed')));
     }
@@ -426,6 +523,9 @@ export default function Servers() {
   const discoverLabel = sourceTypes.length === 1 ? t('discovery.discoverFrom', { name: sourceTypes[0] }) : t('discovery.discoverServers');
 
   const totalServers = allServers.length;
+  const needle = query.trim().toLowerCase();
+  const matches = (s: Server) => !needle || [s.name, s.address, s.notes ?? ''].some((v) => v.toLowerCase().includes(needle));
+  const shownCount = allServers.filter(matches).length;
   const totalSuggestions = eligible.reduce((n, a) => n + suggestionsFor(a, serversByAgent[a.id] ?? []).length, 0);
 
   if (loading) return <div className="py-12 text-center text-sm text-fg-muted">{t('common.loading')}</div>;
@@ -488,9 +588,41 @@ export default function Servers() {
         />
       ) : (
         <div className="space-y-6">
+          {stale && (
+            <p className="flex flex-wrap items-center gap-x-2 text-sm text-warning-fg" role="status">
+              {t('servers.stale', { time: lastOkAt ? formatRelativeTime(lastOkAt) : '' })}
+              <button type="button" onClick={fetchData} className="font-medium underline underline-offset-2 hover:no-underline">{t('common.retry')}</button>
+            </p>
+          )}
+          {totalServers >= SEARCH_FROM && (
+            <div className="relative sm:max-w-xs">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-faint" aria-hidden="true" />
+              <Input
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={t('servers.searchPh')}
+                aria-label={t('servers.searchPh')}
+                className="pl-9 pr-9"
+              />
+              {query && (
+                <button type="button" onClick={() => setQuery('')} aria-label={t('common.clear')} className="absolute right-1 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded text-fg-muted hover:text-fg">
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
+          {needle && shownCount === 0 && (
+            <p className="text-sm text-fg-muted">{t('servers.searchNone', { query: query.trim() })}</p>
+          )}
           {eligible.map((agent) => {
-            const servers = serversByAgent[agent.id] ?? [];
-            const suggestions = suggestionsFor(agent, servers);
+            const allOnAgent = serversByAgent[agent.id] ?? [];
+            const servers = allOnAgent.filter(matches);
+            const loadFailed = agent.id in agentErrors;
+            const hasData = agent.id in serversByAgent;
+            // While searching, a card without hits is noise.
+            if (needle && servers.length === 0) return null;
+            const suggestions = needle ? [] : suggestionsFor(agent, allOnAgent);
             return (
               <section key={agent.id} aria-label={agent.name} className="rounded-xl border border-border bg-surface shadow-card">
                 <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-t-xl border-b border-border bg-surface-2/60 py-2 pl-4 pr-2 sm:pl-5">
@@ -501,7 +633,13 @@ export default function Servers() {
                     )}
                     {/* Adopted is the normal state on this page; only a deviation gets a badge. */}
                     {agent.status !== 'adopted' && <StatusBadge status={agent.status} />}
-                    <span className="whitespace-nowrap text-xs text-fg-muted">· {t('counts.servers', { count: servers.length })}</span>
+                    {hasData && <span className="whitespace-nowrap text-xs text-fg-muted">· {t('counts.servers', { count: allOnAgent.length })}</span>}
+                    {loadFailed && hasData && (
+                      <span role="status" className="whitespace-nowrap text-xs text-warning-fg">
+                        · {t('servers.agentStale')}{' '}
+                        <button type="button" onClick={fetchData} className="font-medium underline underline-offset-2 hover:no-underline">{t('common.retry')}</button>
+                      </span>
+                    )}
                   </div>
                   <Button
                     variant="ghost"
@@ -515,7 +653,12 @@ export default function Servers() {
                     {t('servers.addShort')}
                   </Button>
                 </div>
-                {servers.length === 0 ? (
+                {loadFailed && !hasData ? (
+                  <p role="alert" className="flex flex-wrap items-center gap-x-2 px-4 py-4 text-sm text-danger-fg sm:px-5">
+                    {t('servers.loadFailed')}
+                    <button type="button" onClick={fetchData} className="font-medium underline underline-offset-2 hover:no-underline">{t('common.retry')}</button>
+                  </p>
+                ) : servers.length === 0 ? (
                   <p className="px-4 py-4 text-sm text-fg-muted sm:px-5">{t('servers.onAgentNone')}</p>
                 ) : (
                   <ul className="divide-y divide-border">
@@ -524,8 +667,26 @@ export default function Servers() {
                       const used = u.own.filter((d) => d.status !== 'deleting').length;
                       const others = otherRefs(s.id);
                       const gone = isRemoving(s);
+                      const health = healthFor(s.id);
+                      const bad = health.error + health.notServed;
+                      // Link to the worst kind so the filtered list is not empty.
+                      const problemFilter = health.error > 0 ? 'error' : health.notServed > 0 ? 'not_served' : health.limited > 0 ? 'degraded' : '';
+                      const problems = [
+                        health.error > 0 && t('servers.healthError', { count: health.error }),
+                        health.notServed > 0 && t('servers.healthNotServed', { count: health.notServed }),
+                        health.limited > 0 && t('servers.healthLimited', { count: health.limited }),
+                      ].filter(Boolean).join(' · ');
+                      const origin = serverOrigin(s.notes);
+                      const also = alsoOn(s);
                       return (
-                        <li key={s.id} className={cn('flex flex-col gap-x-4 gap-y-1.5 px-4 py-3 sm:flex-row sm:items-center sm:px-5', gone && 'opacity-60')}>
+                        <li
+                          key={s.id}
+                          className={cn(
+                            'flex flex-col gap-x-4 gap-y-1.5 px-4 py-3 sm:flex-row sm:items-center sm:px-5',
+                            gone && 'opacity-60',
+                            !gone && bad > 0 && 'bg-danger-soft/30 shadow-[inset_3px_0_0_var(--danger)]',
+                          )}
+                        >
                           <div className="min-w-0 sm:w-48 sm:flex-shrink-0 lg:w-64">
                             <p className="flex min-w-0 items-center gap-2">
                               <span className="truncate text-sm font-medium text-fg">{s.name}</span>
@@ -543,17 +704,33 @@ export default function Servers() {
                                 </span>
                               )}
                             </p>
-                            {s.notes && <p className="truncate text-xs text-fg-muted">{s.notes}</p>}
+                            {s.notes && <p className="truncate text-xs text-fg-muted" title={origin ? undefined : s.notes}>{origin ? originText(origin) : s.notes}</p>}
                           </div>
-                          <p className="min-w-0 flex-1 truncate font-mono text-sm text-fg" title={s.address}>{s.address}</p>
+                          <p className="min-w-0 flex-1 truncate text-sm" title={s.address}>
+                            <span className="font-mono text-fg">{s.address}</span>
+                            {also.length > 0 && <span className="text-xs text-fg-muted"> · {t('servers.alsoOn', { agents: also.join(', ') })}</span>}
+                          </p>
                           <div className="flex flex-shrink-0 items-center justify-between gap-2 sm:justify-end">
                             <span className="flex min-w-0 items-center gap-1 text-xs text-fg-muted">
                               {gone ? (
                                 <span role="status" className="font-medium text-warning-fg">{t('servers.removing')}</span>
                               ) : used > 0 ? (
-                                <Link to={`/domains?server=${encodeURIComponent(s.id)}`} className="truncate text-accent hover:underline">
-                                  {t('servers.usedBy', { count: used })}
-                                </Link>
+                                <>
+                                  <Link to={`/domains?server=${encodeURIComponent(s.id)}`} className="truncate text-accent hover:underline">
+                                    {t('servers.domainCount', { count: used })}
+                                  </Link>
+                                  {problems && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <Link
+                                        to={`/domains?server=${encodeURIComponent(s.id)}&status=${problemFilter}`}
+                                        className={cn('truncate font-medium hover:underline', bad > 0 ? 'text-danger-fg' : 'text-warning-fg')}
+                                      >
+                                        {problems}
+                                      </Link>
+                                    </>
+                                  )}
+                                </>
                               ) : others.length === 0 ? (
                                 t('servers.usedBy', { count: 0 })
                               ) : null}
@@ -605,12 +782,20 @@ export default function Servers() {
                         return (
                           <li key={s.key} className="flex items-center justify-between gap-4">
                             <div className="min-w-0">
-                              <p className="truncate font-mono text-sm text-fg">{s.addr}</p>
-                              <p className="truncate text-xs text-fg-muted">
-                                {s.server
-                                  ? t('servers.suggestedExisting', { server: s.server.name, port: s.port ?? '' })
-                                  : s.names.length > 0 ? t('servers.suggestedUsedBy', { names: s.names.join(', ') }) : null}
-                              </p>
+                              {s.server ? (
+                                <>
+                                  <p className="truncate text-sm text-fg">
+                                    {s.names.length > 0 && <span className="font-mono">{s.names.join(', ')} → </span>}
+                                    <span className="font-mono">{s.server.name}:{s.port ?? ''}</span>
+                                  </p>
+                                  <p className="truncate text-xs text-fg-muted">{t('servers.suggestedNoDomain')}</p>
+                                </>
+                              ) : (
+                                <>
+                                  <p className="truncate font-mono text-sm text-fg">{s.addr}</p>
+                                  {s.names.length > 0 && <p className="truncate text-xs text-fg-muted">{t('servers.suggestedUsedBy', { names: s.names.join(', ') })}</p>}
+                                </>
+                              )}
                             </div>
                             {s.server ? (
                               <Button
@@ -630,7 +815,7 @@ export default function Servers() {
                                 onClick={() => openAdd(agent.id, {
                                   name: sub ?? s.host,
                                   address: s.host,
-                                  notes: s.names.length > 0 ? t('servers.suggestedNote', { names: s.names.join(', ') }) : '',
+                                  notes: s.names.length > 0 ? nginxNote(s.names) : '',
                                 }, { port: s.port, subdomain: sub })}
                                 aria-label={t('servers.addSuggestionNamed', { addr: s.addr })}
                                 className="flex-shrink-0 max-sm:h-10"
@@ -657,9 +842,9 @@ export default function Servers() {
         title={editing ? t('servers.editServer') : t('servers.addServer')}
         footer={
           <>
-            {missingRequired && <span className="mr-auto text-xs text-fg-muted">{t('servers.fillRequired')}</span>}
+            {missingRequired && <span className="mr-auto text-xs text-fg-muted">{t('domains.stillNeeded', { fields: missingFields.join(', ') })}</span>}
             <Button variant="secondary" onClick={requestCloseForm}>{t('common.cancel')}</Button>
-            <Button onClick={handleSave} loading={saving} disabled={missingRequired || addressInvalid || unchanged}>
+            <Button onClick={handleSave} loading={saving} disabled={missingRequired || addressInvalid || unchanged || !!nameError}>
               {editing ? t('common.save') : t('servers.addServer')}
             </Button>
           </>
@@ -679,13 +864,22 @@ export default function Servers() {
             )
           ) : eligible.length > 1 && (
             <Field label={t('servers.agent')} htmlFor="server-agent">
-              <Select id="server-agent" value={formAgent} onChange={(e) => { setFormAgent(e.target.value); setShowAllNets(false); }}>
+              <Select id="server-agent" value={formAgent} onChange={(e) => { setFormAgent(e.target.value); setShowAllNets(false); setNameTaken(''); }}>
                 {eligible.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
               </Select>
             </Field>
           )}
           <Field label={t('common.name')} htmlFor="server-name">
-            <Input id="server-name" value={name} onChange={(e) => setName(e.target.value)} placeholder={t('servers.namePh')} />
+            <Input
+              id="server-name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder={t('servers.namePh')}
+              data-autofocus={agentPreset || undefined}
+              aria-invalid={nameError ? true : undefined}
+              aria-describedby={nameError ? 'server-name-error' : undefined}
+            />
+            {nameError && <p id="server-name-error" className="mt-1.5 text-xs text-danger-fg">{nameError}</p>}
           </Field>
           <Field label={t('common.address')} htmlFor="server-address">
             <Input
@@ -722,9 +916,17 @@ export default function Servers() {
             {/* Detected-subnet shortcuts (§38): prefill the network prefix so the
                 operator only types the host part. Always still editable. */}
             {nets.length > 0 && (
-              <div className="mt-2.5">
-                <p className="mb-1.5 text-xs text-fg-muted">{t('servers.detectedNets')}</p>
-                <div className="flex flex-wrap gap-1.5">
+              <div className="mt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowNets((v) => !v)}
+                  aria-expanded={showNets}
+                  className="inline-flex min-h-8 items-center gap-1 rounded text-xs font-medium text-fg-muted hover:text-fg"
+                >
+                  {showNets ? <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" /> : <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />}
+                  {t('servers.detectedNetsToggle', { count: nets.length })}
+                </button>
+                {showNets && <div className="mt-1 flex flex-wrap gap-1.5">
                   {visibleNets.map((n) => (
                     <button
                       key={n.network}
@@ -746,7 +948,7 @@ export default function Servers() {
                       {showAllNets ? t('servers.netsFewer') : t('servers.netsMore', { count: nets.length - NETS_VISIBLE })}
                     </button>
                   )}
-                </div>
+                </div>}
               </div>
             )}
           </Field>
@@ -868,7 +1070,12 @@ function RemoveServerDialog({ server, plan, targets, agentName, loading, onClose
   // Same agent first: moving there keeps DNS as it is.
   const sameAgent = targets.filter((s) => s.agent_id === server.agent_id);
   const otherAgents = targets.filter((s) => s.agent_id !== server.agent_id);
-  const [target, setTarget] = useState(() => (sameAgent[0] ?? otherAgents[0])?.id ?? '');
+  // No preselection: moving production traffic to a server nobody picked is
+  // worse than one extra click. A server with the same address on the same
+  // agent is offered as the likely target.
+  const [target, setTarget] = useState('');
+  const host = parseAddr(server.address).host;
+  const suggested = sameAgent.find((s) => canonHost(parseAddr(s.address).host) === canonHost(host));
   const [moving, setMoving] = useState<number | null>(null);
   const [failures, setFailures] = useState<string[]>([]);
   const busy = loading || moving !== null;
@@ -918,6 +1125,7 @@ function RemoveServerDialog({ server, plan, targets, agentName, loading, onClose
             {movable && (
               <Field label={t('servers.moveTo')} htmlFor="move-target">
                 <Select id="move-target" value={target} onChange={(e) => setTarget(e.target.value)} disabled={busy}>
+                  <option value="" disabled>{t('servers.moveChoose')}</option>
                   {sameAgent.length > 0 && (
                     <optgroup label={agentName(server.agent_id)}>
                       {sameAgent.map((s) => <option key={s.id} value={s.id}>{s.name} · {s.address}</option>)}
@@ -929,6 +1137,16 @@ function RemoveServerDialog({ server, plan, targets, agentName, loading, onClose
                     </optgroup>
                   )}
                 </Select>
+                {suggested && target !== suggested.id && (
+                  <button
+                    type="button"
+                    onClick={() => setTarget(suggested.id)}
+                    disabled={busy}
+                    className="mt-1.5 inline-flex min-h-8 items-center text-xs font-medium text-accent hover:underline"
+                  >
+                    {t('servers.moveSuggest', { name: suggested.name })}
+                  </button>
+                )}
               </Field>
             )}
             {plan.domains.length > 0 && movable && (
@@ -965,6 +1183,7 @@ function RefList({ intro, refs, link }: { intro?: string; refs: DomainRef[]; lin
             {link && r.id > 0
               ? <Link to={`/domains?edit=${r.id}&tab=routes`} className="text-accent hover:underline">{r.name}</Link>
               : r.name}
+            {r.port ? <span className="text-fg-muted"> → :{r.port}</span> : null}
           </li>
         ))}
       </ul>

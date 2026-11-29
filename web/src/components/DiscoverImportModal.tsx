@@ -22,6 +22,8 @@ interface Props {
   agent: Agent | null;
   agents: Agent[];
   sources: DiscoverySource[];
+  /** The source to show first; defaults to the first one. */
+  sourceId?: string;
   onImported: () => void;
 }
 
@@ -32,12 +34,12 @@ interface Props {
  * under another agent can be imported again (a failover agent gets its own
  * server). Each address is checked like in the add form before the import.
  */
-export default function DiscoverImportModal({ open, onClose, agent, agents, sources, onImported }: Props) {
+export default function DiscoverImportModal({ open, onClose, agent, agents, sources, sourceId: initialSource, onImported }: Props) {
   const { t, i18n } = useTranslation();
   const toast = useToast();
   const navigate = useNavigate();
   // The parent mounts the modal only while it is open, so state starts fresh.
-  const [sourceId, setSourceId] = useState(() => sources[0]?.id ?? '');
+  const [sourceId, setSourceId] = useState(() => initialSource ?? sources[0]?.id ?? '');
   const targets = agents.filter((a) => a.status === 'adopted' || a.status === 'offline');
   const [agentId, setAgentId] = useState(() => agent?.id ?? targets[0]?.id ?? '');
   const target = agents.find((a) => a.id === agentId) ?? null;

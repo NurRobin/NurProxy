@@ -1,9 +1,9 @@
 import { Fragment, useState, useCallback, useEffect, useRef } from 'react';
 import i18n from '../lib/i18n';
 import { usePolling } from '../lib/usePolling';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { Check, ChevronLeft, ChevronRight, CircleCheck, Copy, Plus, RefreshCw, X } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, CircleCheck, Copy, History, Plus, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { refreshAttention } from '../lib/attention';
 import type { Agent, Zone, Server, Domain, ProxyPermissions, RuntimeEnv, RemediationStep, UpgradeRollout } from '../lib/types';
@@ -12,6 +12,8 @@ import { domainFqdn, formatRelativeTime } from '../lib/utils';
 import { copyText } from '../lib/clipboard';
 import { cn } from '../lib/cn';
 import StatusBadge from '../components/StatusBadge';
+import { AgentStateBadge } from '../components/AgentStateBadge';
+import LoadError, { LoadErrorText } from '../components/LoadError';
 import Modal from '../components/Modal';
 import ConfirmDialog from '../components/ConfirmDialog';
 import EmptyState from '../components/EmptyState';
@@ -57,6 +59,8 @@ function rolloutSkipReason(a: Agent, t: (key: string) => string): string | null 
   return null;
 }
 
+const AGENT_RESTART_COMMAND = 'sudo systemctl restart nurproxy-agent';
+
 const AGENT_CHECK_COMMANDS = 'sudo systemctl status nurproxy-agent\nsudo journalctl -u nurproxy-agent -n 50 --no-pager';
 
 const isDesktop = () => window.matchMedia('(min-width: 768px)').matches;
@@ -70,7 +74,7 @@ export default function Agents() {
   const [loading, setLoading] = useState(true);
   // loadError: the first load failed, so there is nothing to show. lastLoadedAt
   // plus refreshFailed: a later poll failed and the list is the last good copy.
-  const [loadError, setLoadError] = useState('');
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [lastLoadedAt, setLastLoadedAt] = useState<string | null>(null);
   const [refreshFailed, setRefreshFailed] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -111,16 +115,15 @@ export default function Agents() {
         api.getUpgradeRollout().then((res) => res.rollout).catch(() => null),
       ]);
       setAgents(a); setZones(z); setDomains(d); setRollout(r);
-      setLoadError(''); setRefreshFailed(false); setLastLoadedAt(new Date().toISOString());
+      setLoadError(null); setRefreshFailed(false); setLastLoadedAt(new Date().toISOString());
     } catch (err) {
       // No toast: this runs every few seconds, and the page itself says so.
-      // A network failure has no useful text of its own ("Failed to fetch").
-      setLoadError(err instanceof ApiError ? errMessage(err, t('agents.loadFailed')) : t('auth.cantReachBody'));
+      setLoadError(err);
       setRefreshFailed(true);
     } finally {
       setLoading(false);
     }
-  }, [t]);
+  }, []);
 
   // Poll instead of fetching once: an agent's health, live proxy mode, and
   // detection change out-of-band (e.g. a §19 hot-switch flips it to existing,
@@ -190,6 +193,23 @@ export default function Agents() {
   }, [agents, wantAgent, visibleKey, problemFilter, q, selectedId, setParam]);
 
   const selected = agents.find((a) => a.id === selectedId) ?? null;
+
+  // An alert about open issues links here with #agent-recovery: once that
+  // agent's detail is on screen, bring its diagnoses into view (once per link).
+  const { hash, key: locationKey } = useLocation();
+  const scrolledFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (hash !== '#agent-recovery' || !selected || scrolledFor.current === locationKey) return;
+    let tries = 0;
+    const id = setInterval(() => {
+      const el = document.getElementById('agent-recovery');
+      if (el || ++tries > 20) {
+        clearInterval(id);
+        if (el) { scrolledFor.current = locationKey; el.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+      }
+    }, 100);
+    return () => clearInterval(id);
+  }, [hash, locationKey, selected]);
   useEffect(() => {
     if (selected && (selected.status === 'adopted' || selected.status === 'offline') && !servers[selected.id]) loadServers(selected.id);
   }, [selected, servers, loadServers]);
@@ -273,7 +293,9 @@ export default function Agents() {
     setDeleteLoading(true);
     try {
       await api.deleteAgent(deleteAgent.id, cascade);
-      toast.success(cascade ? t('common.cascadeScheduled') : t('agents.deleted'));
+      toast.success(cascade
+        ? t('agents.deleteScheduled', { name: deleteAgent.name, count: agentDomains(deleteAgent).length })
+        : t('agents.deletedNamed', { name: deleteAgent.name }));
       if (selectedId === deleteAgent.id) clearSelection();
       setDeleteAgent(null);
       void refreshAttention();
@@ -340,12 +362,7 @@ export default function Agents() {
     return (
       <div className="space-y-6">
         <h1 className="font-display text-3xl font-bold tracking-tight text-fg">{t('agents.title')}</h1>
-        <Callout tone="danger" title={t('auth.cantReachTitle')}>
-          <p>{loadError}</p>
-          <Button className="mt-3" variant="secondary" size="sm" onClick={() => { setLoading(true); fetchData(); }}>
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> {t('common.retry')}
-          </Button>
-        </Callout>
+        <LoadError error={loadError} what={t('agents.title')} onRetry={() => { setLoading(true); fetchData(); }} />
       </div>
     );
   }
@@ -362,7 +379,9 @@ export default function Agents() {
             {t('agents.title')} <HelpTip term="agent" />
           </h1>
           {refreshFailed && lastLoadedAt && (
-            <p role="status" className="mt-1 text-sm text-warning-fg">{t('agents.stale', { when: formatRelativeTime(lastLoadedAt) })}</p>
+            <p role="status" className="mt-1 text-sm text-warning-fg">
+              <LoadErrorText error={loadError} /> · {t('attention.lastUpdate', { time: formatRelativeTime(lastLoadedAt) })}
+            </p>
           )}
         </div>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -502,7 +521,15 @@ export default function Agents() {
                     </div>
                   ) : (
                     // Delete lives in the edit dialog's footer, away from the everyday actions.
-                    <Button variant="secondary" size="sm" onClick={() => startEdit(selected)}>{t('agents.edit')}</Button>
+                    <div className="flex items-center gap-1">
+                      <Link
+                        to={`/activity?entity_type=agent&entity_id=${encodeURIComponent(selected.id)}`}
+                        className="inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2 text-sm font-medium text-fg-muted hover:bg-surface-2 hover:text-fg"
+                      >
+                        <History className="h-4 w-4" aria-hidden="true" /> {t('agents.history')}
+                      </Link>
+                      <Button variant="secondary" size="sm" onClick={() => startEdit(selected)}>{t('agents.edit')}</Button>
+                    </div>
                   )}
                 </div>
 
@@ -801,26 +828,6 @@ export default function Agents() {
   );
 }
 
-// AgentStateBadge is the one word for an agent's state, coloured like its dot
-// in the list: offline and "proxy down"/open issues red, limited yellow.
-function AgentStateBadge({ agent }: { agent: Agent }) {
-  const { t } = useTranslation();
-  const p = agentProblem(agent);
-  let tone: 'ok' | 'warning' | 'danger' = 'ok';
-  let label = t('status.online');
-  if (agent.status === 'pending') { tone = 'warning'; label = t('status.pending'); }
-  else if (p === 'offline') { tone = 'danger'; label = t('status.offline'); }
-  else if (p === 'error') { tone = 'danger'; label = proxyDown(agent) ? t('agents.state.proxyDown') : agent.status === 'error' ? t('status.error') : t('agents.state.issues'); }
-  else if (p === 'degraded') { tone = 'warning'; label = t('status.degraded'); }
-  return (
-    <span className={cn('inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-xs font-medium', TONE_BADGE[tone])}>
-      <span className={cn('h-1.5 w-1.5 rounded-full', TONE_DOT[tone], agent.status === 'pending' && 'animate-pulse')} />
-      {label}
-    </span>
-  );
-}
-
-const TONE_BADGE = { ok: 'bg-success-soft text-success-fg', warning: 'bg-warning-soft text-warning-fg', danger: 'bg-danger-soft text-danger-fg' } as const;
 const TONE_DOT = { ok: 'bg-success', warning: 'bg-warning', danger: 'bg-danger' } as const;
 
 function ListRow({ agent, active, onClick }: { agent: Agent; active: boolean; onClick: () => void }) {
@@ -1013,6 +1020,10 @@ function ProxyProblemCallout({ agent, down, domainCount }: { agent: Agent; down:
         {body && <p className={down && domainCount > 0 ? 'mt-1' : undefined}>{body}</p>}
         {info.kind === 'port_in_use' && (
           <div className="mt-3"><CommandBlock text={portCheckCommand(ports)} label={t('agents.proxyErr.whoHoldsPort')} /></div>
+        )}
+        {/* The agent does not restart its proxy on a timer, so say what brings it back. */}
+        {down && (
+          <div className="mt-3"><CommandBlock text={AGENT_RESTART_COMMAND} label={t('agents.proxyErr.thenRestart')} /></div>
         )}
         {info.kind !== 'unknown' && agent.last_error && (
           <details className="mt-2 text-xs">

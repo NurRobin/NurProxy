@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { ChevronRight, CircleAlert, Search, TriangleAlert, X } from 'lucide-react';
 import { api } from '../lib/api';
-import { groupActivity, severityOf, sinceFor, type ActivityGroup, type Severity } from '../lib/activity';
+import { effectiveAction, groupActivity, isAccess, severityOf, sinceFor, type ActivityGroup, type Severity } from '../lib/activity';
 import type { AuditLogEntry } from '../lib/types';
 import { usePolling, useTick } from '../lib/usePolling';
 import { formatRelativeTime } from '../lib/utils';
@@ -27,6 +27,9 @@ const TYPES: Record<string, string[]> = {
   discovery: ['discovery_source'],
   system: ['setting', 'system', 'admin'],
 };
+// Not an object type: read-only events (logs opened, discovery runs), which the
+// other filters leave out.
+const ACCESS = 'access';
 const RANGES = ['1h', '24h', '7d', '30d', ''] as const;
 
 function humanize(key: string) {
@@ -34,15 +37,84 @@ function humanize(key: string) {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-/** The headline of a group: "app4.sandbox.test deleted", "edge2 went offline". */
-function eventText(t: TFunction, e: AuditLogEntry, name: string | undefined): string {
-  const subject = name || t(`overview.entity.${e.entity_type}`, { defaultValue: humanize(e.entity_type) });
-  let action = e.action;
-  if (action === 'status_change') action = /offline/i.test(e.details ?? '') ? 'went_offline' : 'back_online';
-  if (action === 'caddy_state') action = /=false/.test(e.details ?? '') ? 'proxy_stopped' : 'proxy_running';
+// Settings whose values carry a unit in the activity log.
+const SETTING_UNIT: Record<string, 's' | 'h'> = {
+  reconciler_interval: 's', agent_offline_timeout: 's', failover_grace: 's', failover_failback_delay: 's', failover_settle: 's',
+  session_expiry_hours: 'h',
+};
+
+function settingLabel(t: TFunction, key: string): string {
+  return t(`activity.setting.${key}`, { defaultValue: key });
+}
+
+/** "60 → 120" from the server becomes "60 s → 120 s", "true → false" becomes "on → off". */
+function settingChangeText(t: TFunction, key: string, details?: string): string {
+  const d = (details ?? '').trim();
+  if (!d) return '';
+  if (d === 'set' || d === 'replaced' || d === 'cleared') return t(`activity.change.${d}`);
+  const m = /^(.*) → (.*)$/.exec(d);
+  if (!m) return d;
+  const unit = SETTING_UNIT[key];
+  const show = (v: string) => {
+    if (v === '–') return v;
+    if (v === 'true' || v === 'false') return t(`activity.change.${v === 'true' ? 'on' : 'off'}`);
+    return unit ? `${v} ${unit}` : v;
+  };
+  return `${show(m[1])} → ${show(m[2])}`;
+}
+
+/** "name cf → cf2, token replaced" from the server, in the UI language. */
+function providerChangeText(t: TFunction, details?: string): string {
+  return (details ?? '').split(', ').filter(Boolean).map((part) => {
+    const m = /^name (.*) → (.*)$/.exec(part);
+    if (m) return t('activity.change.name', { from: m[1], to: m[2] });
+    if (part === 'token replaced') return t('activity.change.token');
+    return part;
+  }).join(', ');
+}
+
+/** What an entry changed, in words, for the entries whose details say so; '' otherwise. */
+function changeText(t: TFunction, e: AuditLogEntry): string {
+  if (e.entity_type === 'setting' && e.action === 'update') return settingChangeText(t, e.entity_id, e.details);
+  if (e.entity_type === 'provider' && e.action === 'update') return providerChangeText(t, e.details);
+  return '';
+}
+
+/** The agent a server line belongs to, from details written as "<name> (on <agent>)". */
+function serverAgent(e: AuditLogEntry): string | undefined {
+  if (e.entity_type !== 'server') return undefined;
+  return /\(on ([^)]+)\)\s*$/.exec(e.details ?? '')?.[1];
+}
+
+/**
+ * The raw details worth showing under an entry, or '' when they only repeat
+ * what the line already says in words: a setting's old → new, a server's
+ * agent, a state report ("caddy_running=true"), the object's own name.
+ */
+function rawDetails(t: TFunction, e: AuditLogEntry): string {
+  const d = (e.details ?? '').trim();
+  if (!d || d === e.entity_name || changeText(t, e) || serverAgent(e)) return '';
+  if (e.action === 'status_change' || e.action === 'caddy_state') return '';
+  return d;
+}
+
+/** The headline of a group: "app4.sandbox.test deleted", "edge2 went offline", "Reconcile interval: 60 s → 120 s". */
+function eventText(t: TFunction, group: ActivityGroup, name: string | undefined): string {
+  const e = group.primary;
+  if (e.entity_type === 'setting' && e.action === 'update') {
+    const keys = [...new Set(group.entries.filter((x) => x.entity_type === 'setting').map((x) => x.entity_id))];
+    if (keys.length > 1) return t('activity.ev.setting.updateMany', { names: keys.map((k) => settingLabel(t, k)).join(', ') });
+    const change = changeText(t, e);
+    return change ? `${settingLabel(t, e.entity_id)}: ${change}` : t('activity.ev.setting.update', { name: settingLabel(t, e.entity_id) });
+  }
+  let subject = name || t(`overview.entity.${e.entity_type}`, { defaultValue: humanize(e.entity_type) });
+  const agent = serverAgent(e);
+  if (agent && name) subject = t('activity.onAgent', { name, agent });
+  let action = effectiveAction(e);
+  if (action === 'cert_renew_requested' && group.entries.some((x) => x.action === 'renewed' || x.action === 'cert_issued')) action = 'renewed_manual';
   const text = t([`activity.ev.${e.entity_type}.${action}`, `activity.ev.${action}`], { name: subject, defaultValue: '' });
   if (text) return text;
-  return `${subject}: ${t(`overview.event.${e.action}`, { defaultValue: humanize(e.action) })}`;
+  return `${subject}: ${t(`overview.event.${action}`, { defaultValue: humanize(action) })}`;
 }
 
 const SEV_ICON: Record<Severity, { icon: typeof CircleAlert | null; cls: string }> = {
@@ -66,29 +138,50 @@ function absTime(iso: string) {
   return new Date(iso).toLocaleString();
 }
 
+/** One single entry behind a group: what happened, to what, when, from where, and the raw details. */
+function EntryLine({ entry: e, name }: { entry: AuditLogEntry; name?: string }) {
+  const { t } = useTranslation();
+  const action = effectiveAction(e);
+  const change = changeText(t, e);
+  const subject = e.entity_type === 'setting'
+    ? settingLabel(t, e.entity_id)
+    : `${t(`overview.entity.${e.entity_type}`, { defaultValue: humanize(e.entity_type) })}${e.entity_name && e.entity_name !== name ? ` ${e.entity_name}` : ''}`;
+  const raw = rawDetails(t, e);
+  return (
+    <li className="text-xs">
+      <p className="flex flex-wrap items-center gap-x-2 text-fg-muted">
+        <SeverityDot severity={severityOf(e)} />
+        <span className="font-medium text-fg">{t(`overview.event.${action}`, { defaultValue: humanize(action) })}</span>
+        <span>{subject}{change ? `: ${change}` : ''}</span>
+        <span>· {new Date(e.created_at).toLocaleTimeString()}</span>
+        {e.source && <span>· {t(`overview.source.${e.source}`, { defaultValue: e.source })}</span>}
+      </p>
+      {raw && <p className="mt-0.5 break-words font-mono text-[11px] text-fg-muted">{raw}</p>}
+    </li>
+  );
+}
+
 /** One row per thing that happened; the single entries behind it unfold below. */
 export function ActivityRow({ group }: { group: ActivityGroup }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
-  const { primary, entries, severity, parts, link } = group;
-  const name = primary.entity_type === 'setting' && entries.length > 1
-    ? [...new Set(entries.map((e) => e.entity_id))].join(', ')
-    : group.name;
-  const headline = eventText(t, primary, name);
-  const hasDetails = entries.length > 1 || !!primary.details;
-  const repeats = entries.length > 1 && entries.every((e) => e.action === primary.action && e.details === primary.details);
+  const { primary, entries, severity, link, more, repeats } = group;
+  const headline = eventText(t, group, group.name);
+  const settingsMany = primary.entity_type === 'setting' && new Set(entries.map((e) => e.entity_id)).size > 1;
+  const hasDetails = entries.length > 1 || !!rawDetails(t, primary);
+  // A provider change names what changed right in the line.
+  const providerChange = primary.entity_type === 'provider' ? changeText(t, primary) : '';
 
   return (
     <li className="px-4 py-3">
       <div className="flex items-start gap-3">
         <SeverityIcon severity={severity} />
         <div className="min-w-0 flex-1">
-          <p className={cn('text-sm text-fg', severity === 'error' && 'font-medium')}>
+          <p className={cn('break-words text-sm text-fg', severity === 'error' && 'font-medium')}>
             {link ? <Link to={link} className="rounded hover:text-accent hover:underline">{headline}</Link> : headline}
-            {parts.length > 0 && !repeats && (
-              <span className="text-fg-muted"> ({parts.map((p) => t(`activity.part.${p}`)).join(', ')})</span>
-            )}
-            {repeats && <span className="ml-1.5 rounded bg-surface-2 px-1.5 py-0.5 text-xs font-medium tabular-nums text-fg-muted">{t('overview.repeated', { count: entries.length })}</span>}
+            {providerChange && <span className="text-fg-muted"> · {providerChange}</span>}
+            {more > 0 && !settingsMany && <span className="text-fg-muted"> {t('activity.more', { count: more })}</span>}
+            {repeats && <span className="text-fg-muted tabular-nums"> · {t('overview.repeated', { count: entries.length })}</span>}
           </p>
         </div>
         <time dateTime={group.at} title={absTime(group.at)} className="flex-shrink-0 pt-0.5 text-xs text-fg-muted">{formatRelativeTime(group.at)}</time>
@@ -107,18 +200,7 @@ export function ActivityRow({ group }: { group: ActivityGroup }) {
       </div>
       {open && (
         <ul className="ml-8 mt-2 space-y-1.5 border-l border-border pl-3">
-          {entries.map((e) => (
-            <li key={e.id} className="text-xs">
-              <p className="flex flex-wrap items-center gap-x-2 text-fg-muted">
-                <SeverityDot severity={severityOf(e)} />
-                <span className="font-medium text-fg">{t(`overview.event.${e.action}`, { defaultValue: humanize(e.action) })}</span>
-                <span>{t(`overview.entity.${e.entity_type}`, { defaultValue: humanize(e.entity_type) })}{e.entity_name && e.entity_name !== name ? ` ${e.entity_name}` : ''}</span>
-                <span>· {new Date(e.created_at).toLocaleTimeString()}</span>
-                {e.source && <span>· {t(`overview.source.${e.source}`, { defaultValue: e.source })}</span>}
-              </p>
-              {e.details && <p className="mt-0.5 break-words font-mono text-[11px] text-fg-muted">{e.details}</p>}
-            </li>
-          ))}
+          {entries.map((e) => <EntryLine key={e.id} entry={e} name={group.name} />)}
         </ul>
       )}
     </li>
@@ -167,6 +249,7 @@ export default function Activity() {
   const query = useMemo(() => {
     const p: Record<string, string> = {};
     if (problems) p.result = 'error';
+    p.access = type === ACCESS ? 'only' : 'exclude';
     if (entityType) p.entity_type = entityType;
     else if (TYPES[type]) p.entity_type = TYPES[type].join(',');
     if (entityId) p.entity_id = entityId;
@@ -188,7 +271,9 @@ export default function Activity() {
   const fetchLog = useCallback(async () => {
     try {
       const res = await api.getAuditLog({ ...query, limit: String(wanted), offset: '0' });
-      setEntries(res.entries ?? []);
+      // An older orchestrator ignores ?access, so the filter is applied here as well.
+      const list = res.entries ?? [];
+      setEntries(type === ACCESS ? list.filter(isAccess) : list.filter((e) => !isAccess(e)));
       setTotal(res.total);
       setError(null);
       setLastOk(new Date().toISOString());
@@ -197,7 +282,7 @@ export default function Activity() {
     } finally {
       setLoaded(true);
     }
-  }, [query, wanted]);
+  }, [query, wanted, type]);
   usePolling(fetchLog, 30000);
 
   const loadingMore = loaded && entries.length < Math.min(wanted, total);
@@ -226,7 +311,7 @@ export default function Activity() {
         </button>
         <Select controlSize="sm" aria-label={t('activity.typeLabel')} value={entityType ? '' : type} onChange={(e) => setParam('type', e.target.value)} className="w-auto">
           <option value="">{t('activity.type.all')}</option>
-          {Object.keys(TYPES).map((k) => <option key={k} value={k}>{t(`activity.type.${k}`)}</option>)}
+          {[...Object.keys(TYPES), ACCESS].map((k) => <option key={k} value={k}>{t(`activity.type.${k}`)}</option>)}
         </Select>
         <Select controlSize="sm" aria-label={t('activity.rangeLabel')} value={range} onChange={(e) => setParam('range', e.target.value)} className="w-auto">
           {RANGES.map((r) => <option key={r} value={r}>{t(`activity.range.${r || 'all'}`)}</option>)}

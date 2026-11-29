@@ -83,3 +83,31 @@ test('bridges and virtual links sort after LAN interfaces', async () => {
     'eth0 192.168.1.0/24', 'wg0 10.8.0.0/24', 'eth0 fd00::/64', 'incusbr0 10.10.0.0/24', 'docker0 172.17.0.0/16',
   ]);
 });
+
+test('private IPv4 LANs come before VPN ranges and IPv6', async () => {
+  const { sortNetworks, isPrivateIPv4 } = await import('../src/lib/discovery.ts');
+  const nets = [
+    { interface: 'wt0', network: '100.92.0.0/16' },
+    { interface: 'eth0', network: 'fd00::/64' },
+    { interface: 'nurlearn0', network: '10.246.0.0/24' },
+    { interface: 'wlan0', network: '192.168.178.0/24' },
+  ];
+  assert.deepEqual(sortNetworks(nets).map((n) => n.interface), ['nurlearn0', 'wlan0', 'wt0', 'eth0']);
+  const cases: [string, boolean][] = [
+    ['10.0.0.0/8', true], ['172.16.5.0/24', true], ['172.32.0.0/16', false], ['192.168.1.4', true], ['100.64.0.0/10', false], ['fd00::/64', false],
+  ];
+  for (const [addr, want] of cases) assert.equal(isPrivateIPv4(addr), want, addr);
+});
+
+test('serverOrigin reads the notes NurProxy writes, nothing else', async () => {
+  const { serverOrigin, nginxNote } = await import('../src/lib/discovery.ts');
+  const cases: [string | undefined, unknown][] = [
+    ['Proxmox VM 101 on pve1', { kind: 'proxmox', guest: 'vm', id: '101', node: 'pve1' }],
+    ['Proxmox container 200 on pve1', { kind: 'proxmox', guest: 'container', id: '200', node: 'pve1' }],
+    [nginxNote(['grafana.example.com', 'g.example.com']), { kind: 'nginx', names: 'grafana.example.com, g.example.com' }],
+    ['my own note', null],
+    ['', null],
+    [undefined, null],
+  ];
+  for (const [notes, want] of cases) assert.deepEqual(serverOrigin(notes), want, String(notes));
+});

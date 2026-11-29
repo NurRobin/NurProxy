@@ -21,8 +21,7 @@ import { CommandBlock } from '../components/CommandBlock';
 import { useToast } from '../components/toast-context';
 import { useUIVariant, UI_VARIANTS } from '../lib/ui-variant-context';
 import { useTheme, type Theme } from '../lib/theme-context';
-import { caFailure, refreshAttention } from '../lib/attention';
-import { describeReason } from '../lib/reasons';
+import { caProblem, dnsCleanupFailures, refreshAttention } from '../lib/attention';
 import { serverErrorText } from '../lib/server-errors';
 import { useUnsavedGuard } from '../lib/useUnsavedGuard';
 
@@ -58,11 +57,12 @@ function scrollToSection(id: string, smooth = true) {
 }
 
 /** One health check from /health as a localized line. */
-function healthLine(t: ReturnType<typeof useTranslation>['t'], key: string, value: string): { label: string; ok: boolean; text: string } {
+function healthLine(t: ReturnType<typeof useTranslation>['t'], key: string, value: string, health: HealthResponse | null): { label: string; ok: boolean; text: string } {
   const known = ['database', 'acme_ca', 'agent_dns_cleanup', 'domain_dns_cleanup'].includes(key);
   const label = known ? t(`settings.check.${key}`) : key;
   if (value === 'ok') return { label, ok: true, text: t('settings.statusOk') };
-  if (key === 'acme_ca') return { label, ok: false, text: describeReason(t, value).text };
+  // The label already says "CA"; the line carries since + cause only.
+  if (key === 'acme_ca') return { label, ok: false, text: caProblem(t, health)?.detail || t('settings.statusFailing') };
   if (key === 'database') return { label, ok: false, text: t('settings.checkDbDown') };
   const nums = value.match(/\d+/g)?.map(Number) ?? [];
   if (key.endsWith('_dns_cleanup') && nums.length > 0) {
@@ -103,6 +103,7 @@ export default function Settings() {
   // A provider that still has zones: each zone with how many domains use it.
   const [providerWithZones, setProviderWithZones] = useState<{ id: string; name: string; zones: { name: string; domains: number }[] } | null>(null);
   const [providerZonesBusy, setProviderZonesBusy] = useState(false);
+  const [providerZonesTyped, setProviderZonesTyped] = useState('');
 
   // Edit provider (rename / rotate token) and add-zones modals.
   const [editProvider, setEditProvider] = useState<Provider | null>(null);
@@ -285,6 +286,7 @@ export default function Settings() {
       const domains = await api.listDomains();
       counts = domains.reduce((m, d) => m.set(d.zone_id, (m.get(d.zone_id) ?? 0) + 1), new Map<string, number>());
     } catch { /* counts unknown: the server still refuses zones with domains */ }
+    setProviderZonesTyped('');
     setProviderWithZones({ id: p.id, name: p.name, zones: own.map((z) => ({ name: z.name, domains: counts.get(z.id) ?? 0 })) });
   }
 
@@ -566,12 +568,14 @@ export default function Settings() {
 
   // Open problems that live on this page, one line each, pinned on top.
   const problems = useMemo(() => {
-    const out: { id: string; text: string; action: string; target: string }[] = [];
+    const out: { id: string; text: string; detail?: string; action: string; target: string }[] = [];
     if (!settingsError && !loading && !savedAcme.email && !health?.acme_dry_run) {
       out.push({ id: 'email', text: t('settings.problemNoEmail'), action: t('settings.problemNoEmailAction'), target: 'tls' });
     }
-    const ca = caFailure(health);
-    if (ca) out.push({ id: 'ca', text: t('settings.problemCa', { reason: describeReason(t, ca).text }), action: t('settings.problemDetails'), target: 'system' });
+    const ca = caProblem(t, health);
+    if (ca) out.push({ id: 'ca', text: ca.title, detail: [ca.detail, ca.hint].filter(Boolean).join(' · '), action: t('settings.problemDetails'), target: 'system' });
+    const cleanup = dnsCleanupFailures(health);
+    if (cleanup > 0) out.push({ id: 'dns-cleanup', text: t('attention.dnsCleanupFailing', { count: cleanup }), detail: t('settings.problemCleanupHint'), action: t('settings.problemDetails'), target: 'system' });
     return out;
   }, [settingsError, loading, savedAcme.email, health, t]);
 
@@ -581,7 +585,7 @@ export default function Settings() {
   const jump = (id: string) => (e: ReactMouseEvent) => { e.preventDefault(); scrollToSection(id); };
   const mcpUrl = `${window.location.origin}/mcp`;
   const mcpExample = JSON.stringify({ mcpServers: { nurproxy: { type: 'http', url: mcpUrl, headers: { Authorization: 'Bearer <API key>' } } } }, null, 2);
-  const checks = Object.entries(health?.checks ?? {}).map(([k, v]) => ({ key: k, ...healthLine(t, k, v) }));
+  const checks = Object.entries(health?.checks ?? {}).map(([k, v]) => ({ key: k, ...healthLine(t, k, v, health) }));
   // "OK" only when every check is fine, not just when the server is up.
   const healthOk = health?.status === 'ok' && checks.every((c) => c.ok);
   const serverSettings = (node: ReactNode) => (settingsError ? null : node);
@@ -595,7 +599,7 @@ export default function Settings() {
           {problems.map((p) => (
             <li key={p.id} className="flex items-start gap-2.5 px-4 py-2.5 text-sm text-warning-fg">
               <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" aria-hidden="true" />
-              <span className="min-w-0 flex-1">{p.text}</span>
+              <span className="min-w-0 flex-1"><span className="font-medium">{p.text}</span>{p.detail && <span> · {p.detail}</span>}</span>
               <a href={`#${p.target}`} onClick={jump(p.target)} className="flex-shrink-0 font-medium underline">{p.action}</a>
             </li>
           ))}
@@ -1078,7 +1082,7 @@ export default function Settings() {
         footer={providerWithZones && providerWithZones.zones.every((z) => z.domains === 0) ? (
           <>
             <Button variant="secondary" onClick={() => setProviderWithZones(null)}>{t('common.cancel')}</Button>
-            <Button variant="danger" loading={providerZonesBusy} onClick={handleDeleteProviderWithZones}>{t('settings.deleteProviderAndZones')}</Button>
+            <Button variant="danger" loading={providerZonesBusy} disabled={providerZonesTyped.trim() !== providerWithZones.name} onClick={handleDeleteProviderWithZones}>{t('settings.deleteProviderAndZones')}</Button>
           </>
         ) : <Button onClick={() => setProviderWithZones(null)}>{t('common.close')}</Button>}
       >
@@ -1097,6 +1101,15 @@ export default function Settings() {
                 </li>
               ))}
             </ul>
+            {/* The same typed confirmation as deleting a provider without zones: the bigger step never has the lower bar. */}
+            {providerWithZones.zones.every((z) => z.domains === 0) && (
+              <form className="mt-4" onSubmit={(e) => { e.preventDefault(); if (providerZonesTyped.trim() === providerWithZones.name) void handleDeleteProviderWithZones(); }}>
+                <label className="block text-sm text-fg-muted" htmlFor="provider-zones-confirm">
+                  <Trans i18nKey="confirm.typeToConfirm" values={{ text: providerWithZones.name }} components={[<span className="font-mono font-semibold text-fg" />]} />
+                </label>
+                <Input id="provider-zones-confirm" value={providerZonesTyped} onChange={(e) => setProviderZonesTyped(e.target.value)} className="mt-1.5 font-mono" autoComplete="off" spellCheck={false} autoFocus />
+              </form>
+            )}
           </>
         )}
       </Modal>

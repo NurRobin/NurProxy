@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { computeAttention, attentionTitle } from '../src/lib/attention.ts';
+import { computeAttention, attentionTitle, caCause, dnsCleanupFailures, openProblemRefs } from '../src/lib/attention.ts';
 import type { Agent, ConfigArtifact, Domain } from '../src/lib/types.ts';
 
 const agent = (id: string, status: Agent['status'], extra: Partial<Agent> = {}) =>
@@ -130,4 +130,49 @@ test('no agents: not set up, nothing to count', () => {
   const a = computeAttention({ agents: [], domains: [], artifacts: [] });
   assert.equal(a.notSetUp, true);
   assert.equal(attentionTitle(a), 'NurProxy');
+});
+
+test('only pending agents is not set up, never "all normal"', () => {
+  const a = computeAttention({ agents: [agent('p1', 'pending')], domains: [], artifacts: [] });
+  assert.equal(a.notSetUp, true);
+  assert.equal(a.pendingAgents, 1);
+  assert.equal(a.pendingAgentId, 'p1');
+  const b = computeAttention({ agents: [agent('p1', 'pending'), agent('a1', 'adopted')], domains: [], artifacts: [] });
+  assert.equal(b.notSetUp, false);
+});
+
+test('failing DNS cleanups count as problems, queued ones do not', () => {
+  const health = (checks: Record<string, string>) => ({ status: 'ok', version: 'v', checks });
+  assert.equal(dnsCleanupFailures(health({ agent_dns_cleanup: 'ok (3 old agent DNS record(s) queued for deletion)' })), 0);
+  assert.equal(dnsCleanupFailures(health({
+    agent_dns_cleanup: '3 old agent DNS record(s) queued for deletion, 2 failing (see orchestrator log)',
+    domain_dns_cleanup: '1 old domain DNS record(s) queued for deletion, 1 failing (see orchestrator log)',
+  })), 3);
+  const a = computeAttention({ ...healthy, health: health({ agent_dns_cleanup: '3 old agent DNS record(s) queued for deletion, 2 failing (see orchestrator log)' }) });
+  assert.equal(a.dnsCleanupFailing, 2);
+  assert.equal(a.total, 2);
+  assert.equal(a.severe, false);
+});
+
+test('CA failures name their cause', () => {
+  const cases: [string, ReturnType<typeof caCause>][] = [
+    ['cannot reach ACME CA: Get "https://x": dial tcp 1.2.3.4:443: i/o timeout (orchestrator egress problem — agents are unaffected)', 'timeout'],
+    ['cannot reach ACME CA: Get "https://x": dial tcp: lookup acme-v02.api.letsencrypt.org: no such host', 'dns'],
+    ['cannot reach ACME CA: dial tcp 1.2.3.4:443: connect: connection refused', 'refused'],
+    ['cannot reach ACME CA: tls: failed to verify certificate: x509: certificate signed by unknown authority', 'tls'],
+    ['invalid ACME directory URL: parse "::": missing protocol scheme', 'config'],
+    ['cannot reach ACME CA: unexpected status 503', 'other'],
+  ];
+  for (const [raw, want] of cases) assert.equal(caCause(raw), want, raw);
+});
+
+test('open problem refs name the objects the way the audit log does', () => {
+  const refs = openProblemRefs({
+    agents: [agent('a1', 'offline'), agent('a2', 'adopted')],
+    domains: [domain(1, 'active', 's1'), domain(2, 'error', 's2'), domain(3, 'active', 's2')],
+    artifacts: [artifact('dom-3', { apply_state: 'apply_failed' })],
+    serverAgent: { s1: 'a1' },
+    certificates: [{ host: 'app1.test', state: 'expiring' } as never, { host: 'ok.test', state: 'valid' } as never],
+  });
+  assert.deepEqual([...refs].sort(), ['agent:a1', 'certificate:app1.test', 'config_artifact:dom-3', 'domain:1', 'domain:2']);
 });

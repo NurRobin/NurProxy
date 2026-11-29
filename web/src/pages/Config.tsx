@@ -1,17 +1,18 @@
 import { useState, useEffect, useCallback, useMemo, useRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { ChevronLeft, ChevronDown, ChevronRight, FileCode, RotateCcw, History, LayoutGrid, Code, Save, X, Search, Pencil, Copy, MousePointerClick, Pin } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import type { Agent, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, Domain, Server, Zone } from '../lib/types';
 import { formatRelativeTime, domainFqdn } from '../lib/utils';
 import { refreshAttention } from '../lib/attention';
 import { usePolling } from '../lib/usePolling';
+import { useUnsavedGuard } from '../lib/useUnsavedGuard';
 import { copyText } from '../lib/clipboard';
 import { cn } from '../lib/cn';
-import { diffLines, diffStats, prettyContent } from '../lib/diff';
+import { diffLines, diffStats, errorLine, prettyContent } from '../lib/diff';
 import ArtifactStatusBadge from '../components/ArtifactStatusBadge';
-import DiffView, { CodeView } from '../components/DiffView';
+import DiffView, { CodeEditor, CodeView } from '../components/DiffView';
 import Modal from '../components/Modal';
 import EmptyState from '../components/EmptyState';
 import Button, { Spinner } from '../components/Button';
@@ -111,23 +112,29 @@ export default function Config() {
   }, [setParams]);
   const select = useCallback((id: string | null) => updateParams({ artifact: id }), [updateParams]);
 
-  // An unsaved raw edit is not dropped silently: switching to another artifact,
-  // going back, following a link in the app or closing the tab asks first.
+  // An unsaved raw edit is not dropped silently: switching to another artifact
+  // asks here; leaving the page (links, back, the command palette, closing the
+  // tab) is held by the app-wide guard.
   const [rawDirty, setRawDirty] = useState(false);
-  const [leaveTo, setLeaveTo] = useState<{ artifact?: string | null; href?: string } | null>(null);
-  const navigate = useNavigate();
+  const [leaveTo, setLeaveTo] = useState<{ artifact: string | null } | null>(null);
+  const guard = useUnsavedGuard(rawDirty);
   const requestSelect = useCallback((id: string | null) => {
     if (rawDirty && id !== selectedId) setLeaveTo({ artifact: id });
     else select(id);
   }, [rawDirty, selectedId, select]);
-  useLeaveGuard(rawDirty, (href) => setLeaveTo({ href }));
   function confirmLeave() {
+    setRawDirty(false);
+    if (guard.pending) {
+      guard.proceed();
+      return;
+    }
     const to = leaveTo;
     setLeaveTo(null);
-    setRawDirty(false);
-    if (!to) return;
-    if (to.href !== undefined) navigate(to.href);
-    else select(to.artifact ?? null);
+    if (to) select(to.artifact);
+  }
+  function cancelLeave() {
+    setLeaveTo(null);
+    if (guard.pending) guard.stay();
   }
 
   // Scale controls (§53): a free-text filter and a drifted-only toggle keep the
@@ -452,8 +459,8 @@ export default function Config() {
       )}
 
       <ConfirmDialog
-        open={leaveTo !== null}
-        onClose={() => setLeaveTo(null)}
+        open={leaveTo !== null || guard.pending}
+        onClose={cancelLeave}
         onConfirm={confirmLeave}
         title={t('config.discardTitle')}
         message={t('config.discardMsg')}
@@ -471,35 +478,6 @@ export default function Config() {
       />
     </div>
   );
-}
-
-// useLeaveGuard keeps unsaved work from being dropped by leaving the page:
-// the browser asks on reload / tab close, and a click on an in-app link is
-// held back and handed to onBlocked(href) so the page can ask first. (The app
-// uses a BrowserRouter, which has no navigation blocker of its own.)
-function useLeaveGuard(active: boolean, onBlocked: (href: string) => void) {
-  const blocked = useRef(onBlocked);
-  useEffect(() => { blocked.current = onBlocked; }, [onBlocked]);
-  useEffect(() => {
-    if (!active) return;
-    const onBeforeUnload = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ''; };
-    const onClick = (e: MouseEvent) => {
-      if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-      const a = (e.target as Element | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
-      if (!a || a.target === '_blank' || a.origin !== window.location.origin) return;
-      const href = a.pathname + a.search + a.hash;
-      if (a.pathname === window.location.pathname) return;
-      e.preventDefault();
-      e.stopPropagation();
-      blocked.current(href);
-    };
-    window.addEventListener('beforeunload', onBeforeUnload);
-    document.addEventListener('click', onClick, true);
-    return () => {
-      window.removeEventListener('beforeunload', onBeforeUnload);
-      document.removeEventListener('click', onClick, true);
-    };
-  }, [active]);
 }
 
 function ArtifactRow({
@@ -520,11 +498,13 @@ function ArtifactRow({
   // Only states that need attention get a badge; a healthy, enabled artifact is
   // the normal case and stays quiet so drift stands out in a long list.
   const flagged = artifact.apply_state !== 'live' || !artifact.enabled;
+  // "Generated" is the normal case and goes unsaid; only a hand-made or pinned
+  // artifact is marked, and drift is marked by the row and its badge.
   const meta = [
     label.upstream ? `→ ${label.upstream}` : undefined,
     label.dir,
     server,
-    t(sourceLabelKey(artifact)),
+    artifact.source !== 'generated' ? t(sourceLabelKey(artifact)) : undefined,
   ].filter(Boolean).join(' · ');
   return (
     <button
@@ -707,6 +687,10 @@ function ArtifactDetail({
 
   const draftError = editing ? editorError(artifact.backend, draft, t) : null;
   const draftUnchanged = editing && sameContent(draft, artifact.content);
+  // The line an error points at: marked in the editor gutter; a server-side
+  // structure error also moves the cursor there once.
+  const editorLine = editing && (saveError || draftError) ? errorLine(draft, saveError ?? draftError ?? '') : null;
+  const saveErrorLine = editing && saveError ? editorLine : null;
   // Text typed into the editor counts as unsaved even while it does not parse.
   const dirty = editing && draft !== prettyContent(artifact.content) && !draftUnchanged;
   useEffect(() => { onDirtyChange(dirty); }, [dirty, onDirtyChange]);
@@ -1010,8 +994,11 @@ function ArtifactDetail({
                   {artifact.domain_id != null ? t('config.editPinsDomain', { domain: label.title }) : t('config.editFlipsManual')}
                 </Callout>
               )}
-              <textarea
+              <CodeEditor
                 value={draft}
+                markLine={editorLine}
+                jumpTo={saveErrorLine}
+                invalid={!!(draftError || saveError)}
                 onChange={(e) => { setDraft(e.target.value); setSaveError(null); }}
                 onKeyDown={(e) => {
                   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); handleSaveRaw(); }
@@ -1022,13 +1009,12 @@ function ArtifactDetail({
                 aria-label={t('config.editRaw')}
                 aria-invalid={!!(draftError || saveError)}
                 aria-describedby="config-editor-error"
-                className={cn(
-                  'h-[28rem] w-full resize-y rounded-lg border bg-bg p-3 font-mono text-xs leading-relaxed text-fg focus:outline-none focus:ring-2',
-                  draftError || saveError ? 'border-danger focus:ring-danger/30' : 'border-border-input focus:border-accent focus:ring-accent/30',
-                )}
               />
               {(saveError || draftError) && (
-                <p id="config-editor-error" className="text-sm text-danger-fg [overflow-wrap:anywhere]" role="alert">{saveError ?? draftError}</p>
+                <p id="config-editor-error" className="text-sm text-danger-fg [overflow-wrap:anywhere]" role="alert">
+                  {editorLine && <span className="font-semibold">{t('config.errorLine', { line: editorLine })} · </span>}
+                  {saveError ?? draftError}
+                </p>
               )}
               <div className="flex justify-end gap-2">
                 <Button variant="secondary" size="sm" onClick={cancelEditing}>
@@ -1098,11 +1084,13 @@ function ArtifactDetail({
   );
 }
 
-// BulkReview resolves several drifted artifacts at once. Each row shows its
+// BulkReview resolves several drifted artifacts at once, grouped by agent so
+// a package update on one host can be handled as one block. Each row shows its
 // diff (collapsed to +/- counts) and a checkbox; nothing is ticked at first,
-// and the operator keeps or overwrites only what they ticked. Overwriting
-// throws away edits made on the hosts, so it takes a second step in the same
-// dialog that names the hosts and the count. Rows whose host content has not
+// and the operator keeps or overwrites only what they ticked. Both actions that
+// cost something take a second step in the same dialog: overwriting throws away
+// the hosts' edits (it names the hosts), keeping a change on a generated route
+// pins its domain (it names the domains). Rows whose host content has not
 // arrived can only be overwritten.
 function BulkReview({
   open,
@@ -1124,29 +1112,43 @@ function BulkReview({
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState<'accept' | 'reject' | null>(null);
-  // Set while the overwrite confirmation is shown instead of the list.
-  const [confirmOverwrite, setConfirmOverwrite] = useState(false);
+  // The second step shown instead of the list, if any.
+  const [step, setStep] = useState<'overwrite' | 'keep' | null>(null);
 
   // Nothing is selected when the dialog opens: every action is a choice.
   useEffect(() => {
     if (open) {
       setPicked(new Set());
       setExpanded(new Set());
-      setConfirmOverwrite(false);
+      setStep(null);
     }
     // Only on open: a poll while the dialog is up must not reset the choice.
   }, [open]);
 
   const chosen = drifted.filter((a) => picked.has(a.id));
   const keepable = chosen.filter((a) => (a.drift_content ?? '') !== '');
-  const pinsDomains = keepable.some((a) => a.source === 'generated' && a.domain_id != null);
+  // Generated routes of a domain: keeping the host's version pins the domain.
+  const pinning = keepable.filter((a) => a.source === 'generated' && a.domain_id != null);
   const allPicked = drifted.length > 0 && chosen.length === drifted.length;
+
+  const groups = useMemo(() => {
+    const by = new Map<string, ConfigArtifact[]>();
+    for (const a of drifted) by.set(a.agent_id, [...(by.get(a.agent_id) ?? []), a]);
+    return [...by.entries()]
+      .map(([agentId, items]) => ({ agentId, name: agentName(agentId), items }))
+      .sort((x, y) => x.name.localeCompare(y.name));
+  }, [drifted, agentName]);
 
   const toggle = (set: Set<string>, id: string) => {
     const next = new Set(set);
     if (next.has(id)) next.delete(id); else next.add(id);
     return next;
   };
+  const setMany = (ids: string[], on: boolean) => setPicked((p) => {
+    const next = new Set(p);
+    for (const id of ids) if (on) next.add(id); else next.delete(id);
+    return next;
+  });
 
   const names = (list: ConfigArtifact[]) => {
     const titles = list.map((a) => labelFor(a).title);
@@ -1176,30 +1178,44 @@ function BulkReview({
     }
   }
 
-  if (confirmOverwrite) {
+  if (step) {
+    const overwrite = step === 'overwrite';
+    const list = overwrite ? chosen : keepable;
     return (
       <Modal
         open={open}
-        onClose={() => { if (!busy) setConfirmOverwrite(false); }}
-        title={t('config.bulkOverwriteTitle', { count: chosen.length })}
+        onClose={() => { if (!busy) setStep(null); }}
+        title={overwrite ? t('config.bulkOverwriteTitle', { count: chosen.length }) : t('config.bulkKeepTitle', { count: keepable.length })}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setConfirmOverwrite(false)} disabled={busy !== null}>{t('common.back')}</Button>
-            <Button variant="danger" onClick={() => run('reject')} loading={busy === 'reject'} data-autofocus>
-              {t('config.bulkOverwriteConfirm', { count: chosen.length })}
-            </Button>
+            <Button variant="secondary" onClick={() => setStep(null)} disabled={busy !== null}>{t('common.back')}</Button>
+            {overwrite ? (
+              <Button variant="danger" onClick={() => run('reject')} loading={busy === 'reject'} data-autofocus>
+                {t('config.bulkOverwriteConfirm', { count: chosen.length })}
+              </Button>
+            ) : (
+              <Button onClick={() => run('accept')} loading={busy === 'accept'} data-autofocus>
+                {t('config.bulkKeepConfirm', { count: keepable.length })}
+              </Button>
+            )}
           </>
         }
       >
         <div className="space-y-3 text-sm leading-relaxed text-fg-muted">
-          <p>{t('config.bulkOverwriteBody', { count: chosen.length, hosts })}</p>
+          <p>
+            {overwrite
+              ? t('config.bulkOverwriteBody', { count: chosen.length, hosts })
+              : t('config.bulkKeepPins', { count: pinning.length, domains: names(pinning) })}
+          </p>
           <ul className="space-y-1">
-            {chosen.map((a) => {
+            {list.map((a) => {
               const l = labelFor(a);
+              const pins = !overwrite && pinning.includes(a);
               return (
                 <li key={a.id} className="flex items-center gap-2">
                   <span className={cn('truncate text-fg', l.mono && 'font-mono')}>{l.title}</span>
                   <span className="shrink-0 font-mono text-xs">{agentName(a.agent_id)}</span>
+                  {pins && <span className="shrink-0 rounded-full bg-warning-soft px-2 py-0.5 text-xs font-medium text-warning-fg">{t('config.source.pinned')}</span>}
                 </li>
               );
             })}
@@ -1218,61 +1234,79 @@ function BulkReview({
       wide
       footer={
         <>
-          <Button variant="danger-ghost" className="mr-auto" onClick={() => setConfirmOverwrite(true)} disabled={chosen.length === 0 || busy !== null}>
+          <Button variant="danger-ghost" className="mr-auto" onClick={() => setStep('overwrite')} disabled={chosen.length === 0 || busy !== null}>
             {t('config.bulkOverwrite', { count: chosen.length })}
           </Button>
           <Button variant="secondary" onClick={onClose} disabled={busy !== null}>{t('common.cancel')}</Button>
-          <Button onClick={() => run('accept')} loading={busy === 'accept'} disabled={keepable.length === 0 || busy !== null}>
+          <Button
+            onClick={() => (pinning.length > 0 ? setStep('keep') : run('accept'))}
+            loading={busy === 'accept'}
+            disabled={keepable.length === 0 || busy !== null}
+          >
             {t('config.bulkKeep', { count: keepable.length })}
           </Button>
         </>
       }
     >
       <div className="space-y-3">
-        {pinsDomains && <Callout tone="warning">{t('config.bulkPinWarning')}</Callout>}
         <Checkbox
           checked={allPicked}
           onChange={(e) => setPicked(e.target.checked ? new Set(drifted.map((a) => a.id)) : new Set())}
           label={t('config.bulkSelectAll')}
         />
-        <div className="space-y-2">
-          {drifted.map((a) => {
-            const l = labelFor(a);
-            const host = a.drift_content ?? '';
-            const open = expanded.has(a.id);
-            return (
-              <div key={a.id} className="rounded-lg border border-border">
-                <div className="flex items-center gap-2 px-3 py-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={picked.has(a.id)}
-                    onChange={() => setPicked((p) => toggle(p, a.id))}
-                    aria-label={l.title}
-                    className="h-4 w-4 shrink-0 accent-[var(--accent)]"
-                  />
-                  <button
-                    onClick={() => setExpanded((p) => toggle(p, a.id))}
-                    aria-expanded={open}
-                    disabled={host === ''}
-                    className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-default"
-                  >
-                    {host !== '' && (open ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-muted" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-muted" />)}
-                    <span className={cn('truncate text-fg', l.mono && 'font-mono')} title={a.target.path}>{l.title}</span>
-                    <span className="shrink-0 font-mono text-xs text-fg-muted">{agentName(a.agent_id)}</span>
-                    <span className="ml-auto shrink-0 text-xs">
-                      {host === '' ? <span className="text-fg-muted">{t('config.bulkNoContent')}</span> : <DiffCounts before={a.content} after={host} />}
-                    </span>
-                  </button>
-                </div>
-                {open && host !== '' && (
-                  <div className="border-t border-border p-2">
-                    <DiffView before={a.content} after={host} beforeLabel={t('config.versionN', { n: a.live_version })} afterLabel={t('config.onHost')} capHeight={false} />
-                  </div>
-                )}
+        {groups.map((g) => {
+          const ids = g.items.map((a) => a.id);
+          const allInGroup = ids.every((id) => picked.has(id));
+          return (
+            <section key={g.agentId} className="space-y-2">
+              {groups.length > 1 && (
+                <Checkbox
+                  checked={allInGroup}
+                  onChange={(e) => setMany(ids, e.target.checked)}
+                  label={<span className="font-medium text-fg">{t('config.bulkAllOn', { agent: g.name, count: g.items.length })}</span>}
+                />
+              )}
+              <div className="space-y-2">
+                {g.items.map((a) => {
+                  const l = labelFor(a);
+                  const host = a.drift_content ?? '';
+                  const isOpen = expanded.has(a.id);
+                  return (
+                    <div key={a.id} className="rounded-lg border border-border">
+                      <div className="flex items-center gap-2 px-3 py-2 text-sm">
+                        <input
+                          type="checkbox"
+                          checked={picked.has(a.id)}
+                          onChange={() => setPicked((p) => toggle(p, a.id))}
+                          aria-label={l.title}
+                          className="h-4 w-4 shrink-0 accent-[var(--accent)]"
+                        />
+                        <button
+                          onClick={() => setExpanded((p) => toggle(p, a.id))}
+                          aria-expanded={isOpen}
+                          disabled={host === ''}
+                          className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-default"
+                        >
+                          {host !== '' && (isOpen ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-muted" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-muted" />)}
+                          <span className={cn('truncate text-fg', l.mono && 'font-mono')} title={a.target.path}>{l.title}</span>
+                          {groups.length === 1 && <span className="shrink-0 font-mono text-xs text-fg-muted">{g.name}</span>}
+                          <span className="ml-auto shrink-0 text-xs">
+                            {host === '' ? <span className="text-fg-muted">{t('config.bulkNoContent')}</span> : <DiffCounts before={a.content} after={host} />}
+                          </span>
+                        </button>
+                      </div>
+                      {isOpen && host !== '' && (
+                        <div className="border-t border-border p-2">
+                          <DiffView before={a.content} after={host} beforeLabel={t('config.versionN', { n: a.live_version })} afterLabel={t('config.onHost')} capHeight={false} />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-            );
-          })}
-        </div>
+            </section>
+          );
+        })}
       </div>
     </Modal>
   );

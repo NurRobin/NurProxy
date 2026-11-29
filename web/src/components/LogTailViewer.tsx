@@ -8,6 +8,7 @@ import Button from './Button';
 import { api, ApiError } from '../lib/api';
 import { agentLogPaths } from '../lib/recovery-ui';
 import type { Agent, LogTailLine } from '../lib/types';
+import { cn } from '../lib/cn';
 
 interface Props {
   agentId: string;
@@ -19,6 +20,26 @@ interface Props {
 }
 
 const POLL_MS = 1000;
+
+type LineLevel = 'error' | 'warn' | 'info';
+
+// lineLevel reads the severity of a log line in the formats agents and proxies
+// write: logfmt/JSON "level=error" / "level":"warn", a bare ERROR/WARN token, or
+// Go's log lines, where a failure says "failed" or "error".
+function lineLevel(text: string): LineLevel {
+  const lvl = /\blevel"?\s*[=:]\s*"?([a-z]+)/i.exec(text)?.[1]?.toLowerCase();
+  if (lvl) return /^(err|error|fatal|panic|crit|critical|alert|emerg)$/.test(lvl) ? 'error' : /^warn(ing)?$/.test(lvl) ? 'warn' : 'info';
+  if (/\b(ERROR|FATAL|PANIC|CRIT(ICAL)?)\b/.test(text)) return 'error';
+  if (/\bWARN(ING)?\b/.test(text)) return 'warn';
+  if (/\b(failed|error)\b/i.test(text)) return 'error';
+  return 'info';
+}
+
+const LEVEL_CLASS: Record<LineLevel, string> = {
+  error: 'bg-[oklch(0.35_0.12_25/0.45)] text-[oklch(0.86_0.09_25)]',
+  warn: 'bg-[oklch(0.38_0.09_80/0.35)] text-[oklch(0.88_0.1_85)]',
+  info: '',
+};
 const MAX_LINES = 2000;
 
 // logTailErrorText turns the start/poll failures into plain words. The raw
@@ -47,6 +68,7 @@ export default function LogTailViewer({ agentId, path, open, onClose, title }: P
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState(false);
   const [starting, setStarting] = useState(true);
+  const [problemsOnly, setProblemsOnly] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef(true);
 
@@ -115,11 +137,15 @@ export default function LogTailViewer({ agentId, path, open, onClose, title }: P
     };
   }, [open, agentId, path, t]);
 
+  const levelled = lines.map((l) => ({ ...l, level: lineLevel(l.text) }));
+  const problemCount = levelled.filter((l) => l.level !== 'info').length;
+  const shown = problemsOnly ? levelled.filter((l) => l.level !== 'info') : levelled;
+
   // Keep the view pinned to the newest line unless the operator scrolled up.
   useEffect(() => {
     const el = scrollRef.current;
     if (el && atBottomRef.current) el.scrollTop = el.scrollHeight;
-  }, [lines]);
+  }, [lines, problemsOnly]);
 
   return (
     <Modal open={open} onClose={onClose} title={title ?? t('logtail.title')} description={path} wide>
@@ -129,6 +155,21 @@ export default function LogTailViewer({ agentId, path, open, onClose, title }: P
         </Callout>
       )}
       {starting && !error && <p className="text-sm text-fg-muted">{t('logtail.starting')}</p>}
+      {lines.length > 0 && (
+        <div className="flex justify-end">
+          <button
+            type="button"
+            aria-pressed={problemsOnly}
+            onClick={() => setProblemsOnly((v) => !v)}
+            className={cn(
+              'inline-flex min-h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors',
+              problemsOnly ? 'border-accent bg-accent-soft text-fg' : 'border-border bg-surface text-fg-muted hover:text-fg',
+            )}
+          >
+            {t('logtail.problemsOnly', { count: problemCount })}
+          </button>
+        </div>
+      )}
       <div
         ref={scrollRef}
         onScroll={(e) => {
@@ -140,11 +181,13 @@ export default function LogTailViewer({ agentId, path, open, onClose, title }: P
       >
         {lines.length === 0 && !starting ? (
           <p className="text-[oklch(0.72_0.01_70)]">{t('logtail.empty')}</p>
+        ) : shown.length === 0 ? (
+          <p className="text-[oklch(0.72_0.01_70)]">{t('logtail.noProblems')}</p>
         ) : (
-          lines.map((l) => (
+          shown.map((l) => (
             <div
               key={l.seq}
-              className="whitespace-pre-wrap break-words rounded px-1 -mx-1 hover:bg-white/5"
+              className={cn('-mx-1 whitespace-pre-wrap break-words rounded px-1', LEVEL_CLASS[l.level] || 'hover:bg-white/5')}
             >
               {l.text}
             </div>

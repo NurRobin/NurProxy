@@ -74,6 +74,16 @@ export function useNavBadges(): Record<string, NavBadgeInfo> {
     };
   }
 
-  if (a.noAcmeEmail) badges['/settings'] = { count: 1, tone: 'warning', label: t('attention.noAcmeEmail') };
+  const settingsCount = (a.noAcmeEmail ? 1 : 0) + a.dnsCleanupFailing;
+  if (settingsCount > 0) {
+    badges['/settings'] = {
+      count: settingsCount,
+      tone: 'warning',
+      label: join([
+        a.noAcmeEmail && t('attention.noAcmeEmail'),
+        a.dnsCleanupFailing > 0 && t('attention.dnsCleanupFailing', { count: a.dnsCleanupFailing }),
+      ]),
+    };
+  }
   return badges;
 }

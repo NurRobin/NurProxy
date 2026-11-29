@@ -5,7 +5,7 @@ import { api } from '../lib/api';
 import { cn } from '../lib/cn';
 import type { Agent, Zone } from '../lib/types';
 import type { TestProviderZone } from '../lib/api';
-import { Check, ChevronRight, Minus, TriangleAlert, ListChecks } from 'lucide-react';
+import { Check, ChevronRight, Minus, Plus, TriangleAlert, ListChecks } from 'lucide-react';
 import Button, { Spinner } from '../components/Button';
 import { Field, Input, PasswordInput } from '../components/Field';
 import Callout from '../components/Callout';
@@ -104,6 +104,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
   const [adoptAgent, setAdoptAgent] = useState<Agent | null>(null);
   const [adoptedNames, setAdoptedNames] = useState<string[]>([]);
   const agentAdopted = adoptedNames.length > 0;
+  const [addAnother, setAddAnother] = useState(false);
 
   // Done step: what the server actually has, which may include objects set up
   // before the wizard ran. null until loaded (or when loading failed).
@@ -495,24 +496,35 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
             <div className="space-y-5">
               <StepHeading title={t('setup.agentTitle')} sub={t('setup.agentSub')} />
 
+              {/* Once an agent is in, the step is done: the install form only comes
+                  back, empty, for another agent. */}
               {agentAdopted && (
-                <Callout tone="success" title={t('setup.agentAdopted')}>{t('setup.agentAdoptedBody')}</Callout>
+                <Callout tone="success" title={t('setup.agentConnected', { names: adoptedNames.join(', '), count: adoptedNames.length })}>
+                  {!addAnother && (
+                    <Button variant="secondary" size="sm" className="mt-2" onClick={() => setAddAnother(true)}>
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" /> {t('setup.connectAnother')}
+                    </Button>
+                  )}
+                </Callout>
               )}
 
               {/* The same install panel and approve dialog as on the Agents page. */}
-              <AddAgentBody
-                agents={agents}
-                zones={zones}
-                onRefresh={pollAgents}
-                onApprove={setAdoptAgent}
-                hideWaiting={agentAdopted}
-              />
+              {(!agentAdopted || addAnother) && (
+                <AddAgentBody
+                  key={adoptedNames.length}
+                  agents={agents}
+                  zones={zones}
+                  onRefresh={pollAgents}
+                  onApprove={setAdoptAgent}
+                />
+              )}
               <ApproveAgentDialog
                 agent={adoptAgent}
                 zones={zones}
                 onClose={() => setAdoptAgent(null)}
                 onApproved={(_agent, name) => {
                   setAdoptedNames((prev) => [...prev, name]);
+                  setAddAnother(false);
                   setAdoptAgent(null);
                   pollAgents();
                 }}

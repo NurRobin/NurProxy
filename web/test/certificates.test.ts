@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { sortCertificates, daysLeft, matchesCertFilter, canRenew } from '../src/lib/certificates.ts';
+import { sortCertificates, daysLeft, matchesCertFilter, canRenew, renewDue, renewEarlyDays, isImported, type CertificateView } from '../src/lib/certificates.ts';
 import { reasonKey, cleanReason, describeReason } from '../src/lib/reasons.ts';
 import type { CertificateInfo } from '../src/lib/types.ts';
 
 const now = Date.UTC(2026, 10, 29, 12, 0, 0);
 const inDays = (d: number) => new Date(now + d * 86400000 + 3600000).toISOString();
-const cert = (host: string, extra: Partial<CertificateInfo> = {}): CertificateInfo => ({
+const cert = (host: string, extra: Partial<CertificateView> = {}): CertificateView => ({
   host, domain_ids: [1], domains: [host], names: [host], is_wildcard: false,
   source: 'acme', issuer: "Let's Encrypt R11", staging: false, state: 'valid', ...extra,
 });
@@ -69,4 +69,41 @@ test('unknown reasons are cleaned, not translated', () => {
   const t = ((k: string, o?: { defaultValue?: string }) => (o && 'defaultValue' in o ? o.defaultValue : `T:${k}`)) as never;
   assert.deepEqual(describeReason(t, 'odd failure'), { text: 'Odd failure' });
   assert.equal(describeReason(t, 'certificate expired').text, 'T:reasons.certExpired');
+});
+
+test('same expiry day sorts by name, a later day after', () => {
+  const sameDay = (minutes: number) => new Date(Date.UTC(2027, 1, 27, 10, minutes)).toISOString();
+  const sorted = sortCertificates([
+    cert('zz-b', { expires_at: sameDay(1) }),
+    cert('app2', { expires_at: sameDay(0) }),
+    cert('app1', { expires_at: sameDay(5) }),
+    cert('early', { expires_at: inDays(20) }),
+  ]).map((c) => c.host);
+  assert.deepEqual(sorted, ['early', 'app1', 'app2', 'zz-b']);
+});
+
+test('self-signed certificates count as problems, not valid', () => {
+  const self = cert('s', { self_signed: true, issuer: 'self-signed', expires_at: inDays(80) });
+  assert.ok(matchesCertFilter(self, 'problems'));
+  assert.ok(!matchesCertFilter(self, 'valid'));
+  assert.deepEqual(sortCertificates([cert('v', { expires_at: inDays(80) }), self]).map((c) => c.host), ['s', 'v']);
+});
+
+test('renew is labelled only when due, and asks first when early', () => {
+  const fresh = cert('fresh', { expires_at: inDays(89), renew_after: inDays(59) });
+  assert.equal(renewDue(fresh, now), false);
+  assert.equal(renewEarlyDays(fresh, now), 89);
+  const inWindow = cert('due', { expires_at: inDays(20), renew_after: inDays(-10) });
+  assert.equal(renewDue(inWindow, now), true);
+  assert.equal(renewEarlyDays(inWindow, now), null);
+  assert.equal(renewDue(cert('f', { state: 'failed', expires_at: inDays(80) }), now), true);
+  assert.equal(renewDue(cert('new', { state: 'missing' }), now), true);
+  assert.equal(renewEarlyDays(cert('dry', { source: 'dryrun', expires_at: inDays(89), renew_after: inDays(59) }), now), null);
+  const kept = cert('kept', { source: 'imported', keep_imported: true, expires_at: inDays(200) });
+  assert.equal(renewDue(kept, now), false);
+  assert.ok(isImported(kept) && isImported(cert('a', { source: 'adopted' })) && !isImported(fresh));
+});
+
+test('a key that does not match its certificate is explained', () => {
+  assert.equal(reasonKey('Private key does not match the certificate: tls: private key does not match public key'), 'keyMismatch');
 });

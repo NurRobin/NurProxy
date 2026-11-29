@@ -14,3 +14,49 @@ test('a changed value in pretty JSON is a two-line diff, not the whole document'
   const lines = diffLines(prettyContent('{"a":1,"b":2}'), prettyContent('{"a":1,"b":3}'));
   assert.equal(lines.filter((l) => l.op !== 'equal').length, 2);
 });
+
+test('collapseDiff keeps 3 lines of context and folds the rest', async () => {
+  const { collapseDiff } = await import('../src/lib/diff.ts');
+  const before = Array.from({ length: 30 }, (_, i) => `l${i + 1}`).join('\n');
+  const after = before.replace('l20', 'L20');
+  const items = collapseDiff(diffLines(before, after));
+  const kinds = items.map((it) => (it.kind === 'fold' ? `fold${it.count}` : it.line.op[0] + it.line.text));
+  assert.deepEqual(kinds, ['fold16', 'el17', 'el18', 'el19', 'rl20', 'aL20', 'el21', 'el22', 'el23', 'fold7']);
+});
+
+test('collapseDiff does not fold a single line or a diff without equal runs', async () => {
+  const { collapseDiff } = await import('../src/lib/diff.ts');
+  const before = ['a', 'b', 'c', 'd', 'e'].join('\n');
+  const after = ['X', 'b', 'c', 'd', 'e'].join('\n');
+  // Change at 1, context to line 4; line 5 alone stays a line.
+  assert.equal(collapseDiff(diffLines(before, after)).filter((it) => it.kind === 'fold').length, 0);
+  assert.deepEqual(collapseDiff(diffLines('a', 'b')).map((it) => it.kind), ['line', 'line']);
+  assert.deepEqual(collapseDiff([]), []);
+});
+
+test('jsonPathLine finds the line of a path in pretty JSON', async () => {
+  const { jsonPathLine, errorLine } = await import('../src/lib/diff.ts');
+  const text = JSON.stringify({ match: [{ host: ['a.example'] }], handle: [{ handler: 'reverse_proxy', upstreams: [{ dial: 3001 }] }] }, null, 2);
+  const lines = text.split('\n');
+  const dialLine = lines.findIndex((l) => l.includes('"dial"')) + 1;
+  const cases: [string, number | null][] = [
+    ['handle[0].upstreams[0].dial', dialLine],
+    ['match[0].host', lines.findIndex((l) => l.includes('"host"')) + 1],
+    ['handle[0]', lines.findIndex((l) => l.includes('"handler"')) - 0],
+    ['handle[3]', null],
+    ['nope', null],
+  ];
+  for (const [path, want] of cases) assert.equal(jsonPathLine(text, path), want, path);
+  assert.equal(jsonPathLine('{ broken', 'a'), null);
+  assert.equal(errorLine(text, 'handle[0].upstreams[0].dial must be a string like "10.0.0.5:3000", not the number 3001'), dialLine);
+  assert.equal(errorLine('{\n  "a": 1,\n}', 'Invalid JSON: Expected double-quoted property name in JSON at position 13 (line 3 column 1)'), 3);
+  assert.equal(errorLine('{\n"a" 1}', 'Unexpected number in JSON at position 5'), 2);
+  assert.equal(errorLine(text, 'content must not be empty'), null);
+});
+
+test('errorLine reads the API validator formats', async () => {
+  const { errorLine } = await import('../src/lib/diff.ts');
+  const text = '{\n  "handle": [\n    {\n      "upstreams": []\n    }\n  ]\n}';
+  assert.equal(errorLine(text, 'invalid JSON at line 4, column 7: invalid character'), 4);
+  assert.equal(errorLine(text, 'handle[0]: every handler needs a "handler" name, e.g. "reverse_proxy"'), 3);
+});

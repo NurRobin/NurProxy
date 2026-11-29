@@ -5,7 +5,7 @@ import { HelpCircle, LogOut, MoreHorizontal } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { NAV } from './nav';
 import NavBadge from './NavBadge';
-import { useNavBadges } from './navBadges';
+import { useNavBadges, type NavBadgeInfo } from './navBadges';
 
 // The first four destinations get their own tab; the rest live behind "More".
 // Six tabs do not fit 390px with German labels ("Einstellungen").
@@ -31,8 +31,14 @@ export default function MobileNav({ onLogout, hideFrom = 'lg' }: { onLogout: () 
   const { t } = useTranslation();
   const { pathname } = useLocation();
   const badges = useNavBadges();
-  // Problems on pages behind "More" (e.g. config drift) still show on the More tab.
-  const moreBadge = SECONDARY.map((n) => badges[n.to]).find(Boolean);
+  // Problems on pages behind "More" (e.g. config drift) still show on the More
+  // tab: the number of problems behind it, in the tone of the worst one.
+  const behind = SECONDARY.map((n) => badges[n.to]).filter((b): b is NavBadgeInfo => !!b);
+  const moreBadge: NavBadgeInfo | undefined = behind.length === 0 ? undefined : {
+    count: behind.reduce((n, b) => n + (typeof b.count === 'number' ? b.count : 0), 0),
+    tone: behind.some((b) => b.tone === 'danger') ? 'danger' : behind.some((b) => b.tone === 'warning') ? 'warning' : 'neutral',
+    label: behind.map((b) => b.label).join(', '),
+  };
   const [open, setOpen] = useState(false);
   const navRef = useRef<HTMLElement>(null);
   const sheetRef = useRef<HTMLDivElement>(null);

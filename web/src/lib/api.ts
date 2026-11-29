@@ -1,5 +1,6 @@
-import type { Provider, Zone, Agent, Server, DiscoveryType, DiscoverySource, DiscoveryView, DiscoveryImportResult, Domain, DNSTakeoverPlan, DomainFailoverStatus, AuditLogEntry, Setting, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, LogTailPoll, AdminOpType, PreparedAdminOp, AdminOpView, RecoveryAction, RecoveryDiagnostic, RecoveryOperation, HardRecoveryPlan, RecoveryHelperInstance, RecoveryHelperStatus, AgentUpgrade, UpgradeRollout, CertCandidates, CertificateInfo } from './types';
+import type { Provider, Zone, Agent, Server, DiscoveryType, DiscoverySource, DiscoveryView, DiscoveryImportResult, Domain, DNSTakeoverPlan, DomainFailoverStatus, AuditLogEntry, Setting, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, LogTailPoll, AdminOpType, PreparedAdminOp, AdminOpView, RecoveryAction, RecoveryDiagnostic, RecoveryOperation, HardRecoveryPlan, RecoveryHelperInstance, RecoveryHelperStatus, AgentUpgrade, UpgradeRollout, CertCandidates } from './types';
 import type { ProxyConfigUpdate } from './proxy-config';
+import type { CertificateView } from './certificates';
 
 const BASE = '/api/v1';
 
@@ -59,6 +60,25 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   // undefined rather than letting res.json() throw on the empty stream.
   if (res.status === 204) return undefined as T;
   return res.json();
+}
+
+/**
+ * GETs a file. The session cookie authenticates it like any other request;
+ * errors come back as ApiError so callers can show the server's reason.
+ */
+async function requestFile(path: string): Promise<{ blob: Blob; filename: string }> {
+  const res = await fetch(`${BASE}${path}`);
+  if (!res.ok) {
+    const body = await res.text();
+    if (res.status === 401) {
+      window.setTimeout(() => unauthorizedHandler?.(), 0);
+      throw new UnauthorizedError(body);
+    }
+    throw new ApiError(res.status, body);
+  }
+  const disposition = res.headers.get('Content-Disposition') ?? '';
+  const filename = /filename="?([^";]+)"?/.exec(disposition)?.[1] ?? 'download';
+  return { blob: await res.blob(), filename };
 }
 
 export interface AuthStatus {
@@ -258,16 +278,23 @@ export const api = {
       method: 'POST', body: JSON.stringify({ fingerprint, agent_id: agentId }),
     }),
   // Certificates (F4)
-  listCertificates: () => request<CertificateInfo[]>('/certificates'),
-  getDomainCertificate: (id: number) => request<CertificateInfo>(`/domains/${id}/certificate`),
+  listCertificates: () => request<CertificateView[]>('/certificates'),
+  getDomainCertificate: (id: number) => request<CertificateView>(`/domains/${id}/certificate`),
+  /** keep=true: renewal never replaces the domain's uploaded certificate. */
+  setCertificateKeep: (id: number, keep: boolean) =>
+    request<{ host: string; keep: boolean }>(`/domains/${id}/certificate/keep`, { method: 'PUT', body: JSON.stringify({ keep }) }),
+  /** The PEM serving the domain: the full chain, or the private key (audited). */
+  downloadDomainCertificate: (id: number, part: 'fullchain' | 'key') =>
+    requestFile(`/domains/${id}/certificate/download?part=${part}`),
   /** Re-orders every staging certificate now (after switching to production). */
   reissueStagingCertificates: () =>
     request<{ count: number }>('/certificates/reissue-staging', { method: 'POST' }),
   /** Renews (or first-issues) the certificate for host now. done=false: the order
-   *  is still running in the background. */
-  renewCertificate: (host: string) =>
-    request<{ done: boolean; certificate?: CertificateInfo; message: string }>('/certificates/renew', {
-      method: 'POST', body: JSON.stringify({ host }),
+   *  is still running in the background. An uploaded certificate is only replaced
+   *  with replaceImported (409 code "imported" otherwise). */
+  renewCertificate: (host: string, replaceImported = false) =>
+    request<{ done: boolean; certificate?: CertificateView; message: string }>('/certificates/renew', {
+      method: 'POST', body: JSON.stringify({ host, replace_imported: replaceImported }),
     }),
   importDomainCertificate: (id: number, certPem: string, keyPem: string) =>
     request<{ message: string; expires_at: string; warning?: string }>(`/domains/${id}/certificate`, {

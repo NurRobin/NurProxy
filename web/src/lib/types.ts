@@ -613,6 +613,30 @@ export interface ProxyConfig {
   error_log_level?: string;
   /** Extra path-routed upstreams; everything else goes to the domain's server and port. */
   routes?: PathRoute[];
+  /**
+   * HTTP basic auth. Responses carry password_set instead of the hash; a
+   * request sends the plaintext password, or leaves it out to keep the
+   * stored one.
+   */
+  basic_auth?: BasicAuth | null;
+  /** Only these IPs / CIDR ranges may connect; empty allows everyone. */
+  ip_allowlist?: string[];
+  /** These IPs / CIDR ranges get 403; checked before the allowlist. */
+  ip_blocklist?: string[];
+  /** Requests per second per client; 0 or unset is off. */
+  rate_limit?: number;
+  /** Upstream timeouts in seconds; 0 or unset keeps the proxy default. */
+  timeout_read?: number;
+  timeout_write?: number;
+  timeout_idle?: number;
+}
+
+export interface BasicAuth {
+  username: string;
+  /** Set by the API when a password is stored; never the hash itself. */
+  password_set?: boolean;
+  /** Write-only: the new plaintext password. */
+  password?: string;
 }
 
 /**

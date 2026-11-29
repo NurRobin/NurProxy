@@ -92,18 +92,24 @@ function attentionChipList(a: Attention, t: TFunction) {
   if (a.agentsWithIssues) {
     chips.push({
       key: 'ai',
-      to: a.issueAgentId ? `${agentLink(a.issueAgentId, '')}#recovery` : '/agents?status=error',
+      // Only open findings: land on the agent's recovery section, not its header.
+      to: a.issueAgentId ? `${agentLink(a.issueAgentId, '')}#agent-recovery` : '/agents?status=error',
       tone: 'danger',
       label: a.agentsWithIssues === 1 ? t('attention.issues', { count: a.issues }) : t('attention.agentsWithIssues', { count: a.agentsWithIssues }),
     });
   }
-  if (a.certsFailing) chips.push({ key: 'cf', to: '/certificates', tone: 'danger', label: t('attention.certsFailing', { count: a.certsFailing }) });
+  if (a.certsFailing) {
+    // Expired ones are not "failed" issuances; once they count, the chip names the whole group.
+    const label = a.certsExpired > 0 ? t('attention.certProblems', { count: a.certsFailing }) : t('attention.certsFailing', { count: a.certsFailing });
+    chips.push({ key: 'cf', to: '/certificates?filter=problems', tone: 'danger', label });
+  }
   if (a.applyFailed) chips.push({ key: 'af', to: a.applyFailedId ? `/config?artifact=${encodeURIComponent(a.applyFailedId)}` : '/config', tone: 'danger', label: t('attention.applyFailed', { count: a.applyFailed }) });
   if (a.noAcmeEmail) chips.push({ key: 'em', to: '/settings#tls', tone: 'warning', label: t('attention.noAcmeEmail') });
-  if (a.certsExpiring) chips.push({ key: 'ce', to: '/certificates', tone: 'warning', label: t('attention.certsExpiring', { count: a.certsExpiring }) });
+  if (a.certsExpiring) chips.push({ key: 'ce', to: '/certificates?filter=expiring', tone: 'warning', label: t('attention.certsExpiring', { count: a.certsExpiring }) });
   if (a.domainDegraded) chips.push({ key: 'dd', to: '/domains?status=degraded', tone: 'warning', label: t('attention.domainDegraded', { count: a.domainDegraded }) });
   if (a.agentsDegraded) chips.push({ key: 'ad', to: '/agents?status=degraded', tone: 'warning', label: t('attention.agentsDegraded', { count: a.agentsDegraded }) });
   if (a.drifted) chips.push({ key: 'dr', to: '/config?drift=1', tone: 'warning', label: t('attention.drifted', { count: a.drifted }) });
+  if (a.dnsCleanupFailing) chips.push({ key: 'dc', to: '/settings#system', tone: 'warning', label: t('attention.dnsCleanupFailing', { count: a.dnsCleanupFailing }) });
   return chips;
 }
 

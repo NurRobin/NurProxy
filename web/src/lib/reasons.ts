@@ -30,6 +30,7 @@ const RULES: Rule[] = [
   { key: 'certNotYetValid', test: /certificate is not valid yet/i },
   { key: 'certInRenewWindow', test: /expires within the renew window/i },
   { key: 'certWrongHost', test: /certificate does not cover/i },
+  { key: 'keyMismatch', test: /private key does not match/i },
 ];
 
 // Wrapper prefixes Go errors pick up on their way out ("re-issuing x: tls:

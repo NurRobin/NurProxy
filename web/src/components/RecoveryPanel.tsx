@@ -19,6 +19,22 @@ interface RecoveryPanelProps {
   onAgentChanged: () => void;
 }
 
+/**
+ * For a diagnosis that the host's proxy service is not running, the systemctl
+ * command that starts it; undefined for anything else. Apache's unit is
+ * "httpd" on the Red Hat family and "apache2" elsewhere.
+ */
+function startServiceCommand(agent: Agent, diagnostic: RecoveryDiagnostic): string | undefined {
+  const stopped = diagnostic.code === 'proxy_not_running' || /\bservice (is )?(stopped|not running|inactive)\b/i.test(diagnostic.summary);
+  if (!stopped) return undefined;
+  const kind = agent.proxy_detection?.kind || /\b(nginx|apache|caddy)\b/i.exec(diagnostic.summary)?.[1]?.toLowerCase();
+  // The built-in Caddy belongs to the agent; its own callout says how to bring it back.
+  if (!kind || (kind === 'caddy' && agent.proxy_mode !== 'existing')) return undefined;
+  const distro = agent.proxy_permissions?.runtime_env?.distro ?? '';
+  const unit = kind === 'apache' ? (/rhel|centos|fedora|rocky|alma|amzn/i.test(distro) ? 'httpd' : 'apache2') : kind;
+  return `sudo systemctl start ${unit}`;
+}
+
 const severityTone = (severity: RecoveryDiagnostic['severity']) =>
   severity === 'critical' || severity === 'error' ? 'danger' : severity === 'warning' ? 'warning' : 'info';
 
@@ -215,14 +231,18 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
     const repairOffered = !manualOnly && (diagnostic.hard_change || !!diagnostic.proposed_action);
     const hostPath = diagnosticHostPath(diagnostic);
     const evidenceLine = diagnostic.evidence.split('\n').map((l) => l.trim()).find(Boolean) ?? '';
+    const serviceCommand = startServiceCommand(agent, diagnostic);
     return (
       <article key={diagnostic.id} className="rounded-lg border border-border bg-surface-2 p-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <span className={`rounded px-2 py-0.5 text-xs font-semibold ${isActive ? 'bg-warning-soft text-warning-fg' : 'bg-success-soft text-success-fg'}`}>
-                {t(diagnosticStateLabelKey(isActive))}
-              </span>
+              {/* An open finding is said by its severity alone; a closed one says "Resolved". */}
+              {!isActive && (
+                <span className="rounded bg-success-soft px-2 py-0.5 text-xs font-semibold text-success-fg">
+                  {t(diagnosticStateLabelKey(false))}
+                </span>
+              )}
               {isActive && (
                 <span className={`rounded px-2 py-0.5 text-xs font-medium ${
                   severityTone(diagnostic.severity) === 'danger' ? 'bg-danger-soft text-danger-fg' :
@@ -264,10 +284,15 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
           )}
         </div>
 
+        {/* A stopped host service: the one command that starts it again. */}
+        {isActive && serviceCommand && (
+          <div className="mt-3"><CommandBlock text={serviceCommand} label={t('recovery.startService')} /></div>
+        )}
+
         {/* Nothing NurProxy can run: say so in plain words and point at the file. */}
-        {isActive && manualOnly && (
+        {isActive && manualOnly && (!serviceCommand || hostPath || evidenceLine) && (
           <div className="mt-3 rounded-md border border-border bg-surface px-3 py-2 text-xs text-fg-muted">
-            <p>{t('recovery.manualFix')}</p>
+            {!serviceCommand && <p>{t('recovery.manualFix')}</p>}
             {hostPath && (
               <p className="mt-1">
                 {t('recovery.onHost')} <code className="break-all font-mono text-fg">{hostPath}</code>

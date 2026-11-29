@@ -30,6 +30,16 @@ const iconCls = 'h-4 w-4';
 // How many hits per object group the palette lists; more means "type more".
 const OBJECT_LIMIT = 6;
 
+// Words people type for a page that its label does not contain.
+const NAV_ALIASES: Record<string, string[]> = {
+  '/activity': ['log', 'logs', 'audit', 'protokoll', 'history', 'verlauf', 'events'],
+  '/certificates': ['tls', 'ssl', 'https', 'zertifikat'],
+  '/config': ['caddy', 'nginx', 'drift'],
+};
+
+// Queries that clearly mean "sign out" (en + de).
+const SIGN_OUT_PREFIXES = ['sign', 'abm', 'logout', 'log out'];
+
 /** What the palette can jump to, loaded each time it opens. */
 interface Objects { domains: Cmd[]; agents: Cmd[]; servers: Cmd[] }
 
@@ -82,6 +92,7 @@ export default function CommandPalette() {
     ...NAV.map((n): Cmd => ({
       id: `go:${n.to}`, label: t(n.label), group: 'navigation',
       icon: <span className="[&>svg]:h-4 [&>svg]:w-4">{n.icon}</span>, run: () => navigate(n.to),
+      keys: NAV_ALIASES[n.to],
     })),
     { id: 'go:/help', label: t('common.docs'), group: 'navigation', icon: <HelpCircle className={iconCls} />, run: () => navigate('/help') },
     // Domains opens its create dialog for ?new=1.
@@ -165,8 +176,13 @@ export default function CommandPalette() {
       .map((c) => ({ c, r: rank(c, needle) }))
       .filter((h) => h.r >= 0)
       .map((h) => h.c);
-    return [...found, ...rest];
-  }, [q, commands, navigate, objects]);
+    // Signing out is never the accidental first hit ("log" means the activity
+    // log): it leads only when the query clearly asks for it.
+    const signOutFirst = t('palette.signOut').toLowerCase().startsWith(needle)
+      || SIGN_OUT_PREFIXES.some((p) => needle.startsWith(p) || (needle.length >= 4 && p.startsWith(needle)));
+    const ordered = signOutFirst ? rest : [...rest.filter((c) => c.id !== 'sign-out'), ...rest.filter((c) => c.id === 'sign-out')];
+    return [...found, ...ordered];
+  }, [q, commands, navigate, objects, t]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -204,7 +220,7 @@ export default function CommandPalette() {
   filtered.forEach((c, i) => {
     if (i === 0 || filtered[i - 1].group !== c.group) {
       rows.push(
-        <li key={`g:${c.group}`} role="presentation" className="px-3 pb-1 pt-2.5 text-xs font-semibold text-fg-muted first:pt-1.5">
+        <li key={`g:${c.group}:${i}`} role="presentation" className="px-3 pb-1 pt-2.5 text-xs font-semibold text-fg-muted first:pt-1.5">
           {t(GROUP_LABEL[c.group])}
         </li>,
       );
