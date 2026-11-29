@@ -57,6 +57,11 @@ type certificateInfo struct {
 	Source            string     `json:"source"`
 	Issuer            string     `json:"issuer"`
 	Staging           bool       `json:"staging"`
+	SelfSigned        bool       `json:"self_signed"`
+	Trusted           bool       `json:"trusted"`
+	// KeepImported: the operator keeps this uploaded or adopted certificate,
+	// so central renewal never replaces it (RenewAfter is then omitted).
+	KeepImported bool `json:"keep_imported,omitempty"`
 	IssuedAt          *time.Time `json:"issued_at,omitempty"`
 	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
 	RenewAfter        *time.Time `json:"renew_after,omitempty"`
@@ -86,6 +91,7 @@ type certSnapshot struct {
 	certs     []models.Certificate
 	backoffs  map[string]db.CertBackoff
 	statuses  map[string]db.CertStatus
+	kept      map[string]bool
 	acmeEmail bool
 }
 
@@ -110,6 +116,10 @@ func (s *Server) loadCertSnapshot() (*certSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
+	kept, err := s.db.KeptImportedHosts()
+	if err != nil {
+		return nil, err
+	}
 	email, _ := s.db.GetSetting("acme_email")
 	snap := &certSnapshot{
 		now:       time.Now().UTC(),
@@ -118,6 +128,7 @@ func (s *Server) loadCertSnapshot() (*certSnapshot, error) {
 		certs:     certs,
 		backoffs:  backoffs,
 		statuses:  statuses,
+		kept:      kept,
 		// The dry-run ACME client issues without a contact email.
 		acmeEmail: strings.TrimSpace(email) != "" || s.acmeDryRun,
 	}
@@ -203,6 +214,8 @@ func (s *Server) buildCertificates(snap *certSnapshot) []certificateInfo {
 		}
 		iss := tls.IssuerOf([]byte(c.CertPEM))
 		info.Issuer, info.Staging = iss.Name, iss.Staging
+		info.SelfSigned, info.Trusted = iss.SelfSigned, iss.Trusted()
+		info.KeepImported = c.Source == models.CertSourceImported && snap.kept[c.Host]
 		if iss.DryRun && info.Source == models.CertSourceACME {
 			info.Source = "dryrun"
 		}
@@ -214,10 +227,18 @@ func (s *Server) buildCertificates(snap *certSnapshot) []certificateInfo {
 		if info.Source == models.CertSourceImported && info.AdoptedFrom != "" {
 			info.Source = "adopted"
 		}
+		// A kept certificate is never renewed, so it warns from the moment
+		// renewal would have replaced it rather than two weeks before expiry.
+		expiringWindow := certExpiringWindow
 		if !c.ExpiresAt.IsZero() {
 			exp := c.ExpiresAt
-			renew := exp.Add(-tls.DefaultRenewWindow)
-			info.ExpiresAt, info.RenewAfter = &exp, &renew
+			info.ExpiresAt = &exp
+			if info.KeepImported {
+				expiringWindow = tls.DefaultRenewWindow
+			} else {
+				renew := exp.Add(-tls.DefaultRenewWindow)
+				info.RenewAfter = &renew
+			}
 		}
 		switch {
 		case info.ExpiresAt != nil && !info.ExpiresAt.After(snap.now):
@@ -226,7 +247,7 @@ func (s *Server) buildCertificates(snap *certSnapshot) []certificateInfo {
 			info.State = certStateBackoff
 		case info.LastError != "":
 			info.State = certStateFailed
-		case info.ExpiresAt != nil && info.ExpiresAt.Sub(snap.now) < certExpiringWindow:
+		case info.ExpiresAt != nil && info.ExpiresAt.Sub(snap.now) < expiringWindow:
 			info.State = certStateExpiring
 		default:
 			info.State = certStateValid
@@ -332,6 +353,9 @@ func (s *Server) handleListCertificates(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleRenewCertificate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Host string `json:"host"`
+		// ReplaceImported confirms that an uploaded or adopted certificate may
+		// be replaced by an ACME one; without it such a request is refused.
+		ReplaceImported bool `json:"replace_imported"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -366,6 +390,21 @@ func (s *Server) handleRenewCertificate(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
+	imported := target.Source == models.CertSourceImported || target.Source == "adopted"
+	if imported && !req.ReplaceImported {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "the certificate for " + host + " was uploaded or adopted; renewing replaces it with a Let's Encrypt certificate. Send replace_imported to confirm",
+			"code":  "imported",
+		})
+		return
+	}
+	if imported && target.KeepImported {
+		// Replacing on purpose ends "keep"; the renewal pass skips kept hosts.
+		if err := s.db.SetCertKeepImported(host, false); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to release the uploaded certificate")
+			return
+		}
+	}
 	// The operator asked for a certificate now: an adoption hold must not
 	// swallow the request.
 	if target.AdoptionHoldUntil != nil {
@@ -375,7 +414,11 @@ func (s *Server) handleRenewCertificate(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
-	s.audit(r, "certificate", host, "cert_renew_requested", fmt.Sprintf("renew now for %s", strings.Join(target.Domains, ", ")))
+	detail := fmt.Sprintf("renew now for %s", strings.Join(target.Domains, ", "))
+	if imported {
+		detail += "; replacing the uploaded certificate"
+	}
+	s.audit(r, "certificate", host, "cert_renew_requested", detail)
 
 	done := make(chan error, 1)
 	go func() {

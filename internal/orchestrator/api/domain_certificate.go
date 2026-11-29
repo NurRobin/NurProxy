@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
@@ -190,4 +191,106 @@ func (s *Server) handleGetDomainCertificate(w http.ResponseWriter, r *http.Reque
 	// buildCertificates lists every central-TLS host, so this is unreachable
 	// unless the domain changed between the two reads.
 	writeError(w, http.StatusNotFound, "certificate not found")
+}
+
+// PUT /api/v1/domains/{id}/certificate/keep   body {"keep": true|false}
+//
+// Keeps the domain's uploaded or adopted certificate: central renewal no
+// longer replaces it with an ACME certificate when it nears expiry, and the
+// certificate views warn instead. keep=false hands it back to renewal.
+func (s *Server) handleKeepDomainCertificate(w http.ResponseWriter, r *http.Request) {
+	dom, host, ok := s.certificateDomain(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Keep *bool `json:"keep"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Keep == nil {
+		writeError(w, http.StatusBadRequest, "keep is required")
+		return
+	}
+	if err := s.db.SetCertKeepImported(host, *req.Keep); err != nil {
+		switch {
+		case errors.Is(err, db.ErrCertNotFound):
+			writeError(w, http.StatusNotFound, "no certificate stored for "+host)
+		case errors.Is(err, db.ErrCertNotImported):
+			writeError(w, http.StatusConflict, "only an uploaded or adopted certificate can be kept")
+		default:
+			log.Printf("api: keep certificate %s: %v", host, err)
+			writeError(w, http.StatusInternalServerError, "failed to update the certificate")
+		}
+		return
+	}
+	if *req.Keep {
+		s.audit(r, "certificate", host, "cert_keep", fmt.Sprintf("domain %d: keeping the uploaded certificate; automatic renewal will not replace it", dom.ID))
+	} else {
+		s.audit(r, "certificate", host, "cert_keep_released", fmt.Sprintf("domain %d: automatic renewal may replace the uploaded certificate again", dom.ID))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"host": host, "keep": *req.Keep})
+}
+
+// GET /api/v1/domains/{id}/certificate/download?part=fullchain|key
+//
+// Hands out the PEM serving the domain: "fullchain" (the default) is the
+// certificate with its chain, "key" the private key. A wildcard consumer gets
+// the shared zone certificate. Every download is audited, the key separately.
+func (s *Server) handleDownloadDomainCertificate(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(pathParam(r, "id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid domain ID")
+		return
+	}
+	part := r.URL.Query().Get("part")
+	if part == "" {
+		part = "fullchain"
+	}
+	if part != "fullchain" && part != "key" {
+		writeError(w, http.StatusBadRequest, `part must be "fullchain" or "key"`)
+		return
+	}
+	snap, err := s.loadCertSnapshot()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to read certificates")
+		return
+	}
+	dom := snap.domain(id)
+	if dom == nil {
+		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+	host, fqdn := snap.certHostFor(dom)
+	if host == "" {
+		writeError(w, http.StatusNotFound, "NurProxy provides no certificate for "+fqdn)
+		return
+	}
+	cert, err := s.db.GetCertificate(host)
+	if err != nil {
+		if errors.Is(err, db.ErrCertNotFound) {
+			writeError(w, http.StatusNotFound, "no certificate issued for "+host+" yet")
+			return
+		}
+		log.Printf("api: reading certificate %s for download: %v", host, err)
+		writeError(w, http.StatusInternalServerError, "failed to read the certificate")
+		return
+	}
+	body, name, what := cert.CertPEM, agentCertBase(host)+"-fullchain.pem", "full chain"
+	if part == "key" {
+		body, name, what = cert.KeyPEM, agentCertBase(host)+"-privkey.pem", "private key"
+	}
+	if strings.TrimSpace(body) == "" {
+		writeError(w, http.StatusNotFound, "the stored certificate has no "+what)
+		return
+	}
+	s.audit(r, "certificate", host, "cert_downloaded", fmt.Sprintf("%s downloaded via domain %s", what, fqdn))
+	w.Header().Set("Content-Type", "application/x-pem-file")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(body))
 }

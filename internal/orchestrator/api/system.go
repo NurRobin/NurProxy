@@ -98,7 +98,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 // Filters (all optional, combined with AND): source, entity_type (comma
 // list), entity_id, result=error|ok, severity (comma list of
 // info|warn|error), q (text search incl. resolved names), since/until
-// (RFC 3339). Each entry carries its severity and the resolved entity name.
+// (RFC 3339), access=exclude|only (read-only events such as an opened log
+// tail). Each entry carries its severity and the resolved entity name.
 func (s *Server) handleAuditLog(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f := db.AuditFilter{
@@ -124,6 +125,13 @@ func (s *Server) handleAuditLog(w http.ResponseWriter, r *http.Request) {
 		f.Result = res
 	default:
 		writeError(w, http.StatusBadRequest, "result must be error or ok")
+		return
+	}
+	switch acc := q.Get("access"); acc {
+	case "", "exclude", "only":
+		f.Access = acc
+	default:
+		writeError(w, http.StatusBadRequest, "access must be exclude or only")
 		return
 	}
 	for _, sev := range splitList(q.Get("severity")) {
@@ -299,12 +307,16 @@ func (s *Server) handleUpdateSetting(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Value = value
 
+	before, _ := s.db.GetSetting(key)
 	if err := s.db.SetSetting(key, req.Value); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update setting")
 		return
 	}
 
-	s.audit(r, "setting", key, "update", "")
+	// Saving an unchanged value is not a change worth a line in the activity log.
+	if before != req.Value {
+		s.audit(r, "setting", key, "update", settingChange(key, before, req.Value))
+	}
 	if key == "safe_auto_repair" {
 		agents, err := s.db.ListAgents()
 		if err != nil {
@@ -321,6 +333,48 @@ func (s *Server) handleUpdateSetting(w http.ResponseWriter, r *http.Request) {
 		resp["value"] = ""
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// settingChange is the details text of a setting's audit entry: "old → new"
+// with "–" for an empty value. Secrets never appear: a write-only setting
+// reads "set", "replaced" or "cleared", a webhook URL (whose path is often
+// the credential) shows only its host.
+func settingChange(key, before, after string) string {
+	if writeOnlySettings[key] {
+		switch {
+		case before == "":
+			return "set"
+		case after == "":
+			return "cleared"
+		default:
+			return "replaced"
+		}
+	}
+	if key == "webhook_url" {
+		before, after = urlHost(before), urlHost(after)
+		if before == after {
+			return "replaced"
+		}
+	}
+	show := func(v string) string {
+		if v == "" {
+			return "–"
+		}
+		return v
+	}
+	return show(before) + " → " + show(after)
+}
+
+// urlHost returns the host of a URL value, or "" for an empty or unparsable one.
+func urlHost(v string) string {
+	if v == "" {
+		return ""
+	}
+	u, err := url.Parse(v)
+	if err != nil {
+		return ""
+	}
+	return u.Host
 }
 
 // hiddenSettings never leave the server through GET /settings: credentials and

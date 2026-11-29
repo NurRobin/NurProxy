@@ -11,14 +11,27 @@ back.
 
 - One line per thing that happened. Deleting a domain writes several entries
   (the domain, its DNS record, its certificate, its config); they show as one
-  line, "app4.example.com deleted (DNS, certificate, config)". The arrow at the
-  end unfolds the single entries with their raw details.
+  line, "app4.example.com deleted +3 more". The arrow at the end unfolds the
+  single entries with their details. Two different problems of one object (a
+  DNS failure, then drift) stay two lines; the same event repeated reads
+  "· 3×". A manual certificate renewal always gets its own line.
+- Changes say what changed: "Reconcile interval: 60 s → 120 s", "DNS provider
+  cf2 changed · name cf → cf2, token replaced", "Server app on edge2 created",
+  "Zone old.example.com removed". Secrets never appear: the notification
+  secret reads "set", "replaced" or "cleared", a notification URL shows only
+  its host. Saving a setting without changing it writes no entry.
+- Opening an agent log and running a discovery are views, not changes. They
+  are left out unless you pick **Views (logs, discovery runs)** in the object
+  filter.
 - A red icon marks a failure, an amber one something to look at (drift, an
   agent going offline, a failover). **Problems only** hides the rest.
 - The name links to the object, as long as it still exists.
 - Filter by object type, time range or text. The text search also finds a
   domain, agent or server by its name.
-- The Overview shows the latest five lines, recent problems first.
+- The Overview shows the latest five lines. An open problem (an agent still
+  offline) stays at the top until its own counter-event arrives (the agent is
+  back), not just any later event of that object.
+- An agent's **History** link opens this page filtered to that agent.
 
 The filters are part of the address, so a link such as
 `/activity?result=error&range=24h` opens the same view for someone else.
@@ -38,6 +51,7 @@ optional and combine:
 | `severity` | Comma list of `info`, `warn`, `error`. |
 | `q` | Text in the action, details or id, or the name of a live domain, agent or server. |
 | `since`, `until` | RFC 3339 times. |
+| `access` | `exclude`: leave out read-only events (`log_tail_start`, `log_tail_stop`, `discovery_run`). `only`: just those. |
 
 Each entry carries `severity` (`info`, `warn`, `error`, derived from the
 action) and `entity_name`, the readable name (domain FQDN, agent or server
@@ -50,3 +64,12 @@ curl -H "Authorization: Bearer $NURPROXY_API_KEY" \
 ```
 
 The response also has `total`, the number of matching entries, for paging.
+
+Details of a few actions have a fixed shape, so scripts can read them:
+
+| Entry | `details` |
+|---|---|
+| `setting` / `update` | `old → new`, `–` for empty; `set`, `replaced` or `cleared` for the notification secret; only the host for the notification URL. |
+| `provider` / `update` | Comma list of `name <old> → <new>` and `token replaced`. |
+| `zone` / `create`, `delete` | The zone name (`… (with its provider)` when the provider took it along). |
+| `server` / `create`, `update`, `delete` | `<name> (on <agent>)`. |

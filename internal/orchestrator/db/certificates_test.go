@@ -336,3 +336,73 @@ func TestListCertificateMetaAndBackoffs(t *testing.T) {
 		t.Errorf("elapsed backoff must still be listed: %+v", b)
 	}
 }
+
+func TestSetCertKeepImported(t *testing.T) {
+	const host = "h.example.com"
+	tests := []struct {
+		name     string
+		writes   []string // sources stored before the keep switch
+		after    []string // sources stored after keep=true
+		wantErr  error
+		wantKept bool
+	}{
+		{name: "imported is kept", writes: []string{models.CertSourceImported}, wantKept: true},
+		{name: "re-import keeps the flag", writes: []string{models.CertSourceImported}, after: []string{models.CertSourceImported}, wantKept: true},
+		{name: "acme replacement resets the flag", writes: []string{models.CertSourceImported}, after: []string{models.CertSourceACME}, wantKept: false},
+		{name: "acme cert cannot be kept", writes: []string{models.CertSourceACME}, wantErr: ErrCertNotImported},
+		{name: "no cert", wantErr: ErrCertNotFound},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDB(t)
+			store := func(sources []string) {
+				for _, source := range sources {
+					c := &models.Certificate{ID: host, Host: host, CertPEM: "C", KeyPEM: "K", Source: source}
+					if err := d.UpsertCertificate(c); err != nil {
+						t.Fatalf("UpsertCertificate(%q): %v", source, err)
+					}
+				}
+			}
+			store(tc.writes)
+			err := d.SetCertKeepImported(host, true)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("SetCertKeepImported err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("SetCertKeepImported: %v", err)
+			}
+			store(tc.after)
+			kept, err := d.KeptImportedHosts()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kept[host] != tc.wantKept {
+				t.Errorf("kept = %v, want %v", kept[host], tc.wantKept)
+			}
+		})
+	}
+}
+
+func TestSetCertKeepImported_release(t *testing.T) {
+	d := testDB(t)
+	c := &models.Certificate{ID: "h", Host: "h", CertPEM: "C", KeyPEM: "K", Source: models.CertSourceImported}
+	if err := d.UpsertCertificate(c); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetCertKeepImported("h", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetCertKeepImported("h", false); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := d.KeptImportedHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept["h"] {
+		t.Error("host still kept after release")
+	}
+}

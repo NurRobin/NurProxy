@@ -1000,6 +1000,15 @@ var migrations = []string{
 	CREATE UNIQUE INDEX idx_servers_discovery_external_agent
 		ON servers(discovery_source_id, external_id, agent_id) WHERE external_id <> '';
 	`,
+
+	// Migration 44: keep_imported marks an uploaded or adopted certificate the
+	// operator wants to keep. Central renewal then leaves it alone instead of
+	// replacing it with an ACME certificate once it enters the renew window.
+	// Storing any non-imported certificate for the host resets it.
+	`
+	ALTER TABLE certificates ADD COLUMN keep_imported INTEGER NOT NULL DEFAULT 0
+		CHECK (keep_imported IN (0, 1));
+	`,
 }
 
 // migrationRestrictParentFKs is the placeholder text of the migration that

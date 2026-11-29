@@ -34,7 +34,7 @@ func parseClient(name string, args []string, positional string, setup func(*flag
 	if err != nil {
 		fatalf("%s: %v", name, err)
 	}
-	return newClient(*u, *k, *p, *j), fs, arg
+	return clientFromFlags(*u, *k, *p, *j), fs, arg
 }
 
 // parseArgs parses args with interspersed flags and checks that exactly the
@@ -586,7 +586,11 @@ func cmdServer(args []string) {
 		}
 		raw, err := c.del(url)
 		var conflict *apiStatusError
-		if errors.As(err, &conflict) && conflict.Status == http.StatusConflict && !c.asJSON {
+		if errors.As(err, &conflict) && conflict.Status == http.StatusConflict {
+			if c.asJSON {
+				fmt.Println(strings.TrimSpace(string(conflict.Body)))
+				os.Exit(1)
+			}
 			fatalf("%s", serverDeleteConflict(conflict.Body, id))
 		}
 		if err != nil {

@@ -30,6 +30,9 @@ Authentication resolves in this order:
 2. Otherwise a **password** (`NP_API_PASSWORD` / `--password`) is used to log in,
    and the CLI rides the returned session cookie for that command.
 
+A flag wins over its env var. The usage text only says whether `NP_API_KEY` or
+`NP_API_PASSWORD` is set, never the value.
+
 Add `--json` to any command to print the raw API response instead of a table —
 useful for piping into `jq`.
 
@@ -161,28 +164,37 @@ nurproxy discovery delete <source-id>       # imported servers are kept
 ### cert
 
 ```bash
-nurproxy cert list              # every certificate: state, expiry, issuer, domains, last error
-nurproxy cert reissue-staging   # replace Let's Encrypt staging certificates with trusted ones
+nurproxy cert list                      # every certificate: state, expiry, issuer, domains, last error
+nurproxy cert renew <host> [--replace]  # order a new certificate now
+nurproxy cert reissue-staging           # replace Let's Encrypt staging certificates with trusted ones
 ```
 
-`STATE` is `valid`, `expiring` (under 14 days), `expired`, `failed`, `backoff`
-(with the next try), `pending` or `missing`. Staging certificates are marked
-"staging, untrusted".
+`STATE` is `valid`, `expiring` (under 14 days, or 30 for a kept upload),
+`expired`, `failed`, `backoff` (with the next try), `pending` or `missing`;
+`kept` marks an uploaded certificate that renewal leaves alone. Staging and
+self-signed certificates are marked "untrusted".
+
+`cert renew` waits up to 20 seconds for the order. Before a certificate is due
+it notes that early renewals count against Let's Encrypt's weekly limit. An
+uploaded or adopted certificate is only replaced with `--replace`.
 
 ### audit
 
 ```bash
-nurproxy audit [--problems] [--type agent,domain] [--entity <id>] [--q text]
+nurproxy audit [--problems] [--type agent,domain] [--entity <id|name|fqdn>] [--q text]
                [--since 24h|7d|<RFC 3339>] [--until …] [--source ui|api|mcp|agent|system]
                [--limit 50]
 ```
 
 Lists the activity log, newest first, with the object's name. `--problems`
-keeps failures and warnings only. Examples:
+keeps failures and warnings only. `--entity` takes an ID, an agent name or
+FQDN, a domain's full name, or a server, zone or provider name; when a name
+fits objects of several types, add `--type`. Examples:
 
 ```bash
 nurproxy audit --problems --since 24h      # what went wrong today
 nurproxy audit --type domain --entity 3    # history of domain 3
+nurproxy audit --entity edge2 --since 7d   # what happened to agent edge2 this week
 nurproxy audit --q token --since 7d        # who touched a token this week
 ```
 

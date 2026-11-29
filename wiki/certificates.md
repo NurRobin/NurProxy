@@ -18,6 +18,7 @@ serves it.
 | Being issued | A new domain's first order is on its way, or it waits for you to adopt a certificate found on the agent. | Usually done within a minute. |
 | No certificate | The domain is served over plain HTTP. | See [No certificate yet](#no-certificate-yet). |
 | Staging | Issued by the Let's Encrypt test environment. Browsers do not trust it. | Switch to production in Settings. NurProxy offers to replace them all. |
+| Not trusted | A self-signed certificate (usually an upload). Browsers warn. Counted under Problems. | Upload one from a trusted CA, or replace it with a Let's Encrypt certificate. |
 
 **Source** says where a certificate came from: *ACME* (ordered by NurProxy),
 *Uploaded* (you pasted it), *Adopted from disk* (an agent found it, for example
@@ -62,7 +63,23 @@ one NurProxy writes to, or a CAA record forbids Let's Encrypt.
 In a domain's **Certificate** tab, **Upload own certificate** takes the
 certificate (PEM, with its chain) and the private key. The key is stored
 encrypted. NurProxy serves the certificate until 30 days before it expires and
-then replaces it with a Let's Encrypt one. Certificates an agent finds on its
+then replaces it with a Let's Encrypt one; the tab says from which day.
+Turn on **Keep this certificate** to stop that: renewal then leaves it alone,
+and the certificate shows *Expires soon* from 30 days before expiry, so you
+can upload the next one in time. **Replace with Let's Encrypt certificate…**
+does it right away, after a confirmation.
+
+**Renew now** before the renewal window asks first: every order counts against
+Let's Encrypt's limit of five identical certificates per week.
+
+## Download
+
+**Download** in the Certificate tab and in a row's menu on the Certificates page
+saves `fullchain.pem` (the certificate with its chain), for example for a mail
+server or NAS. The private key is a separate download behind a confirmation.
+Both downloads are logged (`cert_downloaded`).
+
+Certificates an agent finds on its
 host (certbot, acme.sh, existing nginx config) are listed under **Found on
 agents**; **Use this certificate** copies it over. Expired or soon-to-expire
 ones cannot be used.
@@ -85,11 +102,13 @@ web server at those files; NurProxy keeps them current.
 
 | Method | Path | Does |
 |---|---|---|
-| GET | `/api/v1/certificates` | Every certificate host: state, expiry, `renew_after`, issuer, `staging`, source, domains, last error, next attempt. Hosts of central-TLS domains without a certificate are listed as `missing` or `pending`. |
+| GET | `/api/v1/certificates` | Every certificate host: state, expiry, `renew_after` (absent for a kept upload), issuer, `staging`, `self_signed`, `trusted` (neither staging nor self-signed), `keep_imported`, source, domains, last error, next attempt. Hosts of central-TLS domains without a certificate are listed as `missing` or `pending`. |
 | GET | `/api/v1/domains/{id}/certificate` | The same entry for the certificate that serves one domain; `state: "none"` when NurProxy provides none. |
-| POST | `/api/v1/certificates/renew` | Body `{"host": "..."}`. Orders now. Answers `done: true` when finished within 20 seconds, `202` with `done: false` while it still runs, `409` during a rate-limit hold. |
+| POST | `/api/v1/certificates/renew` | Body `{"host": "..."}`. Orders now. Answers `done: true` when finished within 20 seconds, `202` with `done: false` while it still runs, `409` during a rate-limit hold. For an uploaded or adopted certificate it answers `409` with `code: "imported"` unless the body has `"replace_imported": true`, which also ends **Keep**. |
 | POST | `/api/v1/certificates/reissue-staging` | Re-orders every staging certificate in the background. Answers `{"count": n}`. |
 | PUT | `/api/v1/domains/{id}/certificate` | Upload: `{"cert_pem": "...", "key_pem": "..."}`. |
+| PUT | `/api/v1/domains/{id}/certificate/keep` | `{"keep": true}` keeps the uploaded or adopted certificate (renewal skips it); `false` hands it back to renewal. `409` for a certificate NurProxy ordered. Logged as `cert_keep` / `cert_keep_released`. |
+| GET | `/api/v1/domains/{id}/certificate/download?part=fullchain\|key` | The PEM serving the domain as a file download (`fullchain` is the default; a wildcard domain gets the shared certificate). `404` without a certificate. Logged as `cert_downloaded`. |
 | GET | `/api/v1/domains/{id}/certificate/candidates` | Certificates agents found on disk for the domain. |
 | POST | `/api/v1/domains/{id}/certificate/adopt` | `{"fingerprint": "...", "agent_id": "..."}` uses one of them. |
 

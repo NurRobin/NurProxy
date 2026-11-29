@@ -39,11 +39,22 @@ func TestIssuerOfDryRunCert(t *testing.T) {
 
 func TestIssuerOfCAIssuedAndSelfSigned(t *testing.T) {
 	fx := newImportFixture(t, leafOpts{names: []string{"app.example.com"}})
-	if got := IssuerOf(fx.leafPEM); got.Name != "Test Import CA" || got.Staging {
+	if got := IssuerOf(fx.leafPEM); got.Name != "Test Import CA" || got.Staging || got.SelfSigned || !got.Trusted() {
 		t.Errorf("IssuerOf(CA-issued leaf) = %+v", got)
 	}
 	// The fixture's CA certificate signed itself.
-	if got := IssuerOf(fx.caPEM); got.Name != SelfSignedIssuer {
-		t.Errorf("IssuerOf(self-signed) = %+v, want %q", got, SelfSignedIssuer)
+	if got := IssuerOf(fx.caPEM); got.Name != SelfSignedIssuer || !got.SelfSigned || got.Trusted() {
+		t.Errorf("IssuerOf(self-signed) = %+v, want %q, untrusted", got, SelfSignedIssuer)
+	}
+	// Dry-run certificates sign themselves too but stand in for a real CA.
+	dry, _, err := selfSignedCert([]string{"app.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := IssuerOf(dry); got.SelfSigned || !got.Trusted() {
+		t.Errorf("IssuerOf(dry-run) = %+v, want trusted, not self-signed", got)
+	}
+	if (LeafIssuer{Staging: true}).Trusted() {
+		t.Error("staging issuer reported as trusted")
 	}
 }

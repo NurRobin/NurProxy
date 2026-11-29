@@ -175,12 +175,18 @@ func (s *Server) handleDeleteZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The name goes into the audit entry: once the zone is gone it is the
+	// only place the activity log can read it from.
+	zoneName := ""
+	if z, err := s.db.GetZone(id); err == nil {
+		zoneName = z.Name
+	}
 	if err := s.db.DeleteZone(id); err != nil {
 		writeParentDeleteError(w, "zone", err)
 		return
 	}
 
-	s.audit(r, "zone", id, "delete", "")
+	s.audit(r, "zone", id, "delete", zoneName)
 
 	writeJSON(w, http.StatusOK, map[string]string{"message": "zone deleted"})
 }

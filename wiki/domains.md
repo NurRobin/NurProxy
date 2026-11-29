@@ -35,6 +35,52 @@ body size and the log options are in **Advanced**, above the raw config.
   uploads; leave blank for the default.
 - **Custom request headers** — extra headers added to requests sent upstream.
 
+## Access
+
+The **Access** tab protects a domain. Every option applies to the whole domain,
+path routes included, and is saved with the dialog's **Save** button.
+
+- **Password protection** — visitors enter a user and password before the site
+  loads (HTTP basic auth). The password is stored only as a bcrypt hash and is
+  never shown again: the tab says *Password set · Change*. Leave it alone to keep
+  the current password; turn the checkbox off to remove the protection.
+- **IP access** — *Allow only*: one IP or CIDR range per line (`192.168.1.0/24`,
+  `10.0.0.5`, `fd00::/8`); when the list is not empty, everyone else gets `403`.
+  *Block*: these addresses get `403`, even when they are also allowed.
+- **Response headers** — headers added to every response. **HSTS** sets
+  `Strict-Transport-Security: max-age=31536000` (one year, this host only).
+  Browsers then refuse plain HTTP for that time, so turn it on only once HTTPS
+  works reliably.
+- **Limits** — *Rate limit*: requests per second per visitor IP (built-in Caddy
+  needs the `rate_limit` module; without it the field is greyed out).
+  *Read / Write / Idle timeout*: seconds the proxy waits for the backend; empty
+  keeps the proxy default.
+
+An option the agent's proxy cannot render is greyed out and marked *not
+supported*; a value that is already set stays editable so it can be removed.
+
+### API fields
+
+The same settings are `proxy_config` keys of `POST /api/v1/domains` and
+`PUT /api/v1/domains/{id}`. A PUT merges key by key: a key left out keeps its
+value, `null` clears it, and lists and header maps are replaced as a whole.
+
+| Key | Type | Rules |
+|---|---|---|
+| `basic_auth` | `{"username", "password"}` or `null` | Username required, no `:`. `password` is the plaintext (at most 72 bytes); the API stores its bcrypt hash. Leave `password` out to keep the stored one (also when renaming the user). A value that already is a bcrypt hash (`$2a$…`) is stored as is. |
+| `ip_allowlist`, `ip_blocklist` | list of strings | IPv4/IPv6 addresses or CIDR ranges, at most 512 each. Blanks are trimmed. |
+| `custom_response_headers` | object | Names: letters, digits, `-`, `_`. Values: no control characters or backslash. |
+| `rate_limit` | number | Requests per second, `0` (off) to `100000`. |
+| `timeout_read`, `timeout_write`, `timeout_idle` | integer | Seconds, `0` (proxy default) to `86400`. |
+
+Responses never contain the hash: `basic_auth` comes back as
+`{"username": "ops", "password_set": true}`. A refused value returns `400` with
+the message and the field it is about:
+
+```json
+{"error": "IP allowlist: \"10.0.0.300\" is not an IP address or CIDR range like 192.168.1.0/24", "field": "ip_allowlist"}
+```
+
 ## Path routes
 
 A domain normally sends every request to its server and port. The **Paths** tab
@@ -120,15 +166,23 @@ shortcut. A refused combination returns `400` with a message that starts with
 
 ## Advanced: manual Caddy config
 
-The **Raw config** section at the bottom of the **Advanced** tab lets you edit the
-raw Caddy JSON for a domain. **Save and pin** overrides the automatic config
-entirely. It's an expert escape hatch — the editor validates the JSON before
-saving and tells you if it's malformed. While the route is pinned, the dialog
-says so above its tabs and the domain list marks the domain **Pinned**: changes
-in General, Headers, Path routes and Advanced are stored but do not take effect.
-**Reset to settings** (it asks first) regenerates the route from the settings;
-the pinned version stays in the config history (**Config & history** in the
-dialog header).
+A hand-written config replaces the generated one entirely. Edit it on the
+Config page (**Config & history** in the dialog header → **Edit raw**). It is an
+expert escape hatch: the editor checks the config before saving (valid JSON,
+one route object, handlers with a name, `dial` as `"host:port"` and so on) and
+says where the problem is. While the route is pinned, the dialog says so above
+its tabs and the domain list marks the domain **Pinned**: changes in the other
+tabs are stored but do not take effect. **Reset to settings** (it asks first)
+regenerates the route from the settings; the pinned version stays in the config
+history.
+
+`PUT /api/v1/domains/{id}/config` with `{"config": …}` (route JSON for Caddy, a
+JSON string for nginx/Apache) does the same from scripts. It runs the Config
+page's check, so `"dial": 3001` is refused with `400`, and the result becomes a
+pinned version of the domain's `dom-<id>` config, the one the Config page
+lists. A domain whose agent has not applied it yet has no such entry; the
+config is then kept on the domain until the first apply.
+`POST /api/v1/domains/{id}/config/reset` returns to the generated config.
 
 ## Advanced: raw nginx config
 

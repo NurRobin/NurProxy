@@ -6,9 +6,9 @@ A server belongs to **one agent**: it is something that agent can reach. When tw
 
 ## Adding a server
 
-Open **Servers** and click **Add server** (or **Add** on an agent's card). Pick the agent if you have more than one, and enter a name, the address (an IP address or hostname, without a port), and optional notes. The name is just a label for you; the address is what the agent connects to. The chips under the address field are the networks the agent sees; clicking one fills in the network part so you only type the host.
+Open **Servers** and click **Add server** (or **Add** on an agent's card). Pick the agent if you have more than one, and enter a name, the address (an IP address or hostname, without a port), and optional notes. The name is just a label for you; the address is what the agent connects to. **Detected networks** under the address field opens the networks the agent sees (private IPv4 LANs first); clicking one fills in the network part so you only type the host.
 
-The form refuses an address with a port (`10.0.0.5:8080`) or a URL (`http://10.0.0.5/app`): enter only the host and put the port on the domain. If you paste a URL or `host:port`, the form keeps only the host and remembers the port for the domain step. It warns (without blocking) when another server on the same agent already has that address.
+The form refuses an address with a port (`10.0.0.5:8080`) or a URL (`http://10.0.0.5/app`): enter only the host and put the port on the domain. If you paste a URL or `host:port`, the form keeps only the host and remembers the port for the domain step. It warns (without blocking) when another server on the same agent already has that address. A name must be unique per agent (case does not count): `POST /api/v1/agents/{id}/servers` and a rename through `PUT /api/v1/servers/{id}` answer 409 with `reason: "name_taken"` and the `server_id` that has the name.
 
 After adding, the confirmation offers **Create domain**, which opens the new-domain dialog with this server already picked. Closing the dialog with Esc after typing something asks before it throws the input away.
 
@@ -18,14 +18,14 @@ Click **Edit** on the server's row to change its name, address or notes. The age
 
 ## Which domains use a server
 
-Each row shows **Used by N domains**; the count links to the domain list filtered to that server. Domains that only send a path route to the server, or keep it as a failover backup, are shown as **+N path route** / **+N as backup**; click it for the list, each entry opens that domain on its Path routes or Failover tab.
+Each row shows **N domains**; the count links to the domain list filtered to that server. When some of them have a problem, the row turns red and says so, for example **5 domains · 1 error** (also *not served* when the agent or its proxy is down, and *limited*); that part links to the domain list filtered to the server and that status. A server with the same address on other agents shows **also on edge2**. From ten servers on, a search field filters by name, address or notes. Domains that only send a path route to the server, or keep it as a failover backup, are shown as **+N path route** / **+N as backup**; click it for the list, each entry opens that domain on its Path routes or Failover tab.
 
 ## Removing a server
 
 **Remove** opens one dialog that says what goes with the server:
 
 - **Not used:** the server is removed.
-- **Used by domains:** the dialog lists those domains and offers to **move them to another server** first (servers on the same agent are listed first; moving to another agent changes the DNS record). Each domain keeps its port and settings and stays online; then the server is removed. If a domain cannot move, the server stays and the dialog says which one and why. The second choice, **Remove server and N domains**, deletes the domains with the server (DNS record, certificate and proxy config are torn down cleanly).
+- **Used by domains:** the dialog lists those domains and offers to **move them to another server** first (nothing is picked at first, so you choose the target yourself; servers on the same agent are listed first, one with the same address is offered with one click, and moving to another agent changes the DNS record). The list shows each domain with the port it proxies to. Each domain keeps its port and settings and stays online; then the server is removed. If a domain cannot move, the server stays and the dialog says which one and why. The second choice, **Remove server and N domains**, deletes the domains with the server (DNS record, certificate and proxy config are torn down cleanly).
 - **Used only as a backup:** the server is taken off those backup lists and removed.
 - **Target of a path route on another domain:** the server cannot be removed yet. The dialog names those domains (each one opens its Path routes tab); change or remove the routes there first.
 

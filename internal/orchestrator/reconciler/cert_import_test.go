@@ -219,3 +219,62 @@ func TestImportedCertReachesManagedApplyIntent(t *testing.T) {
 		})
 	}
 }
+
+// TestDueForRenewal_keptImport checks that an uploaded certificate the
+// operator keeps is never offered for renewal, not even by Renew now's
+// unbounded window, and that releasing it hands it back to ACME renewal.
+func TestDueForRenewal_keptImport(t *testing.T) {
+	registerMockProvider(t)
+	const host = "app.example.com"
+	tests := []struct {
+		name       string
+		keep       bool
+		window     time.Duration
+		wantTarget bool
+	}{
+		{name: "released import in window is renewed", keep: false, window: tls.DefaultRenewWindow, wantTarget: true},
+		{name: "kept import in window is skipped", keep: true, window: tls.DefaultRenewWindow},
+		{name: "kept import skipped by unbounded window", keep: true, window: 100 * 365 * 24 * time.Hour},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDB(t)
+			setupScenario(t, d)
+			if err := d.UpsertCertificate(&models.Certificate{
+				ID: host, Host: host, Names: []string{host}, CertPEM: "IMPORTED", KeyPEM: "K",
+				ExpiresAt: time.Now().Add(5 * 24 * time.Hour), Source: models.CertSourceImported,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.SetCertKeepImported(host, tc.keep); err != nil {
+				t.Fatal(err)
+			}
+			due, err := NewCertRenewalStore(d).DueForRenewal(context.Background(), tc.window)
+			if err != nil {
+				t.Fatalf("DueForRenewal: %v", err)
+			}
+			got := slices.ContainsFunc(due, func(rt tls.RenewTarget) bool { return rt.Host == host })
+			if got != tc.wantTarget {
+				t.Fatalf("target for %s = %v, want %v (targets %+v)", host, got, tc.wantTarget, due)
+			}
+			if got {
+				return
+			}
+			// A kept host must not fall through to first issuance either.
+			r := tls.NewRenewer(NewCertRenewalStore(d), tls.NewIssuer(&gatedACME{release: closedChan()}, nil), tls.RenewerConfig{})
+			if err := r.RenewNow(context.Background(), host); err == nil {
+				t.Fatal("RenewNow replaced a kept certificate")
+			}
+			c, err := d.GetCertificate(host)
+			if err != nil || c.CertPEM != "IMPORTED" {
+				t.Fatalf("stored cert = %+v (%v), want the kept import", c, err)
+			}
+		})
+	}
+}
+
+func closedChan() chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}

@@ -384,6 +384,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/domains/{id}/certificate", s.requireAuth(s.handleImportDomainCertificate))
 	s.mux.HandleFunc("GET /api/v1/domains/{id}/certificate/candidates", s.requireAuth(s.handleDomainCertificateCandidates))
 	s.mux.HandleFunc("GET /api/v1/domains/{id}/certificate", s.requireAuth(s.handleGetDomainCertificate))
+	s.mux.HandleFunc("GET /api/v1/domains/{id}/certificate/download", s.requireAuth(s.handleDownloadDomainCertificate))
+	s.mux.HandleFunc("PUT /api/v1/domains/{id}/certificate/keep", s.requireAuth(s.handleKeepDomainCertificate))
 	s.mux.HandleFunc("GET /api/v1/certificates", s.requireAuth(s.handleListCertificates))
 	s.mux.HandleFunc("POST /api/v1/certificates/renew", s.requireAuth(s.handleRenewCertificate))
 	s.mux.HandleFunc("POST /api/v1/certificates/reissue-staging", s.requireAuth(s.handleReissueStagingCertificates))

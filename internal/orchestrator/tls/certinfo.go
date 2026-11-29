@@ -23,7 +23,14 @@ type LeafIssuer struct {
 	Staging bool
 	// DryRun is true for certificates the dry-run ACME client minted.
 	DryRun bool
+	// SelfSigned is true for a leaf that signed itself. Browsers warn for it;
+	// dry-run certificates are never reported as self-signed.
+	SelfSigned bool
 }
+
+// Trusted reports whether browsers can be expected to accept the issuer: not
+// a staging CA and not self-signed. A private CA is not detected.
+func (l LeafIssuer) Trusted() bool { return !l.Staging && !l.SelfSigned }
 
 // IssuerOf reads the issuer of the first certificate in certPEM. A PEM it
 // cannot parse yields a zero LeafIssuer.
@@ -49,6 +56,7 @@ func IssuerOf(certPEM []byte) LeafIssuer {
 		iss := describeIssuer(org, cert.Issuer.CommonName)
 		if !iss.DryRun && cert.Issuer.String() == cert.Subject.String() {
 			iss.Name = SelfSignedIssuer
+			iss.SelfSigned = true
 		}
 		return iss
 	}

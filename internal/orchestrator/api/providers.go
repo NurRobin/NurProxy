@@ -150,11 +150,16 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// What changed, for the activity log: "name cf → cf2, token replaced".
+	var changes []string
 	if req.Name != nil {
 		name := strings.TrimSpace(*req.Name)
 		if name == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name must not be empty", "field": "name"})
 			return
+		}
+		if name != existing.Name {
+			changes = append(changes, "name "+existing.Name+" → "+name)
 		}
 		existing.Name = name
 	}
@@ -171,6 +176,7 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		existing.Config = string(*req.Config)
+		changes = append(changes, "token replaced")
 	}
 
 	if err := s.db.UpdateProvider(existing); err != nil {
@@ -178,7 +184,9 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.audit(r, "provider", id, "update", existing.Name)
+	if len(changes) > 0 {
+		s.audit(r, "provider", id, "update", strings.Join(changes, ", "))
+	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"message": "provider updated"})
 }

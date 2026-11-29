@@ -57,8 +57,8 @@ type serverResponse struct {
 func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 	agentID := pathParam(r, "id")
 
-	// Verify agent exists
-	if _, err := s.db.GetAgent(agentID); err != nil {
+	agent, err := s.db.GetAgent(agentID)
+	if err != nil {
 		writeError(w, http.StatusNotFound, "agent not found")
 		return
 	}
@@ -73,6 +73,7 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	req.Name = strings.TrimSpace(req.Name)
 	req.Address = strings.TrimSpace(req.Address)
 	if req.Name == "" || req.Address == "" {
 		writeError(w, http.StatusBadRequest, "name and address are required")
@@ -80,6 +81,10 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := validateServerAddress(req.Address); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if s.guardServerName(w, agentID, req.Name, "") {
 		return
 	}
 
@@ -96,7 +101,7 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.audit(r, "server", srv.ID, "create", srv.Name)
+	s.audit(r, "server", srv.ID, "create", serverAuditDetails(srv.Name, agent.Name))
 
 	writeJSON(w, http.StatusCreated, srv)
 }
@@ -127,6 +132,9 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "name must not be empty")
 			return
 		}
+		if s.guardServerName(w, srv.AgentID, name, srv.ID) {
+			return
+		}
 		srv.Name = name
 	}
 	oldAddress := srv.Address
@@ -151,7 +159,7 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.audit(r, "server", id, "update", srv.Name)
+	s.audit(r, "server", id, "update", serverAuditDetails(srv.Name, s.agentName(srv.AgentID)))
 
 	// Every route to this server lives on its own agent: its domains, path
 	// routes (same-agent rule) and failover standby routes. Push now so a new
@@ -161,6 +169,50 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, srv)
+}
+
+// serverNameTaken is the 409 reason for a server name that already exists on
+// the same agent. Two servers with one name are indistinguishable in every
+// server picker, so the name has to be unique per agent (case-insensitive).
+const serverNameTaken = "name_taken"
+
+// guardServerName writes a 409 and returns true when another server on the
+// agent already uses name. exceptID is the server being renamed, if any.
+func (s *Server) guardServerName(w http.ResponseWriter, agentID, name, exceptID string) bool {
+	servers, err := s.db.ListServersByAgent(agentID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to check server names")
+		return true
+	}
+	for _, other := range servers {
+		if other.ID != exceptID && strings.EqualFold(strings.TrimSpace(other.Name), name) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":     fmt.Sprintf("a server named %q already exists on this agent", other.Name),
+				"reason":    serverNameTaken,
+				"server_id": other.ID,
+			})
+			return true
+		}
+	}
+	return false
+}
+
+// serverAuditDetails is the details text of a server's audit entries:
+// "<name> (on <agent>)". The activity log shows it as is, and the part before
+// " (" is what names a server after it is deleted.
+func serverAuditDetails(name, agent string) string {
+	if agent == "" {
+		return name
+	}
+	return name + " (on " + agent + ")"
+}
+
+// agentName returns an agent's name, or "" when it cannot be read.
+func (s *Server) agentName(id string) string {
+	if a, err := s.db.GetAgent(id); err == nil {
+		return a.Name
+	}
+	return ""
 }
 
 // serverHostLabelRe matches one DNS label of a server hostname. It mirrors the
@@ -311,6 +363,11 @@ func (s *Server) guardServerInUse(w http.ResponseWriter, id string) bool {
 // DELETE /api/v1/servers/{id}
 func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
 	id := pathParam(r, "id")
+	// Read before the delete so the audit line can still name what was removed.
+	var details string
+	if old, err := s.db.GetServer(id); err == nil {
+		details = serverAuditDetails(old.Name, s.agentName(old.AgentID))
+	}
 
 	// Path routes reference servers inside proxy_config, out of reach of any
 	// foreign key, and are refused even with ?cascade=true: deleting a whole
@@ -340,7 +397,7 @@ func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.audit(r, "server", id, "delete", "")
+	s.audit(r, "server", id, "delete", details)
 
 	writeJSON(w, http.StatusOK, map[string]string{"message": "server deleted"})
 }

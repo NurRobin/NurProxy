@@ -83,6 +83,9 @@ func TestDomainConfig_ResetAndUpdate_resetManualArtifact(t *testing.T) {
 		pathSuffix  string // appended to /api/v1/domains/{id}
 		body        interface{}
 		wantRaw     string // "" = next push must render from the domain model
+		// wantPinned: the request pins the config as a manual artifact version
+		// instead of handing authority back to the domain model.
+		wantPinned bool
 	}{
 		{
 			name:        "reset after drift-accept renders from the domain model",
@@ -97,6 +100,15 @@ func TestDomainConfig_ResetAndUpdate_resetManualArtifact(t *testing.T) {
 			pathSuffix:  "/config",
 			body:        map[string]json.RawMessage{"config": json.RawMessage(newManual)},
 			wantRaw:     newManual,
+			wantPinned:  true,
+		},
+		{
+			name:       "manual update of a generated artifact pins it",
+			method:     "PUT",
+			pathSuffix: "/config",
+			body:       map[string]json.RawMessage{"config": json.RawMessage(newManual)},
+			wantRaw:    newManual,
+			wantPinned: true,
 		},
 		{
 			name:       "reset removes a stale generated artifact before rendering the model",
@@ -136,10 +148,24 @@ func TestDomainConfig_ResetAndUpdate_resetManualArtifact(t *testing.T) {
 			if artErr != nil {
 				t.Fatalf("canonical artifact identity should survive config reset: %v", artErr)
 			}
-			if artifact.Source != models.ArtifactSourceGenerated || artifact.Drifted {
-				t.Fatalf("artifact authority was not reset to the domain model: %+v", artifact)
+			if tc.wantPinned {
+				if artifact.Source != models.ArtifactSourceManual || artifact.Content != newManual {
+					t.Fatalf("config was not pinned as a manual artifact version: %+v", artifact)
+				}
+				assertAuditEntry(t, database, "config_artifact", artifactID, "edit")
+				stored, err := database.GetDomain(dom.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if stored.ManualConfig || !stored.ProxyConfig.RawConfig.IsZero() {
+					t.Fatalf("the domain row still carries its own override next to the artifact: %+v", stored.ProxyConfig.RawConfig)
+				}
+			} else {
+				if artifact.Source != models.ArtifactSourceGenerated || artifact.Drifted {
+					t.Fatalf("artifact authority was not reset to the domain model: %+v", artifact)
+				}
+				assertAuditEntry(t, database, "config_artifact", artifactID, "reset")
 			}
-			assertAuditEntry(t, database, "config_artifact", artifactID, "reset")
 
 			// "Next push": exactly what the reconciler would deliver to the agent now.
 			hub := &captureHub{}
@@ -359,5 +385,130 @@ func TestDomainConfigPrefersAppliedArtifact(t *testing.T) {
 	}
 	if manualResp.Config != "# manual override" {
 		t.Errorf("expected the manual content, got %q", manualResp.Config)
+	}
+}
+
+// PUT /domains/{id}/config runs the Config page's structure check, with and
+// without an applied artifact, and a refused config changes nothing.
+func TestUpdateDomainConfigValidatesLikeConfigPage(t *testing.T) {
+	const applied = `{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"10.0.0.9:8080"}]}]}`
+	cases := []struct {
+		name        string
+		withArt     bool
+		config      string
+		wantStatus  int
+		wantErrPart string
+	}{
+		{"numeric dial with artifact", true, `{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":3001}]}]}`, http.StatusBadRequest, "dial"},
+		{"numeric dial before first apply", false, `{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":3001}]}]}`, http.StatusBadRequest, "dial"},
+		{"dial without port", true, `{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"10.0.0.9"}]}]}`, http.StatusBadRequest, "host and port"},
+		{"not an object", true, `["handle"]`, http.StatusBadRequest, "one JSON object"},
+		{"handler without name", false, `{"handle":[{"body":"x"}]}`, http.StatusBadRequest, "handler"},
+		{"valid route with artifact", true, `{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"10.0.0.9:3001"}]}]}`, http.StatusOK, ""},
+		{"valid route before first apply", false, `{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"10.0.0.9:3001"}]}]}`, http.StatusOK, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, database := testServer(t)
+			h := srv.Handler()
+			cookie := setupAdmin(t, h)
+			dom := makePreviewDomain(t, srv, "", "")
+			artifactID := fmt.Sprintf("dom-%d", dom.ID)
+			if tc.withArt {
+				seedArtifact(t, srv, "a1", artifactID, applied)
+			}
+
+			w := doRequest(t, h, http.MethodPut, fmt.Sprintf("/api/v1/domains/%d/config", dom.ID),
+				map[string]json.RawMessage{"config": json.RawMessage(tc.config)}, cookie)
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", w.Code, tc.wantStatus, w.Body.String())
+			}
+			if tc.wantErrPart != "" && !strings.Contains(w.Body.String(), tc.wantErrPart) {
+				t.Errorf("error %s does not mention %q", w.Body.String(), tc.wantErrPart)
+			}
+
+			stored, err := database.GetDomain(dom.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			art, artErr := database.GetConfigArtifact(artifactID)
+			switch {
+			case tc.wantStatus != http.StatusOK:
+				if stored.ManualConfig || !stored.ProxyConfig.RawConfig.IsZero() {
+					t.Errorf("refused config was stored on the domain: %+v", stored.ProxyConfig.RawConfig)
+				}
+				if tc.withArt && (artErr != nil || art.Source != models.ArtifactSourceGenerated || art.Content != applied) {
+					t.Errorf("refused config changed the artifact: %+v (%v)", art, artErr)
+				}
+			case tc.withArt:
+				if artErr != nil || art.Source != models.ArtifactSourceManual || !strings.Contains(art.Content, "3001") {
+					t.Errorf("config not pinned as a manual artifact version: %+v (%v)", art, artErr)
+				}
+				if stored.ManualConfig {
+					t.Error("domain row carries its own override next to the pinned artifact")
+				}
+			default:
+				if !stored.ManualConfig || !strings.Contains(stored.ProxyConfig.RawConfig.Content, "3001") {
+					t.Errorf("config before the first apply should be kept on the row: %+v", stored.ProxyConfig.RawConfig)
+				}
+			}
+		})
+	}
+}
+
+// After pinning from the domain dialog, the domain list and the config view
+// report the same pinned artifact the Config page lists.
+func TestUpdateDomainConfigPinnedEverywhere(t *testing.T) {
+	srv, _ := testServer(t)
+	h := srv.Handler()
+	cookie := setupAdmin(t, h)
+	dom := makePreviewDomain(t, srv, "", "")
+	artifactID := fmt.Sprintf("dom-%d", dom.ID)
+	seedArtifact(t, srv, "a1", artifactID, `{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"10.0.0.9:8080"}]}]}`)
+
+	pinned := `{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"10.0.0.9:9090"}]}]}`
+	w := doRequest(t, h, http.MethodPut, fmt.Sprintf("/api/v1/domains/%d/config", dom.ID),
+		map[string]json.RawMessage{"config": json.RawMessage(pinned)}, cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("pin: %d %s", w.Code, w.Body.String())
+	}
+	var pinResp struct {
+		Pinned     bool   `json:"pinned"`
+		ArtifactID string `json:"artifact_id"`
+		Version    int    `json:"version"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &pinResp); err != nil || !pinResp.Pinned || pinResp.ArtifactID != artifactID || pinResp.Version < 2 {
+		t.Fatalf("pin response = %s (%v)", w.Body.String(), err)
+	}
+
+	w = doRequest(t, h, http.MethodGet, "/api/v1/domains", nil, cookie)
+	var list []struct {
+		ID             int64 `json:"id"`
+		ManualArtifact bool  `json:"manual_artifact"`
+		ManualConfig   bool  `json:"manual_config"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil || len(list) != 1 {
+		t.Fatalf("list: %s (%v)", w.Body.String(), err)
+	}
+	if !list[0].ManualArtifact || list[0].ManualConfig {
+		t.Errorf("list should show the pinned artifact only: %+v", list[0])
+	}
+
+	w = doRequest(t, h, http.MethodGet, fmt.Sprintf("/api/v1/domains/%d/config", dom.ID), nil, cookie)
+	var cfg struct {
+		Manual       bool   `json:"manual"`
+		ManualSource string `json:"manual_source"`
+		ArtifactID   string `json:"artifact_id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Manual || cfg.ManualSource != "artifact" || cfg.ArtifactID != artifactID {
+		t.Errorf("config view = %+v, want the pinned artifact", cfg)
+	}
+
+	w = doRequest(t, h, http.MethodGet, "/api/v1/artifacts?source=manual", nil, cookie)
+	if !strings.Contains(w.Body.String(), artifactID) {
+		t.Errorf("Config page list does not show %s as manual: %s", artifactID, w.Body.String())
 	}
 }

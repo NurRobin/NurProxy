@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"io/fs"
 	"math/big"
 	"net"
@@ -1205,7 +1206,8 @@ func (c *apiClient) do(method, path string, body, out any) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		c.t.Fatalf("%s %s: status %d", method, path, resp.StatusCode)
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		c.t.Fatalf("%s %s: status %d: %s", method, path, resp.StatusCode, bytes.TrimSpace(msg))
 	}
 	if out != nil {
 		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {

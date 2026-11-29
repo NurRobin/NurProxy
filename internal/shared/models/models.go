@@ -400,7 +400,12 @@ type DiscoverySource struct {
 // BasicAuthConfig holds credentials for HTTP basic authentication.
 type BasicAuthConfig struct {
 	Username string `json:"username"`
-	Password string `json:"password"` // bcrypt hash
+	// Password is the bcrypt hash once stored. A request may carry the
+	// plaintext, which the API hashes; responses never carry it.
+	Password string `json:"password,omitempty"`
+	// PasswordSet is set in API responses instead of the hash. It is never
+	// stored.
+	PasswordSet bool `json:"password_set,omitempty"`
 }
 
 // RawConfig is the per-backend escape hatch for a domain's proxy config (§6).

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,7 +40,7 @@ func cmdAudit(args []string) {
 	var limit int
 	c, _, _ := parseClient("audit", args, "", func(fs *flag.FlagSet) {
 		fs.StringVar(&entityType, "type", "", "Only these object types, comma-separated (agent, domain, server, certificate, zone, provider, system)")
-		fs.StringVar(&entity, "entity", "", "Only this object (its ID, e.g. a domain ID or agent ID)")
+		fs.StringVar(&entity, "entity", "", "Only this object: its ID, name or FQDN (agent, domain, server, zone, provider, certificate host)")
 		fs.BoolVar(&problems, "problems", false, "Only failures and warnings")
 		fs.StringVar(&q, "q", "", "Search action and details")
 		fs.StringVar(&since, "since", "", "From this time: RFC 3339, or an age like 30m, 24h, 7d")
@@ -47,6 +48,13 @@ func cmdAudit(args []string) {
 		fs.StringVar(&source, "source", "", "Only this channel (ui, api, mcp, agent, system, dryrun)")
 		fs.IntVar(&limit, "limit", 50, "How many entries (at most 1000)")
 	})
+	if entity != "" {
+		t, id, err := resolveAuditEntity(auditLookup{c}, entityType, entity)
+		if err != nil {
+			fatalf("audit: %v", err)
+		}
+		entityType, entity = t, id
+	}
 	path, err := auditQuery(entityType, entity, q, since, until, source, problems, limit, time.Now())
 	if err != nil {
 		fatalf("audit: %v", err)
@@ -86,7 +94,10 @@ Lists what happened, newest first.
 
 examples:
   nurproxy audit --problems --since 24h
-  nurproxy audit --type domain --entity 3
+  nurproxy audit --entity app1.example.com
+  nurproxy audit --entity edge2 --since 7d
+
+The orchestrator address comes from --url or NP_API_URL.
   nurproxy audit --q token --since 7d
 `
 
@@ -115,6 +126,126 @@ func auditQuery(entityType, entity, q, since, until, source string, problems boo
 	}
 	v.Set("limit", strconv.Itoa(limit))
 	return "/api/v1/audit-log?" + v.Encode(), nil
+}
+
+// auditCandidate is one object an --entity reference may name.
+type auditCandidate struct {
+	Type, ID, Name string
+}
+
+// auditObjects lists the objects of one type with their IDs and names.
+type auditObjects interface {
+	objects(entityType string) []auditCandidate
+}
+
+// auditLookup reads the objects --entity can name from the API. A type that
+// fails to load contributes no candidates.
+type auditLookup struct{ c *client }
+
+func (l auditLookup) objects(entityType string) []auditCandidate {
+	var out []auditCandidate
+	switch entityType {
+	case "agent":
+		var agents []models.Agent
+		if l.c.getInto("/api/v1/agents", &agents) == nil {
+			for _, a := range agents {
+				out = append(out, auditCandidate{"agent", a.ID, a.Name}, auditCandidate{"agent", a.ID, a.FQDN})
+			}
+		}
+	case "domain":
+		var domains []models.Domain
+		if l.c.getInto("/api/v1/domains", &domains) == nil {
+			zones := zoneNames(l.c)
+			for _, d := range domains {
+				id := strconv.FormatInt(d.ID, 10)
+				name := d.Subdomain
+				if zn := zones[d.ZoneID]; zn != "" {
+					name = d.FQDN(zn)
+				}
+				out = append(out, auditCandidate{"domain", id, name})
+			}
+		}
+	case "server":
+		for id, name := range serverNames(l.c) {
+			out = append(out, auditCandidate{"server", id, name})
+		}
+	case "zone":
+		for id, name := range zoneNames(l.c) {
+			out = append(out, auditCandidate{"zone", id, name})
+		}
+	case "provider":
+		var providers []models.Provider
+		if l.c.getInto("/api/v1/providers", &providers) == nil {
+			for _, p := range providers {
+				out = append(out, auditCandidate{"provider", p.ID, p.Name})
+			}
+		}
+	}
+	return out
+}
+
+// auditEntityTypes are the object types --entity resolves names for.
+// Certificates are logged under their host, which already is the ID.
+var auditEntityTypes = []string{"agent", "domain", "server", "zone", "provider"}
+
+// resolveAuditEntity turns an --entity reference into the type and ID the
+// audit log is keyed by. An exact ID wins over a name; a name or FQDN that
+// matches objects of several types is an error naming them, so the operator
+// can add --type. A reference that matches nothing is passed on unchanged:
+// it may be a certificate host or the ID of a deleted object.
+func resolveAuditEntity(l auditObjects, entityType, ref string) (string, string, error) {
+	types := auditEntityTypes
+	if entityType != "" {
+		types = nil
+		for _, t := range splitCSV(entityType) {
+			if slices.Contains(auditEntityTypes, t) {
+				types = append(types, t)
+			}
+		}
+	}
+	var byID, byName []auditCandidate
+	for _, t := range types {
+		for _, o := range l.objects(t) {
+			switch {
+			case o.ID == ref:
+				byID = appendCandidate(byID, o)
+			case o.Name != "" && strings.EqualFold(o.Name, ref):
+				byName = appendCandidate(byName, o)
+			}
+		}
+	}
+	matches := byID
+	if len(matches) == 0 {
+		matches = byName
+	}
+	switch len(matches) {
+	case 0:
+		return entityType, ref, nil
+	case 1:
+		return matches[0].Type, matches[0].ID, nil
+	}
+	names := make([]string, len(matches))
+	sameType := true
+	for i, m := range matches {
+		names[i] = m.Type + " " + m.ID
+		sameType = sameType && m.Type == matches[0].Type
+	}
+	hint := "add --type"
+	if sameType {
+		hint = "use the ID"
+	}
+	return "", "", fmt.Errorf("%q matches %s; %s", ref, strings.Join(names, " and "), hint)
+}
+
+// appendCandidate adds o unless the same object is already listed (an agent
+// whose name equals its FQDN, for example).
+func appendCandidate(list []auditCandidate, o auditCandidate) []auditCandidate {
+	for _, c := range list {
+		if c.Type == o.Type && c.ID == o.ID {
+			return list
+		}
+	}
+	return append(list, o)
 }
 
 // parseWhen reads an RFC 3339 time or an age ("90m", "24h", "7d") counted back
@@ -168,7 +299,10 @@ type certInfo struct {
 	Issuer        string   `json:"issuer"`
 	Staging       bool     `json:"staging"`
 	ExpiresAt     string   `json:"expires_at"`
+	RenewAfter    string   `json:"renew_after"`
 	State         string   `json:"state"`
+	SelfSigned    bool     `json:"self_signed"`
+	KeepImported  bool     `json:"keep_imported"`
 	LastError     string   `json:"last_error"`
 	NextAttemptAt string   `json:"next_attempt_at"`
 }
@@ -201,6 +335,32 @@ func cmdCert(args []string) {
 		}
 		printTable([]string{"HOST", "STATE", "EXPIRES", "ISSUER", "DOMAINS", "LAST ERROR"}, rows)
 
+	case "renew":
+		var replace bool
+		c, _, host := parseClient("cert renew", rest, "host", func(fs *flag.FlagSet) {
+			fs.BoolVar(&replace, "replace", false, "Allow replacing an uploaded or adopted certificate with a Let's Encrypt one")
+		})
+		host = strings.ToLower(strings.TrimSpace(host))
+		var certs []certInfo
+		if err := c.getInto("/api/v1/certificates", &certs); err == nil && !c.asJSON {
+			if note := renewNote(certs, host, replace, time.Now()); note != "" {
+				fmt.Fprintln(os.Stderr, note)
+			}
+		}
+		raw, err := c.do(http.MethodPost, "/api/v1/certificates/renew", map[string]any{"host": host, "replace_imported": replace})
+		var conflict *apiStatusError
+		if errors.As(err, &conflict) && conflict.Status == http.StatusConflict && !c.asJSON {
+			fatalf("%s", renewConflict(conflict.Body, host))
+		}
+		if err != nil {
+			fatalf("%v", err)
+		}
+		msg := "certificate renewed: " + host
+		if gjson(raw, "done") == "false" {
+			msg = "renewal of " + host + " is still running; check with: nurproxy cert list"
+		}
+		c.emit(raw, msg)
+
 	case "reissue-staging":
 		c, _, _ := parseClient("cert reissue-staging", rest, "", nil)
 		raw, err := c.do(http.MethodPost, "/api/v1/certificates/reissue-staging", nil)
@@ -210,8 +370,56 @@ func cmdCert(args []string) {
 		c.emit(raw, "staging certificates queued for re-issue: "+gjson(raw, "count"))
 
 	default:
-		usage("cert", "list", "reissue-staging   replace Let's Encrypt staging certificates with trusted ones")
+		usage("cert", "list", "renew <host> [--replace]   order a new certificate now", "reissue-staging   replace Let's Encrypt staging certificates with trusted ones")
 	}
+}
+
+// renewNote warns before renewing a certificate that is not due yet: every
+// order counts against the CA's duplicate-certificate limit. Dry-run
+// certificates never reach the CA, and an upload is refused without replace
+// anyway, so neither gets the note.
+func renewNote(certs []certInfo, host string, replace bool, now time.Time) string {
+	for _, ct := range certs {
+		if ct.Host != host {
+			continue
+		}
+		imported := ct.Source == "imported" || ct.Source == "adopted"
+		if ct.Source == "dryrun" || (imported && !replace) {
+			return ""
+		}
+		renew, err := time.Parse(time.RFC3339, ct.RenewAfter)
+		if err != nil || !renew.After(now) || ct.State != "valid" {
+			return ""
+		}
+		exp, err := time.Parse(time.RFC3339, ct.ExpiresAt)
+		if err != nil {
+			return ""
+		}
+		return fmt.Sprintf("note: %s is valid for %d more days; renewing early counts against Let's Encrypt's limit of 5 identical certificates per week",
+			host, int(exp.Sub(now).Hours()/24))
+	}
+	return ""
+}
+
+// renewConflict renders the 409 of POST /certificates/renew.
+func renewConflict(body []byte, host string) string {
+	var resp struct {
+		Error         string `json:"error"`
+		Code          string `json:"code"`
+		NextAttemptAt string `json:"next_attempt_at"`
+	}
+	if json.Unmarshal(body, &resp) != nil {
+		return strings.TrimSpace(string(body))
+	}
+	switch {
+	case resp.Code == "imported":
+		return fmt.Sprintf("the certificate for %s was uploaded or adopted; renewing replaces it with a Let's Encrypt certificate\nto do that: nurproxy cert renew --replace %s", host, host)
+	case resp.NextAttemptAt != "":
+		if t, err := time.Parse(time.RFC3339, resp.NextAttemptAt); err == nil {
+			return fmt.Sprintf("rate limited by the certificate authority; NurProxy tries again at %s", t.Local().Format("2006-01-02 15:04"))
+		}
+	}
+	return resp.Error
 }
 
 func certRow(ct certInfo, now time.Time) []string {
@@ -228,10 +436,15 @@ func certRow(ct certInfo, now time.Time) []string {
 	issuer := dash(ct.Issuer)
 	if ct.Staging {
 		issuer += " (staging, untrusted)"
+	} else if ct.SelfSigned {
+		issuer += " (untrusted)"
 	} else if ct.Source != "" && ct.Source != "acme" {
 		issuer += " (" + ct.Source + ")"
 	}
 	state := dash(ct.State)
+	if ct.KeepImported {
+		state += ", kept"
+	}
 	if t, err := time.Parse(time.RFC3339, ct.NextAttemptAt); err == nil && t.After(now) {
 		state += ", next try " + t.Local().Format("15:04")
 	}
@@ -417,11 +630,12 @@ func promptNewPassword(in *os.File, out io.Writer) (string, error) {
 // server can't go, which domains hold it, and whether --cascade helps.
 func serverDeleteConflict(body []byte, id string) string {
 	var resp struct {
-		Error      string `json:"error"`
-		Reason     string `json:"reason"`
-		Cascade    bool   `json:"cascade"`
-		Refs       []ref  `json:"refs"`
-		BackupRefs []ref  `json:"backup_refs"`
+		Error      string  `json:"error"`
+		Reason     string  `json:"reason"`
+		Cascade    bool    `json:"cascade"`
+		Refs       []ref   `json:"refs"`
+		BackupRefs []ref   `json:"backup_refs"`
+		BackupIDs  []int64 `json:"backup_domains"`
 	}
 	if json.Unmarshal(body, &resp) != nil || resp.Error == "" {
 		return strings.TrimSpace(string(body))
@@ -437,6 +651,11 @@ func serverDeleteConflict(body []byte, id string) string {
 	}
 	for _, r := range resp.BackupRefs {
 		fmt.Fprintf(&b, "\n  backup for %s (id %d)", r.Name, r.ID)
+	}
+	if len(resp.BackupRefs) == 0 {
+		for _, id := range resp.BackupIDs {
+			fmt.Fprintf(&b, "\n  backup for domain id %d", id)
+		}
 	}
 	if resp.Cascade {
 		fmt.Fprintf(&b, "\nto delete those domains too: nurproxy server delete --cascade %s", id)

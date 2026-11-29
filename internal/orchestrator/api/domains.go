@@ -7,10 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
+	"net"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/tls"
@@ -41,7 +47,7 @@ func (s *Server) handleListDomains(w http.ResponseWriter, r *http.Request) {
 	}
 	s.fillFailover(domains)
 	s.fillManualArtifacts(domains)
-	writeJSON(w, http.StatusOK, domains)
+	writeJSON(w, http.StatusOK, redactDomains(domains))
 }
 
 // fillManualArtifacts marks domains whose config artifact is pinned manual, so
@@ -70,6 +76,154 @@ func (s *Server) fillManualArtifacts(doms []models.Domain) {
 // refuse is rejected when it is saved.
 func validateProxyOptions(dom models.Domain) error {
 	return caddygen.ConfigFromDomain(dom, "", "", nil).ValidateOptions()
+}
+
+// Limits for the access settings of a domain. Timeouts beyond a day and rate
+// limits beyond what one proxy can serve are typos, not configurations.
+const (
+	maxIPListEntries     = 512
+	maxTimeoutSeconds    = 86400
+	maxRateLimit         = 100000
+	maxBasicAuthUsername = 128
+	// bcrypt only reads the first 72 bytes of a password; a longer one would
+	// be cut silently, so it is refused instead.
+	maxBasicAuthPassword = 72
+	// basicAuthHashCost is lower than the admin password's cost because the
+	// proxy checks the hash on every request that carries credentials.
+	basicAuthHashCost = bcrypt.DefaultCost
+)
+
+// bcryptHashRe recognizes a value that already is a bcrypt hash, which API
+// clients written against the older contract (password = bcrypt hash) send.
+var bcryptHashRe = regexp.MustCompile(`^\$2[aby]\$[0-9]{2}\$`)
+
+// headerNameRe matches the header names every renderer accepts.
+var headerNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// fieldError is a 400 that names the proxy_config field it is about, so the
+// dashboard can show the message next to that field.
+type fieldError struct {
+	Field   string
+	Message string
+}
+
+func (e *fieldError) Error() string { return e.Message }
+
+// writeBadRequest writes a 400 and adds "field" when err is a fieldError.
+func writeBadRequest(w http.ResponseWriter, err error) {
+	var fe *fieldError
+	if errors.As(err, &fe) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fe.Message, "field": fe.Field})
+		return
+	}
+	writeError(w, http.StatusBadRequest, err.Error())
+}
+
+// prepareAccess normalizes and checks the access settings of a proxy config
+// before it is stored: IP lists are trimmed and must hold IPs or CIDR ranges,
+// header names, timeouts and the rate limit must be in range, and a plaintext
+// basic-auth password is replaced by its bcrypt hash. stored is the basic auth
+// the domain had before the request; a request without a password keeps its
+// hash. Header values and the rest are left to validateProxyOptions.
+func prepareAccess(pc *models.ProxyConfig, stored *models.BasicAuthConfig) error {
+	for _, l := range []struct {
+		field, label string
+		list         *[]string
+	}{{"ip_allowlist", "IP allowlist", &pc.IPAllowlist}, {"ip_blocklist", "IP blocklist", &pc.IPBlocklist}} {
+		var clean []string
+		for _, entry := range *l.list {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			if net.ParseIP(entry) == nil {
+				if _, _, err := net.ParseCIDR(entry); err != nil {
+					return &fieldError{l.field, fmt.Sprintf("%s: %q is not an IP address or CIDR range like 192.168.1.0/24", l.label, entry)}
+				}
+			}
+			clean = append(clean, entry)
+		}
+		if len(clean) > maxIPListEntries {
+			return &fieldError{l.field, fmt.Sprintf("%s: at most %d entries", l.label, maxIPListEntries)}
+		}
+		*l.list = clean
+	}
+	for _, h := range []struct {
+		field, label string
+		headers      map[string]string
+	}{{"custom_response_headers", "Response header", pc.CustomResponseHeaders}, {"custom_request_headers", "Request header", pc.CustomRequestHeaders}} {
+		for name := range h.headers {
+			if !headerNameRe.MatchString(name) {
+				return &fieldError{h.field, fmt.Sprintf("%s name %q may only contain letters, digits, '-' and '_'", h.label, name)}
+			}
+		}
+	}
+	if math.IsNaN(pc.RateLimit) || pc.RateLimit < 0 || pc.RateLimit > maxRateLimit {
+		return &fieldError{"rate_limit", fmt.Sprintf("Rate limit must be between 0 (off) and %d requests per second", maxRateLimit)}
+	}
+	for _, t := range []struct {
+		field, label string
+		value        int
+	}{{"timeout_read", "Read timeout", pc.TimeoutRead}, {"timeout_write", "Write timeout", pc.TimeoutWrite}, {"timeout_idle", "Idle timeout", pc.TimeoutIdle}} {
+		if t.value < 0 || t.value > maxTimeoutSeconds {
+			return &fieldError{t.field, fmt.Sprintf("%s must be between 0 (proxy default) and %d seconds", t.label, maxTimeoutSeconds)}
+		}
+	}
+	return prepareBasicAuth(pc, stored)
+}
+
+func prepareBasicAuth(pc *models.ProxyConfig, stored *models.BasicAuthConfig) error {
+	ba := pc.BasicAuth
+	if ba == nil {
+		return nil
+	}
+	// password_set is a response-only marker; never store a client's echo.
+	ba.PasswordSet = false
+	ba.Username = strings.TrimSpace(ba.Username)
+	switch {
+	case ba.Username == "":
+		return &fieldError{"basic_auth.username", "Basic auth needs a username"}
+	case len(ba.Username) > maxBasicAuthUsername:
+		return &fieldError{"basic_auth.username", fmt.Sprintf("Basic auth username is longer than %d characters", maxBasicAuthUsername)}
+	case strings.Contains(ba.Username, ":") || strings.IndexFunc(ba.Username, unicode.IsControl) >= 0:
+		return &fieldError{"basic_auth.username", "Basic auth username must not contain ':' or control characters"}
+	}
+	keep := stored != nil && stored.Password != ""
+	switch {
+	case ba.Password == "" && keep:
+		ba.Password = stored.Password
+	case ba.Password == "":
+		return &fieldError{"basic_auth.password", "Basic auth needs a password"}
+	case keep && ba.Password == stored.Password, bcryptHashRe.MatchString(ba.Password):
+		// Already a hash: the stored one carried over by the merge, or one
+		// an API client hashed itself.
+	case len(ba.Password) > maxBasicAuthPassword:
+		return &fieldError{"basic_auth.password", fmt.Sprintf("Basic auth password is longer than %d bytes", maxBasicAuthPassword)}
+	default:
+		hash, err := bcrypt.GenerateFromPassword([]byte(ba.Password), basicAuthHashCost)
+		if err != nil {
+			return &fieldError{"basic_auth.password", "Basic auth password cannot be hashed: " + err.Error()}
+		}
+		ba.Password = string(hash)
+	}
+	return nil
+}
+
+// redactDomain returns the domain as API responses show it: the basic-auth
+// hash is replaced by password_set. The stored domain is not changed.
+func redactDomain(d models.Domain) models.Domain {
+	if ba := d.ProxyConfig.BasicAuth; ba != nil {
+		d.ProxyConfig.BasicAuth = &models.BasicAuthConfig{Username: ba.Username, PasswordSet: ba.Password != ""}
+	}
+	return d
+}
+
+func redactDomains(doms []models.Domain) []models.Domain {
+	out := make([]models.Domain, len(doms))
+	for i, d := range doms {
+		out[i] = redactDomain(d)
+	}
+	return out
 }
 
 // POST /api/v1/domains
@@ -163,6 +317,10 @@ func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 
 	if req.ProxyConfig != nil {
 		dom.ProxyConfig = *req.ProxyConfig
+		if err := prepareAccess(&dom.ProxyConfig, nil); err != nil {
+			writeBadRequest(w, err)
+			return
+		}
 		if err := validateProxyOptions(*dom); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -203,7 +361,7 @@ func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 		s.triggerDNSReconcile(dom.ID)
 	}
 
-	writeJSON(w, http.StatusCreated, dom)
+	writeJSON(w, http.StatusCreated, redactDomain(*dom))
 }
 
 // triggerCertIssuance kicks central TLS first-issuance for a freshly created
@@ -273,7 +431,7 @@ func (s *Server) handleGetDomain(w http.ResponseWriter, r *http.Request) {
 	one := []models.Domain{*dom}
 	s.fillFailover(one)
 
-	writeJSON(w, http.StatusOK, one[0])
+	writeJSON(w, http.StatusOK, redactDomain(one[0]))
 }
 
 // PUT /api/v1/domains/{id}
@@ -368,6 +526,10 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 		merged, err := mergeProxyConfig(dom.ProxyConfig, req.ProxyConfig)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := prepareAccess(&merged, before.ProxyConfig.BasicAuth); err != nil {
+			writeBadRequest(w, err)
 			return
 		}
 		dom.ProxyConfig = merged
@@ -484,16 +646,17 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	// A hand-configured domain is served from its manual config, so the proxy
 	// settings just saved are stored but do not reach the host. Say so instead
 	// of a plain success; the dashboard shows the warning and offers the reset.
+	shown := redactDomain(*dom)
 	if proxyTouched && s.domainServedManually(dom) {
 		writeJSON(w, http.StatusOK, domainUpdateResponse{
-			Domain:         dom,
+			Domain:         &shown,
 			ManualOverride: true,
 			Warning:        "saved, but this domain is served from a manual config, so these settings have no effect until it is reset to generated",
 		})
 		return
 	}
 
-	writeJSON(w, http.StatusOK, dom)
+	writeJSON(w, http.StatusOK, shown)
 }
 
 // domainUpdateResponse is the domain PUT reply when the change does not reach
@@ -907,7 +1070,12 @@ func joinBlocks(preamble, vhost string) string {
 	return preamble + "\n" + vhost
 }
 
-// PUT /api/v1/domains/{id}/config
+// PUT /api/v1/domains/{id}/config — pin a hand-written config for the domain.
+// It goes through the same check as a raw edit on the Config page and, once the
+// agent has reported the domain's "dom-<id>" artifact, lands as a manual
+// version of that artifact: one pinned model, so the Domains and Config pages
+// show the same state and history. Before the first apply there is no artifact
+// yet, so the override is kept on the domain row until the agent reports one.
 func (s *Server) handleUpdateDomainConfig(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(pathParam(r, "id"), 10, 64)
 	if err != nil {
@@ -935,9 +1103,8 @@ func (s *Server) handleUpdateDomainConfig(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Store the manual override tagged with the serving agent's backend, so the
-	// agent's matching renderer uses it verbatim. Built-in Caddy carries route
-	// JSON; nginx/apache carry their native config text (sent as a JSON string).
+	// Built-in Caddy carries route JSON; nginx/apache carry their native config
+	// text (sent as a JSON string).
 	backend := s.backendForDomain(srv)
 	var content string
 	switch backend {
@@ -948,11 +1115,32 @@ func (s *Server) handleUpdateDomainConfig(w http.ResponseWriter, r *http.Request
 		}
 	default:
 		backend = "caddy"
-		if !json.Valid(req.Config) {
-			writeError(w, http.StatusBadRequest, "invalid JSON config")
+		if len(bytes.TrimSpace(req.Config)) == 0 {
+			writeError(w, http.StatusBadRequest, "config is empty")
 			return
 		}
 		content = string(req.Config)
+	}
+
+	// The agent's current backend decides the format, not the artifact's stored
+	// label: an artifact first applied before the agent reported its proxy kind
+	// can still carry "caddy" on an nginx/apache host, and the reconciler pushes
+	// pinned bytes with the agent's backend too.
+	art, artErr := s.db.GetConfigArtifact(artifactIDForDomainID(id))
+	// Refuse what the agent could never apply before it is pushed and takes
+	// the domain down, with the Config page's rules and messages.
+	if vErr := validateArtifactContent(backend, content); vErr != nil {
+		writeError(w, http.StatusBadRequest, vErr.Error())
+		return
+	}
+
+	if artErr == nil {
+		s.pinDomainArtifact(w, r, dom, art, content)
+		return
+	}
+	if !errors.Is(artErr, db.ErrArtifactNotFound) {
+		writeError(w, http.StatusInternalServerError, "failed to read the domain's config artifact")
+		return
 	}
 
 	dom.ManualConfig = true
@@ -965,13 +1153,45 @@ func (s *Server) handleUpdateDomainConfig(w http.ResponseWriter, r *http.Request
 	}
 
 	s.audit(r, "domain", strconv.FormatInt(id, 10), "update_config", "manual config set")
-	// Same trap as reset: a drift-accepted (manual) artifact outranks the row in
-	// the reconciler, so the OLD manual bytes would keep deploying instead of the
-	// config just stored. Remove it so the push below carries the new override.
-	s.resetDomainArtifact(r, id)
 	s.triggerAgentPush(dom.ServerID)
 
-	writeJSON(w, http.StatusOK, map[string]string{"message": "manual config set"})
+	writeJSON(w, http.StatusOK, map[string]any{"message": "manual config set", "pinned": true})
+}
+
+// pinDomainArtifact stores content as a manual version of the domain's
+// artifact, the same way a raw edit on the Config page does, and clears a raw
+// override left on the domain row so only the artifact decides what is served.
+func (s *Server) pinDomainArtifact(w http.ResponseWriter, r *http.Request, dom *models.Domain, art *models.ConfigArtifact, content string) {
+	wasGenerated := art.Source == models.ArtifactSourceGenerated
+	note := versionNote(noteRawEdit, nil, wasGenerated)
+	ver, changed, err := s.db.StageConfigArtifactVersion(art.ID, content, models.ArtifactSourceManual, actorFromCtx(r), note)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to save the config")
+		return
+	}
+	if dom.ManualConfig || !dom.ProxyConfig.RawConfig.IsZero() {
+		dom.ManualConfig = false
+		dom.ProxyConfig.RawConfig = models.RawConfig{}
+		if err := s.db.UpdateDomain(dom); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to update domain config")
+			return
+		}
+		changed = true
+	}
+	if changed {
+		detail := "raw edit from the domain dialog"
+		if wasGenerated {
+			detail += " (generated → manual)"
+		}
+		s.audit(r, "config_artifact", art.ID, "edit", detail)
+		s.audit(r, "domain", strconv.FormatInt(dom.ID, 10), "update_config", "manual config pinned as "+art.ID)
+		s.pushAgent(art.AgentID)
+	}
+	resp := map[string]any{"message": "manual config set", "pinned": true, "artifact_id": art.ID}
+	if ver != nil {
+		resp["version"] = ver.Version
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // resetDomainArtifact returns the domain's current "dom-<id>" artifact to model

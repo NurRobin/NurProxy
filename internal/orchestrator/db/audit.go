@@ -74,6 +74,11 @@ const auditSeveritySQL = `(CASE
 		THEN 'warn'
 	ELSE 'info' END)`
 
+// AuditAccessActions are audit actions that only looked at something (a log
+// tail, a discovery run whose findings are audited separately). The
+// dashboard keeps them out of its default activity feed.
+var AuditAccessActions = []string{"log_tail_start", "log_tail_stop", "discovery_run"}
+
 // AuditFilter narrows QueryAuditLog. Zero values mean "no filter".
 type AuditFilter struct {
 	// Source is the channel (ui/api/mcp/agent/system/dryrun).
@@ -92,7 +97,10 @@ type AuditFilter struct {
 	// Q matches the action, details, entity id and the resolved name of a
 	// live domain, agent or server, case-insensitively. A deleted domain is
 	// found by the name its own history recorded (create, DNS entries).
-	Q            string
+	Q string
+	// Access "exclude" drops read-only events (AuditAccessActions: a log
+	// tail opened or closed, a discovery run); "only" keeps just those.
+	Access       string
 	Since, Until time.Time
 	Limit        int
 	Offset       int
@@ -137,6 +145,12 @@ func (d *DB) QueryAuditLog(f AuditFilter) ([]models.AuditLogEntry, int, error) {
 	}
 	if len(f.Severities) > 0 {
 		add(auditSeveritySQL+" IN ("+placeholders(len(f.Severities))+")", toAny(f.Severities)...)
+	}
+	switch f.Access {
+	case "exclude":
+		add("action NOT IN ("+placeholders(len(AuditAccessActions))+")", toAny(AuditAccessActions)...)
+	case "only":
+		add("action IN ("+placeholders(len(AuditAccessActions))+")", toAny(AuditAccessActions)...)
 	}
 	if q := strings.TrimSpace(f.Q); q != "" {
 		like := "%" + escapeLike(strings.ToLower(q)) + "%"
@@ -274,17 +288,29 @@ func (d *DB) resolveAuditEntity(k auditEntityKey) auditEntityName {
 		if v, ok := one("SELECT name FROM servers WHERE id = ?", k.id); ok {
 			return auditEntityName{name: v}
 		}
-		return auditEntityName{name: d.lastAuditDetail(k, "create", "update"), gone: true}
+		// Details read "<name> (on <agent>)" or "<name> (imported from …)".
+		name := d.lastAuditDetail(k, "create", "update")
+		if i := strings.Index(name, " ("); i > 0 {
+			name = name[:i]
+		}
+		return auditEntityName{name: name, gone: true}
 	case "provider":
 		if v, ok := one("SELECT name FROM providers WHERE id = ?", k.id); ok {
 			return auditEntityName{name: v}
 		}
-		return auditEntityName{name: d.lastAuditDetail(k, "create", "update", "delete"), gone: true}
+		// Update details list the changed fields, so only create and delete
+		// carry the bare name.
+		return auditEntityName{name: d.lastAuditDetail(k, "create", "delete"), gone: true}
 	case "zone":
 		if v, ok := one("SELECT name FROM zones WHERE id = ?", k.id); ok {
 			return auditEntityName{name: v}
 		}
-		return auditEntityName{gone: true}
+		// Details read "<zone>" or "<zone> (with its provider)".
+		name := d.lastAuditDetail(k, "create", "delete")
+		if i := strings.Index(name, " ("); i > 0 {
+			name = name[:i]
+		}
+		return auditEntityName{name: name, gone: true}
 	case "discovery_source":
 		if v, ok := one("SELECT name FROM discovery_sources WHERE id = ?", k.id); ok {
 			return auditEntityName{name: v}

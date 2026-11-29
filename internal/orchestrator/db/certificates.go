@@ -131,7 +131,8 @@ func (d *DB) upsertCertificate(exec sqlExecer, c *models.Certificate) error {
 			issued_at = excluded.issued_at,
 			expires_at = excluded.expires_at,
 			updated_at = excluded.updated_at,
-			source = excluded.source`,
+			source = excluded.source,
+			keep_imported = CASE WHEN excluded.source = 'imported' THEN certificates.keep_imported ELSE 0 END`,
 		c.ID, c.Host, string(names), isWildcard, c.CertPEM, encKey,
 		c.IssuedAt.UTC().Format(time.RFC3339), expires, now.Format(time.RFC3339), source,
 	)
@@ -402,4 +403,53 @@ func (d *DB) ListCertificateMeta() ([]models.Certificate, error) {
 		certs = append(certs, c)
 	}
 	return certs, rows.Err()
+}
+
+// ErrCertNotImported rejects keeping a certificate that NurProxy issued itself:
+// only an uploaded or adopted certificate can be exempted from renewal.
+var ErrCertNotImported = errors.New("certificate was not uploaded or adopted")
+
+// SetCertKeepImported marks the imported certificate stored for host as kept
+// (central renewal leaves it alone) or releases it back to renewal. It returns
+// ErrCertNotFound without a row and ErrCertNotImported for an ACME certificate.
+func (d *DB) SetCertKeepImported(host string, keep bool) error {
+	v := 0
+	if keep {
+		v = 1
+	}
+	res, err := d.sql.Exec(`UPDATE certificates SET keep_imported = ?, updated_at = ? WHERE host = ? AND source = ?`,
+		v, time.Now().UTC().Format(time.RFC3339), host, models.CertSourceImported)
+	if err != nil {
+		return fmt.Errorf("updating keep flag for %q: %w", host, err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	var source string
+	switch err := d.read.QueryRow("SELECT source FROM certificates WHERE host = ?", host).Scan(&source); {
+	case errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("%w: %s", ErrCertNotFound, host)
+	case err != nil:
+		return fmt.Errorf("reading certificate %q: %w", host, err)
+	}
+	return ErrCertNotImported
+}
+
+// KeptImportedHosts returns the hosts whose imported certificate the operator
+// keeps; central renewal skips them.
+func (d *DB) KeptImportedHosts() (map[string]bool, error) {
+	rows, err := d.read.Query(`SELECT host FROM certificates WHERE keep_imported = 1 AND source = ?`, models.CertSourceImported)
+	if err != nil {
+		return nil, fmt.Errorf("listing kept certificates: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var host string
+		if err := rows.Scan(&host); err != nil {
+			return nil, fmt.Errorf("scanning kept certificate: %w", err)
+		}
+		out[host] = true
+	}
+	return out, rows.Err()
 }
