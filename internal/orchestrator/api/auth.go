@@ -121,6 +121,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 
 	// Create session
 	s.setSessionCookie(w, r)
+	s.rememberDashboardURL(r)
 
 	// Audit log — bootstrap happens through the dashboard, so source is ui.
 	if err := s.db.InsertAuditLog(&models.AuditLogEntry{
@@ -175,6 +176,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	s.loginLimiter.Reset(ip)
 	s.setSessionCookie(w, r)
+	s.rememberDashboardURL(r)
 
 	writeJSON(w, http.StatusOK, map[string]string{"message": "logged in"})
 }

@@ -41,9 +41,14 @@ export const glossary: Record<string, GlossaryEntry> = {
     doc: 'notifications',
   },
   reconciler: {
-    term: 'Reconciler',
-    short: 'The background loop that keeps DNS records and proxy configs matching your desired settings.',
+    term: 'Sync (reconciler)',
+    short: 'The background loop that keeps DNS records and proxy configs matching your settings. A shorter interval fixes drift sooner and calls your DNS provider more often.',
     doc: 'glossary',
+  },
+  'server-discovery': {
+    term: 'Server discovery',
+    short: 'NurProxy asks a source such as Proxmox VE which machines exist and suggests them as servers. Nothing is imported until you pick it.',
+    doc: 'server-discovery',
   },
   'proxy-detection': {
     term: 'Detected proxy',
@@ -72,7 +77,7 @@ export const glossary: Record<string, GlossaryEntry> = {
   },
   'admin-api-key': {
     term: 'Admin API key',
-    short: 'A Bearer token for NurProxy’s own API and the MCP server — programmatic access to this dashboard. Shown once when created. Not a DNS provider token.',
+    short: 'A Bearer token for NurProxy’s own API, the CLI and (when switched on) the MCP endpoint. Shown once when created. Not a DNS provider token.',
     doc: 'security',
   },
   'orchestrator-url': {

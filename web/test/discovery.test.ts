@@ -36,3 +36,50 @@ test('a selected machine without an address blocks the import', () => {
   rows[2].address = '10.0.0.9';
   assert.equal(rowsMissingAddress(rows).length, 0);
 });
+
+test('a machine imported under another agent can be imported again', async () => {
+  const { importItems: items, importedOn } = await import('../src/lib/discovery.ts');
+  const cands: DiscoveryCandidate[] = [
+    { external_id: 'a', name: 'web', addresses: [], suggested_address: '10.0.0.1', imports: [{ server_id: 's1', server_name: 'web', agent_id: 'edge3' }] },
+  ];
+  const rows = initialRows(cands).map((r) => ({ ...r, selected: true }));
+  assert.equal(importedOn(cands[0], 'edge1'), undefined);
+  assert.equal(importedOn(cands[0], 'edge3')?.server_id, 's1');
+  assert.deepEqual(items(rows, cands, 'edge1'), [{ external_id: 'a' }]);
+  assert.deepEqual(items(rows, cands, 'edge3'), []);
+});
+
+test('server addresses: port and URL are refused, pasted URLs are cleaned', async () => {
+  const { serverAddressProblem, cleanPastedAddress, rowsWithBadAddress } = await import('../src/lib/discovery.ts');
+  const cases: [string, 'port' | 'url' | null][] = [
+    ['10.0.0.5', null], ['app.internal', null], ['::1', null], ['', null],
+    ['10.0.0.5:8080', 'port'], ['[::1]:80', 'port'],
+    ['http://10.0.0.5', 'url'], ['10.0.0.5/app', 'url'], ['10.0.0.5 x', 'url'],
+  ];
+  for (const [addr, want] of cases) assert.equal(serverAddressProblem(addr), want, addr);
+  assert.deepEqual(cleanPastedAddress('http://10.0.0.88/app'), { host: '10.0.0.88', port: 80 });
+  assert.deepEqual(cleanPastedAddress('https://grafana.lan:3000/d/x?y=1'), { host: 'grafana.lan', port: 3000 });
+  assert.deepEqual(cleanPastedAddress('10.0.0.5:8080'), { host: '10.0.0.5', port: 8080 });
+  assert.equal(cleanPastedAddress('10.0.0.5'), null);
+  assert.equal(cleanPastedAddress('not an address'), null);
+  const rows = [
+    { external_id: 'a', selected: true, name: 'a', address: '192.168.10.21:8080' },
+    { external_id: 'b', selected: true, name: 'b', address: '192.168.10.22' },
+    { external_id: 'c', selected: false, name: 'c', address: 'http://x' },
+  ];
+  assert.deepEqual(rowsWithBadAddress(rows).map((r) => r.external_id), ['a']);
+});
+
+test('bridges and virtual links sort after LAN interfaces', async () => {
+  const { sortNetworks } = await import('../src/lib/discovery.ts');
+  const nets = [
+    { interface: 'incusbr0', network: '10.10.0.0/24' },
+    { interface: 'docker0', network: '172.17.0.0/16' },
+    { interface: 'eth0', network: 'fd00::/64' },
+    { interface: 'eth0', network: '192.168.1.0/24' },
+    { interface: 'wg0', network: '10.8.0.0/24' },
+  ];
+  assert.deepEqual(sortNetworks(nets).map((n) => `${n.interface} ${n.network}`), [
+    'eth0 192.168.1.0/24', 'wg0 10.8.0.0/24', 'eth0 fd00::/64', 'incusbr0 10.10.0.0/24', 'docker0 172.17.0.0/16',
+  ]);
+});

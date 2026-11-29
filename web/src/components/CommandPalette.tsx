@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'rea
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { BookOpen, Globe, HelpCircle, Palette, Plus, Server as ServerIcon, ServerCog, SunMoon } from 'lucide-react';
+import { Bell, BookOpen, Globe, HelpCircle, KeyRound, LockKeyhole, LogOut, Palette, Plus, Server as ServerIcon, ServerCog, ShieldCheck, SunMoon } from 'lucide-react';
 import { useTheme } from '../lib/theme-context';
 import { useUIVariant, UI_VARIANTS } from '../lib/ui-variant-context';
 import { NAV } from '../shells/nav';
@@ -11,7 +11,7 @@ import { cn } from '../lib/cn';
 import { api } from '../lib/api';
 import { domainFqdn } from '../lib/utils';
 
-type Group = 'domains' | 'agents' | 'servers' | 'navigation' | 'actions' | 'appearance' | 'docs';
+type Group = 'domains' | 'agents' | 'servers' | 'navigation' | 'actions' | 'settings' | 'appearance' | 'docs';
 interface Cmd { id: string; label: string; group: Group; icon: ReactNode; run: () => void; meta?: string; keys?: string[] }
 
 const GROUP_LABEL: Record<Group, string> = {
@@ -20,6 +20,7 @@ const GROUP_LABEL: Record<Group, string> = {
   servers: 'palette.groupServers',
   navigation: 'palette.groupNavigation',
   actions: 'palette.groupActions',
+  settings: 'palette.groupSettings',
   appearance: 'palette.groupAppearance',
   docs: 'palette.groupDocs',
 };
@@ -32,12 +33,21 @@ const OBJECT_LIMIT = 6;
 /** What the palette can jump to, loaded each time it opens. */
 interface Objects { domains: Cmd[]; agents: Cmd[]; servers: Cmd[] }
 
-// rank orders a hit: a key that starts with the query beats one that only
-// contains it; -1 means no match.
+// True when every character of needle appears in hay in order ("sttings"
+// finds "settings"), so a typo or a skipped letter still matches.
+function isSubsequence(needle: string, hay: string): boolean {
+  let i = 0;
+  for (const ch of hay) if (ch === needle[i]) i++;
+  return i === needle.length;
+}
+
+// rank orders a hit: a key that starts with the query beats one that contains
+// it, which beats a loose in-order match; -1 means no match.
 function rank(c: Cmd, needle: string): number {
   const keys = [c.label, ...(c.keys ?? [])].map((k) => k.toLowerCase());
   if (keys.some((k) => k.startsWith(needle))) return 0;
   if (keys.some((k) => k.includes(needle))) return 1;
+  if (needle.length >= 3 && keys.some((k) => isSubsequence(needle, k))) return 2;
   return -1;
 }
 
@@ -76,6 +86,14 @@ export default function CommandPalette() {
     { id: 'go:/help', label: t('common.docs'), group: 'navigation', icon: <HelpCircle className={iconCls} />, run: () => navigate('/help') },
     // Domains opens its create dialog for ?new=1.
     { id: 'new-domain', label: t('palette.newDomain'), group: 'actions', icon: <Plus className={iconCls} />, run: () => navigate('/domains?new=1') },
+    // Settings sections, reached by their anchors.
+    { id: 'set:password', label: t('palette.changePassword'), group: 'settings', icon: <LockKeyhole className={iconCls} />, run: () => navigate('/settings#password'), keys: ['password', 'passwort'] },
+    { id: 'set:api-key', label: t('palette.apiKey'), group: 'settings', icon: <KeyRound className={iconCls} />, run: () => navigate('/settings#api-key'), keys: ['api key', 'token', 'mcp'] },
+    { id: 'set:providers', label: t('palette.addProvider'), group: 'settings', icon: <Globe className={iconCls} />, run: () => navigate('/settings#providers'), keys: ['provider', 'cloudflare', 'dns', 'zone'] },
+    { id: 'set:tls', label: t('palette.tlsEmail'), group: 'settings', icon: <ShieldCheck className={iconCls} />, run: () => navigate('/settings#tls'), keys: ['email', "let's encrypt", 'acme', 'staging'] },
+    { id: 'set:notifications', label: t('palette.notifications'), group: 'settings', icon: <Bell className={iconCls} />, run: () => navigate('/settings#notifications'), keys: ['webhook', 'ntfy', 'discord', 'slack', 'alerts'] },
+    { id: 'set:backup', label: t('palette.backup'), group: 'settings', icon: <ServerCog className={iconCls} />, run: () => navigate('/settings#system'), keys: ['backup', 'version', 'health'] },
+    { id: 'sign-out', label: t('palette.signOut'), group: 'settings', icon: <LogOut className={iconCls} />, run: () => { api.logout().catch(() => undefined).finally(() => window.location.assign('/')); }, keys: ['logout', 'sign out', 'abmelden'] },
     { id: 'theme', label: t('palette.toggleTheme'), group: 'appearance', icon: <SunMoon className={iconCls} />, run: toggleTheme },
     ...UI_VARIANTS.filter((v) => v.id !== variant).map((v): Cmd => ({
       id: `variant:${v.id}`, label: t('palette.switchTo', { name: t(`appearanceVariants.${v.id}.name`) }), group: 'appearance',
@@ -130,7 +148,8 @@ export default function CommandPalette() {
   // default list stays short. Matching objects come first: typing "app1" is
   // almost always "take me to app1".
   const filtered = useMemo(() => {
-    if (!q.trim()) return commands;
+    // Settings targets only join once the user types, like objects and docs.
+    if (!q.trim()) return commands.filter((c) => c.group !== 'settings');
     const needle = q.trim().toLowerCase();
     const docs = TOPICS.map((tp): Cmd => ({
       id: `doc:${tp.slug}`, label: tp.title, group: 'docs', icon: <BookOpen className={iconCls} />, run: () => navigate(`/help/${tp.slug}`),
@@ -142,7 +161,11 @@ export default function CommandPalette() {
       .slice(0, OBJECT_LIMIT)
       .map((h) => h.c);
     const found = objects ? [...hits(objects.domains), ...hits(objects.agents), ...hits(objects.servers)] : [];
-    return [...found, ...[...commands, ...docs].filter((c) => c.label.toLowerCase().includes(needle))];
+    const rest = [...commands, ...docs]
+      .map((c) => ({ c, r: rank(c, needle) }))
+      .filter((h) => h.r >= 0)
+      .map((h) => h.c);
+    return [...found, ...rest];
   }, [q, commands, navigate, objects]);
 
   useEffect(() => {

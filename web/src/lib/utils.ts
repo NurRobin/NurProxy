@@ -7,7 +7,9 @@ import i18n from './i18n';
  */
 export function formatRelativeTime(dateString: string): string {
   const diffSec = Math.round((Date.now() - new Date(dateString).getTime()) / 1000);
-  const rtf = new Intl.RelativeTimeFormat(i18n.resolvedLanguage || 'en', { numeric: 'auto', style: 'narrow' });
+  const lang = i18n.resolvedLanguage || 'en';
+  // German narrow units ("vor 6 m") are ambiguous; short reads "vor 6 Min.".
+  const rtf = new Intl.RelativeTimeFormat(lang, { numeric: 'auto', style: lang.startsWith('de') ? 'short' : 'narrow' });
 
   const abs = Math.abs(diffSec);
   if (abs < 60) return rtf.format(-diffSec, 'second');

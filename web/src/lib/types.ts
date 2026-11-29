@@ -221,6 +221,8 @@ export interface Agent {
   self_update?: AgentSelfUpdate;
   /** The latest upgrade attempt for this agent, if any. */
   upgrade?: AgentUpgrade;
+  /** Unresolved error/critical recovery diagnostics (GET /agents only). */
+  open_issues?: number;
   created_at: string;
   updated_at: string;
   servers?: Server[];
@@ -435,6 +437,8 @@ export interface Server {
   external_id?: string;
   /** Set while the source no longer reports the machine. */
   discovery_missing_since?: string;
+  /** List response only: a cascade delete of this server is in progress. */
+  removing?: boolean;
 }
 
 export interface DiscoveryType {
@@ -486,6 +490,8 @@ export interface DiscoveryCandidate {
   server_id?: string;
   server_name?: string;
   agent_id?: string;
+  /** Every server imported from the machine, one per agent at most. */
+  imports?: { server_id: string; server_name: string; agent_id: string }[];
 }
 
 export interface DiscoveryView {
@@ -634,6 +640,12 @@ export interface AuditLogEntry {
   source?: string;
   details?: string;
   created_at: string;
+  /** Derived from the action: info, warn or error. */
+  severity?: 'info' | 'warn' | 'error';
+  /** Readable subject (FQDN, agent or server name), resolved server-side. */
+  entity_name?: string;
+  /** The subject no longer exists: show its name without a link. */
+  entity_gone?: boolean;
 }
 
 export interface Setting {
@@ -758,4 +770,36 @@ export interface ConfigArtifactVersion {
   actor?: string;
   note?: string;
   created_at: string;
+}
+
+/** Lifecycle state of a certificate (F4). 'expiring' = under 14 days left;
+ *  'none' = the domain gets no certificate from NurProxy (proxy TLS / TLS off). */
+export type CertificateState = 'valid' | 'expiring' | 'expired' | 'failed' | 'backoff' | 'pending' | 'missing' | 'none';
+
+/** One certificate host as GET /certificates and /domains/{id}/certificate report it. */
+export interface CertificateInfo {
+  host: string;
+  domain_ids: number[];
+  domains: string[];
+  names: string[];
+  is_wildcard: boolean;
+  source: 'acme' | 'imported' | 'adopted' | 'dryrun' | '';
+  issuer: string;
+  staging: boolean;
+  issued_at?: string;
+  expires_at?: string;
+  renew_after?: string;
+  state: CertificateState;
+  last_error?: string;
+  last_error_at?: string;
+  next_attempt_at?: string;
+  /** Domains of the same zone that share this wildcard certificate. */
+  shared_with?: number;
+  /** Cert-only domains: where the agent installs the bundle (default data dir). */
+  cert_path?: string;
+  key_path?: string;
+  /** Agent the adopted certificate came from, with its path on that host. */
+  adopted_from?: string;
+  /** Issuance waits for a possible adoption from disk until this instant. */
+  adoption_hold_until?: string;
 }

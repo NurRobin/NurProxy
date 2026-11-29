@@ -15,11 +15,24 @@ import serverDiscovery from '../../../wiki/server-discovery.md?raw';
 import troubleshooting from '../../../wiki/troubleshooting.md?raw';
 import cli from '../../../wiki/cli.md?raw';
 import notifications from '../../../wiki/notifications.md?raw';
+import backup from '../../../wiki/backup.md?raw';
+import certificates from '../../../wiki/certificates.md?raw';
+import activityDoc from '../../../wiki/activity.md?raw';
 
-/** Sidebar sections; labels live in locales under help.groups.<id>. */
+/** Sidebar sections. */
 export type TopicGroup = 'start' | 'concepts' | 'operations' | 'reference' | 'troubleshooting';
 
 export const TOPIC_GROUPS: TopicGroup[] = ['start', 'concepts', 'operations', 'reference', 'troubleshooting'];
+
+// The docs are English only, so their section titles stay English in every
+// UI language instead of mixing German headings with English pages.
+export const TOPIC_GROUP_TITLES: Record<TopicGroup, string> = {
+  start: 'Getting started',
+  concepts: 'Concepts',
+  operations: 'Operations',
+  reference: 'Reference',
+  troubleshooting: 'Troubleshooting',
+};
 
 export interface Topic {
   slug: string;
@@ -36,14 +49,17 @@ export const TOPICS: Topic[] = [
   { slug: 'agents', title: 'Agents', group: 'concepts', blurb: 'Register, approve, and manage edge servers.', content: agentsDoc },
   { slug: 'servers', title: 'Servers', group: 'concepts', blurb: 'Backends an agent forwards to, and config suggestions.', content: serversDoc },
   { slug: 'domains', title: 'Domains', group: 'concepts', blurb: 'Proxy a subdomain to a server, plus advanced config.', content: domainsDoc },
+  { slug: 'certificates', title: 'Certificates', group: 'concepts', blurb: 'HTTPS certificates: states, renewal, failures, staging.', content: certificates },
   { slug: 'dns-modes', title: 'DNS modes', group: 'concepts', blurb: 'Static vs DDNS — which to choose.', content: dnsModes },
   { slug: 'failover', title: 'Failover', group: 'concepts', blurb: 'Move a domain to a backup agent when its agent goes down.', content: failoverDoc },
   { slug: 'agent-upgrades', title: 'Agent upgrades', group: 'operations', blurb: 'Upgrade agents from the dashboard, safely and one at a time.', content: agentUpgrades },
   { slug: 'server-discovery', title: 'Server discovery (Proxmox)', group: 'operations', blurb: 'Import VMs and containers from Proxmox VE as servers.', content: serverDiscovery },
   { slug: 'existing-proxies', title: 'Managing existing proxies', group: 'operations', blurb: 'Built-in vs Existing, and the apply-code flow.', content: existingProxies },
   { slug: 'existing-proxy-permissions', title: 'Existing-mode permissions', group: 'operations', blurb: 'Least-privilege grants for nginx/Apache, no blanket sudo.', content: existingProxyPermissions },
+  { slug: 'activity', title: 'Activity', group: 'operations', blurb: 'What happened, filtered to problems or one object.', content: activityDoc },
   { slug: 'notifications', title: 'Notifications', group: 'operations', blurb: 'Alerts to a webhook, ntfy, Discord or Slack.', content: notifications },
   { slug: 'security', title: 'Security', group: 'operations', blurb: 'Passwords, tokens, API keys, agent trust.', content: security },
+  { slug: 'backup', title: 'Backup & restore', group: 'operations', blurb: 'Back up the orchestrator and bring it back on a new host.', content: backup },
   { slug: 'cli', title: 'CLI', group: 'reference', blurb: 'Headless setup and the apply-code flow from a shell.', content: cli },
   { slug: 'glossary', title: 'Glossary', group: 'reference', blurb: 'Every term in one place.', content: glossary },
   { slug: 'agent-reachability', title: "Agent can't connect", group: 'troubleshooting', blurb: 'Fix the #1 setup snag: the orchestrator URL.', content: agentReachability },

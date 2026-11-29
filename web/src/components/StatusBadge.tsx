@@ -1,4 +1,5 @@
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import { Link } from 'react-router-dom';
 import type { Attention } from '../lib/attention';
 import { cn } from '../lib/cn';
@@ -73,6 +74,39 @@ const CHIP_SIZE = {
   lg: 'min-h-11 px-4 py-2 text-base',
 } as const;
 
+/** One chip per kind of problem, worst first, each with the page where it is fixed. */
+function attentionChipList(a: Attention, t: TFunction) {
+  const chips: { key: string; to: string; tone: keyof typeof CHIP_TONE; label: string }[] = [];
+  const agentLink = (id: string | undefined, fallback: string) => (id ? `/agents?agent=${encodeURIComponent(id)}` : fallback);
+  if (a.caUnreachable) chips.push({ key: 'ca', to: '/certificates', tone: 'danger', label: t('attention.caUnreachable') });
+  if (a.agentsOffline) {
+    const label = t('attention.agentsOffline', { count: a.agentsOffline });
+    chips.push({ key: 'ao', to: agentLink(a.offlineAgentId, '/agents?status=offline'), tone: 'danger', label: a.affectedDomains ? `${label} · ${t('attention.affected', { count: a.affectedDomains })}` : label });
+  }
+  if (a.agentsProxyDown) {
+    const label = t('attention.proxyDown', { count: a.agentsProxyDown });
+    chips.push({ key: 'pd', to: agentLink(a.proxyDownAgentId, '/agents?status=error'), tone: 'danger', label: a.proxyDownDomains ? `${label} · ${t('attention.affected', { count: a.proxyDownDomains })}` : label });
+  }
+  if (a.domainErrors) chips.push({ key: 'de', to: '/domains?status=error', tone: 'danger', label: t('attention.domainErrors', { count: a.domainErrors }) });
+  if (a.agentErrors) chips.push({ key: 'ae', to: '/agents?status=error', tone: 'danger', label: t('attention.agentErrors', { count: a.agentErrors }) });
+  if (a.agentsWithIssues) {
+    chips.push({
+      key: 'ai',
+      to: a.issueAgentId ? `${agentLink(a.issueAgentId, '')}#recovery` : '/agents?status=error',
+      tone: 'danger',
+      label: a.agentsWithIssues === 1 ? t('attention.issues', { count: a.issues }) : t('attention.agentsWithIssues', { count: a.agentsWithIssues }),
+    });
+  }
+  if (a.certsFailing) chips.push({ key: 'cf', to: '/certificates', tone: 'danger', label: t('attention.certsFailing', { count: a.certsFailing }) });
+  if (a.applyFailed) chips.push({ key: 'af', to: a.applyFailedId ? `/config?artifact=${encodeURIComponent(a.applyFailedId)}` : '/config', tone: 'danger', label: t('attention.applyFailed', { count: a.applyFailed }) });
+  if (a.noAcmeEmail) chips.push({ key: 'em', to: '/settings#tls', tone: 'warning', label: t('attention.noAcmeEmail') });
+  if (a.certsExpiring) chips.push({ key: 'ce', to: '/certificates', tone: 'warning', label: t('attention.certsExpiring', { count: a.certsExpiring }) });
+  if (a.domainDegraded) chips.push({ key: 'dd', to: '/domains?status=degraded', tone: 'warning', label: t('attention.domainDegraded', { count: a.domainDegraded }) });
+  if (a.agentsDegraded) chips.push({ key: 'ad', to: '/agents?status=degraded', tone: 'warning', label: t('attention.agentsDegraded', { count: a.agentsDegraded }) });
+  if (a.drifted) chips.push({ key: 'dr', to: '/config?drift=1', tone: 'warning', label: t('attention.drifted', { count: a.drifted }) });
+  return chips;
+}
+
 /**
  * One link per kind of problem, worst first, each opening the filtered list
  * where it can be fixed. Domain and agent problems stay separate chips so the
@@ -80,17 +114,7 @@ const CHIP_SIZE = {
  */
 export function AttentionChips({ attention: a, dim = false, size = 'md' }: { attention: Attention; dim?: boolean; size?: keyof typeof CHIP_SIZE }) {
   const { t } = useTranslation();
-  const chips: { key: string; to: string; tone: keyof typeof CHIP_TONE; label: string }[] = [];
-  if (a.domainErrors) chips.push({ key: 'de', to: '/domains?status=error', tone: 'danger', label: t('attention.domainErrors', { count: a.domainErrors }) });
-  if (a.agentsOffline) {
-    const label = t('attention.agentsOffline', { count: a.agentsOffline });
-    chips.push({ key: 'ao', to: '/agents?status=offline', tone: 'danger', label: a.affectedDomains ? `${label} · ${t('attention.affected', { count: a.affectedDomains })}` : label });
-  }
-  if (a.agentErrors) chips.push({ key: 'ae', to: '/agents', tone: 'danger', label: t('attention.agentErrors', { count: a.agentErrors }) });
-  if (a.applyFailed) chips.push({ key: 'af', to: a.applyFailedId ? `/config?artifact=${encodeURIComponent(a.applyFailedId)}` : '/config', tone: 'danger', label: t('attention.applyFailed', { count: a.applyFailed }) });
-  if (a.domainDegraded) chips.push({ key: 'dd', to: '/domains?status=degraded', tone: 'warning', label: t('attention.domainDegraded', { count: a.domainDegraded }) });
-  if (a.agentsDegraded) chips.push({ key: 'ad', to: '/agents?status=degraded', tone: 'warning', label: t('attention.agentsDegraded', { count: a.agentsDegraded }) });
-  if (a.drifted) chips.push({ key: 'dr', to: '/config?drift=1', tone: 'warning', label: t('attention.drifted', { count: a.drifted }) });
+  const chips = attentionChipList(a, t);
   if (chips.length === 0) return null;
   return (
     <ul className={cn('flex flex-wrap gap-2', dim && 'opacity-60')}>

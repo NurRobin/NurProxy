@@ -70,7 +70,7 @@ func TestEditArtifactContent_goesApplying(t *testing.T) {
 	seedArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
 
 	w := doRequest(t, h, "PUT", "/api/v1/artifacts/dom-1/content",
-		map[string]string{"content": "{\n  \"handle\": [\"x\"]\n}"}, cookie)
+		map[string]string{"content": "{\n  \"handle\": [{\"handler\": \"static_response\"}]\n}"}, cookie)
 	if w.Code != http.StatusOK {
 		t.Fatalf("edit: %d %s", w.Code, w.Body.String())
 	}

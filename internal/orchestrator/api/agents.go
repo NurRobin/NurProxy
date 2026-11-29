@@ -63,6 +63,9 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	type agentResponse struct {
 		models.Agent
 		Zones []models.Zone `json:"zones"`
+		// OpenIssues counts unresolved error/critical recovery diagnostics, so the
+		// list can colour an agent that is online but has something broken.
+		OpenIssues int `json:"open_issues"`
 	}
 	resp := make([]agentResponse, len(agents))
 	for i, a := range agents {
@@ -75,11 +78,29 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		}
 		a.VersionStatus = s.agentVersionStatus(a.Version)
 		resp[i] = agentResponse{
-			Agent: a,
-			Zones: zones,
+			Agent:      a,
+			Zones:      zones,
+			OpenIssues: s.openIssueCount(a.ID),
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// openIssueCount returns how many unresolved diagnostics of an agent are
+// error or critical. Warnings and info do not count: they never mean that
+// something is not served. A lookup failure counts as zero.
+func (s *Server) openIssueCount(agentID string) int {
+	diags, err := s.db.ListDiagnostics(agentID, false)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, d := range diags {
+		if d.Severity == recoverymodel.SeverityError || d.Severity == recoverymodel.SeverityCritical {
+			n++
+		}
+	}
+	return n
 }
 
 // POST /api/v1/agents/register — called BY the agent during adoption.

@@ -19,10 +19,20 @@ route.
 
 ## Proxy settings
 
-- **Force HTTPS** — redirect plain `http://` requests to `https://`. On by default.
+The **General** tab holds what most domains need: target server, port, scheme,
+WebSocket and Force HTTPS. Cloudflare proxy, the zone wildcard certificate, max
+body size and the log options are in **Advanced**, above the raw config.
+
+- **Force HTTPS** — redirect plain `http://` requests to `https://`. On by default
+  once a Let's Encrypt email is set; without one it starts off, because no
+  certificate can be issued yet.
 - **WebSocket** — allow long-lived connections (chat, live updates) to pass through.
-- **Max body size** — the largest request the proxy accepts, e.g. `100mb`. Raise it
-  for large uploads; leave blank for the default.
+- **Cloudflare proxy** — *DNS only* (grey cloud, the default for new domains) or
+  *Proxied* (orange cloud). Domains created before this setting existed show
+  *Not set* and keep whatever the record has on Cloudflare.
+- **Max body size** — the largest request the proxy accepts: a number with an
+  optional unit, e.g. `10m`, `1g`; `0` means unlimited. Raise it for large
+  uploads; leave blank for the default.
 - **Custom request headers** — extra headers added to requests sent upstream.
 
 ## Path routes
@@ -110,13 +120,15 @@ shortcut. A refused combination returns `400` with a message that starts with
 
 ## Advanced: manual Caddy config
 
-The **Advanced** tab lets you edit the raw Caddy JSON for a domain. This overrides
-the automatic config entirely. It's an expert escape hatch — the editor validates
-the JSON before saving and tells you if it's malformed. While an override is
-active, the dialog says so above its tabs and the domain list marks the domain
-**Manual**: changes in General, Headers and Path routes are stored but do not take
-effect. Use **Reset to generated** (it asks first) to drop the override and go
-back to the generated config.
+The **Raw config** section at the bottom of the **Advanced** tab lets you edit the
+raw Caddy JSON for a domain. **Save and pin** overrides the automatic config
+entirely. It's an expert escape hatch — the editor validates the JSON before
+saving and tells you if it's malformed. While the route is pinned, the dialog
+says so above its tabs and the domain list marks the domain **Pinned**: changes
+in General, Headers, Path routes and Advanced are stored but do not take effect.
+**Reset to settings** (it asks first) regenerates the route from the settings;
+the pinned version stays in the config history (**Config & history** in the
+dialog header).
 
 ## Advanced: raw nginx config
 
@@ -201,5 +213,39 @@ active agent goes offline. See [Failover to a second agent](failover).
 
 - **Pending** — being created or synced.
 - **Active** — DNS and proxy are live.
+- **Limited** — served, but not as configured, e.g. no certificate yet so only
+  plain HTTP works.
+- **Not served** — the agent that serves the domain is offline or its proxy is
+  not running. Such domains never count as Active, on this page or on the
+  Overview.
 - **Error** — something failed; the domain's settings show the message.
 - **Deleting** — being torn down.
+
+The **HTTPS** column shows the certificate state (valid, expires soon, missing,
+failed); the **Certificate** tab of a domain has the details and *Renew now*.
+A **Pinned** chip means the route is served from a hand-edited config (see
+[Config](config)); the target column then shows where that config really
+sends traffic. A **Drift** chip means someone changed the route on the host:
+pushes for it are paused until the change is reviewed on the Config page.
+
+## When something fails
+
+The domain dialog shows the reason with the fix next to it:
+
+- **Try again** runs the domain's work again right away instead of at the next
+  reconcile cycle: route push to its agent(s), DNS pass and, for central TLS,
+  certificate issuance.
+- A DNS record that already exists offers **Take over DNS…**.
+- A rejected DNS token (401/403) links to **Check DNS provider** in Settings.
+- A failed apply links to **View config** (the route's config and history).
+- An offline agent shows when it was last seen and links to it.
+
+API: `POST /api/v1/domains/{id}/retry` answers
+`{"message", "pushed": [agent names], "offline": [agent names], "dns": bool,
+"certificate": bool}`. Agents that are offline are listed in `offline` instead
+of being pushed; they get the change when they reconnect. A domain that is
+being deleted is refused with `409`. Every retry is written to the audit log
+(`retry`).
+
+Links: `/domains?edit=<id>&tab=general|headers|routes|failover|certificate|advanced`
+opens a domain's dialog on that tab, and the URL keeps both while it is open.

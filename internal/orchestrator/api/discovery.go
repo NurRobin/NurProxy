@@ -368,13 +368,27 @@ func (s *Server) handleImportServers(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.loadDiscoverySource(w, req.SourceID); !ok {
 		return
 	}
+	// Errors name the machine the way the dashboard lists it, not by its
+	// external id ("web01: address must not include a port …").
+	names := map[string]string{}
+	if v, err := s.discovery.View(req.SourceID); err == nil {
+		for _, c := range v.Candidates {
+			names[c.ExternalID] = c.Name
+		}
+	}
 	for i := range req.Items {
 		req.Items[i].Address = strings.TrimSpace(req.Items[i].Address)
 		if req.Items[i].Address == "" {
 			continue
 		}
 		if err := validateServerAddress(req.Items[i].Address); err != nil {
-			writeError(w, http.StatusBadRequest, req.Items[i].ExternalID+": "+err.Error())
+			label := req.Items[i].ExternalID
+			if n := strings.TrimSpace(req.Items[i].Name); n != "" {
+				label = n
+			} else if n := names[label]; n != "" {
+				label = n
+			}
+			writeError(w, http.StatusBadRequest, label+": "+err.Error())
 			return
 		}
 	}

@@ -10,12 +10,21 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/notifier"
 	"github.com/NurRobin/NurProxy/internal/notifier/webhook"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/shared/auth"
+	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
+
+// caFailingSince remembers, per server, the probe time at which the ACME CA
+// was first seen unreachable in the current outage. It is cleared on the
+// first successful probe. Observed when /health is read (the dashboard polls
+// it), so it is the earliest failing probe anyone looked at.
+var caFailingSince sync.Map // *Server -> time.Time
 
 // GET /api/v1/health — liveness + a real database check. Returns 503 (not 200)
 // when the DB is unreachable, so a load balancer or monitor can detect a wedged
@@ -25,6 +34,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	checks := map[string]string{"database": "ok"}
+	since := map[string]string{}
 	// ACME-CA reachability (#91): a CA-egress problem on the orchestrator host
 	// is surfaced here (and as a dashboard banner) so it can never be mistaken
 	// for per-domain issuance flakiness. Absent when not wired (ACME dry-run) or
@@ -33,8 +43,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		if st := s.caStatus(); !st.CheckedAt.IsZero() {
 			if st.OK {
 				checks["acme_ca"] = "ok"
+				caFailingSince.Delete(s)
 			} else {
 				checks["acme_ca"] = st.Detail
+				first, _ := caFailingSince.LoadOrStore(s, st.CheckedAt)
+				since["acme_ca"] = first.(time.Time).UTC().Format(time.RFC3339)
 			}
 		}
 	}
@@ -56,9 +69,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	resp := map[string]any{
-		"status":       "ok",
-		"version":      s.version,
-		"checks":       checks,
+		"status":  "ok",
+		"version": s.version,
+		"checks":  checks,
+		// since: when a failing check was first seen failing (RFC 3339), so the
+		// dashboard can say "since 14:20" instead of only "failing".
+		"since":        since,
 		"dry_run":      s.dnsDryRun || s.acmeDryRun || (s.discovery != nil && s.discovery.DryRun()),
 		"dns_dry_run":  s.dnsDryRun,
 		"acme_dry_run": s.acmeDryRun,
@@ -78,37 +94,87 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// GET /api/v1/audit-log — supports ?limit=&offset= pagination.
+// GET /api/v1/audit-log — newest first, paginated with ?limit=&offset=.
+// Filters (all optional, combined with AND): source, entity_type (comma
+// list), entity_id, result=error|ok, severity (comma list of
+// info|warn|error), q (text search incl. resolved names), since/until
+// (RFC 3339). Each entry carries its severity and the resolved entity name.
 func (s *Server) handleAuditLog(w http.ResponseWriter, r *http.Request) {
-	limit := 50
-	offset := 0
+	q := r.URL.Query()
+	f := db.AuditFilter{
+		Limit:    50,
+		Source:   q.Get("source"), // ui|api|mcp|agent|system|dryrun
+		EntityID: strings.TrimSpace(q.Get("entity_id")),
+		Q:        q.Get("q"),
+	}
 
-	if l := r.URL.Query().Get("limit"); l != "" {
+	if l := q.Get("limit"); l != "" {
 		if v, err := strconv.Atoi(l); err == nil && v > 0 && v <= 1000 {
-			limit = v
+			f.Limit = v
 		}
 	}
-	if o := r.URL.Query().Get("offset"); o != "" {
+	if o := q.Get("offset"); o != "" {
 		if v, err := strconv.Atoi(o); err == nil && v >= 0 {
-			offset = v
+			f.Offset = v
+		}
+	}
+	f.EntityTypes = splitList(q.Get("entity_type"))
+	switch res := q.Get("result"); res {
+	case "", "error", "ok":
+		f.Result = res
+	default:
+		writeError(w, http.StatusBadRequest, "result must be error or ok")
+		return
+	}
+	for _, sev := range splitList(q.Get("severity")) {
+		if sev != db.AuditSeverityInfo && sev != db.AuditSeverityWarn && sev != db.AuditSeverityError {
+			writeError(w, http.StatusBadRequest, "severity must be info, warn or error")
+			return
+		}
+		f.Severities = append(f.Severities, sev)
+	}
+	for _, p := range []struct {
+		name string
+		dst  *time.Time
+	}{{"since", &f.Since}, {"until", &f.Until}} {
+		if v := q.Get(p.name); v != "" {
+			t, err := time.Parse(time.RFC3339, v)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, p.name+" must be an RFC 3339 time")
+				return
+			}
+			*p.dst = t
 		}
 	}
 
-	source := r.URL.Query().Get("source") // optional: ui|api|mcp|agent|system
-
-	entries, total, err := s.db.ListAuditLogFiltered(source, limit, offset)
+	entries, total, err := s.db.QueryAuditLog(f)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list audit log")
 		return
+	}
+	s.db.ResolveAuditEntities(entries)
+	if entries == nil {
+		entries = []models.AuditLogEntry{}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"entries": entries,
 		"total":   total,
-		"limit":   limit,
-		"offset":  offset,
-		"source":  source,
+		"limit":   f.Limit,
+		"offset":  f.Offset,
+		"source":  f.Source,
 	})
+}
+
+// splitList splits a comma-separated query value, dropping empty items.
+func splitList(v string) []string {
+	var out []string
+	for _, p := range strings.Split(v, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // apiKeyHintSetting stores a short display preview ("abcd…wxyz") written at

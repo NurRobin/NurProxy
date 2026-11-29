@@ -2,9 +2,10 @@ import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import HelpTip from './HelpTip';
 import Button from './Button';
-import { cn } from '../lib/cn';
 
 interface SettingsSectionProps {
+  /** Anchor for deep links (/settings#tls) and the section nav. */
+  id?: string;
   title: string;
   /** Slug in the wiki glossary the title links to. */
   help?: string;
@@ -24,11 +25,12 @@ interface SettingsSectionProps {
  * (4px title → description, 16px between body blocks) so every section, also
  * the ones rendered by other components, is built the same way.
  */
-export default function SettingsSection({ title, help, description, action, footer, children }: SettingsSectionProps) {
+export default function SettingsSection({ id, title, help, description, action, footer, children }: SettingsSectionProps) {
+  const headingId = id ? `${id}-title` : undefined;
   return (
-    <section className="rounded-xl border border-border bg-surface p-4 shadow-card sm:p-6">
+    <section id={id} aria-labelledby={headingId} className="scroll-mt-20 rounded-xl border border-border bg-surface p-4 shadow-card sm:p-6">
       <div className="flex items-center justify-between gap-4">
-        <h2 className="flex min-w-0 items-center gap-1.5 text-lg font-semibold text-fg">{title}{help && <HelpTip term={help} />}</h2>
+        <h2 id={headingId} className="flex min-w-0 items-center gap-1.5 text-lg font-semibold text-fg">{title}{help && <HelpTip term={help} />}</h2>
         {action && <div className="flex-shrink-0">{action}</div>}
       </div>
       {description && <p className="mt-1 max-w-prose text-sm text-fg-muted">{description}</p>}
@@ -43,16 +45,16 @@ export default function SettingsSection({ title, help, description, action, foot
 }
 
 /**
- * Footer of a section that holds server settings: says whether there are
- * unsaved changes (which also explains a disabled Save) next to the button.
+ * Footer of a section that holds server settings: marks unsaved changes next
+ * to the Save button. A clean section shows only the (disabled) button.
  */
 export function SaveFooter({ dirty, saving, onSave, disabled }: { dirty: boolean; saving: boolean; onSave: () => void; disabled?: boolean }) {
   const { t } = useTranslation();
   return (
     <>
-      <span className={cn('inline-flex items-center gap-1.5 text-xs', dirty ? 'text-warning-fg' : 'text-fg-muted')} aria-live="polite">
+      <span className="inline-flex items-center gap-1.5 text-xs text-warning-fg" aria-live="polite">
         {dirty && <span className="h-1.5 w-1.5 rounded-full bg-warning" aria-hidden="true" />}
-        {dirty ? t('settings.unsaved') : t('settings.noChanges')}
+        {dirty && t('settings.unsaved')}
       </span>
       <Button onClick={onSave} loading={saving} disabled={!dirty || disabled} className="max-sm:h-10">{t('common.save')}</Button>
     </>

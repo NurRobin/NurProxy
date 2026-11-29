@@ -34,8 +34,15 @@ manages it.
 **DNS mode** — Static (fixed IP) or DDNS (agent updates its record as its IP
 changes). See [DNS modes](dns-modes).
 
-**Reconciler** — the background loop that keeps live DNS records and proxy configs
-matching your desired settings. Its interval is set in Settings.
+**Sync (reconciler)** — the background loop that keeps live DNS records and proxy
+configs matching your desired settings. Its interval is set in **Settings → Sync**
+(German UI: "Abgleich").
+
+**MCP endpoint** — optional `/mcp` endpoint that lets AI tools manage NurProxy
+with the admin API key. Off by default. See [Security](security#mcp-endpoint).
+
+**Dashboard link** — the address alerts link back to (setting `dashboard_url`).
+See [Notifications](notifications).
 
 **Force HTTPS** — automatically redirect `http://` to `https://`.
 

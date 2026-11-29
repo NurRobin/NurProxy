@@ -4,7 +4,7 @@ import { ChevronRight, CircleCheck, TriangleAlert } from 'lucide-react';
 import type { Agent, HardRecoveryPlan, RecoveryDiagnostic, RecoveryHelperStatus, RecoveryOperation } from '../lib/types';
 import { api } from '../lib/api';
 import { formatRelativeTime } from '../lib/utils';
-import { diagnosticActionVisible, diagnosticBreaker, diagnosticLocation, diagnosticResolutionLabelKey, diagnosticStateLabelKey, hardPlanAvailability, helperBootstrapCommand, newestHardPlan, parseHelperHello, recoveryErrorCode, recoveryHistory, RecoveryHistoryCardSummary, recoveryOperationTerminal, repairAvailability, type RecoveryErrorKind } from '../lib/recovery-ui';
+import { diagnosticBreaker, diagnosticHostPath, diagnosticLocation, diagnosticResolutionLabelKey, diagnosticStateLabelKey, hardPlanAvailability, helperBootstrapCommand, helperEnrollmentNeeded, newestHardPlan, parseHelperHello, recoveryErrorCode, recoveryHistory, RecoveryHistoryCardSummary, recoveryOperationTerminal, repairAvailability, type RecoveryErrorKind } from '../lib/recovery-ui';
 import { usePolling } from '../lib/usePolling';
 import { useToast, errMessage } from './toast-context';
 import Button from './Button';
@@ -12,6 +12,7 @@ import Callout from './Callout';
 import { CommandBlock } from './CommandBlock';
 import ConfirmDialog from './ConfirmDialog';
 import { Select, Textarea } from './Field';
+import { LogLinks } from './LogTailViewer';
 
 interface RecoveryPanelProps {
   agent: Agent;
@@ -189,6 +190,10 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
 
   const activeDiagnostics = diagnostics.filter((diagnostic) => activeIDs.has(diagnostic.id));
   const resolvedDiagnostics = diagnostics.filter((diagnostic) => !activeIDs.has(diagnostic.id));
+  // The helper pins an existing nginx or apache; for anything else it has nothing to do.
+  const helperKind = agent.proxy_mode === 'existing' && (agent.proxy_detection?.kind === 'nginx' || agent.proxy_detection?.kind === 'apache')
+    ? agent.proxy_detection.kind : undefined;
+  const helperNeeded = helperEnrollmentNeeded(activeDiagnostics);
 
   function renderDiagnostic(diagnostic: RecoveryDiagnostic) {
     const isActive = activeIDs.has(diagnostic.id);
@@ -202,6 +207,14 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
     const hardPlan = newestHardPlan(hardPlans, diagnostic.id);
     const hardAvailability = hardPlanAvailability(diagnostic, hardPlan);
     const resolutionLabelKey = diagnosticResolutionLabelKey(diagnostic);
+    // manualOnly: NurProxy has no action for this finding (not its file, or a
+    // privileged change without a helper plan); the operator fixes it on the host.
+    const manualOnly = diagnostic.hard_change
+      ? !hardPlan && (!diagnostic.repair_eligible || !helperStatus?.enrolled)
+      : diagnostic.ownership !== 'nurproxy' || !diagnostic.proposed_action;
+    const repairOffered = !manualOnly && (diagnostic.hard_change || !!diagnostic.proposed_action);
+    const hostPath = diagnosticHostPath(diagnostic);
+    const evidenceLine = diagnostic.evidence.split('\n').map((l) => l.trim()).find(Boolean) ?? '';
     return (
       <article key={diagnostic.id} className="rounded-lg border border-border bg-surface-2 p-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -216,13 +229,10 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
                   severityTone(diagnostic.severity) === 'warning' ? 'bg-warning-soft text-warning-fg' : 'bg-info-soft text-info-fg'
                 }`}>{t(`recovery.severity.${diagnostic.severity}`)}</span>
               )}
-              <code className="font-mono text-xs text-fg-faint">{diagnostic.code}</code>
             </div>
             <p className="mt-2 font-medium text-fg">{diagnostic.summary}</p>
             <p className="mt-1 text-xs text-fg-faint">
-              {t('recovery.ownership')}: {t(`recovery.ownershipValues.${diagnostic.ownership}`)}
-              {diagnostic.ownership_confidence && ` (${t(`recovery.ownershipConfidence.${diagnostic.ownership_confidence}`)})`}
-              {' · '}{diagnostic.subsystem} · {t('recovery.lastSeen')} {formatRelativeTime(diagnostic.last_seen_at)} · {t('recovery.occurrences', { count: diagnostic.occurrences })}
+              {t('recovery.lastSeen')} {formatRelativeTime(diagnostic.last_seen_at)} · {t('recovery.occurrences', { count: diagnostic.occurrences })}
             </p>
             {!isActive && resolutionLabelKey && (
               <p className="mt-2 text-xs font-medium text-success-fg">{t('recovery.resolvedBecause')}: {t(resolutionLabelKey)}</p>
@@ -230,8 +240,11 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
             {related[0] && (
               <p className="mt-2 text-xs text-fg-muted"><RecoveryHistoryCardSummary operation={related[0]} translate={(key) => t(key)} formatTime={formatRelativeTime} /></p>
             )}
+            {isActive && related[0] && (related[0].state === 'rolled_back' || related[0].state === 'rollback_failed') && (
+              <LogLinks agent={agent} kinds={['agent']} className="mt-2 flex" />
+            )}
           </div>
-          {diagnosticActionVisible(diagnostic) && (
+          {repairOffered && (
             diagnostic.hard_change ? (
               <Button
                 size="sm"
@@ -245,18 +258,28 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
               </Button>
             ) : (
               <Button size="sm" disabled={!availability.enabled} onClick={() => setRepair(diagnostic)} title={availability.reason ? t(`recovery.reasons.${availability.reason}`) : undefined}>
-                {diagnostic.ownership !== 'nurproxy' || !diagnostic.proposed_action
-                  ? t('recovery.hardDisabled')
-                  : validationEscape ? t('recovery.validateRepair') : t('recovery.repair')}
+                {validationEscape ? t('recovery.validateRepair') : t('recovery.repair')}
               </Button>
             )
           )}
         </div>
 
-        {isActive && diagnostic.hard_change && !hardAvailability.enabled && hardAvailability.reason && (
+        {/* Nothing NurProxy can run: say so in plain words and point at the file. */}
+        {isActive && manualOnly && (
+          <div className="mt-3 rounded-md border border-border bg-surface px-3 py-2 text-xs text-fg-muted">
+            <p>{t('recovery.manualFix')}</p>
+            {hostPath && (
+              <p className="mt-1">
+                {t('recovery.onHost')} <code className="break-all font-mono text-fg">{hostPath}</code>
+              </p>
+            )}
+            {evidenceLine && <p className="mt-1 break-words font-mono text-fg-faint">{evidenceLine}</p>}
+          </div>
+        )}
+        {isActive && !manualOnly && diagnostic.hard_change && !hardAvailability.enabled && hardAvailability.reason && (
           <p className="mt-3 text-xs text-fg-muted">{t(`recovery.reasons.${hardAvailability.reason}`, { defaultValue: diagnostic.repair_refusal_code || hardAvailability.reason })}</p>
         )}
-        {isActive && !diagnostic.hard_change && !availability.enabled && availability.reason && (
+        {isActive && !manualOnly && !diagnostic.hard_change && !availability.enabled && availability.reason && (
           <p className="mt-3 text-xs text-fg-muted">{t(`recovery.reasons.${availability.reason}`)}</p>
         )}
 
@@ -287,6 +310,11 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
           </summary>
           <div className="mt-3 space-y-3">
             <dl className="grid gap-2 text-xs sm:grid-cols-2">
+              <div><dt className="text-fg-faint">{t('recovery.code')}</dt><dd className="break-all font-mono text-fg-muted">{diagnostic.code} · {diagnostic.subsystem}</dd></div>
+              <div><dt className="text-fg-faint">{t('recovery.ownership')}</dt><dd className="text-fg-muted">
+                {t(`recovery.ownershipValues.${diagnostic.ownership}`)}
+                {diagnostic.ownership_confidence && ` (${t(`recovery.ownershipConfidence.${diagnostic.ownership_confidence}`)})`}
+              </dd></div>
               <div><dt className="text-fg-faint">{t('recovery.firstSeen')}</dt><dd className="text-fg-muted">{new Date(diagnostic.first_seen_at).toLocaleString()}</dd></div>
               <div><dt className="text-fg-faint">{t('recovery.lastSeen')}</dt><dd className="text-fg-muted">{new Date(diagnostic.last_seen_at).toLocaleString()}</dd></div>
               {diagnostic.resolved_at && <div><dt className="text-fg-faint">{t('recovery.resolvedAt')}</dt><dd className="text-fg-muted">{new Date(diagnostic.resolved_at).toLocaleString()}</dd></div>}
@@ -323,7 +351,7 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
   }
 
   return (
-    <section className="mt-6 border-t border-border pt-6" aria-live={nonTerminal ? 'polite' : undefined}>
+    <section id="agent-recovery" className="mt-6 scroll-mt-20 border-t border-border pt-6" aria-live={nonTerminal ? 'polite' : undefined}>
       <h3 className="text-base font-semibold text-fg">{t('recovery.title')}</h3>
 
       <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -363,9 +391,9 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
             <p className="mt-1 break-all font-mono text-xs text-fg-muted">{helperStatus.helper.helper_instance_id} · {helperStatus.helper.helper_build_id} · {helperStatus.helper.attestation_key_id}</p>
           </div>
         </div>
-      ) : helperStatus ? (
-        // Enrolling the helper is an optional setup step, so it is a quiet card
-        // that only unfolds the paste field on request.
+      ) : helperStatus && (helperNeeded || enrollOpen) ? (
+        // The helper only matters for privileged fixes: the card appears when an
+        // open finding needs one (or the operator asked for it below).
         <div className="mt-4 rounded-lg border border-border bg-surface-2 px-3.5 py-3 text-sm">
           <div className="flex gap-2.5">
             <TriangleAlert className="mt-0.5 h-4 w-4 flex-shrink-0 text-warning-fg" aria-hidden="true" />
@@ -378,7 +406,7 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
               ) : (
                 <div className="mt-3 space-y-3">
                   <CommandBlock
-                    text={helperBootstrapCommand(window.location.origin, agent.proxy_detection?.kind)}
+                    text={helperBootstrapCommand(window.location.origin, helperKind)}
                     label={t('recovery.helperBootstrapLabel')}
                     explanation={t('recovery.helperEnrollmentBody')}
                   />
@@ -432,7 +460,13 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
       {operationError && (
         <div className="mt-4"><Callout tone="danger" title={t(operationError.kind === 'hard' ? 'recovery.hardConfirmFailed' : 'recovery.repairFailed')}>
           <p>{operationError.message}</p>
-          <code className="mt-1 block font-mono text-xs">{operationError.code}</code>
+          {operationError.code !== 'unknown' && (
+            <details className="mt-1 text-xs">
+              <summary className="cursor-pointer">{t('recovery.technicalDetails')}</summary>
+              <code className="mt-1 block font-mono">{operationError.code}</code>
+            </details>
+          )}
+          <LogLinks agent={agent} kinds={['agent']} className="mt-2 flex" />
         </Callout></div>
       )}
       {loadError && <div className="mt-4"><Callout tone="danger">{loadError}</Callout></div>}
@@ -446,6 +480,14 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
               <CircleCheck className="mt-0.5 h-4 w-4 flex-shrink-0 text-success-fg" aria-hidden="true" />
               <p className="min-w-0 font-medium text-fg">{t('recovery.healthy')}</p>
             </div>
+          )}
+          {helperStatus && !helperStatus.enrolled && !helperNeeded && !enrollOpen && helperKind && (
+            <p className="mt-3 text-xs text-fg-muted">
+              {t('recovery.helperOptional')}{' '}
+              <button type="button" onClick={() => setEnrollOpen(true)} className="font-medium text-accent hover:underline">
+                {t('recovery.helperEnrollOpen')}
+              </button>
+            </p>
           )}
           {activeDiagnostics.length > 0 && (
             <div className="mt-4 space-y-3">{activeDiagnostics.map(renderDiagnostic)}</div>

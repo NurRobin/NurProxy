@@ -17,11 +17,16 @@ by the orchestrator, so you get it even when nobody has the dashboard open.
    - Slack: the incoming-webhook URL of a Slack app
      (`https://hooks.slack.com/services/…`).
    - Webhook: any URL that accepts a `POST`.
-3. Choose the **events** (the defaults are listed below).
-4. **Send test** posts a test message right away and shows the receiver's
+3. Check the **dashboard link**. Alerts link to the affected agent, domain or
+   certificate under this address. It is filled in with the address of your
+   first sign-in; change it if you reach the dashboard under another name.
+   Empty means alerts carry no link.
+4. Choose the **events** (the defaults are listed below).
+5. **Send test** posts a test message right away and shows the receiver's
    answer (for example `receiver returned 404`). It uses what is in the form,
-   so you can test before saving.
-5. **Save**.
+   so you can test before saving. Alerts start only after **Save**; the test
+   result says so while the form has unsaved changes.
+6. **Save**. Leaving the page with unsaved changes asks first.
 
 Leaving the URL empty switches notifications off.
 
@@ -55,6 +60,11 @@ monitor `/api/v1/health` or `/metrics` from outside as well.
 
 ## What gets sent
 
+Every message is titled by what happened to which object, with names instead
+of IDs: "edge2 is offline", "edge2 is back online", "app1.example.com: DNS
+update failed", "app1.example.com: certificate renewal failed",
+"app4.example.com deleted", "Let's Encrypt is not reachable".
+
 **Webhook (JSON)** posts the event as `application/json`:
 
 ```json
@@ -62,12 +72,18 @@ monitor `/api/v1/health` or `/metrics` from outside as well.
   "action": "status_change",
   "entity_type": "agent",
   "entity_id": "0b6f…",
+  "entity_name": "edge2",
   "actor": "system",
   "source": "system",
   "details": "marked offline: no heartbeat for > 1m30s",
-  "time": "2026-11-29T20:41:07Z"
+  "link": "https://nurproxy.example.com/agents?agent=edge2",
+  "time": "2026-11-29T20:41:07Z",
+  "title": "edge2 is offline"
 }
 ```
+
+`entity_name` and `link` are left out when unknown (a deleted object, no
+dashboard link set).
 
 With a **signing secret** every request carries
 `X-NurProxy-Signature: sha256=<hex>`, the HMAC-SHA256 of the body keyed with
@@ -75,13 +91,14 @@ the secret. Check it on the receiver to make sure the message came from your
 NurProxy. The secret is write-only: the dashboard and the API only say whether
 one is stored.
 
-**ntfy** gets the text as the message body, the event as `Title`, and
-`Priority: high` for failures. **Discord** and **Slack** get a short message
-with the event, its description and the time.
+**ntfy** gets the text as the message body, the title as `Title`, the
+dashboard link as `Click` (tapping the notification opens it), and
+`Priority: high` for failures. **Discord** and **Slack** get the title in bold,
+the description, the time and the link.
 
 ## API and settings
 
-The section stores four settings, which you can also set directly:
+The section stores five settings, which you can also set directly:
 
 | Setting | Value |
 |---|---|
@@ -89,6 +106,9 @@ The section stores four settings, which you can also set directly:
 | `webhook_format` | `generic` (default), `ntfy`, `discord`, `slack` |
 | `webhook_events` | comma-separated action names; empty = the defaults above; `none` = nothing |
 | `webhook_secret` | signing secret (write-only), empty = unsigned |
+| `dashboard_url` | `http(s)://…` address alerts link to; empty = no links. Set on the first sign-in when empty |
+
+`GET /api/v1/notifications/webhook` also returns `dashboard_url`.
 
 ```bash
 # Current configuration (never includes the secret)

@@ -2,6 +2,14 @@
 
 A short list of the problems people actually hit, and where to look.
 
+## Locked out: forgot the admin password
+
+Run `sudo nurproxy auth reset-password --data-dir /var/lib/nurproxy` on the orchestrator host (Docker: `docker exec -it nurproxy nurproxy auth reset-password --data-dir /data`). It asks for the new password, signs out every session and logs the reset. "Too many failed login attempts" clears by itself after 15 minutes. See [Security → Forgot the password](security#forgot-the-password).
+
+## Alerts arrive without names or links
+
+Alerts name the object ("edge2 is offline") once NurProxy can look it up; a deleted object keeps its ID. The link uses **Settings → Notifications → Dashboard link in alerts**, which is empty until someone signs in to the dashboard or sets it. See [Notifications](notifications).
+
 ## The agent never shows up for approval
 
 The agent dials out to the orchestrator; the orchestrator never reaches in. So the agent needs a URL it can reach from its own network, which is often not the URL in your browser's address bar. This is the most common snag. See [Agent can't connect](agent-reachability).
@@ -35,4 +43,4 @@ A raw edit on the Config page, a kept host change on a generated route, or **Res
 
 A saved edit, restore, overwrite or reset stays "Applying…" until the agent confirms it. An offline agent applies it when it reconnects. A refused apply turns into "Apply failed" with the agent's error and a button to restore the version before it. The editor checks the syntax before saving (`PUT /api/v1/artifacts/{id}/content` answers 400 with line and column for broken JSON or unbalanced braces), so a typo never becomes the live version.
 
-See also: [Agents](agents), [Managing existing proxies](existing-proxies), [Security](security).
+See also: [Agents](agents), [Managing existing proxies](existing-proxies), [Security](security), [Backup & restore](backup).

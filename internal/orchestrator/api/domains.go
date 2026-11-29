@@ -1204,3 +1204,85 @@ func (s *Server) cascadeDeleteParent(w http.ResponseWriter, r *http.Request, ent
 		"domains": marked,
 	})
 }
+
+// domainRetryResponse tells the dashboard what a retry set in motion, so it can
+// say plainly when nothing can happen until an agent comes back.
+type domainRetryResponse struct {
+	Message string `json:"message"`
+	// Pushed lists the agents whose routes were pushed again.
+	Pushed []string `json:"pushed"`
+	// Offline lists the agents that will only get the change when they reconnect.
+	Offline []string `json:"offline,omitempty"`
+	// DNS is true when a DNS pass for the domain was started.
+	DNS bool `json:"dns"`
+	// Certificate is true when central TLS issuance was asked for.
+	Certificate bool `json:"certificate"`
+}
+
+// POST /api/v1/domains/{id}/retry runs the work for one domain again now
+// instead of at the next reconcile cycle: the route push to its agent(s), its
+// DNS pass and, for central TLS, certificate issuance. Errors recorded on the
+// domain are replaced by the outcome of those passes as they finish.
+func (s *Server) handleRetryDomain(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(pathParam(r, "id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid domain ID")
+		return
+	}
+	dom, err := s.db.GetDomain(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+	if dom.Status == models.DomainStatusDeleting {
+		writeError(w, http.StatusConflict, "domain is being deleted")
+		return
+	}
+	one := []models.Domain{*dom}
+	s.fillFailover(one)
+	*dom = one[0]
+
+	resp := domainRetryResponse{Pushed: []string{}}
+	seen := map[string]bool{}
+	serverIDs := append([]string{dom.ServerID}, dom.BackupServerIDs...)
+	for _, sid := range serverIDs {
+		srv, err := s.db.GetServer(sid)
+		if err != nil || seen[srv.AgentID] {
+			continue
+		}
+		seen[srv.AgentID] = true
+		agent, err := s.db.GetAgent(srv.AgentID)
+		if err != nil {
+			continue
+		}
+		if agent.Status == models.AgentStatusOffline {
+			resp.Offline = append(resp.Offline, agent.Name)
+			continue
+		}
+		s.pushAgent(agent.ID)
+		resp.Pushed = append(resp.Pushed, agent.Name)
+	}
+	if !dom.CertOnly {
+		if _, ok := s.takeover.(dnsReconciler); ok {
+			s.triggerDNSReconcile(dom.ID)
+			resp.DNS = true
+		}
+	}
+	if s.issuer != nil && caddygen.TLSPolicyForDomain(*dom) == proxymodel.TLSPolicyCentral {
+		s.triggerCertIssuance(dom)
+		resp.Certificate = true
+	}
+
+	switch {
+	case len(resp.Pushed) == 0 && len(resp.Offline) > 0:
+		resp.Message = "agent offline: the change is applied when " + strings.Join(resp.Offline, ", ") + " reconnects"
+	default:
+		resp.Message = "retry started"
+	}
+	detail := dom.Subdomain
+	if len(resp.Offline) > 0 {
+		detail += "; offline: " + strings.Join(resp.Offline, ", ")
+	}
+	s.audit(r, "domain", strconv.FormatInt(dom.ID, 10), "retry", detail)
+	writeJSON(w, http.StatusOK, resp)
+}

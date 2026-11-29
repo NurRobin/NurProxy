@@ -178,3 +178,76 @@ func TestNotify_usesConfiguredFormat(t *testing.T) {
 		t.Fatalf("slack body = %v, want a text field", got)
 	}
 }
+
+func TestTitle(t *testing.T) {
+	tests := []struct {
+		name string
+		ev   notifier.Event
+		want string
+	}{
+		{"offline agent by name", notifier.Event{Action: "status_change", EntityType: "agent", EntityID: "1f63", EntityName: "edge2", Details: "marked offline: no heartbeat for > 1m30s"}, "edge2 is offline"},
+		{"agent back", notifier.Event{Action: "status_change", EntityType: "agent", EntityID: "1f63", EntityName: "edge2", Details: "agent came back online"}, "edge2 is back online"},
+		{"unresolved falls back to id", notifier.Event{Action: "status_change", EntityType: "agent", EntityID: "1f63", Details: "marked offline"}, "1f63 is offline"},
+		{"dns failure", notifier.Event{Action: "dns_update_failed", EntityType: "domain", EntityID: "3", EntityName: "app1.example.com"}, "app1.example.com: DNS update failed"},
+		{"delete", notifier.Event{Action: "delete", EntityType: "domain", EntityID: "20", EntityName: "app4.example.com"}, "app4.example.com deleted"},
+		{"ca unreachable has no subject", notifier.Event{Action: "cert_ca_unreachable", EntityType: "system", EntityID: "acme"}, "Let's Encrypt is not reachable"},
+		{"unknown action", notifier.Event{Action: "zone_moved", EntityType: "zone", EntityName: "example.com"}, "example.com: zone moved"},
+		{"test", notifier.Event{Action: "test", EntityType: "system", EntityID: "webhook"}, "NurProxy test notification"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Title(tt.ev); got != tt.want {
+				t.Errorf("Title = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildPayload_link(t *testing.T) {
+	ev := notifier.Event{Action: "status_change", EntityType: "agent", EntityID: "1f63", EntityName: "edge2",
+		Details: "marked offline", Link: "https://np.example.com/agents?agent=edge2"}
+	tests := []struct {
+		format string
+		check  func(t *testing.T, p payload)
+	}{
+		{FormatNtfy, func(t *testing.T, p payload) {
+			if p.headers["Click"] != ev.Link {
+				t.Errorf("Click = %q, want %q", p.headers["Click"], ev.Link)
+			}
+			if p.headers["Title"] != "edge2 is offline" {
+				t.Errorf("Title = %q", p.headers["Title"])
+			}
+		}},
+		{FormatGeneric, func(t *testing.T, p payload) {
+			var m map[string]any
+			_ = json.Unmarshal(p.body, &m)
+			if m["link"] != ev.Link || m["entity_name"] != "edge2" || m["title"] != "edge2 is offline" {
+				t.Errorf("generic body = %s", p.body)
+			}
+		}},
+		{FormatDiscord, func(t *testing.T, p payload) {
+			if !strings.Contains(string(p.body), ev.Link) {
+				t.Errorf("discord body lacks link: %s", p.body)
+			}
+		}},
+		{FormatSlack, func(t *testing.T, p payload) {
+			if !strings.Contains(string(p.body), ev.Link) {
+				t.Errorf("slack body lacks link: %s", p.body)
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.format, func(t *testing.T) {
+			p, err := buildPayload(tt.format, ev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tt.check(t, p)
+		})
+	}
+	// Without a link no Click header is sent.
+	ev.Link = ""
+	if p, _ := buildPayload(FormatNtfy, ev); p.headers["Click"] != "" {
+		t.Error("Click header without a link")
+	}
+}

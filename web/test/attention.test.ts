@@ -76,3 +76,58 @@ test('a failed poll marks the state unknown, never green', () => {
   assert.equal(a.unknown, true);
   assert.equal(attentionTitle(a), '(?) NurProxy');
 });
+
+test('certificate, CA and ACME email problems count, and only where they block issuance', () => {
+  const cert = (state: string) => ({ host: 'h', state }) as unknown as import('../src/lib/types.ts').CertificateInfo;
+  const live = { status: 'ok', version: 'v', acme_dry_run: false };
+  const cases: [string, Parameters<typeof computeAttention>[0], keyof ReturnType<typeof computeAttention>, boolean][] = [
+    ['CA unreachable', { ...healthy, health: { ...live, checks: { acme_ca: 'dial tcp: i/o timeout' } } }, 'caUnreachable', true],
+    ['no ACME email with an auto-TLS domain', { ...healthy, health: live, acmeEmailSet: false }, 'noAcmeEmail', false],
+    ['failed cert', { ...healthy, certificates: [cert('failed')] }, 'certsFailing', true],
+    ['backoff cert', { ...healthy, certificates: [cert('backoff')] }, 'certsFailing', true],
+    ['expired cert', { ...healthy, certificates: [cert('expired')] }, 'certsFailing', true],
+    ['expiring cert', { ...healthy, certificates: [cert('expiring')] }, 'certsExpiring', false],
+  ];
+  for (const [name, input, key, severe] of cases) {
+    const a = computeAttention(input);
+    assert.ok(a[key], name);
+    assert.equal(a.total, 1, name);
+    assert.equal(a.severe, severe, name);
+    assert.equal(attentionTitle(a), '(1) NurProxy', name);
+  }
+  const quiet: [string, Parameters<typeof computeAttention>[0]][] = [
+    ['simulated ACME needs no email', { ...healthy, health: { ...live, acme_dry_run: true }, acmeEmailSet: false }],
+    ['email unknown', { ...healthy, health: live }],
+    ['no domain needs a certificate', { ...healthy, domains: [domain(1, 'active', 's1', { ssl_mode: 'off' })], health: live, acmeEmailSet: false }],
+    ['CA fine, certs valid', { ...healthy, health: { ...live, checks: { acme_ca: 'ok' } }, certificates: [cert('valid'), cert('pending')] }],
+  ];
+  for (const [name, input] of quiet) assert.equal(computeAttention(input).total, 0, name);
+});
+
+test('a stopped built-in proxy is an agent error and its domains are not served', () => {
+  const a = computeAttention({
+    agents: [agent('a1', 'adopted', { caddy_running: false }), agent('a2', 'adopted', { caddy_running: false, proxy_mode: 'existing' })],
+    domains: [domain(1, 'active', 's1'), domain(2, 'degraded', 's1'), domain(3, 'active', 's2')],
+    artifacts: [],
+    serverAgent: { s1: 'a1' },
+  });
+  assert.equal(a.agentsProxyDown, 1, 'existing-mode agents report no Caddy');
+  assert.equal(a.proxyDownAgentId, 'a1');
+  assert.equal(a.proxyDownDomains, 2);
+  assert.equal(a.domainDegraded, 0, 'a not-served domain is not counted again as limited');
+  assert.equal(a.total, 1);
+  assert.equal(a.severe, true);
+});
+
+test('open error diagnostics count for reachable agents only', () => {
+  const a = computeAttention({ ...healthy, agents: [agent('a1', 'adopted'), agent('a2', 'offline')], diagnostics: { a1: 2, a2: 1 } });
+  assert.equal(a.agentsWithIssues, 1);
+  assert.equal(a.issues, 2);
+  assert.equal(a.issueAgentId, 'a1');
+});
+
+test('no agents: not set up, nothing to count', () => {
+  const a = computeAttention({ agents: [], domains: [], artifacts: [] });
+  assert.equal(a.notSetUp, true);
+  assert.equal(attentionTitle(a), 'NurProxy');
+});

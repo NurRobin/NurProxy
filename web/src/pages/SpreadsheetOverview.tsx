@@ -6,11 +6,11 @@ import { api } from '../lib/api';
 import type { Agent, Domain, Server, Zone } from '../lib/types';
 import { formatRelativeTime, domainFqdn } from '../lib/utils';
 import { usePolling, useTick } from '../lib/usePolling';
-import { useAttention, servingServer } from '../lib/attention';
-import { agentHealth } from '../lib/status';
+import { useAttention } from '../lib/attention';
+import { domainServing, domainUrgency, effectiveDomainStatus } from '../lib/status';
 import StatusBadge, { AttentionChips } from '../components/StatusBadge';
-import Callout from '../components/Callout';
 import { buttonClass } from '../components/button-styles';
+import LoadError, { LoadErrorText } from '../components/LoadError';
 
 interface ServerWithAgent extends Server { agentName: string; agentId: string }
 type SortKey = 'fqdn' | 'target' | 'agent' | 'status' | 'synced';
@@ -34,8 +34,6 @@ function SortHeader({ label, sortKey, current, dir, onSort, right, wide }: {
   );
 }
 
-// Status sorts by urgency, not alphabetically: errors first.
-const STATUS_RANK: Record<string, string> = { error: '0', degraded: '1', pending: '2', deleting: '3', active: '4' };
 
 /**
  * host:port for a domain's upstream. Server addresses may already carry a port
@@ -50,7 +48,6 @@ function formatTarget(address: string | undefined, port: number) {
   return colons > 1 && !address.startsWith('[') ? `[${address}]:${port}` : `${address}:${port}`;
 }
 
-const count = (arr: { status: string }[], s: string) => arr.filter((x) => x.status === s).length;
 
 export default function SpreadsheetOverview() {
   const { t } = useTranslation();
@@ -61,9 +58,11 @@ export default function SpreadsheetOverview() {
   const [loaded, setLoaded] = useState(false);
   const [lastOk, setLastOk] = useState<string | null>(null);
   const [failing, setFailing] = useState(false);
+  const [error, setError] = useState<unknown>(null);
   const { attention } = useAttention();
   useTick(failing ? 5000 : 30000);
-  const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: 'fqdn', dir: 1 });
+  // Most urgent first by default, so a problem never hides in the middle of a long list.
+  const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: 'status', dir: 1 });
 
   const fetchData = useCallback(async () => {
     try {
@@ -77,9 +76,11 @@ export default function SpreadsheetOverview() {
       setAllServers(entries.flat());
       setLastOk(new Date().toISOString());
       setFailing(false);
-    } catch {
+      setError(null);
+    } catch (err) {
       // Keep the last rows but say they are old; never let them pass for live data.
       setFailing(true);
+      setError(err);
     } finally { setLoaded(true); }
   }, []);
 
@@ -89,19 +90,21 @@ export default function SpreadsheetOverview() {
   const srvOf = (id: string) => allServers.find((s) => s.id === id);
   const fqdn = (d: Domain) => domainFqdn(d.subdomain, zoneName(d.zone_id));
   const target = (d: Domain) => formatTarget(srvOf(d.server_id)?.address, d.port);
-  const offlineAgents = new Set(agents.filter((a) => agentHealth(a) === 'offline').map((a) => a.id));
-  const agentDown = (d: Domain) => offlineAgents.has(srvOf(servingServer(d))?.agentId ?? '');
+  const agentOfServer = (sid: string) => agents.find((a) => a.id === srvOf(sid)?.agentId);
+  const serving = (d: Domain) => domainServing(d, agentOfServer);
+  const shown = (d: Domain) => effectiveDomainStatus(d, serving(d));
 
   const val = (d: Domain, k: SortKey): string => {
     switch (k) {
       case 'fqdn': return fqdn(d);
       case 'target': return target(d);
       case 'agent': return srvOf(d.server_id)?.agentName ?? '';
-      case 'status': return STATUS_RANK[d.status] ?? '9';
+      case 'status': return String(domainUrgency(shown(d)));
       case 'synced': return d.last_synced ?? '';
     }
   };
-  const rows = [...domains].sort((a, b) => val(a, sort.key).localeCompare(val(b, sort.key)) * sort.dir);
+  const byName = (a: Domain, b: Domain) => fqdn(a).localeCompare(fqdn(b), undefined, { numeric: true });
+  const rows = [...domains].sort((a, b) => (val(a, sort.key).localeCompare(val(b, sort.key), undefined, { numeric: true }) * sort.dir) || byName(a, b));
   const toggleSort = (k: SortKey) => setSort((s) => (s.key === k ? { key: k, dir: (s.dir * -1) as 1 | -1 } : { key: k, dir: 1 }));
   // `wide` columns only show from sm up; on phones their values move under the domain name.
   const th = (k: SortKey, label: string, opts?: { right?: boolean; wide?: boolean }) => (
@@ -111,12 +114,7 @@ export default function SpreadsheetOverview() {
   if (!loaded) return <div className="py-12 text-center text-sm text-fg-muted">{t('common.loading')}</div>;
 
   if (!lastOk) {
-    return (
-      <Callout tone="danger" title={t('attention.unreachable')}>
-        <p>{t('attention.noData')}</p>
-        <button type="button" onClick={() => void fetchData()} className={buttonClass('secondary', 'sm', 'mt-2')}>{t('common.retry')}</button>
-      </Callout>
-    );
+    return <LoadError error={error} onRetry={() => void fetchData()} what={t('nav.domains')} />;
   }
 
   return (
@@ -125,11 +123,11 @@ export default function SpreadsheetOverview() {
         {failing ? (
           <p role="status" className="inline-flex items-center gap-2 text-sm font-medium text-fg-muted">
             <CloudOff aria-hidden="true" className="h-4 w-4 flex-shrink-0" />
-            {t('attention.statusUnknown')} · {t('attention.lastUpdate', { time: formatRelativeTime(lastOk) })}
+            <LoadErrorText error={error} /> · {t('attention.lastUpdate', { time: formatRelativeTime(lastOk) })}
           </p>
         ) : (
           <p className="text-sm font-medium text-fg">
-            {t('counts.agents', { count: agents.length })} · {t('counts.domains', { count: domains.length })} · {t('spreadsheet.active', { count: count(domains, 'active') })}
+            {t('counts.agents', { count: agents.length })} · {t('counts.domains', { count: domains.length })} · {t('spreadsheet.active', { count: domains.filter((d) => shown(d) === 'active').length })}
           </p>
         )}
         <Link to="/domains" className={buttonClass('primary', 'sm')}>{t('domains.manageDomains')}</Link>
@@ -183,8 +181,8 @@ export default function SpreadsheetOverview() {
                   <td className="hidden truncate px-4 py-2 font-mono text-[13px] text-fg-muted sm:table-cell" title={target(d)}>{target(d)}</td>
                   <td className="hidden truncate px-4 py-2 text-fg-muted sm:table-cell">{srvOf(d.server_id)?.agentName ?? '—'}</td>
                   <td className="px-4 py-2">
-                    <StatusBadge status={d.status} />
-                    {agentDown(d) && <span className="mt-0.5 block text-xs font-medium text-danger-fg">{t('attention.agentDown')}</span>}
+                    <StatusBadge status={shown(d)} />
+                    {serving(d) !== 'served' && <span className="mt-0.5 block text-xs font-medium text-danger-fg">{t(serving(d) === 'proxy_down' ? 'attention.proxyStopped' : 'attention.agentDown')}</span>}
                   </td>
                   <td className="hidden px-4 py-2 text-right text-xs text-fg-muted sm:table-cell">{d.last_synced ? formatRelativeTime(d.last_synced) : t('time.neverLower')}</td>
                 </tr>

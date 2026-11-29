@@ -2,7 +2,7 @@
  * Single source of truth for entity status presentation (badge + topology dot).
  * Keeps StatusBadge and the topology node dots from drifting apart.
  */
-export type Status = 'active' | 'adopted' | 'pending' | 'error' | 'offline' | 'deleting' | 'degraded';
+export type Status = 'active' | 'adopted' | 'pending' | 'error' | 'offline' | 'deleting' | 'degraded' | 'not_served';
 
 export interface StatusMeta {
   label: string;
@@ -24,6 +24,8 @@ const META: Record<Status, StatusMeta> = {
   deleting: { label: 'Deleting', badge: 'bg-info-soft text-info-fg',       dot: 'bg-info',     pulse: true },
   // Domain serves, but with options dropped (e.g. plain HTTP until a cert exists).
   degraded: { label: 'Limited',  badge: 'bg-warning-soft text-warning-fg', dot: 'bg-warning',  pulse: false },
+  // Derived, never stored: the domain is fine, but its agent or that agent's proxy is down.
+  not_served: { label: 'Not served', badge: 'bg-danger-soft text-danger-fg', dot: 'bg-danger', pulse: false },
 };
 
 // A status this build does not know yet: neutral, never "Offline" or green.
@@ -63,13 +65,58 @@ export function isDegraded(agent: {
  */
 export type AgentHealth = 'online' | 'degraded' | 'offline' | 'error' | 'pending';
 
-export function agentHealth(agent: Parameters<typeof isDegraded>[0]): AgentHealth {
+type AgentLike = Parameters<typeof isDegraded>[0] & { caddy_running?: boolean; proxy_mode?: string };
+
+/**
+ * The agent is connected but its built-in Caddy is not running, so nothing it
+ * should serve is served. Existing-mode agents run a host proxy that Caddy's
+ * flag says nothing about.
+ */
+export function proxyDown(agent: AgentLike): boolean {
+  return agent.status === 'adopted' && agent.proxy_mode !== 'existing' && agent.caddy_running === false;
+}
+
+export function agentHealth(agent: AgentLike): AgentHealth {
   switch (agent.status) {
     case 'error': return 'error';
     case 'offline': return 'offline';
     case 'pending': return 'pending';
   }
+  if (proxyDown(agent)) return 'error';
   return isDegraded(agent) ? 'degraded' : 'online';
+}
+
+export type DomainServing = 'served' | 'agent_offline' | 'proxy_down';
+
+/**
+ * Whether the agent behind a domain can serve it right now. Follows a
+ * failover (active_server_id). An unknown server or agent counts as served:
+ * this only reports what is known to be down.
+ */
+export function domainServing(
+  d: { server_id: string; active_server_id?: string },
+  agentOfServer: (serverId: string) => AgentLike | undefined,
+): DomainServing {
+  const agent = agentOfServer(d.active_server_id || d.server_id);
+  if (!agent) return 'served';
+  if (agent.status === 'offline') return 'agent_offline';
+  if (proxyDown(agent)) return 'proxy_down';
+  return 'served';
+}
+
+/**
+ * The status to show for a domain: its stored status, unless its agent cannot
+ * serve it, then 'not_served'. Error and deleting stay as they are (they say
+ * more than "not served").
+ */
+export function effectiveDomainStatus(d: { status: string }, serving: DomainServing): string {
+  if (serving === 'served') return d.status;
+  return d.status === 'error' || d.status === 'deleting' ? d.status : 'not_served';
+}
+
+/** Sort rank for a domain status: most urgent first. */
+export function domainUrgency(status: string): number {
+  return ({ not_served: 0, error: 0, degraded: 1, pending: 2, deleting: 3, active: 4 } as Record<string, number>)[status] ?? 5;
 }
 
 export interface HealthMeta {

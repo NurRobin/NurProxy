@@ -1,22 +1,27 @@
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useRef, useId } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import i18n from '../lib/i18n';
 import { usePolling } from '../lib/usePolling';
 import { useTranslation } from 'react-i18next';
-import { ArrowDown, ArrowUp, ArrowUpDown, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowUpDown, ExternalLink, HelpCircle, Pencil, Plus, RotateCw, Search, Trash2, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { proxyConfigChanges, wildcardEligible, pathRouteEdit, type PathRouteEdit } from '../lib/proxy-config';
-import type { Domain, Agent, Server, Zone, Provider, ProxyCapabilities, DNSTakeoverPlan } from '../lib/types';
+import type { Domain, Agent, Server, Zone, Provider, ProxyCapabilities, DNSTakeoverPlan, CertificateInfo, ConfigArtifact } from '../lib/types';
 import { formatRelativeTime, domainFqdn } from '../lib/utils';
 import { cn } from '../lib/cn';
+import { domainServing, effectiveDomainStatus } from '../lib/status';
+import { describeReason } from '../lib/reasons';
+import { refreshAttention } from '../lib/attention';
 import StatusBadge from '../components/StatusBadge';
 import Modal from '../components/Modal';
 import ConfirmDialog from '../components/ConfirmDialog';
 import EmptyState from '../components/EmptyState';
 import Button from '../components/Button';
+import { buttonClass } from '../components/button-styles';
 import Callout from '../components/Callout';
-import DiskCertificates from '../components/DiskCertificates';
 import HelpTip from '../components/HelpTip';
+import CertificateChip from '../components/CertificateChip';
+import CertificateSection from '../components/CertificateSection';
 import DomainFailoverPanel from '../components/DomainFailoverPanel';
 import { Field, Input, Select, Textarea, Checkbox } from '../components/Field';
 import { useToast, errMessage } from '../components/toast-context';
@@ -24,6 +29,88 @@ import { useUndoableDelete } from '../lib/undo';
 
 function seen(date?: string) {
   return date ? formatRelativeTime(date) : i18n.t('time.never');
+}
+
+// Natural order, so gitea-5 comes before gitea-45.
+const naturalCompare = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+
+/**
+ * A "?" next to a label whose explanation is only needed now and then. Hover,
+ * focus or a tap shows the text; it never takes room in the form.
+ */
+function TextTip({ text, label }: { text: string; label: string }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  return (
+    <span className="relative inline-flex" onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
+      <button type="button" aria-label={label} aria-describedby={open ? id : undefined} aria-expanded={open}
+        onClick={() => setOpen((v) => !v)} onFocus={() => setOpen(true)} onBlur={() => setOpen(false)}
+        onKeyDown={(e) => { if (e.key === 'Escape') setOpen(false); }}
+        className="flex h-5 w-5 items-center justify-center rounded-full text-fg-faint transition-colors hover:text-fg focus-visible:text-fg">
+        <HelpCircle className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+      {open && (
+        <span id={id} role="tooltip"
+          className="absolute left-1/2 top-full z-30 mt-1.5 w-64 -translate-x-1/2 rounded-lg border border-border bg-surface px-3 py-2 text-xs font-normal leading-5 text-fg shadow-card">
+          {text}
+        </span>
+      )}
+    </span>
+  );
+}
+
+// The upstream a pinned (hand-edited) route really sends traffic to: the first
+// Caddy "dial", nginx proxy_pass or Apache ProxyPass target in the artifact.
+function liveUpstream(content: string): string | undefined {
+  try {
+    const route: unknown = JSON.parse(content);
+    let dial: string | undefined;
+    const walk = (node: unknown, depth: number) => {
+      if (dial || depth > 12 || node === null || typeof node !== 'object') return;
+      if (Array.isArray(node)) { for (const n of node) walk(n, depth + 1); return; }
+      const d = (node as { dial?: unknown }).dial;
+      if (typeof d === 'string') { dial = d; return; }
+      for (const v of Object.values(node)) walk(v, depth + 1);
+    };
+    walk(route, 0);
+    return dial;
+  } catch {
+    const m = /proxy_pass\s+(?:https?:\/\/)?([^;/\s]+)/.exec(content) ?? /ProxyPass\s+\S+\s+(?:https?:\/\/)?([^\s/]+)/i.exec(content);
+    return m?.[1];
+  }
+}
+
+// Mirrors proxymodel's body size rule: a number with an optional k/m/g unit, or "unlimited".
+const BODY_SIZE_RE = /^\s*(unlimited|[0-9]+\s*[kmg]?b?)\s*$/i;
+
+// The client-side half of proxymodel's path route rules, so a bad path is
+// marked at the field instead of coming back as a toast after Save.
+function routePathProblem(r: PathRouteEdit, all: PathRouteEdit[]): string | null {
+  const p = r.path.trim();
+  if (!p) return 'required';
+  if (!/^\/[A-Za-z0-9\-._/]*$/.test(p)) return 'chars';
+  if (p.includes('//')) return 'double';
+  if (p.split('/').some((seg) => seg === '.' || seg === '..')) return 'dots';
+  if (r.match === 'prefix' && p === '/') return 'root';
+  if (r.match === 'prefix' && p.endsWith('/')) return 'trailing';
+  if (all.filter((o) => o.match === r.match && o.path.trim() === p).length > 1) return 'duplicate';
+  return null;
+}
+
+// A domain uses central (NurProxy-issued) TLS unless it opts out via ssl_mode
+// off or a self-acme/off tls_policy — mirrors the orchestrator's TLSPolicyForDomain.
+function usesCentralTLS(d: Domain): boolean {
+  return d.ssl_mode !== 'off' && d.proxy_config?.tls_policy !== 'self-acme' && d.proxy_config?.tls_policy !== 'off';
+}
+
+type ErrorCause ='dns_conflict' | 'dns_auth' | 'apply' | 'other';
+
+// Sorts a domain's error into the fix the dialog offers next to "Try again".
+function errorCause(msg: string): ErrorCause {
+  if (/already exists|record exists|conflicting record|foreign record|not owned/i.test(msg)) return 'dns_conflict';
+  if (/\b(401|403)\b|unauthori[sz]ed|forbidden|authentication|invalid (api )?token|permission denied.*(dns|provider)/i.test(msg)) return 'dns_auth';
+  if (/apply|reload|caddy|nginx|apache|validat|config/i.test(msg)) return 'apply';
+  return 'other';
 }
 
 // A stored server address may already carry a port ("10.0.0.5:8080",
@@ -58,8 +145,11 @@ function validPort(text: string): boolean {
   return Number.isInteger(n) && n >= 1 && n <= 65535 && String(n) === text.trim();
 }
 
-type EditTab = 'general' | 'headers' | 'routes' | 'failover' | 'advanced';
-type FormTab = 'general' | 'headers' | 'routes';
+type EditTab = 'general' | 'headers' | 'routes' | 'failover' | 'certificate' | 'advanced';
+const EDIT_TABS: EditTab[] = ['general', 'headers', 'routes', 'failover', 'certificate', 'advanced'];
+// Cert-only domains serve no vhost, so only these tabs mean anything there.
+const CERT_ONLY_TABS: EditTab[] = ['general', 'certificate', 'advanced'];
+type FormTab = 'general' | 'headers' | 'routes' | 'advanced';
 type ProxiedChoice = 'keep' | 'on' | 'off';
 
 function proxiedChoice(p: boolean | null | undefined): ProxiedChoice {
@@ -94,18 +184,21 @@ interface EditForm {
 // unsaved edits.
 function formFingerprint(f: EditForm): Record<FormTab, string> {
   return {
-    general: JSON.stringify([f.serverId, f.port, f.scheme, f.websocket, f.forceHttps, f.maxBody, f.proxied, f.accessLog, f.errorLogLevel, f.wildcard]),
+    general: JSON.stringify([f.serverId, f.port, f.scheme, f.websocket, f.forceHttps]),
     headers: JSON.stringify(f.headers),
     routes: JSON.stringify(f.routes),
+    advanced: JSON.stringify([f.maxBody, f.proxied, f.accessLog, f.errorLogLevel, f.wildcard]),
   };
 }
 
-const FORM_TABS: FormTab[] = ['general', 'headers', 'routes'];
-const STATUS_FILTERS = ['all', 'active', 'degraded', 'pending', 'error', 'deleting'];
+const FORM_TABS: FormTab[] = ['general', 'headers', 'routes', 'advanced'];
+const STATUS_FILTERS = ['all', 'active', 'degraded', 'pending', 'error', 'not_served', 'deleting'];
+// Chips that stay visible at zero; the others only show up when they count something.
+const ALWAYS_SHOWN_FILTERS = new Set(['all', 'active']);
 type SortKey = 'name' | 'status' | 'agent' | 'synced';
 const SORT_KEYS: SortKey[] = ['name', 'status', 'agent', 'synced'];
 // Status sort puts what needs attention first.
-const STATUS_RANK: Record<string, number> = { error: 0, offline: 1, degraded: 2, pending: 3, deleting: 4, active: 5 };
+const STATUS_RANK: Record<string, number> = { error: 0, not_served: 1, degraded: 2, pending: 3, deleting: 4, active: 5 };
 // How many names the bulk-delete confirmation lists before "and N more".
 const BULK_NAMES_SHOWN = 8;
 // Mirrors proxymodel.ErrorLogLevels, most to least verbose.
@@ -120,6 +213,11 @@ export default function Domains() {
   const [providers, setProviders] = useState<Provider[]>([]);
   const [acmeConfigured, setAcmeConfigured] = useState(true);
   const [allServers, setAllServers] = useState<ServerWithAgent[]>([]);
+  // Certificates and config artifacts are extras: when one of them fails to
+  // load the list still works, it only loses the HTTPS chip or drift marker.
+  const [certs, setCerts] = useState<CertificateInfo[]>([]);
+  const [artifacts, setArtifacts] = useState<ConfigArtifact[]>([]);
+  const [dryRun, setDryRun] = useState(false);
   const [loading, setLoading] = useState(true);
   // R3: a failed first load shows an error card, never the first-run empty
   // state; a failed refresh keeps the last data and marks it stale.
@@ -164,10 +262,14 @@ export default function Domains() {
   const [createWebsocket, setCreateWebsocket] = useState(false);
   const [createForceHttps, setCreateForceHttps] = useState(true);
   const [createCertOnly, setCreateCertOnly] = useState(false);
-  const [createProxied, setCreateProxied] = useState<ProxiedChoice>('keep');
+  const [createProxied, setCreateProxied] = useState<ProxiedChoice>('off');
   const [createWildcard, setCreateWildcard] = useState(false);
   const [createLoading, setCreateLoading] = useState(false);
   const [createError, setCreateError] = useState('');
+  const [createDiscard, setCreateDiscard] = useState(false);
+  // Set when the typed subdomain ended in ".<zone>" and that suffix was dropped.
+  const [createStripped, setCreateStripped] = useState('');
+  const [retrying, setRetrying] = useState(false);
 
   // Post-save ACK refetch timer — cleared on unmount and before rescheduling
   // so a navigation away (or a second save) doesn't fire a stale refetch
@@ -218,7 +320,14 @@ export default function Domains() {
 
   const fetchData = useCallback(async () => {
     try {
+      const extras = Promise.all([
+        api.listCertificates().catch(() => null),
+        api.listArtifacts().catch(() => null),
+      ]);
       const [d, a, z, s, p] = await Promise.all([api.listDomains(), api.listAgents(), api.listAllZones(), api.getSettings(), api.listProviders()]);
+      const [c, arts] = await extras;
+      if (c) setCerts(c);
+      if (arts) setArtifacts(arts);
       setDomains(d.filter((x) => !pendingDeletes.current.has(x.id)));
       setAgents(a); setZones(z); setProviders(p);
       setAcmeConfigured(!!s.find((st) => st.key === 'acme_email')?.value?.trim());
@@ -251,6 +360,10 @@ export default function Domains() {
   // apply-ACKs, DNS reconciliation, TLS issuance) and the table should reflect
   // that without a reload. Pauses while the tab is hidden.
   usePolling(fetchData, 10000);
+  // Test mode issues self-signed certificates, so the "no email" warning does not apply there.
+  useEffect(() => {
+    api.health().then((h) => setDryRun(!!(h.dry_run || h.acme_dry_run))).catch(() => { /* keep false */ });
+  }, []);
 
   const getZoneName = (zoneId: string) => zones.find((z) => z.id === zoneId)?.name ?? '';
   const getServerInfo = (serverId: string) => allServers.find((s) => s.id === serverId);
@@ -297,6 +410,15 @@ export default function Domains() {
 
   // Per-row values shared by the table (sm and up), the card list (phones),
   // search and sorting.
+  const agentOfServer = (serverId: string) => {
+    const srv = getServerInfo(serverId);
+    return srv ? agents.find((a) => a.id === srv.agent_id) : undefined;
+  };
+  const certByDomain = new Map<number, CertificateInfo>();
+  for (const c of certs) for (const id of c.domain_ids ?? []) certByDomain.set(id, c);
+  const artifactByDomain = new Map<number, ConfigArtifact>();
+  for (const a of artifacts) if (a.domain_id) artifactByDomain.set(a.domain_id, a);
+
   const rowInfo = (d: Domain) => {
     const zone = getZoneName(d.zone_id);
     const srv = getServerInfo(d.server_id);
@@ -306,20 +428,49 @@ export default function Domains() {
     const onBackup = !!d.active_server_id && d.active_server_id !== d.server_id;
     const backupCount = d.backup_server_ids?.length ?? 0;
     const servingAgent = agents.find((a) => a.id === (activeSrv ?? srv)?.agent_id);
+    const serving = domainServing(d, agentOfServer);
+    const cert = certByDomain.get(d.id);
+    const art = artifactByDomain.get(d.id);
+    const pinned = !!(d.manual_config || d.manual_artifact);
+    // A pinned route serves what its hand-edited config says, not the model.
+    const live = pinned && art ? liveUpstream(art.content) : undefined;
     let target: string;
-    if (d.cert_only) target = t('domains.modeCertOnly');
+    if (d.cert_only) target = '—';
+    else if (live) target = live;
     else if (srv) target = targetAddress(srv.address, d.port);
-    else target = d.port ? `:${d.port}` : '—';
-    if (!d.cert_only && d.proxy_config?.upstream_scheme === 'https') target = `https://${target}`;
+    else target = '—';
+    if (!d.cert_only && !live && d.proxy_config?.upstream_scheme === 'https') target = `https://${target}`;
+    let status: string = effectiveDomainStatus(d, serving);
+    // Backend reasons go through describeReason; our own are already worded.
+    const backendReason = status === 'error' || status === 'degraded' ? d.error_msg || d.dns_error : undefined;
+    let reason = backendReason ? describeReason(t, backendReason).text : undefined;
+    // Central TLS without a certificate serves plain HTTP only: limited, not active.
+    const noCert = status === 'active' && usesCentralTLS(d) && (cert?.state === 'missing' || cert?.state === 'pending');
+    if (noCert) {
+      status = 'degraded';
+      reason = t('domains.reasonNoCert');
+    }
+    if (status === 'not_served' && servingAgent) {
+      reason = serving === 'proxy_down'
+        ? t('domains.reasonProxyDown', { agent: servingAgent.name })
+        : t('domains.reasonAgentOffline', { agent: servingAgent.name });
+    }
     return {
       fqdn: zone ? domainFqdn(d.subdomain, zone) : d.subdomain,
       target,
-      targetTitle: srv ? `${srv.name} (${srv.agentName})` : undefined,
+      targetTitle: live ? t('domains.liveTargetTitle') : srv ? `${srv.name} (${srv.agentName})` : undefined,
       serverName: srv?.name ?? '',
       agentName: activeSrv?.agentName ?? srv?.agentName ?? '—',
-      // The record points at an agent that is not connected: the domain is
-      // most likely unreachable, whatever its last reported status says.
-      agentOffline: servingAgent?.status === 'offline' && d.status !== 'deleting',
+      servingAgent,
+      serving,
+      status,
+      reason,
+      reasonRaw: backendReason,
+      noCert,
+      cert,
+      pinned,
+      live,
+      drifted: !!art && (art.drifted || art.apply_state === 'drifted'),
       onBackup,
       backupCount,
     };
@@ -339,13 +490,15 @@ export default function Domains() {
     const info = infoOf(d);
     return [info.fqdn, info.target, info.serverName, info.agentName].some((v) => v.toLowerCase().includes(needle));
   });
-  const statusCount = (s: string) => (s === 'all' ? scoped.length : scoped.filter((d) => d.status === s).length);
-  const statusRank = (d: Domain) => (infoOf(d).agentOffline ? STATUS_RANK.offline : STATUS_RANK[d.status] ?? 9);
+  // Chips, filter and sort all use the effective status, so a domain on an
+  // offline agent counts as "Not served", never as Active (same as Overview).
+  const statusCount = (s: string) => (s === 'all' ? scoped.length : scoped.filter((d) => infoOf(d).status === s).length);
+  const statusRank = (d: Domain) => STATUS_RANK[infoOf(d).status] ?? 9;
   const compare = (a: Domain, b: Domain): number => {
-    const byName = infoOf(a).fqdn.localeCompare(infoOf(b).fqdn);
+    const byName = naturalCompare(infoOf(a).fqdn, infoOf(b).fqdn);
     switch (sort.key) {
       case 'status': return statusRank(a) - statusRank(b) || byName;
-      case 'agent': return infoOf(a).agentName.localeCompare(infoOf(b).agentName) || byName;
+      case 'agent': return naturalCompare(infoOf(a).agentName, infoOf(b).agentName) || byName;
       case 'synced': {
         const ta = a.last_synced ? Date.parse(a.last_synced) : 0;
         const tb = b.last_synced ? Date.parse(b.last_synced) : 0;
@@ -355,7 +508,7 @@ export default function Domains() {
     }
   };
   const filtered = scoped
-    .filter((d) => statusFilter === 'all' || d.status === statusFilter)
+    .filter((d) => statusFilter === 'all' || infoOf(d).status === statusFilter)
     .sort((a, b) => (sort.dir === 'asc' ? compare(a, b) : compare(b, a)));
   const filtersActive = statusFilter !== 'all' || agentFilter !== 'all' || !!serverFilter || !!needle;
   const clearFilters = () => {
@@ -399,16 +552,48 @@ export default function Domains() {
 
   function resetCreate() {
     setCreateSub(''); setCreateZone(''); setCreateServer(''); setCreatePort('80');
-    setCreateWebsocket(false); setCreateForceHttps(true); setCreateCertOnly(false); setCreateProxied('keep');
-    setCreateWildcard(false);
+    setCreateWebsocket(false); setCreateForceHttps(acmeConfigured || dryRun); setCreateCertOnly(false); setCreateProxied('off');
+    setCreateWildcard(false); setCreateStripped('');
   }
 
-  function openCreate(prefill?: { server?: string; port?: string }) {
+  // "app.example.com" typed into the subdomain field with zone example.com
+  // selected means "app": drop the suffix and say so under the field.
+  function applySubdomain(raw: string, zoneId: string) {
+    const zone = getZoneName(zoneId).toLowerCase();
+    const v = raw.trim();
+    if (zone && v.toLowerCase().endsWith('.' + zone) && v.length > zone.length + 1) {
+      setCreateSub(v.slice(0, v.length - zone.length - 1));
+      setCreateStripped(zone);
+    } else if (zone && v.toLowerCase() === zone) {
+      setCreateSub('@');
+      setCreateStripped(zone);
+    } else {
+      setCreateSub(raw);
+      if (raw !== createSub) setCreateStripped('');
+    }
+  }
+
+  const createDirty = showCreate && (!!createSub || !!createServer || createPort !== '80' || createCertOnly || createWebsocket || createWildcard);
+  function closeCreate() {
+    setCreateDiscard(false);
+    setShowCreate(false);
+    resetCreate();
+  }
+  function requestCloseCreate() {
+    if (createDirty) setCreateDiscard(true);
+    else closeCreate();
+  }
+
+  function openCreate(prefill?: { server?: string; port?: string; subdomain?: string }) {
     setCreateError('');
+    // Without an email no certificate can be issued, so forcing HTTPS would
+    // redirect visitors to a site that cannot answer on HTTPS.
+    if (!createSub && !createServer) setCreateForceHttps(acmeConfigured || dryRun);
     // With only one zone there is nothing to choose.
     if (!createZone && zones.length === 1) setCreateZone(zones[0].id);
     if (prefill?.server && allServers.some((s) => s.id === prefill.server)) setCreateServer(prefill.server);
     if (prefill?.port && validPort(prefill.port)) setCreatePort(prefill.port);
+    if (prefill?.subdomain && !createSub) applySubdomain(prefill.subdomain, createZone || (zones.length === 1 ? zones[0].id : ''));
     setShowCreate(true);
   }
 
@@ -421,15 +606,15 @@ export default function Domains() {
         subdomain: createSub, zone_id: createZone, server_id: createServer,
         port: createCertOnly ? 0 : parseInt(createPort, 10),
         websocket: createWebsocket, force_https: createForceHttps, cert_only: createCertOnly,
-        ...(!createCertOnly && zoneSupportsProxy(createZone) && createProxied !== 'keep'
+        ...(!createCertOnly && zoneSupportsProxy(createZone)
           ? { proxied: proxiedValue(createProxied) }
           : {}),
         ...(createWildcard && wildcardEligible(createSub) ? { proxy_config: { tls_wildcard: true } } : {}),
       });
       toast.success(t('domains.created', { fqdn: domainFqdn(createSub, getZoneName(createZone)) }));
-      setShowCreate(false);
-      resetCreate();
+      closeCreate();
       fetchData();
+      void refreshAttention();
     } catch (err) {
       setCreateError(errMessage(err, t('domains.createFailed')));
     } finally {
@@ -437,7 +622,7 @@ export default function Domains() {
     }
   }
 
-  function openDetail(d: Domain) {
+  function openDetail(d: Domain, tab: EditTab = 'general') {
     const form: EditForm = {
       serverId: d.server_id,
       port: d.cert_only ? '' : String(d.port || ''),
@@ -454,8 +639,18 @@ export default function Domains() {
         : [],
       routes: (d.proxy_config?.routes ?? []).map(pathRouteEdit),
     };
+    const allowed = d.cert_only ? CERT_ONLY_TABS : EDIT_TABS;
+    const startTab = allowed.includes(tab) ? tab : 'general';
     setDetailDomain(d);
-    setEditTab('general');
+    setEditTab(startTab);
+    // The open dialog lives in the URL (?edit=<id>&tab=…), so a reload or a
+    // shared link lands on the same place.
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.set('edit', String(d.id));
+      if (startTab === 'general') next.delete('tab'); else next.set('tab', startTab);
+      return next;
+    }, { replace: true });
     setEditWebsocket(form.websocket);
     setEditForceHttps(form.forceHttps);
     setEditMaxBody(form.maxBody);
@@ -485,31 +680,53 @@ export default function Domains() {
       .catch(() => { /* keep the list flag */ });
   }
 
-  // Deep links: ?new=1 (optionally &server=<id>&port=<n>) opens the create
-  // dialog, ?edit=<domainId> opens that domain's settings once the list has
-  // loaded. The params are dropped after use so a reload or Back does not
-  // reopen the dialog.
+  // Deep links: ?new=1 (optionally &server=<id>&port=<n>&subdomain=<label>) opens the create
+  // dialog and is dropped after use. ?edit=<domainId>[&tab=<tab>] opens that
+  // domain's settings once the list has loaded and stays in the URL while the
+  // dialog is open, so reload and Back behave.
+  const wantTab = searchParams.get('tab');
   useEffect(() => {
-    if (!wantNew && wantEdit === null) return;
     if (loading) return;
     if (wantNew) {
-      openCreate({ server: searchParams.get('server') ?? undefined, port: searchParams.get('port') ?? undefined });
+      openCreate({
+        server: searchParams.get('server') ?? undefined,
+        port: searchParams.get('port') ?? undefined,
+        subdomain: searchParams.get('subdomain') ?? undefined,
+      });
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        ['new', 'server', 'port', 'subdomain'].forEach((k) => next.delete(k));
+        return next;
+      }, { replace: true });
     }
-    if (wantEdit !== null) {
-      const target = domains.find((d) => String(d.id) === wantEdit);
-      if (target) openDetail(target);
-      else toast.error(t('domains.linkNotFound'));
+    if (wantEdit === null) {
+      // Back (or a link) removed ?edit while the dialog was open.
+      if (detailDomain && !discardConfirm) closeDetail();
+      return;
     }
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev);
-      next.delete('new');
-      next.delete('edit');
-      if (wantNew) { next.delete('server'); next.delete('port'); }
-      return next;
-    }, { replace: true });
-    // openCreate/openDetail only read state that the deps already cover.
+    if (detailDomain && String(detailDomain.id) === wantEdit) {
+      const tab = (wantTab ?? 'general') as EditTab;
+      if (tab !== editTab && EDIT_TABS.includes(tab)) setEditTab(tab);
+      return;
+    }
+    const target = domains.find((d) => String(d.id) === wantEdit);
+    if (target) openDetail(target, (wantTab ?? 'general') as EditTab);
+    else {
+      toast.error(t('domains.linkNotFound'));
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete('edit'); next.delete('tab');
+        return next;
+      }, { replace: true });
+    }
+    // openCreate/openDetail/closeDetail only read state that the deps already cover.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wantNew, wantEdit, loading, domains, setSearchParams, toast, t]);
+  }, [wantNew, wantEdit, wantTab, loading, domains, setSearchParams, toast, t]);
+
+  function selectTab(tab: EditTab) {
+    setEditTab(tab);
+    setParam('tab', tab === 'general' ? '' : tab);
+  }
 
   const currentForm = formFingerprint({
     serverId: editServer, port: editPort, scheme: editScheme,
@@ -518,11 +735,16 @@ export default function Domains() {
     headers: editHeaders, routes: editRoutes,
   });
   const dirtyTabs = editBaseline ? FORM_TABS.filter((tab) => currentForm[tab] !== editBaseline[tab]) : [];
+  const portInvalid = !!detailDomain && !detailDomain.cert_only && !validPort(editPort);
+  const bodyInvalid = editMaxBody.trim() !== '' && !BODY_SIZE_RE.test(editMaxBody);
+  const routeProblems = editRoutes.map((r) => routePathProblem(r, editRoutes));
+  const routePortInvalid = editRoutes.map((r) => r.port.trim() !== '' && !validPort(r.port));
+  const routesInvalid = routeProblems.some(Boolean) || routePortInvalid.some(Boolean);
   const advancedDirty = rawBaseline !== null && editRawConfig !== rawBaseline;
   const unsavedLabels = [
     ...dirtyTabs,
     ...(failoverDirty ? ['failover' as const] : []),
-    ...(advancedDirty ? ['advanced' as const] : []),
+    ...(advancedDirty && !dirtyTabs.includes('advanced') ? ['advanced' as const] : []),
   ];
 
   function closeDetail() {
@@ -530,6 +752,12 @@ export default function Domains() {
     setDiscardConfirm(false);
     setFailoverDirty(false);
     setDetailDomain(null);
+    setSearchParams((prev) => {
+      if (!prev.has('edit') && !prev.has('tab')) return prev;
+      const next = new URLSearchParams(prev);
+      next.delete('edit'); next.delete('tab');
+      return next;
+    }, { replace: true });
   }
   // Esc, X and a backdrop click ask before throwing edits away.
   function requestCloseDetail() {
@@ -543,6 +771,7 @@ export default function Domains() {
       case 'headers': return t('domains.tabHeaders');
       case 'routes': return t('domains.tabRoutes');
       case 'failover': return t('failover.tab');
+      case 'certificate': return t('domains.tabCertificate');
       default: return t('domains.tabAdvanced');
     }
   };
@@ -573,6 +802,7 @@ export default function Domains() {
       toast.success(res.message);
       setTakeoverPlan(null);
       fetchData();
+      void refreshAttention();
     } catch (err) {
       // A changed record set (409) leaves nothing changed; drop the stale
       // list so the operator previews again.
@@ -592,10 +822,9 @@ export default function Domains() {
   async function handleSaveDetail() {
     if (!detailDomain) return;
     const certOnly = !!detailDomain.cert_only;
-    if (!certOnly && !validPort(editPort)) {
-      setEditTab('general');
-      return;
-    }
+    if (!certOnly && !validPort(editPort)) { selectTab('general'); return; }
+    if (bodyInvalid) { selectTab('advanced'); return; }
+    if (routesInvalid) { selectTab('routes'); return; }
     setEditLoading(true);
     try {
       const proxiedChanged = !certOnly && zoneSupportsProxy(detailDomain.zone_id) &&
@@ -627,6 +856,7 @@ export default function Domains() {
       else toast.success(t('domains.updated'));
       closeDetail();
       fetchData();
+      void refreshAttention();
     } catch (err) {
       toast.error(errMessage(err, t('domains.saveFailed')));
     } finally {
@@ -634,12 +864,11 @@ export default function Domains() {
     }
   }
 
-  async function openAdvanced() {
-    if (!detailDomain) return;
-    setEditTab('advanced');
+  async function loadRawConfig(domainId: number) {
     setAdvancedError('');
     try {
-      const cfg = await api.getDomainConfig(detailDomain.id);
+      const cfg = await api.getDomainConfig(domainId);
+      if (openDomainId.current !== domainId) return;
       const backend = cfg.backend || 'caddy';
       setEditConfigBackend(backend);
       setConfigManual(cfg.manual);
@@ -651,6 +880,15 @@ export default function Domains() {
       setAdvancedError(errMessage(err, t('domains.loadConfigFailed')));
     }
   }
+
+  // The raw config is loaded the first time the Advanced tab shows, and again
+  // after a reset.
+  const detailId = detailDomain?.id;
+  useEffect(() => {
+    if (editTab === 'advanced' && detailId !== undefined && rawBaseline === null) void loadRawConfig(detailId);
+    // loadRawConfig only sets state.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editTab, detailId, rawBaseline]);
 
   async function handleSaveAdvanced() {
     if (!detailDomain) return;
@@ -674,6 +912,7 @@ export default function Domains() {
       toast.success(t('domains.manualSaved'));
       closeDetail();
       fetchData();
+      void refreshAttention();
       // The agent ACKs the apply asynchronously (pending → active/error), so
       // refetch once more shortly after — and surface the error if it failed.
       window.clearTimeout(ackRefetchTimer.current);
@@ -690,6 +929,27 @@ export default function Domains() {
     }
   }
 
+  // Runs the domain's push, DNS pass and certificate issuance again now. The
+  // dialog stays open; the next polls show whether the error went away.
+  async function handleRetry(d: Domain) {
+    setRetrying(true);
+    try {
+      const res = await api.retryDomain(d.id);
+      if (res.pushed.length === 0 && (res.offline?.length ?? 0) > 0) {
+        toast.push(t('domains.retryOffline', { agents: res.offline!.join(', ') }), 'info');
+      } else {
+        toast.push(t('domains.retryStarted'), 'info');
+      }
+      window.clearTimeout(ackRefetchTimer.current);
+      ackRefetchTimer.current = window.setTimeout(() => { fetchData(); void refreshAttention(); }, 3000);
+      fetchData();
+    } catch (err) {
+      toast.error(errMessage(err, t('domains.retryFailed')));
+    } finally {
+      setRetrying(false);
+    }
+  }
+
   // Runs after the confirmation. The dialog stays open so the operator sees
   // the domain follow its settings again.
   async function handleResetConfig() {
@@ -702,8 +962,8 @@ export default function Domains() {
       setConfigManual(false);
       setRawBaseline(null);
       setEditRawConfig('');
-      if (editTab === 'advanced') openAdvanced();
       fetchData();
+      void refreshAttention();
     } catch (err) {
       const msg = errMessage(err, t('domains.resetFailed'));
       setAdvancedError(msg);
@@ -733,6 +993,7 @@ export default function Domains() {
       message: t('domains.deleted', { fqdn: fqdnOf(d) }),
       doDelete: async () => {
         try { await api.deleteDomain(d.id); } finally { pendingDeletes.current.delete(d.id); }
+        void refreshAttention();
       },
       onUndo: restore,
       failMessage: t('domains.deleteFailed'),
@@ -740,7 +1001,10 @@ export default function Domains() {
   }
 
   function deleteMessage(d: Domain) {
-    let msg = t('domains.deleteMsg', { fqdn: fqdnOf(d) });
+    let msg: string;
+    if (d.cert_only) msg = t('domains.deleteMsgCertOnly', { fqdn: fqdnOf(d) });
+    else if (d.proxy_config?.tls_wildcard) msg = t('domains.deleteMsgWildcard', { fqdn: fqdnOf(d), zone: getZoneName(d.zone_id) });
+    else msg = t('domains.deleteMsg', { fqdn: fqdnOf(d) });
     if (!d.cert_only && d.dns_record_id) {
       msg += ' ' + (d.dns_managed ? t('domains.deleteMsgDnsManaged') : t('domains.deleteMsgDnsKept'));
     }
@@ -774,6 +1038,7 @@ export default function Domains() {
         const results = await Promise.allSettled(targets.map((d) => api.deleteDomain(d.id)));
         targets.forEach((d) => pendingDeletes.current.delete(d.id));
         const failed = targets.filter((_, i) => results[i].status === 'rejected');
+        void refreshAttention();
         if (failed.length > 0) {
           restore(failed);
           toast.error(t('domains.bulkPartial', { ok: targets.length - failed.length, fail: failed.length }));
@@ -805,35 +1070,28 @@ export default function Domains() {
 
   if (loading) return <div className="py-12 text-center text-sm text-fg-muted" role="status">{t('common.loading')}</div>;
 
-  // A domain uses central (NurProxy-issued) TLS unless it opts out via ssl_mode
-  // off or a self-acme/off tls_policy — mirrors the orchestrator's
-  // TLSPolicyForDomain. If any such domain exists but no ACME email is set, those
-  // domains won't get HTTPS certificates, so warn and point to Settings.
-  const usesCentralTLS = (d: Domain) =>
-    d.ssl_mode !== 'off' &&
-    d.proxy_config?.tls_policy !== 'self-acme' &&
-    d.proxy_config?.tls_policy !== 'off';
-  const showAcmeWarning = !acmeConfigured && domains.some(usesCentralTLS);
+  // Central-TLS domains get no certificate while no ACME email is set. Test
+  // mode issues self-signed ones without it, so the warning stays away there.
+  const showAcmeWarning = !acmeConfigured && !dryRun && domains.some(usesCentralTLS);
 
   const allSelected = filtered.length > 0 && filtered.every((d) => selected.has(d.id));
   const toggleAll = (on: boolean) => setSelected(on ? new Set(filtered.map((d) => d.id)) : new Set());
   const serverFilterInfo = serverFilter ? getServerInfo(serverFilter) : undefined;
 
   const chip = 'inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium';
-  const proxiedChip = (
-    <span title={t('domains.proxiedBadgeTitle')} className={cn(chip, 'bg-warning-soft text-warning-fg')}>
-      {t('domains.proxiedBadge')}
-    </span>
-  );
-  const manualChip = (
-    <span title={t('domains.manualChipTitle')} className={cn(chip, 'bg-info-soft text-info-fg')}>
-      {t('domains.manualChip')}
-    </span>
-  );
-  const nameExtras = (d: Domain) => (
+  const nameExtras = (d: Domain, info: RowInfo) => (
     <>
-      {d.proxied === true && proxiedChip}
-      {(d.manual_config || d.manual_artifact) && manualChip}
+      {d.proxied === true && (
+        <span title={t('domains.proxiedBadgeTitle')} className={cn(chip, 'bg-warning-soft text-warning-fg')}>{t('domains.proxiedBadge')}</span>
+      )}
+      {d.cert_only && <span className={cn(chip, 'bg-surface-2 text-fg-muted')}>{t('domains.certOnlyChip')}</span>}
+      {info.pinned && (
+        <span title={t('domains.manualChipTitle')} className={cn(chip, 'bg-info-soft text-info-fg')}>{t('domains.manualChip')}</span>
+      )}
+      {info.drifted && (
+        <Link to={`/config?artifact=dom-${d.id}`} title={t('domains.driftChipTitle')}
+          className={cn(chip, 'bg-warning-soft text-warning-fg hover:underline')}>{t('domains.driftChip')}</Link>
+      )}
     </>
   );
   const agentExtras = (info: RowInfo) => (
@@ -850,21 +1108,14 @@ export default function Domains() {
   );
   // Status plus, for problems, the reason in one line, so an operator does not
   // have to open every red row to learn why.
-  const statusCell = (d: Domain, info: RowInfo) => {
-    const reason = d.status === 'error' || d.status === 'degraded' ? d.error_msg || d.dns_error : undefined;
+  const statusCell = (info: RowInfo) => {
+    // "No certificate" already shows in the HTTPS chip next to it.
+    const reason = info.noCert ? undefined : info.reason;
     return (
       <div className="min-w-0">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {!(info.agentOffline && d.status === 'active') && <StatusBadge status={d.status} />}
-          {info.agentOffline && (
-            <span title={t('domains.agentOfflineTitle', { agent: info.agentName })} className={cn(chip, 'px-2.5 bg-danger-soft text-danger-fg')}>
-              <span className="h-1.5 w-1.5 rounded-full bg-danger" aria-hidden="true" />
-              {t('domains.agentOffline')}
-            </span>
-          )}
-        </div>
+        <StatusBadge status={info.status} />
         {reason && (
-          <p title={reason} className={cn('mt-1 line-clamp-2 max-w-72 break-words text-xs', d.status === 'error' ? 'text-danger-fg' : 'text-warning-fg')}>
+          <p title={info.reasonRaw ?? reason} className={cn('mt-1 line-clamp-2 max-w-72 break-words text-xs', info.status === 'degraded' ? 'text-warning-fg' : 'text-danger-fg')}>
             {reason}
           </p>
         )}
@@ -916,10 +1167,12 @@ export default function Domains() {
     !createZone && t('domains.zone'),
     !createServer && t('domains.server'),
   ].filter(Boolean) as string[];
+  const createPortInvalid = !createCertOnly && !validPort(createPort);
 
-  const formTabActive = editTab === 'general' || editTab === 'headers' || editTab === 'routes';
+  const formTabActive = (FORM_TABS as EditTab[]).includes(editTab);
   const manualActive = configManual || !!liveDomain?.manual_config || !!liveDomain?.manual_artifact;
-  const portInvalid = !!liveDomain && !liveDomain.cert_only && !validPort(editPort);
+  const detailInfo = liveDomain ? infoOf(liveDomain) : undefined;
+  const servingSince = detailInfo?.servingAgent?.last_seen;
 
   // Server choices for create and the Target block, grouped by agent order.
   const serverOptions = agents
@@ -931,7 +1184,6 @@ export default function Domains() {
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="font-display text-3xl font-bold tracking-tight text-fg">{t('domains.title')}</h1>
-          <p className="mt-1 text-sm text-fg-muted">{t('domains.subtitle')}</p>
         </div>
         <Button onClick={() => openCreate()} disabled={!!loadError && !lastOkAt}>
           <Plus className="h-4 w-4" aria-hidden="true" />
@@ -954,12 +1206,10 @@ export default function Domains() {
           )}
 
           {showAcmeWarning && (
-            <Callout tone="warning" title={t('domains.acmeWarningTitle')}>
-              <p className="max-w-prose">
-                {t('domains.acmeWarningBody')}{' '}
-                <Link to="/settings" className="font-semibold text-current underline underline-offset-2 hover:no-underline">{t('domains.acmeWarningLink')}</Link>
-              </p>
-            </Callout>
+            <p role="status" className="flex flex-wrap items-center gap-x-2 rounded-lg bg-warning-soft px-3 py-2 text-sm text-warning-fg">
+              <span>{t('domains.acmeWarningLine')}</span>
+              <Link to="/settings#tls" className="font-semibold underline underline-offset-2 hover:no-underline">{t('domains.acmeWarningLink')}</Link>
+            </p>
           )}
 
           {/* Toolbar: search, status filter, agent filter, bulk actions */}
@@ -998,6 +1248,7 @@ export default function Domains() {
                 {STATUS_FILTERS.map((s) => {
                   const active = statusFilter === s;
                   const count = statusCount(s);
+                  if (count === 0 && !active && !ALWAYS_SHOWN_FILTERS.has(s)) return null;
                   return (
                     <button key={s} type="button" onClick={() => setStatusFilter(s)} aria-pressed={active}
                       className={cn(
@@ -1007,7 +1258,7 @@ export default function Domains() {
                           : 'border-border bg-surface text-fg-muted hover:bg-surface-2 hover:text-fg',
                         !active && count === 0 && s !== 'all' && 'text-fg-faint',
                       )}>
-                      {s === 'all' ? t('domains.filterAll') : t('status.' + s)}
+                      {s === 'all' ? t('domains.filterAll') : s === 'not_served' ? t('domains.notServed') : t('status.' + s)}
                       <span className={cn('tabular-nums text-xs', active ? 'text-fg-muted' : 'text-fg-faint')}>{count}</span>
                     </button>
                   );
@@ -1029,9 +1280,11 @@ export default function Domains() {
           {filtered.length === 0 ? (
             <EmptyState
               title={domains.length === 0 ? t('domains.noneYet') : t('domains.noMatches')}
-              description={domains.length === 0 ? t('domains.noneYetBody') : t('domains.noMatchesBody')}
+              description={domains.length === 0 ? (serverOptions.length === 0 ? t('domains.emptyNoServers') : t('domains.noneYetBody')) : t('domains.noMatchesBody')}
               action={domains.length === 0
-                ? <Button onClick={() => openCreate()}>{t('domains.createDomain')}</Button>
+                ? serverOptions.length === 0
+                  ? <Link to="/servers?add=1&next=domain" className={buttonClass('primary', 'md')}><Plus className="h-4 w-4" aria-hidden="true" />{t('domains.addServer')}</Link>
+                  : <Button onClick={() => openCreate()}>{t('domains.createDomain')}</Button>
                 : filtersActive ? <Button variant="secondary" onClick={clearFilters}>{t('domains.clearFilters')}</Button> : undefined}
             />
           ) : (
@@ -1053,14 +1306,15 @@ export default function Domains() {
                             <button type="button" onClick={() => openDetail(d)} className="min-w-0 break-words text-left font-medium text-fg hover:underline">
                               {info.fqdn}
                             </button>
-                            {statusCell(d, info)}
+                            {statusCell(info)}
                           </div>
                           <p className="mt-1 break-all font-mono text-xs text-fg-muted" title={info.targetTitle}>{info.target}</p>
                           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-muted">
                             <span>{info.agentName}</span>
                             {agentExtras(info)}
-                            {nameExtras(d)}
-                            <span className="text-fg-faint">· {seen(d.last_synced)}</span>
+                            {nameExtras(d, info)}
+                            <CertificateChip cert={info.cert} compact />
+                            {!d.cert_only && <span className="text-fg-faint">· {seen(d.last_synced)}</span>}
                           </div>
                         </div>
                       </div>
@@ -1084,6 +1338,7 @@ export default function Domains() {
                       <th className="px-4 py-3">{t('domains.colTarget')}</th>
                       {sortHeader('agent', t('domains.colAgent'))}
                       {sortHeader('status', t('domains.colStatus'))}
+                      <th className="px-4 py-3">{t('domains.colHttps')}</th>
                       {sortHeader('synced', t('domains.colSynced'))}
                       <th className="px-4 py-3"><span className="sr-only">{t('domains.colActions')}</span></th>
                     </tr>
@@ -1105,7 +1360,7 @@ export default function Domains() {
                               <button type="button" onClick={() => openDetail(d)} className="text-left font-medium text-fg hover:underline">
                                 {info.fqdn}
                               </button>
-                              {nameExtras(d)}
+                              {nameExtras(d, info)}
                             </div>
                           </td>
                           <td className="px-4 py-2 align-middle font-mono text-xs text-fg-muted" title={info.targetTitle}>{info.target}</td>
@@ -1115,8 +1370,9 @@ export default function Domains() {
                               {agentExtras(info)}
                             </div>
                           </td>
-                          <td className="px-4 py-2 align-middle">{statusCell(d, info)}</td>
-                          <td className="whitespace-nowrap px-4 py-2 align-middle text-xs text-fg-muted">{seen(d.last_synced)}</td>
+                          <td className="px-4 py-2 align-middle">{statusCell(info)}</td>
+                          <td className="px-4 py-2 align-middle"><CertificateChip cert={info.cert} compact /></td>
+                          <td className="whitespace-nowrap px-4 py-2 align-middle text-xs text-fg-muted">{d.cert_only ? '—' : seen(d.last_synced)}</td>
                           <td className="px-4 py-2 align-middle">{rowActions(d, info.fqdn)}</td>
                         </tr>
                       );
@@ -1131,7 +1387,7 @@ export default function Domains() {
       {/* Create modal */}
       <Modal
         open={showCreate}
-        onClose={() => setShowCreate(false)}
+        onClose={requestCloseCreate}
         title={t('domains.createTitle')}
         footer={
           <>
@@ -1139,8 +1395,8 @@ export default function Domains() {
               <span className="min-w-0 flex-1 text-xs text-fg-muted">{t('domains.stillNeeded', { fields: createMissing.join(', ') })}</span>
             )}
             <div className="ml-auto flex flex-shrink-0 gap-2">
-              <Button variant="secondary" onClick={() => setShowCreate(false)}>{t('common.cancel')}</Button>
-              <Button onClick={handleCreate} loading={createLoading} disabled={createMissing.length > 0}>{t('domains.create')}</Button>
+              <Button variant="secondary" onClick={requestCloseCreate}>{t('common.cancel')}</Button>
+              <Button onClick={handleCreate} loading={createLoading} disabled={createMissing.length > 0 || createPortInvalid}>{t('domains.create')}</Button>
             </div>
           </>
         }
@@ -1169,38 +1425,57 @@ export default function Domains() {
               );
             })}
           </div>
-          <Field label={t('domains.subdomain')} hint={createSub && createZone ? t('domains.fqdnPreview', { fqdn: domainFqdn(createSub, getZoneName(createZone)) }) : t('domains.subdomainApexHint')}>
-            <Input value={createSub} onChange={(e) => setCreateSub(e.target.value)} placeholder={t('domains.subdomainPh')} />
+          <Field label={t('domains.subdomain')} htmlFor="create-subdomain"
+            hint={createStripped
+              ? <span className="text-info-fg">{t('domains.zoneStripped', { zone: createStripped })}</span>
+              : createSub && createZone ? t('domains.fqdnPreview', { fqdn: domainFqdn(createSub, getZoneName(createZone)) }) : t('domains.subdomainApexHint')}>
+            <Input id="create-subdomain" value={createSub} onChange={(e) => applySubdomain(e.target.value, createZone)} placeholder={t('domains.subdomainPh')} />
           </Field>
-          <Field label={t('domains.zone')} help="zone">
-            <Select value={createZone} onChange={(e) => setCreateZone(e.target.value)}>
+          <Field label={t('domains.zone')} help="zone" htmlFor="create-zone">
+            <Select id="create-zone" value={createZone} onChange={(e) => { setCreateZone(e.target.value); if (createSub) applySubdomain(createSub, e.target.value); }}>
               <option value="">{t('domains.selectZone')}</option>
               {zones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
             </Select>
           </Field>
-          <Field label={t('domains.server')} help="server">
-            <Select value={createServer} onChange={(e) => setCreateServer(e.target.value)}>
-              <option value="">{t('domains.selectServer')}</option>
-              {serverOptions.map((s) => <option key={s.id} value={s.id}>{serverLabel(s)}</option>)}
-            </Select>
+          <Field label={t('domains.server')} help="server" htmlFor="create-server">
+            {serverOptions.length === 0 ? (
+              <p className="flex flex-wrap items-center gap-x-2 text-sm text-fg-muted">
+                {t('domains.noServersYet')}
+                <Link to="/servers?add=1&next=domain" className="inline-flex items-center gap-1 font-medium text-accent hover:underline">
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />{t('domains.addServer')}
+                </Link>
+              </p>
+            ) : (
+              <Select id="create-server" value={createServer} onChange={(e) => setCreateServer(e.target.value)}>
+                <option value="">{t('domains.selectServer')}</option>
+                {serverOptions.map((s) => <option key={s.id} value={s.id}>{serverLabel(s)}</option>)}
+              </Select>
+            )}
           </Field>
           {!createCertOnly && (
             <>
-              <Field label={t('domains.port')}>
-                <Input type="number" value={createPort} onChange={(e) => setCreatePort(e.target.value)} min={1} max={65535} className="sm:w-32" />
+              <Field label={t('domains.port')} htmlFor="create-port"
+                hint={createPortInvalid ? <span className="text-danger-fg">{t('domains.portInvalid')}</span> : undefined}>
+                <Input id="create-port" type="number" inputMode="numeric" value={createPort} onChange={(e) => setCreatePort(e.target.value)} min={1} max={65535}
+                  aria-invalid={createPortInvalid} className="sm:w-32" />
               </Field>
               <div>
                 <span className="flex items-center gap-1.5"><Checkbox label={t('domains.websocket')} checked={createWebsocket} onChange={(e) => setCreateWebsocket(e.target.checked)} /><HelpTip term="websocket" /></span>
                 <span className="flex items-center gap-1.5"><Checkbox label={t('domains.forceHttps')} checked={createForceHttps} onChange={(e) => setCreateForceHttps(e.target.checked)} /><HelpTip term="force-https" /></span>
+                {!acmeConfigured && !dryRun && (
+                  <p className="pl-6.5 text-xs text-fg-muted">
+                    {t('domains.forceHttpsNoEmail')}{' '}
+                    <Link to="/settings#tls" className="font-medium text-accent hover:underline">{t('domains.acmeWarningLink')}</Link>
+                  </p>
+                )}
               </div>
             </>
           )}
           {!createCertOnly && zoneSupportsProxy(createZone) && (
-            <Field label={t('domains.proxied')} hint={t('domains.proxiedHint')}>
-              <Select value={createProxied} onChange={(e) => setCreateProxied(e.target.value as ProxiedChoice)}>
-                <option value="keep">{t('domains.proxiedKeep')}</option>
-                <option value="on">{t('domains.proxiedOn')}</option>
+            <Field label={t('domains.proxied')} htmlFor="create-proxied">
+              <Select id="create-proxied" value={createProxied} onChange={(e) => setCreateProxied(e.target.value as ProxiedChoice)}>
                 <option value="off">{t('domains.proxiedOff')}</option>
+                <option value="on">{t('domains.proxiedOn')}</option>
               </Select>
             </Field>
           )}
@@ -1208,24 +1483,32 @@ export default function Domains() {
             <Callout tone="info">{t('domains.proxiedHelp')}</Callout>
           )}
           {wildcardEligible(createSub) && createZone && (
-            <div>
+            <span className="flex items-center gap-1.5">
               <Checkbox label={t('domains.tlsWildcard')} checked={createWildcard} onChange={(e) => setCreateWildcard(e.target.checked)} />
-              <p className="mt-0.5 pl-6.5 text-xs text-fg-faint">{t('domains.tlsWildcardHint', { zone: getZoneName(createZone) })}</p>
-            </div>
+              <TextTip label={t('domains.tlsWildcard')} text={t('domains.tlsWildcardHint', { zone: getZoneName(createZone) })} />
+            </span>
           )}
           {createWildcard && wildcardEligible(createSub) && (
             <Callout tone="warning">{t('domains.tlsWildcardWarning')}</Callout>
           )}
-          {createCertOnly && (
-            <Callout tone="info">
-              {t('domains.certOnlyHelp')}
-              {createSub && createZone && (
-                <span className="mt-1 block break-all font-mono text-xs">/var/lib/nurproxy-agent/certs/{createSub}.{getZoneName(createZone)}.crt (+ .key.plain)</span>
-              )}
-            </Callout>
+          {createCertOnly && createSub && createZone && (
+            <p className="text-xs text-fg-muted">
+              {t('domains.certOnlyPath')}{' '}
+              <span className="break-all font-mono">/var/lib/nurproxy-agent/certs/{domainFqdn(createSub, getZoneName(createZone))}.crt</span>
+            </p>
           )}
         </div>
       </Modal>
+
+      <ConfirmDialog
+        open={createDiscard}
+        onClose={() => setCreateDiscard(false)}
+        onConfirm={closeCreate}
+        title={t('domains.discardTitle')}
+        message={t('domains.discardCreateMsg')}
+        confirmLabel={t('domains.discardConfirm')}
+        danger
+      />
 
       {/* Detail / edit modal — tabbed */}
       <Modal
@@ -1240,88 +1523,138 @@ export default function Domains() {
               <Trash2 className="h-4 w-4" aria-hidden="true" />
               {t('common.delete')}
             </Button>
-            {editTab === 'advanced' ? (
-              <>
-                {configManual && <Button variant="secondary" onClick={() => setResetConfirm(true)} loading={editLoading}>{t('domains.resetAuto')}</Button>}
-                <Button onClick={handleSaveAdvanced} loading={editLoading}>{t('domains.saveManual')}</Button>
-              </>
-            ) : (formTabActive || dirtyTabs.length > 0) && (
+            {(formTabActive || dirtyTabs.length > 0) && (
               <div className="ml-auto flex min-w-0 items-center gap-3">
-                <span className="min-w-0 text-right text-xs text-fg-muted" aria-live="polite">
-                  {dirtyTabs.length > 0
-                    ? t('domains.unsavedIn', { tabs: dirtyTabs.map(tabLabel).join(', ') })
-                    : t('domains.noUnsaved')}
-                </span>
-                <Button className="flex-shrink-0" onClick={handleSaveDetail} loading={editLoading} disabled={dirtyTabs.length === 0 || portInvalid}>{t('domains.saveChanges')}</Button>
+                {dirtyTabs.length > 0 && (
+                  <span className="min-w-0 text-right text-xs text-fg-muted" aria-live="polite">
+                    {t('domains.unsavedIn', { tabs: dirtyTabs.map(tabLabel).join(', ') })}
+                  </span>
+                )}
+                <Button className="flex-shrink-0" onClick={handleSaveDetail} loading={editLoading}
+                  disabled={dirtyTabs.length === 0 || portInvalid || bodyInvalid || routesInvalid}>{t('domains.saveChanges')}</Button>
               </div>
             )}
           </>
         )}
       >
-        {liveDomain && (
+        {liveDomain && detailInfo && (() => {
+          const d = liveDomain;
+          const info = detailInfo;
+          const rawProblem = d.error_msg || d.dns_error || '';
+          const problem = info.status === 'not_served' || ((info.status === 'error' || info.status === 'degraded') && !!(info.reason || rawProblem));
+          const described = info.reasonRaw ? describeReason(t, info.reasonRaw) : { text: info.reason ?? describeReason(t, rawProblem).text, hint: undefined, helpHref: undefined };
+          const cause = errorCause(rawProblem);
+          const ownsRecord = !!d.dns_record_id && !!d.dns_managed;
+          const canTakeover = !d.cert_only && !ownsRecord;
+          const configLink = `/config?artifact=dom-${d.id}`;
+          const actionLink = 'inline-flex items-center gap-1 font-medium underline underline-offset-2 hover:no-underline';
+          const dnsBadge = !d.dns_record_id ? t('domains.dnsBadgeNone') : d.dns_managed ? t('domains.dnsBadgeManaged') : t('domains.dnsBadgeAdopted');
+          const tabs = d.cert_only ? CERT_ONLY_TABS : EDIT_TABS;
+          const eligible = wildcardEligible(d.subdomain, d.ssl_mode, d.proxy_config?.tls_policy);
+          return (
           <div className="space-y-5">
             <div className="space-y-3">
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                <StatusBadge status={liveDomain.status} />
-                <span className="text-xs text-fg-muted">{t('domains.lastSynced', { time: seen(liveDomain.last_synced) })}</span>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                <StatusBadge status={info.status} />
+                {!d.cert_only && <span className="text-xs text-fg-muted">{t('domains.lastSynced', { time: seen(d.last_synced) })}</span>}
+                {!d.cert_only && (
+                  <span title={dnsOwner(d)} className={cn(chip, ownsRecord ? 'bg-surface-2 text-fg-muted' : 'bg-warning-soft text-warning-fg')}>{dnsBadge}</span>
+                )}
+                {canTakeover && !takeoverPlan && cause !== 'dns_conflict' && (
+                  <button type="button" onClick={previewTakeover} disabled={takeoverLoading}
+                    className="text-xs font-medium text-accent hover:underline disabled:opacity-60">{t('domains.takeoverPreview')}</button>
+                )}
+                <Link to={configLink} className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline">
+                  {t('domains.configHistory')}
+                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </Link>
               </div>
 
-              {liveDomain.error_msg && <Callout tone="danger">{liveDomain.error_msg}</Callout>}
-
-              {!liveDomain.cert_only && (
-                <div className="space-y-3 rounded-lg bg-surface-2 px-3 py-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-sm text-fg-muted" title={liveDomain.dns_record_id ? t('domains.dns', { id: liveDomain.dns_record_id }) : undefined}>
-                      {dnsOwner(liveDomain)}
-                    </span>
-                    {!takeoverPlan && (
-                      <Button variant="secondary" size="sm" onClick={previewTakeover} loading={takeoverLoading}>{t('domains.takeoverPreview')}</Button>
+              {problem && (
+                <Callout tone={info.status === 'degraded' ? 'warning' : 'danger'}>
+                  <p className="break-words">
+                    {described.text}
+                    {info.status === 'not_served' && info.serving === 'agent_offline' && servingSince && (
+                      <span> · {t('domains.offlineSince', { time: seen(servingSince) })}</span>
                     )}
+                  </p>
+                  {described.hint && <p className="mt-0.5 text-xs opacity-90">{described.hint}</p>}
+                  <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-sm">
+                    {info.serving !== 'agent_offline' && (
+                      <button type="button" onClick={() => handleRetry(d)} disabled={retrying} className={cn(actionLink, 'disabled:opacity-60')}>
+                        <RotateCw className={cn('h-3.5 w-3.5', retrying && 'animate-spin')} aria-hidden="true" />
+                        {t('domains.retry')}
+                      </button>
+                    )}
+                    {info.status === 'not_served' && info.servingAgent && (
+                      <Link to={`/agents?agent=${encodeURIComponent(info.servingAgent.name)}`} className={actionLink}>
+                        {t('domains.openAgent', { agent: info.servingAgent.name })}
+                      </Link>
+                    )}
+                    {info.status !== 'not_served' && cause === 'dns_conflict' && canTakeover && !takeoverPlan && (
+                      <button type="button" onClick={previewTakeover} disabled={takeoverLoading} className={actionLink}>{t('domains.takeoverPreview')}</button>
+                    )}
+                    {info.status !== 'not_served' && cause === 'dns_auth' && (
+                      <Link to="/settings#providers" className={actionLink}>{t('domains.checkProvider')}</Link>
+                    )}
+                    {info.status !== 'not_served' && cause === 'apply' && (
+                      <Link to={configLink} className={actionLink}>{t('domains.viewConfig')}</Link>
+                    )}
+                    {described.helpHref && (described.helpHref.startsWith('/')
+                      ? <Link to={described.helpHref} className={actionLink}>{t('domains.learnMore')}</Link>
+                      : <a href={described.helpHref} target="_blank" rel="noreferrer" className={actionLink}>{t('domains.learnMore')}</a>)}
                   </div>
-                  {takeoverError && <Callout tone="danger">{takeoverError}</Callout>}
-                  {takeoverPlan && (
-                    <div className="space-y-3">
-                      {takeoverPlan.delete.length > 0 ? (
-                        <Callout tone="warning" title={t('domains.takeoverDeletes', { count: takeoverPlan.delete.length, fqdn: takeoverPlan.fqdn })}>
-                          <ul className="mt-1 space-y-0.5 font-mono text-xs">
-                            {takeoverPlan.delete.map((rec) => (
-                              <li key={rec.id}>{rec.type} {rec.name} → {rec.content}{rec.proxied ? ` (${t('domains.takeoverProxied')})` : ''}</li>
-                            ))}
-                          </ul>
-                        </Callout>
-                      ) : (
-                        <Callout tone="info">{takeoverPlan.action === 'adopt' ? t('domains.takeoverAdopt', { fqdn: takeoverPlan.fqdn, target: takeoverPlan.target }) : t('domains.takeoverCreate', { fqdn: takeoverPlan.fqdn, target: takeoverPlan.target })}</Callout>
-                      )}
-                      <p className="text-xs text-fg-muted">{t('domains.takeoverOwnership', { target: takeoverPlan.target })}</p>
-                      <div className="flex flex-wrap justify-end gap-2">
-                        <Button variant="secondary" size="sm" onClick={() => setTakeoverPlan(null)}>{t('common.cancel')}</Button>
-                        <Button variant={takeoverPlan.delete.length > 0 ? 'danger' : 'primary'} size="sm" onClick={confirmTakeover} loading={takeoverLoading}>
-                          {takeoverPlan.delete.length > 0 ? t('domains.takeoverConfirmDelete', { count: takeoverPlan.delete.length }) : t('domains.takeoverConfirm')}
-                        </Button>
-                      </div>
-                    </div>
+                </Callout>
+              )}
+
+              {info.drifted && (
+                <p className="flex flex-wrap items-center gap-x-2 rounded-lg bg-warning-soft px-3 py-2 text-sm text-warning-fg">
+                  {t('domains.driftLine', { agent: info.servingAgent?.name ?? info.agentName })}
+                  <Link to={configLink} className={actionLink}>{t('domains.driftReview')}</Link>
+                </p>
+              )}
+
+              {manualActive && (
+                <p className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-info-soft px-3 py-2 text-sm text-info-fg">
+                  <span>{info.live ? t('domains.pinnedLineLive', { target: info.live }) : t('domains.manualLine')}</span>
+                  <Link to={configLink} className={actionLink}>{t('domains.viewConfig')}</Link>
+                  <button type="button" onClick={() => setResetConfirm(true)} disabled={editLoading} className={actionLink}>{t('domains.resetAuto')}</button>
+                </p>
+              )}
+
+              {takeoverError && <Callout tone="danger">{takeoverError}</Callout>}
+              {takeoverPlan && (
+                <div className="space-y-3 rounded-lg bg-surface-2 px-3 py-2.5">
+                  {takeoverPlan.delete.length > 0 ? (
+                    <Callout tone="warning" title={t('domains.takeoverDeletes', { count: takeoverPlan.delete.length, fqdn: takeoverPlan.fqdn })}>
+                      <ul className="mt-1 space-y-0.5 font-mono text-xs">
+                        {takeoverPlan.delete.map((rec) => (
+                          <li key={rec.id}>{rec.type} {rec.name} → {rec.content}{rec.proxied ? ` (${t('domains.takeoverProxied')})` : ''}</li>
+                        ))}
+                      </ul>
+                    </Callout>
+                  ) : (
+                    <Callout tone="info">{takeoverPlan.action === 'adopt' ? t('domains.takeoverAdopt', { fqdn: takeoverPlan.fqdn, target: takeoverPlan.target }) : t('domains.takeoverCreate', { fqdn: takeoverPlan.fqdn, target: takeoverPlan.target })}</Callout>
                   )}
+                  <p className="text-xs text-fg-muted">{t('domains.takeoverOwnership', { target: takeoverPlan.target })}</p>
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <Button variant="secondary" size="sm" onClick={() => setTakeoverPlan(null)}>{t('common.cancel')}</Button>
+                    <Button variant={takeoverPlan.delete.length > 0 ? 'danger' : 'primary'} size="sm" onClick={confirmTakeover} loading={takeoverLoading}>
+                      {takeoverPlan.delete.length > 0 ? t('domains.takeoverConfirmDelete', { count: takeoverPlan.delete.length }) : t('domains.takeoverConfirm')}
+                    </Button>
+                  </div>
                 </div>
               )}
             </div>
 
-            {manualActive && editTab !== 'advanced' && (
-              <Callout tone="warning">
-                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-                  <span>{t('domains.manualLine')}</span>
-                  <Button variant="secondary" size="sm" onClick={() => setResetConfirm(true)} loading={editLoading}>{t('domains.resetAuto')}</Button>
-                </div>
-              </Callout>
-            )}
-
             {/* Tabs */}
-            <div role="tablist" aria-label={t('domains.settingsTitle')} className="flex flex-wrap border-b border-border">
-              {((liveDomain.cert_only ? ['general', 'headers', 'advanced'] : ['general', 'headers', 'routes', 'failover', 'advanced']) as EditTab[]).map((tab) => {
+            <div role="tablist" aria-label={t('domains.settingsTitle')} className="-mx-1 flex overflow-x-auto border-b border-border px-1">
+              {tabs.map((tab) => {
                 const active = editTab === tab;
-                const dirty = (dirtyTabs as EditTab[]).includes(tab);
+                const dirty = (dirtyTabs as EditTab[]).includes(tab) || (tab === 'advanced' && advancedDirty) || (tab === 'failover' && failoverDirty);
                 return (
                   <button key={tab} type="button" role="tab" aria-selected={active}
-                    onClick={() => (tab === 'advanced' ? openAdvanced() : setEditTab(tab))}
+                    onClick={() => selectTab(tab)}
                     className={cn(
                       'inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-sm font-medium transition-colors',
                       active ? 'border-accent text-accent' : 'border-transparent text-fg-muted hover:text-fg',
@@ -1344,13 +1677,15 @@ export default function Domains() {
                   <Field label={t('domains.server')} help="server" htmlFor="domain-target-server"
                     hint={moveTarget && detailAgent ? (
                       <span className="text-warning-fg">{t('domains.moveHint', { from: detailAgent.name, to: moveTarget.agentName })}</span>
+                    ) : info.live ? (
+                      <span className="text-info-fg">{t('domains.pinnedTargetHint', { target: info.live })}</span>
                     ) : undefined}>
                     <Select id="domain-target-server" value={editServer} onChange={(e) => setEditServer(e.target.value)}>
                       {!serverOptions.some((s) => s.id === editServer) && <option value={editServer}>{editServer || '—'}</option>}
                       {serverOptions.map((s) => <option key={s.id} value={s.id}>{serverLabel(s)}</option>)}
                     </Select>
                   </Field>
-                  {!liveDomain.cert_only && (
+                  {!d.cert_only && (
                     <div className="flex flex-wrap gap-3">
                       <Field label={t('domains.port')} className="w-32" htmlFor="domain-target-port"
                         hint={portInvalid ? <span className="text-danger-fg">{t('domains.portInvalid')}</span> : undefined}>
@@ -1366,60 +1701,94 @@ export default function Domains() {
                     </div>
                   )}
                 </fieldset>
-                <div>
-                  <span className="flex items-center gap-1.5" title={unsupportedHint('websocket')}><Checkbox label={t('domains.websocket')} checked={editWebsocket} disabled={!supports('websocket')} onChange={(e) => setEditWebsocket(e.target.checked)} /><HelpTip term="websocket" /></span>
-                  <span className="flex items-center gap-1.5" title={unsupportedHint('force_https')}><Checkbox label={t('domains.forceHttps')} checked={editForceHttps} disabled={!supports('force_https')} onChange={(e) => setEditForceHttps(e.target.checked)} /><HelpTip term="force-https" /></span>
-                  {(!supports('websocket') || !supports('force_https')) && (
-                    <p className="mt-1 text-xs text-fg-muted">{backendMsg('capUnsupported')}</p>
-                  )}
-                </div>
-                {!liveDomain.cert_only && zoneSupportsProxy(liveDomain.zone_id) && (
-                  <>
-                    <Field label={t('domains.proxied')} hint={t('domains.proxiedHint')}>
-                      <Select value={editProxied} onChange={(e) => setEditProxied(e.target.value as ProxiedChoice)}>
-                        <option value="keep">{t('domains.proxiedKeep')}</option>
-                        <option value="on">{t('domains.proxiedOn')}</option>
-                        <option value="off">{t('domains.proxiedOff')}</option>
-                      </Select>
-                    </Field>
-                    {editProxied === 'on' && <Callout tone="info">{t('domains.proxiedHelp')}</Callout>}
-                  </>
+                {!d.cert_only && (
+                  <div>
+                    <span className="flex items-center gap-1.5" title={unsupportedHint('websocket')}><Checkbox label={t('domains.websocket')} checked={editWebsocket} disabled={!supports('websocket') && !editWebsocket} onChange={(e) => setEditWebsocket(e.target.checked)} /><HelpTip term="websocket" /></span>
+                    <span className="flex items-center gap-1.5" title={unsupportedHint('force_https')}><Checkbox label={t('domains.forceHttps')} checked={editForceHttps} disabled={!supports('force_https') && !editForceHttps} onChange={(e) => setEditForceHttps(e.target.checked)} /><HelpTip term="force-https" /></span>
+                  </div>
                 )}
-                {(() => {
-                  const eligible = wildcardEligible(liveDomain.subdomain, liveDomain.ssl_mode, liveDomain.proxy_config?.tls_policy);
-                  return (
-                    <>
-                      <div>
+              </div>
+            )}
+
+            {editTab === 'certificate' && (
+              <CertificateSection domainId={d.id} onChanged={() => { fetchData(); void refreshAttention(); }} />
+            )}
+
+            {editTab === 'advanced' && (
+              <div className="space-y-5">
+                {!d.cert_only && (
+                  <div className="space-y-4">
+                    {zoneSupportsProxy(d.zone_id) && (
+                      <Field label={t('domains.proxied')} htmlFor="domain-proxied">
+                        <Select id="domain-proxied" value={editProxied} onChange={(e) => setEditProxied(e.target.value as ProxiedChoice)}>
+                          {proxiedChoice(d.proxied) === 'keep' && <option value="keep">{t('domains.proxiedKeep')}</option>}
+                          <option value="off">{t('domains.proxiedOff')}</option>
+                          <option value="on">{t('domains.proxiedOn')}</option>
+                        </Select>
+                      </Field>
+                    )}
+                    {zoneSupportsProxy(d.zone_id) && editProxied === 'on' && <Callout tone="info">{t('domains.proxiedHelp')}</Callout>}
+                    {(eligible || editWildcard) && (
+                      <span className="flex items-center gap-1.5">
                         {/* Stays editable while set, so an opt-in that no longer fits can be cleared. */}
                         <Checkbox label={t('domains.tlsWildcard')} checked={editWildcard} disabled={!eligible && !editWildcard} onChange={(e) => setEditWildcard(e.target.checked)} />
-                        <p className="mt-0.5 pl-6.5 text-xs text-fg-faint">
-                          {eligible ? t('domains.tlsWildcardHint', { zone: getZoneName(liveDomain.zone_id) }) : t('domains.tlsWildcardUnavailable')}
-                        </p>
+                        <TextTip label={t('domains.tlsWildcard')} text={eligible ? t('domains.tlsWildcardHint', { zone: getZoneName(d.zone_id) }) : t('domains.tlsWildcardUnavailable')} />
+                      </span>
+                    )}
+                    {editWildcard && editBaseline && !JSON.parse(editBaseline.advanced)[4] && <Callout tone="warning">{t('domains.tlsWildcardWarning')}</Callout>}
+                    <Field label={t('domains.maxBodySize')} help="max-body-size" htmlFor="domain-max-body"
+                      hint={bodyInvalid ? <span className="text-danger-fg">{t('domains.maxBodyInvalid')}</span> : undefined}>
+                      <Input id="domain-max-body" value={editMaxBody} aria-invalid={bodyInvalid} disabled={!supports('reverse_proxy') && !editMaxBody}
+                        title={unsupportedHint('reverse_proxy')} onChange={(e) => setEditMaxBody(e.target.value)} placeholder={t('domains.maxBodyPh')} className="sm:w-48" />
+                    </Field>
+                    {/* An unsupported option stays editable while it is set, so a
+                        value saved for another backend can still be reset. */}
+                    <div className="grid gap-4 sm:grid-cols-2">
+                      <div>
+                        <div className="mb-1.5 flex items-center gap-1.5">
+                          <label htmlFor="domain-access-log" className="text-sm font-medium text-fg">{t('domains.accessLog')}</label>
+                          <TextTip label={t('domains.accessLog')} text={t('domains.accessLogHint')} />
+                        </div>
+                        <Select id="domain-access-log" value={editAccessLog} disabled={!supports('access_log') && editAccessLog === ''}
+                          title={supports('access_log') ? undefined : backendMsg('logUnsupported')} onChange={(e) => setEditAccessLog(e.target.value)}>
+                          <option value="">{t('domains.logDefault')}</option>
+                          <option value="off">{t('domains.accessLogOff')}</option>
+                        </Select>
                       </div>
-                      {editWildcard && <Callout tone="warning">{t('domains.tlsWildcardWarning')}</Callout>}
-                    </>
-                  );
-                })()}
-                <Field label={t('domains.maxBodySize')} help="max-body-size" hint={supports('reverse_proxy') ? t('domains.maxBodyHint') : unsupportedHint('reverse_proxy')}>
-                  <Input value={editMaxBody} onChange={(e) => setEditMaxBody(e.target.value)} placeholder={t('domains.maxBodyPh')} />
-                </Field>
-                {/* An unsupported option stays editable while it is set, so a
-                    value saved for another backend can still be reset. */}
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <Field label={t('domains.accessLog')} hint={supports('access_log') ? t('domains.accessLogHint') : backendMsg('logUnsupported')}>
-                    <Select value={editAccessLog} disabled={!supports('access_log') && editAccessLog === ''} onChange={(e) => setEditAccessLog(e.target.value)}>
-                      <option value="">{t('domains.logDefault')}</option>
-                      <option value="off">{t('domains.accessLogOff')}</option>
-                    </Select>
-                  </Field>
-                  <Field label={t('domains.errorLogLevel')} hint={supports('error_log_level') ? t('domains.errorLogLevelHint') : backendMsg('logUnsupported')}>
-                    <Select value={editErrorLogLevel} disabled={!supports('error_log_level') && editErrorLogLevel === ''} onChange={(e) => setEditErrorLogLevel(e.target.value)}>
-                      <option value="">{t('domains.logDefault')}</option>
-                      {ERROR_LOG_LEVELS.map((level) => <option key={level} value={level}>{level}</option>)}
-                    </Select>
-                  </Field>
-                </div>
-                <DiskCertificates domainId={liveDomain.id} />
+                      <div>
+                        <div className="mb-1.5 flex items-center gap-1.5">
+                          <label htmlFor="domain-error-log" className="text-sm font-medium text-fg">{t('domains.errorLogLevel')}</label>
+                          <TextTip label={t('domains.errorLogLevel')} text={supports('error_log_level') ? t('domains.errorLogLevelHint') : backendMsg('logUnsupported')} />
+                        </div>
+                        <Select id="domain-error-log" value={editErrorLogLevel} disabled={!supports('error_log_level') && editErrorLogLevel === ''}
+                          title={supports('error_log_level') ? undefined : backendMsg('logUnsupported')} onChange={(e) => setEditErrorLogLevel(e.target.value)}>
+                          <option value="">{t('domains.logDefault')}</option>
+                          {ERROR_LOG_LEVELS.map((level) => <option key={level} value={level}>{level}</option>)}
+                        </Select>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <section className={cn('space-y-2', !d.cert_only && 'border-t border-border pt-4')}>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <h3 className="text-sm font-medium text-fg">{t('domains.manualConfig')}</h3>
+                    <TextTip label={t('domains.manualConfig')} text={t('domains.manualConfigBody')} />
+                    <span className="ml-auto rounded bg-surface-2 px-1.5 py-0.5 font-mono text-xs text-fg-muted" title={t('domains.configBackend', { backend: editConfigBackend })}>{editConfigBackend}</span>
+                  </div>
+                  {advancedError && <Callout tone="danger">{advancedError}</Callout>}
+                  <Textarea
+                    value={editRawConfig}
+                    onChange={(e) => { setEditRawConfig(e.target.value); setAdvancedError(''); }}
+                    aria-label={t('domains.manualConfig')}
+                    className="h-64 resize-y font-mono text-xs leading-5 sm:text-xs"
+                    spellCheck={false}
+                  />
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    {configManual && <Button variant="secondary" size="sm" onClick={() => setResetConfirm(true)} loading={editLoading}>{t('domains.resetAuto')}</Button>}
+                    <Button variant="secondary" size="sm" onClick={handleSaveAdvanced} loading={editLoading} disabled={!advancedDirty}>{t('domains.saveManual')}</Button>
+                  </div>
+                </section>
               </div>
             )}
 
@@ -1460,7 +1829,7 @@ export default function Domains() {
             )}
 
             {editTab === 'failover' && (
-              <DomainFailoverPanel domain={liveDomain} servers={allServers} agents={agents} onSaved={fetchData} onDirtyChange={setFailoverDirty} />
+              <DomainFailoverPanel domain={d} servers={allServers} agents={agents} onSaved={() => { fetchData(); void refreshAttention(); }} onDirtyChange={setFailoverDirty} />
             )}
 
             {editTab === 'routes' && (
@@ -1470,29 +1839,25 @@ export default function Domains() {
                 {!supports('path_routes') && (
                   <Callout tone="warning">{backendMsg('routesUnsupported')}</Callout>
                 )}
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex min-w-0 items-center gap-1.5">
                     <p className="text-sm font-medium text-fg">{t('domains.routes')}</p>
-                    <p className="mt-0.5 max-w-prose text-sm text-fg-muted">{t('domains.routesIntro')}</p>
+                    <TextTip label={t('domains.routes')} text={`${t('domains.routesIntro')} ${t('domains.routesRules')}`} />
                   </div>
                   {editRoutes.length > 0 && (
                     <Button variant="secondary" size="sm" className="flex-shrink-0"
-                      onClick={() => setEditRoutes([...editRoutes, { match: 'prefix', path: '', server_id: liveDomain.server_id, port: '', upstream_scheme: '', websocket: false, strip_prefix: false }])}
+                      onClick={() => setEditRoutes([...editRoutes, { match: 'prefix', path: '', server_id: d.server_id, port: '', upstream_scheme: '', websocket: false, strip_prefix: false }])}
                       disabled={!supports('path_routes') || editRoutes.length >= 32}>
                       <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                       {t('domains.addRoute')}
                     </Button>
                   )}
                 </div>
-                <details className="group rounded-lg bg-surface-2 px-3 py-2 text-sm">
-                  <summary className="cursor-pointer font-medium text-fg-muted hover:text-fg">{t('domains.routesRulesTitle')}</summary>
-                  <p className="mt-2 max-w-prose text-fg-muted">{t('domains.routesRules')}</p>
-                </details>
                 {editRoutes.length === 0 && (
                   <div className="rounded-lg border border-dashed border-border-strong px-4 py-6 text-center">
                     <p className="text-sm text-fg-muted">{t('domains.noRoutes')}</p>
                     <Button variant="secondary" size="sm" className="mt-3"
-                      onClick={() => setEditRoutes([{ match: 'prefix', path: '', server_id: liveDomain.server_id, port: '', upstream_scheme: '', websocket: false, strip_prefix: false }])}
+                      onClick={() => setEditRoutes([{ match: 'prefix', path: '', server_id: d.server_id, port: '', upstream_scheme: '', websocket: false, strip_prefix: false }])}
                       disabled={!supports('path_routes')}>
                       <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                       {t('domains.addRoute')}
@@ -1507,7 +1872,11 @@ export default function Domains() {
                         <option value="exact">{t('domains.routeExact')}</option>
                       </Select>
                       <div className="min-w-40 flex-1">
-                        <Input aria-label={t('domains.routePath')} value={r.path} onChange={(e) => updateRoute(i, { path: e.target.value })} placeholder="/api" className="font-mono placeholder:font-sans" />
+                        <Input aria-label={t('domains.routePath')} value={r.path} onChange={(e) => updateRoute(i, { path: e.target.value })} placeholder="/api"
+                          aria-invalid={!!routeProblems[i] && r.path !== ''} className="font-mono placeholder:font-sans" />
+                        {routeProblems[i] && r.path !== '' && (
+                          <p className="mt-1 text-xs text-danger-fg">{t(`domains.routePathProblem.${routeProblems[i]}`)}</p>
+                        )}
                       </div>
                       <button type="button" onClick={() => setEditRoutes(editRoutes.filter((_, j) => j !== i))} aria-label={t('domains.removeRoute')} title={t('domains.removeRoute')}
                         className="flex h-[38px] w-9 flex-shrink-0 items-center justify-center rounded-lg text-fg-muted transition-colors hover:bg-danger-soft hover:text-danger-fg">
@@ -1522,7 +1891,7 @@ export default function Domains() {
                         </Select>
                       </div>
                       <div className="w-24">
-                        <Input aria-label={t('domains.routePort')} value={r.port} inputMode="numeric" onChange={(e) => updateRoute(i, { port: e.target.value })} placeholder={t('domains.routePort')} />
+                        <Input aria-label={t('domains.routePort')} value={r.port} inputMode="numeric" aria-invalid={routePortInvalid[i]} onChange={(e) => updateRoute(i, { port: e.target.value })} placeholder={t('domains.routePort')} />
                       </div>
                       <Select aria-label={t('domains.routeScheme')} value={r.upstream_scheme} className="w-auto" onChange={(e) => updateRoute(i, { upstream_scheme: e.target.value })}>
                         <option value="">http</option>
@@ -1540,26 +1909,9 @@ export default function Domains() {
               </div>
             )}
 
-            {editTab === 'advanced' && (
-              <div className="space-y-4">
-                <Callout tone={configManual ? 'warning' : 'neutral'} title={t('domains.manualConfig')}>
-                  {configManual ? t('domains.manualActiveBody') : t('domains.manualConfigBody')}
-                </Callout>
-                {advancedError && <Callout tone="danger">{advancedError}</Callout>}
-                <p className="text-xs text-fg-muted">
-                  {t('domains.configBackend', { backend: editConfigBackend })}
-                </p>
-                <Textarea
-                  value={editRawConfig}
-                  onChange={(e) => { setEditRawConfig(e.target.value); setAdvancedError(''); }}
-                  aria-label={t('domains.manualConfig')}
-                  className="h-[max(12rem,calc(84vh-32rem))] resize-y font-mono text-xs leading-5 sm:text-xs"
-                  spellCheck={false}
-                />
-              </div>
-            )}
           </div>
-        )}
+          );
+        })()}
       </Modal>
 
       <ConfirmDialog

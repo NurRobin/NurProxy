@@ -125,7 +125,7 @@ export default function NotificationBell() {
               <BellOff className="h-5 w-5 text-fg-faint" aria-hidden="true" />
               <p className="text-sm text-fg-muted">{t('notifications.none')}</p>
               <Link
-                to="/"
+                to="/activity"
                 onClick={() => setOpen(false)}
                 className="inline-flex min-h-10 items-center text-sm font-medium text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent"
               >
@@ -144,6 +144,15 @@ export default function NotificationBell() {
                 </li>
               ))}
             </ul>
+          )}
+          {history.length > 0 && (
+            <Link
+              to="/activity"
+              onClick={() => setOpen(false)}
+              className="flex min-h-10 flex-shrink-0 items-center justify-center border-t border-border text-sm font-medium text-accent hover:bg-surface-2"
+            >
+              {t('notifications.openActivity')}
+            </Link>
           )}
         </div>,
         document.body,

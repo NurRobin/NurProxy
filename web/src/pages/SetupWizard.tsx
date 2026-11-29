@@ -1,21 +1,18 @@
-import { useState, useEffect, useRef, useCallback, type ReactNode } from 'react';
+import { useState, useEffect, useCallback, type ReactNode } from 'react';
 import { useTranslation, Trans } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../lib/api';
-import { agentInstallCommand, agentInstallPlaceholders, ORCHESTRATOR_URL_PLACEHOLDER } from '../lib/install';
 import { cn } from '../lib/cn';
 import type { Agent, Zone } from '../lib/types';
 import type { TestProviderZone } from '../lib/api';
-import { Check, Minus, Lock, TriangleAlert, ListChecks } from 'lucide-react';
+import { Check, ChevronRight, Minus, TriangleAlert, ListChecks } from 'lucide-react';
 import Button, { Spinner } from '../components/Button';
 import { Field, Input, PasswordInput } from '../components/Field';
 import Callout from '../components/Callout';
 import HelpTip from '../components/HelpTip';
 import BrandMark from '../components/BrandMark';
 import MultiSelect from '../components/MultiSelect';
-import StatusBadge from '../components/StatusBadge';
-import { CommandBlock } from '../components/CommandBlock';
-import { formatVersion } from '../lib/utils';
+import { AddAgentBody, ApproveAgentDialog } from '../components/AddAgentPanel';
 import { useHelp } from '../components/help-context';
 
 interface SetupWizardProps {
@@ -41,16 +38,6 @@ const STEP_STATE_LABEL: Record<StepState, string> = {
 
 const CF_TOKEN_URL = 'https://dash.cloudflare.com/?to=/:account/api-tokens';
 
-// localHostname returns the hostname when the URL points at the local machine,
-// which an agent on a separate edge server cannot reach.
-function localHostname(url: string): string | null {
-  try {
-    const host = new URL(url.trim()).hostname;
-    if (host === 'localhost' || host.endsWith('.localhost') || host === '[::1]' || host.startsWith('127.')) return host;
-  } catch { /* not a URL yet */ }
-  return null;
-}
-
 interface Summary {
   zones: string[];
   acmeEmail: string;
@@ -61,16 +48,6 @@ interface Summary {
 // Loose shape check, the same one an <input type="email"> applies: catches
 // "kein-mail" or a missing domain before Let's Encrypt refuses the account.
 const EMAIL_RE = /^[^\s@]+@[^\s@.]+(\.[^\s@.]+)+$/;
-
-// zonesForFqdn returns the zones an agent hostname lies in (edge1.example.com
-// lies in example.com). Those are the zones the agent's A record can go into.
-function zonesForFqdn(fqdn: string, zones: Zone[]): Zone[] {
-  const f = fqdn.trim().toLowerCase().replace(/\.$/, '');
-  return zones.filter((z) => {
-    const n = z.name.toLowerCase();
-    return f === n || f.endsWith(`.${n}`);
-  });
-}
 
 // Wizard progress survives a reload. The server state decides which steps are
 // done; the stored step only remembers how far the user got past skipped ones.
@@ -117,7 +94,6 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
   const [agents, setAgents] = useState<Agent[]>([]);
   const [zones, setZones] = useState<Zone[]>([]);
   const stepKey = STEPS[currentStep].key;
-  const pollingAgents = stepKey === 'agent';
 
   // TLS / ACME step
   const [acmeEmail, setAcmeEmail] = useState('');
@@ -125,16 +101,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
   const [acmeSaving, setAcmeSaving] = useState(false);
   const [acmeError, setAcmeError] = useState('');
   const [acmeTouched, setAcmeTouched] = useState(false);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const [orchestratorUrl, setOrchestratorUrl] = useState(window.location.origin);
-  const [agentFqdn, setAgentFqdn] = useState('');
-  const [waitedLong, setWaitedLong] = useState(false);
-  const [adoptingId, setAdoptingId] = useState<string | null>(null);
-  const [adoptName, setAdoptName] = useState('');
-  const [adoptZoneIds, setAdoptZoneIds] = useState<Set<string>>(new Set());
-  const [adoptDnsMode, setAdoptDnsMode] = useState<'static' | 'ddns'>('static');
-  const [adoptLoading, setAdoptLoading] = useState(false);
-  const [adoptError, setAdoptError] = useState('');
+  const [adoptAgent, setAdoptAgent] = useState<Agent | null>(null);
   const [adoptedNames, setAdoptedNames] = useState<string[]>([]);
   const agentAdopted = adoptedNames.length > 0;
 
@@ -180,19 +147,10 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     try { setAgents(await api.listAgents()); } catch { /* ignore */ }
   }, []);
 
+  // The agent step polls the agent list itself (AddAgentBody); zones once.
   useEffect(() => {
-    if (STEPS[currentStep].key === 'agent') {
-      fetchZones();
-      pollAgents();
-      pollRef.current = setInterval(pollAgents, 3000);
-      const t = setTimeout(() => setWaitedLong(true), 30000);
-      return () => {
-        if (pollRef.current) clearInterval(pollRef.current);
-        clearTimeout(t);
-      };
-    }
-    if (pollRef.current) clearInterval(pollRef.current);
-  }, [currentStep, fetchZones, pollAgents]);
+    if (stepKey === 'agent') fetchZones();
+  }, [stepKey, fetchZones]);
 
   useEffect(() => {
     if (stepKey !== 'done') return;
@@ -302,41 +260,6 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     }
   }
 
-  async function startAdopt(agent: Agent) {
-    setAdoptingId(agent.id);
-    setAdoptName(agent.fqdn);
-    // Preselect the zones the agent's hostname lies in, or the only zone there
-    // is: approving without a zone leaves the agent without its A record.
-    const zs = zones.length > 0 ? zones : await api.listAllZones().catch(() => [] as Zone[]);
-    if (zs !== zones) setZones(zs);
-    const match = zonesForFqdn(agent.fqdn, zs);
-    const pre = match.length > 0 ? match : zs.length === 1 ? zs : [];
-    setAdoptZoneIds(new Set(pre.map((z) => z.id)));
-    setAdoptDnsMode('static');
-    setAdoptError('');
-  }
-
-  async function handleConfirmAdopt() {
-    if (!adoptingId) return;
-    const agent = agents.find((a) => a.id === adoptingId);
-    setAdoptLoading(true);
-    setAdoptError('');
-    try {
-      await api.adoptAgent(adoptingId, {
-        name: adoptName || undefined,
-        zone_ids: adoptZoneIds.size > 0 ? [...adoptZoneIds] : undefined,
-        dns_mode: adoptDnsMode,
-      });
-      setAdoptedNames((prev) => [...prev, adoptName || agent?.fqdn || adoptingId]);
-      setAdoptingId(null);
-      pollAgents();
-    } catch (err) {
-      setAdoptError(err instanceof Error ? err.message.replace(/^API error \d+:\s*/, '') : t('setup.adoptFailed'));
-    } finally {
-      setAdoptLoading(false);
-    }
-  }
-
   async function handleFinish(next?: string) {
     setCompleting(true);
     try { await api.updateSetting('setup_complete', 'true'); } catch { /* proceed anyway */ }
@@ -346,25 +269,11 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     onComplete();
   }
 
-  const installCommand = agentInstallCommand(orchestratorUrl, agentFqdn);
-  const installMissing = agentInstallPlaceholders(orchestratorUrl, agentFqdn);
-  const copyBlockedReason =
-    installMissing.length === 2 ? t('setup.copyNeedsBoth')
-      : installMissing.length === 1
-        ? installMissing[0] === ORCHESTRATOR_URL_PLACEHOLDER ? t('setup.copyNeedsUrl') : t('setup.copyNeedsFqdn')
-        : undefined;
-  const localHost = localHostname(orchestratorUrl);
-
-  const pendingAgents = agents.filter((a) => a.status === 'pending');
-
   const summary: Summary = serverSummary ?? { zones: zonesCreated, acmeEmail: acmeSaved, agents: adoptedNames, servers: 0 };
   // A domain needs an agent; without a server the domain dialog has nothing to
   // point at, so the first stop is adding one and the domain follows from there.
   const firstDomainPath = summary.servers > 0 ? '/domains?new=1' : '/servers?add=1&next=domain';
   const acmeInvalid = acmeEmail.trim() !== '' && !EMAIL_RE.test(acmeEmail.trim());
-  const adoptAgent = agents.find((a) => a.id === adoptingId);
-  const adoptOutsideZones = !!adoptAgent && adoptZoneIds.size > 0
-    && zonesForFqdn(adoptAgent.fqdn, zones.filter((z) => adoptZoneIds.has(z.id))).length === 0;
   const helpLink = 'font-medium text-accent hover:underline';
   const allConfigured = summary.zones.length > 0 && !!summary.acmeEmail && summary.agents.length > 0;
 
@@ -554,16 +463,21 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                     placeholder="you@example.com"
                     autoComplete="email"
                     aria-invalid={acmeTouched && acmeInvalid ? true : undefined}
-                    aria-describedby="wiz-acme-hint"
+                    aria-describedby={acmeTouched && acmeInvalid ? 'wiz-acme-hint' : undefined}
                   />
-                  <p id="wiz-acme-hint" className={cn('mt-1.5 text-xs', acmeTouched && acmeInvalid ? 'text-danger-fg' : 'text-fg-faint')}>
-                    {acmeTouched && acmeInvalid ? t('setup.tlsEmailInvalid') : t('setup.tlsEmailHelp')}
-                  </p>
+                  {acmeTouched && acmeInvalid && (
+                    <p id="wiz-acme-hint" className="mt-1.5 text-xs text-danger-fg">{t('setup.tlsEmailInvalid')}</p>
+                  )}
                 </Field>
-                <p className="mt-3 flex gap-2 text-xs leading-5 text-fg-muted">
-                  <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span>{t('setup.tlsPrivacyBody')}</span>
-                </p>
+                {/* What happens without an address and who gets it: on request only. */}
+                <details className="group mt-3 text-xs text-fg-muted">
+                  <summary className="inline-flex min-h-8 cursor-pointer list-none items-center gap-1 font-medium hover:text-fg [&::-webkit-details-marker]:hidden">
+                    <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
+                    {t('setup.tlsLearnMore')}
+                  </summary>
+                  <p className="mt-1 leading-5">{t('setup.tlsEmailHelp')}</p>
+                  <p className="mt-1.5 leading-5">{t('setup.tlsPrivacyBody')}</p>
+                </details>
               </div>
 
               <WizardFooter onBack={goBack}>
@@ -581,131 +495,28 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
             <div className="space-y-5">
               <StepHeading title={t('setup.agentTitle')} sub={t('setup.agentSub')} />
 
-              <div>
-                <Field label={t('setup.orchestratorUrl')} htmlFor="wiz-orch" help="orchestrator-url" hint={t('setup.orchestratorHint')}>
-                  <Input
-                    id="wiz-orch"
-                    value={orchestratorUrl}
-                    onChange={(e) => setOrchestratorUrl(e.target.value)}
-                    className="font-mono placeholder:font-sans"
-                    placeholder="https://nurproxy.example.com"
-                  />
-                </Field>
-                {localHost && (
-                  <div className="mt-2">
-                    <Callout tone="warning">{t('setup.orchestratorLocal', { host: localHost })}</Callout>
-                  </div>
-                )}
-              </div>
-
-              <Field label={t('setup.fqdnLabel')} htmlFor="wiz-fqdn" help="fqdn" hint={t('setup.fqdnHint')}>
-                <Input
-                  id="wiz-fqdn"
-                  value={agentFqdn}
-                  onChange={(e) => setAgentFqdn(e.target.value)}
-                  className="font-mono placeholder:font-sans"
-                  placeholder={t('setup.fqdnPlaceholder')}
-                />
-              </Field>
-
-              <CommandBlock
-                text={installCommand}
-                label={t('setup.runThis')}
-                explanation={t('setup.installExplain')}
-                placeholders={installMissing}
-                copyBlockedReason={copyBlockedReason}
-              />
-
               {agentAdopted && (
                 <Callout tone="success" title={t('setup.agentAdopted')}>{t('setup.agentAdoptedBody')}</Callout>
               )}
 
-              {pendingAgents.length === 0 ? (
-                !agentAdopted && (
-                  <div role="status" className="rounded-lg border border-dashed border-border-strong px-4 py-3">
-                    <div className="flex items-center gap-3">
-                      {pollingAgents && <Spinner className="h-4 w-4 shrink-0 text-accent" />}
-                      <div className="min-w-0">
-                        <p className="text-sm text-fg">{t('setup.waiting')}</p>
-                        <p className="text-xs text-fg-muted">{t('setup.checking')}</p>
-                      </div>
-                    </div>
-                    {waitedLong && (
-                      <div className="mt-3">
-                        <Callout tone="warning" title={t('setup.notShowing')}>
-                          <ul className="mt-1 list-disc space-y-1 pl-4 text-xs">
-                            <li>{t('setup.troubleReach', { url: orchestratorUrl.trim() || t('setup.orchestratorFallback') })}</li>
-                            <li>{t('setup.troubleFirewall')}</li>
-                            <li>{t('setup.troubleLogs')}</li>
-                          </ul>
-                          <button type="button" onClick={() => openHelp('agent-reachability')} className="mt-1.5 inline-block font-medium underline">{t('setup.troubleGuide')}</button>
-                        </Callout>
-                      </div>
-                    )}
-                  </div>
-                )
-              ) : (
-                <div className="space-y-3">
-                  <p className="flex items-center gap-1.5 text-sm font-medium text-fg">
-                    {t('setup.waitingApproval', { count: pendingAgents.length })} <HelpTip term="adoption" />
-                  </p>
-                  {pendingAgents.map((agent) => (
-                    <div key={agent.id} className="rounded-lg border border-border bg-surface-2 p-4">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <p className="truncate font-medium text-fg">{agent.fqdn}</p>
-                            <StatusBadge status={agent.status} />
-                          </div>
-                          <p className="mt-0.5 text-xs text-fg-muted">
-                            {agent.public_ip && `IP ${agent.public_ip}`}{agent.version && ` · ${formatVersion(agent.version)}`}
-                          </p>
-                        </div>
-                        {adoptingId !== agent.id && <Button size="sm" onClick={() => startAdopt(agent)}>{t('setup.approve')}</Button>}
-                      </div>
-
-                      {adoptingId === agent.id && (
-                        <div className="mt-4 space-y-3 border-t border-border pt-4">
-                          {adoptError && <div role="alert"><Callout tone="danger">{adoptError}</Callout></div>}
-                          <Field label={t('setup.displayName')} htmlFor="wiz-adopt-name">
-                            <Input id="wiz-adopt-name" value={adoptName} onChange={(e) => setAdoptName(e.target.value)} placeholder={t('setup.displayNamePh')} />
-                          </Field>
-                          <Field label={t('setup.dnsZones')} help="zone">
-                            <MultiSelect
-                              items={zones.map((z) => ({ id: z.id, label: z.name }))}
-                              selected={adoptZoneIds}
-                              onChange={setAdoptZoneIds}
-                              maxHeightClass="max-h-36"
-                              emptyHint={t('setup.noZonesYet')}
-                            />
-                          </Field>
-                          {zones.length > 0 && (adoptZoneIds.size === 0 || adoptOutsideZones) && (
-                            <Callout tone="warning">
-                              {adoptZoneIds.size === 0 ? t('setup.adoptNoZone') : t('setup.adoptOutsideZone', { fqdn: agent.fqdn })}
-                            </Callout>
-                          )}
-                          <Field label={t('setup.dnsMode')} help="dns-mode">
-                            <div className="flex gap-4">
-                              <label className="flex min-h-8 cursor-pointer items-center gap-2 text-sm text-fg">
-                                <input type="radio" name="wiz-dns-mode" checked={adoptDnsMode === 'static'} onChange={() => setAdoptDnsMode('static')} />
-                                {t('setup.static')}
-                              </label>
-                              <label className="flex min-h-8 cursor-pointer items-center gap-2 text-sm text-fg">
-                                <input type="radio" name="wiz-dns-mode" checked={adoptDnsMode === 'ddns'} onChange={() => setAdoptDnsMode('ddns')} />
-                                {t('setup.ddns')}
-                              </label>
-                            </div>
-                          </Field>
-                          <div className="flex justify-end gap-2">
-                            <Button variant="secondary" size="sm" onClick={() => setAdoptingId(null)}>{t('common.cancel')}</Button>
-                            <Button size="sm" onClick={handleConfirmAdopt} loading={adoptLoading}>{t('setup.approveAgent')}</Button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
+              {/* The same install panel and approve dialog as on the Agents page. */}
+              <AddAgentBody
+                agents={agents}
+                zones={zones}
+                onRefresh={pollAgents}
+                onApprove={setAdoptAgent}
+                hideWaiting={agentAdopted}
+              />
+              <ApproveAgentDialog
+                agent={adoptAgent}
+                zones={zones}
+                onClose={() => setAdoptAgent(null)}
+                onApproved={(_agent, name) => {
+                  setAdoptedNames((prev) => [...prev, name]);
+                  setAdoptAgent(null);
+                  pollAgents();
+                }}
+              />
 
               <WizardFooter onBack={goBack}>
                 {agentAdopted ? (
@@ -735,7 +546,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                     : <ListChecks className="h-6 w-6" aria-hidden="true" />}
                 </div>
                 <h2 className="font-display text-lg font-bold text-fg">{allConfigured ? t('setup.allSet') : t('setup.partialTitle')}</h2>
-                <p className="mt-1.5 text-sm text-fg-muted">{allConfigured ? t('setup.whatConfigured') : t('setup.partialSub')}</p>
+                {!allConfigured && <p className="mt-1.5 text-sm text-fg-muted">{t('setup.partialSub')}</p>}
               </div>
 
               <ul className="mt-6 divide-y divide-border rounded-lg border border-border">

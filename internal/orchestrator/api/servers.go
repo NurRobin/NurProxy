@@ -28,10 +28,29 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to list servers")
 		return
 	}
-	if servers == nil {
-		servers = []models.Server{}
+	// A cascade delete runs in the reconciler: the server stays listed until
+	// its domains are torn down. removing says so, so a dashboard reload keeps
+	// showing "Removing…" instead of a server that looks untouched.
+	pending := map[string]bool{}
+	if dels, pErr := s.db.ListPendingParentDeletions(); pErr == nil {
+		for _, p := range dels {
+			if p.EntityType == "server" {
+				pending[p.EntityID] = true
+			}
+		}
 	}
-	writeJSON(w, http.StatusOK, servers)
+	out := make([]serverResponse, 0, len(servers))
+	for _, srv := range servers {
+		out = append(out, serverResponse{Server: srv, Removing: pending[srv.ID]})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// serverResponse is a server as the list endpoint returns it.
+type serverResponse struct {
+	models.Server
+	// Removing is set while a cascade delete of the server is in progress.
+	Removing bool `json:"removing,omitempty"`
 }
 
 // POST /api/v1/agents/{id}/servers

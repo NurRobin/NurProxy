@@ -3,14 +3,15 @@ import i18n from '../lib/i18n';
 import { usePolling } from '../lib/usePolling';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ChevronLeft, ChevronRight, Check, CircleCheck, Plus, RefreshCw, X } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, CircleCheck, Copy, Plus, RefreshCw, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { refreshAttention } from '../lib/attention';
 import type { Agent, Zone, Server, Domain, ProxyPermissions, RuntimeEnv, RemediationStep, UpgradeRollout } from '../lib/types';
 import { CommandBlock } from '../components/CommandBlock';
 import { domainFqdn, formatRelativeTime } from '../lib/utils';
+import { copyText } from '../lib/clipboard';
 import { cn } from '../lib/cn';
-import { isDegraded, statusMeta } from '../lib/status';
-import StatusBadge, { AgentHealthBadge } from '../components/StatusBadge';
+import StatusBadge from '../components/StatusBadge';
 import Modal from '../components/Modal';
 import ConfirmDialog from '../components/ConfirmDialog';
 import EmptyState from '../components/EmptyState';
@@ -18,15 +19,19 @@ import Button from '../components/Button';
 import Callout from '../components/Callout';
 import HelpTip from '../components/HelpTip';
 import { useHelp } from '../components/help-context';
-import MultiSelect from '../components/MultiSelect';
 import { Checkbox, Field, Input } from '../components/Field';
 import { useToast, errMessage } from '../components/toast-context';
 import ExistingSetup from './ExistingSetup';
-import LogTailViewer from '../components/LogTailViewer';
+import LogTailViewer, { LogLinks } from '../components/LogTailViewer';
 import RecoveryPanel from '../components/RecoveryPanel';
 import { AgentUpgradePanel, UpgradeRolloutPanel } from '../components/AgentUpgrade';
-import AddAgentPanel from '../components/AddAgentPanel';
+import AddAgentPanel, { ApproveAgentDialog, DdnsIntervalField, DnsModeToggle, ZonePicker } from '../components/AddAgentPanel';
 import { isPrerelease, outdatedAgents, rolloutRunning } from '../lib/upgrade';
+import { AGENT_UNINSTALL_COMMAND, fqdnInZone, fqdnTaken, normalizeFqdn } from '../lib/install';
+import {
+  agentErrorInfo, agentProblem, agentRef, isOwnAgentLog, portCheckCommand, problemRank, proxyDown, resolveAgentRef,
+  type AgentProblem,
+} from '../lib/recovery-ui';
 
 const seen = (d?: string) => (d ? formatRelativeTime(d) : i18n.t('time.never'));
 
@@ -38,27 +43,10 @@ const EYEBROW = 'font-sans text-xs font-semibold uppercase tracking-wide text-fg
 const SEARCH_THRESHOLD = 8;
 
 // Problem filters of the list, also reachable as /agents?status=<filter>.
-type ProblemFilter = 'offline' | 'degraded' | 'outdated';
-const PROBLEM_FILTERS: ProblemFilter[] = ['offline', 'degraded', 'outdated'];
+const PROBLEM_FILTERS: AgentProblem[] = ['offline', 'error', 'degraded', 'outdated'];
 
-function asProblemFilter(v: string | null): ProblemFilter | null {
-  return PROBLEM_FILTERS.includes(v as ProblemFilter) ? (v as ProblemFilter) : null;
-}
-
-function matchesProblem(a: Agent, f: ProblemFilter): boolean {
-  switch (f) {
-    case 'offline': return a.status === 'offline' || a.status === 'error';
-    case 'degraded': return isDegraded(a);
-    case 'outdated': return a.version_status === 'outdated';
-  }
-}
-
-// problemRank orders the approved list so whatever needs a look comes first.
-function problemRank(a: Agent): number {
-  if (a.status === 'offline' || a.status === 'error') return 0;
-  if (isDegraded(a)) return 1;
-  if (a.version_status === 'outdated') return 2;
-  return 3;
+function asProblemFilter(v: string | null): AgentProblem | null {
+  return PROBLEM_FILTERS.includes(v as AgentProblem) ? (v as AgentProblem) : null;
 }
 
 // The agent's own self-update report decides whether a rollout can upgrade it;
@@ -69,17 +57,9 @@ function rolloutSkipReason(a: Agent, t: (key: string) => string): string | null 
   return null;
 }
 
-// adoptZonePreselection picks the zones that contain the agent's hostname, or
-// the only zone when there is just one, so approving with one click gives the
-// agent working DNS.
-function adoptZonePreselection(fqdn: string, zones: Zone[]): Set<string> {
-  const host = fqdn.toLowerCase();
-  const inside = zones.filter((z) => host === z.name || host.endsWith('.' + z.name));
-  if (inside.length > 0) return new Set(inside.map((z) => z.id));
-  return zones.length === 1 ? new Set([zones[0].id]) : new Set();
-}
-
 const AGENT_CHECK_COMMANDS = 'sudo systemctl status nurproxy-agent\nsudo journalctl -u nurproxy-agent -n 50 --no-pager';
+
+const isDesktop = () => window.matchMedia('(min-width: 768px)').matches;
 
 export default function Agents() {
   const { t } = useTranslation();
@@ -98,13 +78,6 @@ export default function Agents() {
   const [servers, setServers] = useState<Record<string, Server[]>>({});
 
   const [adoptAgent, setAdoptAgent] = useState<Agent | null>(null);
-  const [adoptName, setAdoptName] = useState('');
-  const [adoptFqdn, setAdoptFqdn] = useState('');
-  const [adoptZoneIds, setAdoptZoneIds] = useState<Set<string>>(new Set());
-  const [adoptDnsMode, setAdoptDnsMode] = useState<'static' | 'ddns'>('static');
-  const [adoptDdnsInterval, setAdoptDdnsInterval] = useState(60);
-  const [adoptLoading, setAdoptLoading] = useState(false);
-  const [adoptError, setAdoptError] = useState('');
 
   const [editAgent, setEditAgent] = useState<Agent | null>(null);
   const [editName, setEditName] = useState('');
@@ -115,15 +88,8 @@ export default function Agents() {
   const [editLoading, setEditLoading] = useState(false);
   const [editError, setEditError] = useState('');
 
-  // Client-side check: does the hostname fall inside any of the selected zones?
-  const fqdnInZones = useCallback((fqdn: string, ids: Set<string>) => {
-    const names = zones.filter((z) => ids.has(z.id)).map((z) => z.name);
-    return names.some((n) => fqdn === n || fqdn.endsWith('.' + n));
-  }, [zones]);
-
   const [deleteAgent, setDeleteAgent] = useState<Agent | null>(null);
   const [deleteLoading, setDeleteLoading] = useState(false);
-  const [cascadeDomains, setCascadeDomains] = useState<string[] | null>(null);
 
   const [rollout, setRollout] = useState<UpgradeRollout | null>(null);
   const [dismissedRolloutId, setDismissedRolloutId] = useState<string | null>(null);
@@ -171,14 +137,8 @@ export default function Agents() {
     }
   }, [toast, t]);
 
-  function select(agent: Agent) {
-    setSelectedId(agent.id);
-    if ((agent.status === 'adopted' || agent.status === 'offline') && !servers[agent.id]) loadServers(agent.id);
-  }
-
-  // Deep-link: Overview links agents as /agents?agent=<id>. Open that agent once
-  // it has loaded (the appliedRef guard keeps polling from re-selecting it after
-  // the operator navigates to another agent).
+  // The selection lives in the URL (?agent=<name, hostname or id>) so a link
+  // from an alert opens that agent and a reload keeps it.
   const [searchParams, setSearchParams] = useSearchParams();
   const wantAgent = searchParams.get('agent');
   const addOpen = searchParams.get('add') === '1';
@@ -190,54 +150,53 @@ export default function Agents() {
       return next;
     }, { replace: true });
   }, [setSearchParams]);
-  const appliedParamRef = useRef(false);
+
+  function select(agent: Agent) {
+    setSelectedId(agent.id);
+    setParam('agent', agentRef(agent, agents));
+  }
+
+  function clearSelection() {
+    setSelectedId(null);
+    setParam('agent', null);
+  }
+
+  const q = query.trim().toLowerCase();
+  const matches = (a: Agent) => (!q || [a.name, a.fqdn, a.public_ip ?? ''].some((v) => v.toLowerCase().includes(q)))
+    && (!problemFilter || agentProblem(a) === problemFilter);
+  const pendingAgents = agents.filter((a) => a.status === 'pending' && matches(a));
+  const otherAgents = agents
+    .filter((a) => a.status !== 'pending' && matches(a))
+    .sort((a, b) => problemRank(a) - problemRank(b) || a.name.localeCompare(b.name, undefined, { numeric: true }));
+  // Without a filter pending agents wait on top; with a problem filter the worst
+  // matching agent comes first, so an alert link opens the agent it is about.
+  const visible = problemFilter ? [...otherAgents, ...pendingAgents] : [...pendingAgents, ...otherAgents];
+  const visibleKey = visible.map((a) => a.id).join(',');
+
+  // Keep the selection on an agent the list shows: the one in the URL when it
+  // is visible, else the current one, else the first visible agent. On mobile,
+  // no selection means "show the list", so only a single match is opened.
   useEffect(() => {
     if (agents.length === 0) return;
-    let a: Agent | undefined;
-    if (!appliedParamRef.current && wantAgent) {
-      a = agents.find((x) => x.id === wantAgent);
-      if (a) appliedParamRef.current = true;
-    }
-    // On desktop list and detail sit side by side, so an empty detail pane is
-    // wasted space: open the first agent (pending ones are listed first). On
-    // mobile no selection means "show the list", so nothing is preselected.
-    if (!a && !agents.some((x) => x.id === selectedId) && window.matchMedia('(min-width: 768px)').matches) {
-      a = agents.find((x) => x.status === 'pending') ?? agents[0];
-    }
-    if (!a) return;
-    setSelectedId(a.id);
-    if ((a.status === 'adopted' || a.status === 'offline') && !servers[a.id]) loadServers(a.id);
-  }, [agents, wantAgent, selectedId, servers, loadServers]);
+    const ids = visibleKey ? visibleKey.split(',') : [];
+    const fromUrl = resolveAgentRef(agents, wantAgent);
+    let target: Agent | undefined;
+    if (fromUrl && (ids.includes(fromUrl.id) || (!problemFilter && !q))) target = fromUrl;
+    else if (selectedId && ids.includes(selectedId)) target = agents.find((a) => a.id === selectedId);
+    else if (ids.length > 0 && (isDesktop() || (problemFilter && ids.length === 1))) target = agents.find((a) => a.id === ids[0]);
+    if (!target) return;
+    if (target.id !== selectedId) setSelectedId(target.id);
+    if (resolveAgentRef(agents, wantAgent)?.id !== target.id) setParam('agent', agentRef(target, agents));
+  }, [agents, wantAgent, visibleKey, problemFilter, q, selectedId, setParam]);
+
+  const selected = agents.find((a) => a.id === selectedId) ?? null;
+  useEffect(() => {
+    if (selected && (selected.status === 'adopted' || selected.status === 'offline') && !servers[selected.id]) loadServers(selected.id);
+  }, [selected, servers, loadServers]);
 
   const [rejectAgent, setRejectAgent] = useState<Agent | null>(null);
   const [rejecting, setRejecting] = useState(false);
   const [autoReconcileSaving, setAutoReconcileSaving] = useState<boolean | null>(null);
-
-  function startAdopt(agent: Agent) {
-    setAdoptAgent(agent); setAdoptName(agent.fqdn); setAdoptFqdn(agent.fqdn); setAdoptZoneIds(adoptZonePreselection(agent.fqdn, zones));
-    setAdoptDnsMode('static'); setAdoptDdnsInterval(60); setAdoptError('');
-  }
-
-  async function handleAdopt() {
-    if (!adoptAgent) return;
-    setAdoptLoading(true); setAdoptError('');
-    try {
-      await api.adoptAgent(adoptAgent.id, {
-        name: adoptName || undefined,
-        fqdn: adoptFqdn || undefined,
-        zone_ids: adoptZoneIds.size > 0 ? [...adoptZoneIds] : undefined,
-        dns_mode: adoptDnsMode,
-        ddns_interval: adoptDnsMode === 'ddns' ? adoptDdnsInterval : undefined,
-      });
-      toast.success(t('agents.adopted', { name: adoptName || adoptAgent.fqdn }));
-      setAdoptAgent(null);
-      fetchData();
-    } catch (err) {
-      setAdoptError(errMessage(err, t('setup.adoptFailed')));
-    } finally {
-      setAdoptLoading(false);
-    }
-  }
 
   function startEdit(agent: Agent) {
     setEditAgent(agent); setEditName(agent.name); setEditFqdn(agent.fqdn);
@@ -245,8 +204,11 @@ export default function Agents() {
     setEditDnsMode(agent.dns_mode || 'static'); setEditDdnsInterval(agent.ddns_interval || 60); setEditError('');
   }
 
+  const editFqdnTaken = !!editAgent && fqdnTaken(editFqdn, agents, editAgent.id);
+  const editFqdnChanged = !!editAgent && normalizeFqdn(editFqdn) !== '' && normalizeFqdn(editFqdn) !== normalizeFqdn(editAgent.fqdn);
+
   async function handleEdit() {
-    if (!editAgent) return;
+    if (!editAgent || editFqdnTaken) return;
     setEditLoading(true); setEditError('');
     try {
       await api.updateAgent(editAgent.id, {
@@ -273,8 +235,9 @@ export default function Agents() {
     try {
       await api.rejectAgent(id);
       toast.success(t('agents.rejected'));
-      if (selectedId === id) setSelectedId(null);
+      if (selectedId === id) clearSelection();
       setRejectAgent(null);
+      void refreshAttention();
       fetchData();
     } catch (err) {
       toast.error(errMessage(err, t('agents.rejectFailed')));
@@ -296,21 +259,32 @@ export default function Agents() {
     }
   }
 
+  const agentDomains = (agent: Agent) => {
+    const agentServers = servers[agent.id] ?? [];
+    return domains.filter((d) => agentServers.some((srv) => srv.id === d.server_id) && d.status !== 'deleting');
+  };
+  const domainName = (d: Domain) => domainFqdn(d.subdomain, zones.find((z) => z.id === d.zone_id)?.name ?? '');
+
+  // One step: the dialog already lists what goes with the agent, so the
+  // cascade is part of the confirmed delete.
   async function handleDelete() {
     if (!deleteAgent) return;
+    const cascade = agentDomains(deleteAgent).length > 0;
     setDeleteLoading(true);
     try {
-      await api.deleteAgent(deleteAgent.id);
-      toast.success(t('agents.deleted'));
-      if (selectedId === deleteAgent.id) setSelectedId(null);
+      await api.deleteAgent(deleteAgent.id, cascade);
+      toast.success(cascade ? t('common.cascadeScheduled') : t('agents.deleted'));
+      if (selectedId === deleteAgent.id) clearSelection();
       setDeleteAgent(null);
+      void refreshAttention();
       fetchData();
     } catch (err) {
-      // 409 = domains still reference this agent's servers: offer the opt-in
-      // cascade (#104).
+      // A domain added since the dialog opened: the server refuses the plain
+      // delete. Reload so the dialog lists it, and let the operator confirm again.
       if (err instanceof ApiError && err.status === 409) {
-        const data = err.data as { domains?: string[] } | undefined;
-        setCascadeDomains(data?.domains ?? []);
+        toast.error(t('agents.deleteChanged'));
+        await loadServers(deleteAgent.id);
+        fetchData();
       } else {
         toast.error(errMessage(err, t('agents.deleteFailed')));
       }
@@ -319,17 +293,9 @@ export default function Agents() {
     }
   }
 
-  async function handleCascadeDelete() {
-    if (!deleteAgent) return;
-    setDeleteLoading(true);
-    try {
-      await api.deleteAgent(deleteAgent.id, true);
-      toast.success(t('common.cascadeScheduled'));
-      if (selectedId === deleteAgent.id) setSelectedId(null);
-      setCascadeDomains(null); setDeleteAgent(null);
-      fetchData();
-    } catch (err) { toast.error(errMessage(err, t('agents.deleteFailed'))); }
-    finally { setDeleteLoading(false); }
+  function openDelete(agent: Agent) {
+    setDeleteAgent(agent);
+    if (agent.status !== 'pending') loadServers(agent.id);
   }
 
   async function handleRollout() {
@@ -342,6 +308,7 @@ export default function Agents() {
       setDismissedRolloutId(null);
       setConfirmRollout(false);
       toast.success(t('agents.upgrade.rollout.started'));
+      void refreshAttention();
       fetchData();
     } catch (err) {
       toast.error(errMessage(err, t('agents.upgrade.rollout.startFailed')));
@@ -350,24 +317,20 @@ export default function Agents() {
     }
   }
 
-  const q = query.trim().toLowerCase();
-  const matches = (a: Agent) => (!q || [a.name, a.fqdn, a.public_ip ?? ''].some((v) => v.toLowerCase().includes(q)))
-    && (!problemFilter || matchesProblem(a, problemFilter));
-  const pendingAgents = agents.filter((a) => a.status === 'pending' && matches(a));
   const outdated = outdatedAgents(agents);
   const rolloutSkipped = outdated
     .map((a) => ({ agent: a, reason: rolloutSkipReason(a, t) }))
     .filter((x): x is { agent: Agent; reason: string } => x.reason !== null);
   const upgradable = outdated.filter((a) => rolloutSkipReason(a, t) === null);
+  // Versions are only known for agents that report right now.
+  const reachable = agents.filter((a) => a.status === 'adopted');
+  const reachableCurrent = reachable.length > 0 && !reachable.some((a) => a.version_status === 'outdated');
+  const someUnreachable = agents.some((a) => a.status === 'offline' || a.status === 'error');
   const running = rolloutRunning(rollout);
   const showRollout = rollout !== null && (running || rollout.id !== dismissedRolloutId);
-  const otherAgents = agents
-    .filter((a) => a.status !== 'pending' && matches(a))
-    .sort((a, b) => problemRank(a) - problemRank(b) || a.name.localeCompare(b.name));
-  const selected = agents.find((a) => a.id === selectedId) ?? null;
   const problemCounts = Object.fromEntries(
-    PROBLEM_FILTERS.map((f) => [f, agents.filter((a) => a.status !== 'pending' && matchesProblem(a, f)).length]),
-  ) as Record<ProblemFilter, number>;
+    PROBLEM_FILTERS.map((f) => [f, agents.filter((a) => a.status !== 'pending' && agentProblem(a) === f).length]),
+  ) as Record<AgentProblem, number>;
   const showFilters = problemFilter !== null || PROBLEM_FILTERS.some((f) => problemCounts[f] > 0);
 
   if (loading) return <div className="py-12 text-center text-sm text-fg-muted">{t('common.loading')}</div>;
@@ -389,10 +352,7 @@ export default function Agents() {
 
   const empty = agents.length === 0;
   const openAdd = () => setParam('add', '1');
-  const agentDomains = (agent: Agent) => {
-    const agentServers = servers[agent.id] ?? [];
-    return domains.filter((d) => agentServers.some((srv) => srv.id === d.server_id) && d.status !== 'deleting');
-  };
+  const selectedProxyDown = !!selected && proxyDown(selected);
 
   return (
     <div className="space-y-6">
@@ -407,7 +367,7 @@ export default function Agents() {
         </div>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
           {/* The bulk upgrade is only offered when there is something it can do;
-              the rest of the time the header states that the fleet is current. */}
+              otherwise a quiet line says whether the reachable agents are current. */}
           {!empty && (upgradable.length > 0 ? (
             <>
               {running && <span className="text-xs text-fg-muted">{t('agents.upgrade.rollout.busy')}</span>}
@@ -415,10 +375,10 @@ export default function Agents() {
                 {t('agents.upgrade.rollout.buttonCount', { count: upgradable.length })}
               </Button>
             </>
-          ) : outdated.length === 0 && (
+          ) : outdated.length === 0 && reachableCurrent && (
             <p className="flex items-center gap-1.5 text-sm text-fg-muted">
               <CircleCheck className="h-4 w-4 text-success-fg" aria-hidden="true" />
-              {t('agents.upgrade.rollout.noneOutdated')}
+              {t(someUnreachable ? 'agents.versionsCurrentOnline' : 'agents.versionsCurrent')}
             </p>
           ))}
           {!empty && (
@@ -430,7 +390,7 @@ export default function Agents() {
       </div>
 
       {showRollout && rollout && (
-        <UpgradeRolloutPanel rollout={rollout} onDismiss={() => setDismissedRolloutId(rollout.id)} />
+        <UpgradeRolloutPanel rollout={rollout} agents={agents} onDismiss={() => setDismissedRolloutId(rollout.id)} onChanged={fetchData} />
       )}
 
       {empty ? (
@@ -450,7 +410,7 @@ export default function Agents() {
                     {t('agents.filter.all', { count: agents.length })}
                   </FilterChip>
                   {PROBLEM_FILTERS.filter((f) => problemCounts[f] > 0 || problemFilter === f).map((f) => (
-                    <FilterChip key={f} active={problemFilter === f} tone={f === 'offline' ? 'danger' : 'warning'} onClick={() => setParam('status', problemFilter === f ? null : f)}>
+                    <FilterChip key={f} active={problemFilter === f} tone={f === 'offline' || f === 'error' ? 'danger' : 'warning'} onClick={() => setParam('status', problemFilter === f ? null : f)}>
                       {t(`agents.filter.${f}`, { count: problemCounts[f] })}
                     </FilterChip>
                   ))}
@@ -470,7 +430,7 @@ export default function Agents() {
                   <h2 className="mb-2 font-sans text-xs font-semibold uppercase tracking-wide text-warning-fg">{t('agents.pendingApproval')}</h2>
                   <div className="space-y-2">
                     {pendingAgents.map((a) => (
-                      <ListRow key={a.id} active={selectedId === a.id} tone="warning" onClick={() => select(a)} agent={a} />
+                      <ListRow key={a.id} active={selectedId === a.id} onClick={() => select(a)} agent={a} />
                     ))}
                   </div>
                 </div>
@@ -511,7 +471,7 @@ export default function Agents() {
               </p>
             ) : (
               <div className="rounded-xl border border-border bg-surface p-4 shadow-card sm:p-6">
-                <button onClick={() => setSelectedId(null)} className="-ml-1 mb-3 inline-flex min-h-10 items-center gap-1 rounded-lg px-1 text-sm text-fg-muted hover:text-fg md:hidden">
+                <button onClick={clearSelection} className="-ml-1 mb-3 inline-flex min-h-10 items-center gap-1 rounded-lg px-1 text-sm text-fg-muted hover:text-fg md:hidden">
                   <ChevronLeft className="h-4 w-4" />
                   {t('common.back')}
                 </button>
@@ -521,13 +481,23 @@ export default function Agents() {
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       {/* Hostnames are set in the sans face: the display face's "1" reads like an "l". */}
                       <h2 className="truncate font-sans text-xl font-semibold text-fg">{selected.name}</h2>
-                      <AgentHealthBadge agent={selected} />
+                      {/* With only open findings the clickable "N issues" chip is the state. */}
+                      {!(agentProblem(selected) === 'error' && selected.status !== 'error' && !selectedProxyDown) && <AgentStateBadge agent={selected} />}
+                      {(selected.open_issues ?? 0) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => document.getElementById('agent-recovery')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                          className="rounded-full border border-danger-border bg-danger-soft px-2.5 py-0.5 text-xs font-medium text-danger-fg hover:border-danger"
+                        >
+                          {t('agents.issues', { count: selected.open_issues })}
+                        </button>
+                      )}
                     </div>
-                    <p className="truncate text-sm text-fg-muted">{selected.fqdn}</p>
+                    <p className="break-all text-sm text-fg-muted">{selected.fqdn}</p>
                   </div>
                   {selected.status === 'pending' ? (
                     <div className="flex gap-2">
-                      <Button size="sm" onClick={() => startAdopt(selected)}>{t('setup.approve')}</Button>
+                      <Button size="sm" onClick={() => setAdoptAgent(selected)}>{t('setup.approve')}</Button>
                       <Button variant="secondary" size="sm" onClick={() => setRejectAgent(selected)}>{t('agents.reject')}</Button>
                     </div>
                   ) : (
@@ -536,16 +506,14 @@ export default function Agents() {
                   )}
                 </div>
 
-                {/* Surface anything wrong the agent (or the orchestrator's DNS
-                    management) is reporting, so problems are visible and fixable.
-                    In existing mode a permission denial is shown granularly (with a
-                    targeted fix) by the detected-proxy block below, so we suppress
-                    the redundant raw-error blob here. */}
+                {/* What is wrong right now, with the next step. In existing mode a
+                    permission denial is shown granularly (with a targeted fix) by
+                    the detected-proxy block below, so the raw error is not repeated. */}
                 {selected.status === 'offline' && (
                   <OfflineCallout agent={selected} domainCount={agentDomains(selected).length} />
                 )}
-                {selected.status !== 'pending' && selected.last_error && selected.proxy_mode !== 'existing' && (
-                  <div className="mt-4"><Callout tone="danger" title={t('agents.agentError')}>{selected.last_error}</Callout></div>
+                {selected.status !== 'pending' && selected.status !== 'offline' && selected.proxy_mode !== 'existing' && (selectedProxyDown || selected.last_error) && (
+                  <ProxyProblemCallout agent={selected} down={selectedProxyDown} domainCount={agentDomains(selected).length} />
                 )}
                 {selected.status !== 'pending' && selected.dns_error && (
                   <div className="mt-4"><Callout tone="warning" title={t('agents.dnsProblem')}>{selected.dns_error}</Callout></div>
@@ -609,33 +577,41 @@ export default function Agents() {
                         />
                         {/* The bundled-Caddy running indicator only makes sense in built-in
                             mode. In existing mode the host proxy owns :80/:443 and the
-                            bundled Caddy is intentionally stopped, so "not running" would be
-                            a false alarm — show that the agent manages the existing proxy. */}
+                            bundled Caddy is intentionally stopped; there the state is the
+                            permission self-test: yellow while a grant is missing. */}
                         {selected.proxy_mode === 'existing' ? (
-                          <Row label={t('agents.proxyStatus')} value={<StateDot ok stale={selected.status === 'offline'} label={t('agents.managingExisting')} />} />
+                          <Row
+                            label={t('agents.proxyStatus')}
+                            value={
+                              selected.proxy_permissions?.checked && !selected.proxy_permissions.ok
+                                ? <StateDot tone="warning" stale={selected.status === 'offline'} label={t('agents.permMissingShort')} />
+                                : <StateDot tone="ok" stale={selected.status === 'offline'} label={t('agents.managingExisting')} />
+                            }
+                          />
                         ) : (
                           <Row
                             label={t('agents.caddyStatus')}
                             value={
                               <StateDot
                                 stale={selected.status === 'offline'}
-                                ok={selected.caddy_running !== false}
+                                tone={selected.caddy_running === false ? 'danger' : 'ok'}
                                 label={selected.caddy_running === false ? t('agents.notRunning') : t('agents.running')}
                               />
                             }
                           />
                         )}
                         <Row label={t('agents.lastSeen')} value={seen(selected.last_seen)} />
-                        <Row label={t('agents.id')} value={<span className="font-mono text-xs" title={selected.id}>{selected.id}</span>} />
+                        <Row label={t('agents.id')} value={<CopyId id={selected.id} />} />
                       </dl>
-                      <div className="mt-3">
+                      <LogLinks agent={selected} className="mt-3 flex flex-wrap gap-2" />
+                      <div className="mt-3 flex items-start gap-1">
                         <Checkbox
                           label={t('agents.autoReconcile')}
-                          hint={t('agents.autoReconcileHint')}
                           checked={autoReconcileSaving ?? !!selected.auto_reconcile_config}
                           disabled={autoReconcileSaving !== null}
                           onChange={(e) => toggleAutoReconcile(selected, e.target.checked)}
                         />
+                        <InfoTip label={t('agents.autoReconcile')} text={t('agents.autoReconcileHint')} />
                       </div>
                     </div>
 
@@ -660,22 +636,22 @@ export default function Agents() {
                       {(() => {
                         const list = agentDomains(selected);
                         if (list.length === 0) return null;
-                        const offline = selected.status === 'offline';
+                        // Offline or the local proxy down: the stored domain status is
+                        // stale, nothing is served unless failover moved it to a backup.
+                        const notServing = selected.status === 'offline' || selectedProxyDown;
                         return (
                           <div className="mt-5">
                             <div className="flex items-center justify-between gap-3">
-                              <h3 className={cn(EYEBROW, offline && 'text-danger-fg')}>{offline ? t('agents.affectedDomains') : t('nav.domains')}</h3>
+                              <h3 className={cn(EYEBROW, notServing && 'text-danger-fg')}>{notServing ? t('agents.affectedDomains') : t('nav.domains')}</h3>
                               <Link to="/domains" className="text-xs font-medium text-accent hover:underline">{t('agents.manageInDomains')}</Link>
                             </div>
                             <ul className="mt-3 divide-y divide-border rounded-lg border border-border">
                               {list.map((d) => (
                                 <li key={d.id} className="flex items-center justify-between gap-3 px-3 py-2 text-sm">
                                   <Link to={`/domains?edit=${encodeURIComponent(d.id)}`} className="min-w-0 truncate text-fg hover:text-accent hover:underline">
-                                    {domainFqdn(d.subdomain, zones.find((z) => z.id === d.zone_id)?.name ?? '')}
+                                    {domainName(d)}
                                   </Link>
-                                  {/* With the agent offline the stored status is stale: the
-                                      domain is down unless failover moved it to a backup. */}
-                                  {!offline ? (
+                                  {!notServing ? (
                                     <StatusBadge status={d.status} />
                                   ) : d.active_server_id && d.active_server_id !== d.server_id ? (
                                     <span className="whitespace-nowrap rounded-full bg-info-soft px-2.5 py-0.5 text-xs font-medium text-info-fg">{t('agents.offline.onBackup')}</span>
@@ -707,45 +683,12 @@ export default function Agents() {
         </div>
       )}
 
-      {/* Adopt modal */}
-      <Modal
-        open={adoptAgent !== null}
+      <ApproveAgentDialog
+        agent={adoptAgent}
+        zones={zones}
         onClose={() => setAdoptAgent(null)}
-        title={t('setup.approveAgent')}
-        description={adoptAgent?.fqdn}
-        footer={adoptAgent && (
-          <>
-            <Button variant="secondary" onClick={() => setAdoptAgent(null)}>{t('common.cancel')}</Button>
-            <Button onClick={handleAdopt} loading={adoptLoading}>{t('setup.approveAgent')}</Button>
-          </>
-        )}
-      >
-        {adoptAgent && (
-          <div className="space-y-4">
-            {adoptError && <Callout tone="danger">{adoptError}</Callout>}
-            <Field label={t('setup.displayName')} htmlFor="adopt-name">
-              <Input id="adopt-name" value={adoptName} onChange={(e) => setAdoptName(e.target.value)} placeholder={t('setup.displayNamePh')} />
-            </Field>
-            <Field label={t('setup.dnsZones')} help="zone">
-              <ZonePicker zones={zones} selected={adoptZoneIds} onChange={setAdoptZoneIds} />
-            </Field>
-            <Field label={t('agents.anchorFqdn')} htmlFor="adopt-fqdn" hint={t('agents.anchorFqdnHelp')}>
-              <Input id="adopt-fqdn" value={adoptFqdn} onChange={(e) => setAdoptFqdn(e.target.value)} placeholder="edge1.example.com" />
-            </Field>
-            {zones.length > 0 && adoptZoneIds.size === 0 ? (
-              <Callout tone="warning">{t('agents.noZoneWarn')}</Callout>
-            ) : adoptFqdn && !fqdnInZones(adoptFqdn, adoptZoneIds) && (
-              <Callout tone="warning">{t('agents.anchorFqdnWarn')}</Callout>
-            )}
-            <Field label={t('setup.dnsMode')} help="dns-mode">
-              <DnsModeToggle name="adopt-dns-mode" value={adoptDnsMode} onChange={setAdoptDnsMode} />
-            </Field>
-            {adoptDnsMode === 'ddns' && (
-              <DdnsIntervalField value={adoptDdnsInterval} onChange={setAdoptDdnsInterval} />
-            )}
-          </div>
-        )}
-      </Modal>
+        onApproved={(agent) => { setAdoptAgent(null); select(agent); fetchData(); }}
+      />
 
       {/* Edit modal — per-agent settings, incl. correcting the anchor FQDN. */}
       <Modal
@@ -757,12 +700,12 @@ export default function Agents() {
             <Button
               variant="danger-ghost"
               className="mr-auto"
-              onClick={() => { const a = editAgent; setEditAgent(null); setDeleteAgent(a); }}
+              onClick={() => { const a = editAgent; setEditAgent(null); openDelete(a); }}
             >
               {t('agents.deleteAgent')}
             </Button>
             <Button variant="secondary" onClick={() => setEditAgent(null)}>{t('common.cancel')}</Button>
-            <Button onClick={handleEdit} loading={editLoading}>{t('agents.save')}</Button>
+            <Button onClick={handleEdit} loading={editLoading} disabled={editFqdnTaken}>{t('agents.save')}</Button>
           </>
         )}
       >
@@ -775,12 +718,27 @@ export default function Agents() {
             <Field label={t('setup.dnsZones')} help="zone">
               <ZonePicker zones={zones} selected={editZoneIds} onChange={setEditZoneIds} />
             </Field>
-            <Field label={t('agents.anchorFqdn')} htmlFor="edit-fqdn" hint={t('agents.anchorFqdnHelp')}>
-              <Input id="edit-fqdn" value={editFqdn} onChange={(e) => setEditFqdn(e.target.value)} placeholder="edge1.example.com" />
-            </Field>
+            <div>
+              <Field label={t('agents.anchorFqdn')} htmlFor="edit-fqdn" help="fqdn">
+                <Input
+                  id="edit-fqdn"
+                  value={editFqdn}
+                  onChange={(e) => setEditFqdn(e.target.value)}
+                  className="font-mono"
+                  placeholder="edge1.example.com"
+                  aria-invalid={editFqdnTaken || undefined}
+                  aria-describedby={editFqdnTaken || editFqdnChanged ? 'edit-fqdn-note' : undefined}
+                />
+              </Field>
+              {editFqdnTaken ? (
+                <p id="edit-fqdn-note" className="mt-1.5 text-xs text-danger-fg">{t('agents.add.fqdnTaken')}</p>
+              ) : editFqdnChanged && (
+                <p id="edit-fqdn-note" className="mt-1.5 text-xs text-fg-muted">{t('agents.fqdnMovesCnames')}</p>
+              )}
+            </div>
             {zones.length > 0 && editZoneIds.size === 0 ? (
               <Callout tone="warning">{t('agents.noZoneWarn')}</Callout>
-            ) : editFqdn && !fqdnInZones(editFqdn, editZoneIds) && (
+            ) : editFqdn && !zones.filter((z) => editZoneIds.has(z.id)).some((z) => fqdnInZone(editFqdn, z.name)) && (
               <Callout tone="warning">{t('agents.anchorFqdnWarn')}</Callout>
             )}
             <Field label={t('setup.dnsMode')} help="dns-mode">
@@ -828,92 +786,164 @@ export default function Agents() {
         agents={agents}
         zones={zones}
         onRefresh={fetchData}
-        onApprove={(agent) => { setParam('add', null); setSelectedId(agent.id); startAdopt(agent); }}
+        onApprove={(agent) => { setParam('add', null); setAdoptAgent(agent); }}
       />
 
-      <ConfirmDialog
-        open={deleteAgent !== null && cascadeDomains === null}
-        onClose={() => setDeleteAgent(null)}
+      <DeleteAgentDialog
+        agent={deleteAgent}
+        servers={deleteAgent ? servers[deleteAgent.id] : undefined}
+        domains={deleteAgent ? agentDomains(deleteAgent).map(domainName) : []}
+        loading={deleteLoading}
+        onClose={() => !deleteLoading && setDeleteAgent(null)}
         onConfirm={handleDelete}
-        title={t('agents.deleteAgent')}
-        message={t('agents.deleteConfirm', { name: deleteAgent?.name })}
-        confirmLabel={t('common.delete')}
-        danger
-        loading={deleteLoading}
-        confirmText={deleteAgent?.name}
-      />
-
-      <ConfirmDialog
-        open={cascadeDomains !== null}
-        onClose={() => { setCascadeDomains(null); setDeleteAgent(null); }}
-        onConfirm={handleCascadeDelete}
-        title={t('common.cascadeTitle')}
-        message={`${t('common.cascadeMessage')} ${(cascadeDomains ?? []).join(', ')}`}
-        confirmLabel={t('common.cascadeConfirm')}
-        danger
-        loading={deleteLoading}
       />
     </div>
   );
 }
 
-function ListRow({ agent, active, tone, onClick }: { agent: Agent; active: boolean; tone?: 'warning'; onClick: () => void }) {
+// AgentStateBadge is the one word for an agent's state, coloured like its dot
+// in the list: offline and "proxy down"/open issues red, limited yellow.
+function AgentStateBadge({ agent }: { agent: Agent }) {
   const { t } = useTranslation();
-  // A degraded agent (connected but constrained, e.g. can't reload nginx) gets the
-  // same dezent warning treatment as a pending one, so problems are visible in the
-  // master list without opening the detail view.
-  const degraded = isDegraded(agent);
-  const warn = tone === 'warning' || degraded;
-  const meta = statusMeta(agent.status);
-  // "Adopted" is the normal state of almost every row, so it is only a dot; a
-  // badge appears for anything that needs a look (pending, offline, error ...).
-  const normalStatus = agent.status === 'adopted';
-    // The FQDN usually just repeats the name ("edge1" / "edge1.example.com").
+  const p = agentProblem(agent);
+  let tone: 'ok' | 'warning' | 'danger' = 'ok';
+  let label = t('status.online');
+  if (agent.status === 'pending') { tone = 'warning'; label = t('status.pending'); }
+  else if (p === 'offline') { tone = 'danger'; label = t('status.offline'); }
+  else if (p === 'error') { tone = 'danger'; label = proxyDown(agent) ? t('agents.state.proxyDown') : agent.status === 'error' ? t('status.error') : t('agents.state.issues'); }
+  else if (p === 'degraded') { tone = 'warning'; label = t('status.degraded'); }
+  return (
+    <span className={cn('inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-xs font-medium', TONE_BADGE[tone])}>
+      <span className={cn('h-1.5 w-1.5 rounded-full', TONE_DOT[tone], agent.status === 'pending' && 'animate-pulse')} />
+      {label}
+    </span>
+  );
+}
+
+const TONE_BADGE = { ok: 'bg-success-soft text-success-fg', warning: 'bg-warning-soft text-warning-fg', danger: 'bg-danger-soft text-danger-fg' } as const;
+const TONE_DOT = { ok: 'bg-success', warning: 'bg-warning', danger: 'bg-danger' } as const;
+
+function ListRow({ agent, active, onClick }: { agent: Agent; active: boolean; onClick: () => void }) {
+  const { t } = useTranslation();
+  const p = agentProblem(agent);
+  const pending = agent.status === 'pending';
+  // The dot has the colour of the state chip, so list and detail agree.
+  const tone: 'ok' | 'warning' | 'danger' = p === 'offline' || p === 'error' ? 'danger' : p === 'degraded' || pending ? 'warning' : 'ok';
+  const warnRow = tone === 'warning';
+  // The FQDN usually just repeats the name ("edge1" / "edge1.example.com").
   const showFqdn = !!agent.fqdn && agent.fqdn !== agent.name && !agent.fqdn.startsWith(agent.name + '.');
   const details = [
     showFqdn ? agent.fqdn : null,
     agent.last_seen ? t('agents.seenAgo', { when: formatRelativeTime(agent.last_seen) }) : t('agents.neverSeen'),
     agent.version ?? null,
   ].filter(Boolean);
+  const issues = agent.open_issues ?? 0;
   return (
     <button
       onClick={onClick}
       aria-current={active ? 'true' : undefined}
       className={cn(
         'flex w-full items-center gap-3 rounded-lg border px-3.5 py-2.5 text-left transition-colors',
-        active ? 'border-accent bg-accent-soft' : warn ? 'border-warning-border bg-warning-soft/50 hover:border-warning' : 'border-border bg-surface hover:border-border-strong',
+        active ? 'border-accent bg-accent-soft'
+          : tone === 'danger' ? 'border-danger-border bg-danger-soft/40 hover:border-danger'
+            : warnRow ? 'border-warning-border bg-warning-soft/50 hover:border-warning'
+              : 'border-border bg-surface hover:border-border-strong',
       )}
     >
-      <span className={cn('h-2 w-2 flex-shrink-0 rounded-full', meta.dot, meta.pulse && 'animate-pulse')} aria-hidden="true" />
+      <span className={cn('h-2 w-2 flex-shrink-0 rounded-full', TONE_DOT[tone], pending && 'animate-pulse')} aria-hidden="true" />
       <span className="min-w-0 flex-1">
         <span className="block truncate font-medium text-fg">
           {agent.name}
-          {normalStatus && <span className="sr-only"> ({t('status.adopted')})</span>}
+          {tone === 'ok' && <span className="sr-only"> ({t('status.online')})</span>}
         </span>
         <span className="block truncate text-xs text-fg-muted">{details.join(' · ')}</span>
       </span>
       <span className="flex flex-shrink-0 flex-col items-end gap-1">
-        {!normalStatus && <StatusBadge status={agent.status} />}
-        {degraded && <Chip>{t('status.degraded')}</Chip>}
+        {pending && <StatusBadge status="pending" />}
+        {p === 'offline' && <StatusBadge status="offline" />}
+        {p === 'error' && (
+          <Chip tone="danger">
+            {proxyDown(agent) ? t('agents.state.proxyDown') : issues > 0 ? t('agents.issues', { count: issues }) : t('status.error')}
+          </Chip>
+        )}
+        {p === 'degraded' && <Chip>{t('status.degraded')}</Chip>}
         {agent.version_status === 'outdated' && <Chip>{t('agents.versionStatus.outdated')}</Chip>}
       </span>
     </button>
   );
 }
 
-function Chip({ children }: { children: React.ReactNode }) {
-  return <span className="rounded-full bg-warning-soft px-2 py-0.5 text-xs font-medium text-warning-fg">{children}</span>;
+function Chip({ children, tone = 'warning' }: { children: React.ReactNode; tone?: 'warning' | 'danger' }) {
+  return (
+    <span className={cn('rounded-full px-2 py-0.5 text-xs font-medium', tone === 'danger' ? 'bg-danger-soft text-danger-fg' : 'bg-warning-soft text-warning-fg')}>
+      {children}
+    </span>
+  );
 }
 
 // StateDot is a running/not-running value: a coloured dot plus the word, so the
 // state does not depend on colour alone.
 // A stale value (agent offline) is greyed: it is what the agent said last,
 // not what the host does now.
-function StateDot({ ok, label, stale }: { ok: boolean; label: string; stale?: boolean }) {
+function StateDot({ tone, label, stale }: { tone: 'ok' | 'warning' | 'danger'; label: string; stale?: boolean }) {
   return (
     <span className="inline-flex items-center gap-1.5">
-      <span className={cn('h-1.5 w-1.5 rounded-full', stale ? 'bg-fg-faint' : ok ? 'bg-success' : 'bg-danger')} aria-hidden="true" />
-      <span className={stale ? 'text-fg-muted' : ok ? 'text-fg' : 'text-danger-fg'}>{label}</span>
+      <span className={cn('h-1.5 w-1.5 rounded-full', stale ? 'bg-fg-faint' : TONE_DOT[tone])} aria-hidden="true" />
+      <span className={stale ? 'text-fg-muted' : tone === 'danger' ? 'text-danger-fg' : tone === 'warning' ? 'text-warning-fg' : 'text-fg'}>{label}</span>
+    </span>
+  );
+}
+
+// CopyId keeps the long agent id out of sight: a copy button, the id in its tooltip.
+function CopyId({ id }: { id: string }) {
+  const { t } = useTranslation();
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      type="button"
+      onClick={async () => { if (await copyText(id)) { setCopied(true); setTimeout(() => setCopied(false), 1500); } }}
+      title={id}
+      className="inline-flex min-h-8 items-center gap-1.5 rounded-md text-xs font-medium text-fg-muted hover:text-fg"
+    >
+      {copied ? <Check className="h-3.5 w-3.5 text-success-fg" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
+      {copied ? t('common.copied') : t('agents.copyId')}
+    </button>
+  );
+}
+
+// InfoTip is a "?" that shows a sentence on hover, focus or tap: help text that
+// would otherwise sit permanently under a control.
+function InfoTip({ text, label }: { text: string; label: string }) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: MouseEvent | KeyboardEvent) => {
+      if (e instanceof KeyboardEvent ? e.key === 'Escape' : !ref.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', close);
+    document.addEventListener('keydown', close);
+    return () => { document.removeEventListener('mousedown', close); document.removeEventListener('keydown', close); };
+  }, [open]);
+  return (
+    <span ref={ref} className="relative inline-flex" onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
+      <button
+        type="button"
+        aria-label={t('help.whatIs', { term: label })}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        onFocus={() => setOpen(true)}
+        onBlur={() => setOpen(false)}
+        className="inline-flex h-8 w-6 items-center justify-center rounded text-xs font-semibold text-fg-faint hover:text-fg"
+      >
+        <span className="flex h-4 w-4 items-center justify-center rounded-full border border-current">?</span>
+      </button>
+      {open && (
+        <span role="tooltip" className="absolute left-1/2 top-full z-20 mt-1 w-64 -translate-x-1/2 rounded-lg border border-border bg-surface px-3 py-2 text-xs leading-relaxed text-fg shadow-card">
+          {text}
+        </span>
+      )}
     </span>
   );
 }
@@ -964,90 +994,104 @@ function OfflineCallout({ agent, domainCount }: { agent: Agent; domainCount: num
   );
 }
 
-// ZonePicker lists the zones an agent may manage. A handful of zones is a plain
-// checkbox list; only a long list gets the boxed, scrolling multi-select.
-function ZonePicker({ zones, selected, onChange }: { zones: Zone[]; selected: Set<string>; onChange: (ids: Set<string>) => void }) {
+// ProxyProblemCallout explains a connected agent whose local proxy fails: in
+// plain words, with the host command that finds the cause (who holds the port)
+// and the logs. The agent's raw message stays one click away.
+function ProxyProblemCallout({ agent, down, domainCount }: { agent: Agent; down: boolean; domainCount: number }) {
   const { t } = useTranslation();
-  if (zones.length > 4) {
-    return (
-      <MultiSelect
-        items={zones.map((z) => ({ id: z.id, label: z.name }))}
-        selected={selected}
-        onChange={onChange}
-        maxHeightClass="max-h-40"
-        emptyHint={t('setup.noZonesYet')}
-      />
-    );
-  }
-  if (zones.length === 0) return <p className="text-sm text-fg-muted">{t('setup.noZonesYet')}</p>;
+  const info = agentErrorInfo(agent.last_error);
+  const ports = info.kind === 'port_in_use' || info.kind === 'port_denied' ? info.ports : [];
+  const body = info.kind === 'port_in_use' ? t('agents.proxyErr.portInUse', { ports: ports.map((p) => ':' + p).join(', ') })
+    : info.kind === 'port_denied' ? t('agents.proxyErr.portDenied', { ports: ports.map((p) => ':' + p).join(', ') })
+      : info.kind === 'caddy_missing' ? t('agents.proxyErr.caddyMissing')
+        : info.kind === 'caddy_start' ? t('agents.proxyErr.caddyStart')
+          : agent.last_error || '';
   return (
-    <div>
-      {zones.map((z) => (
-        <Checkbox
-          key={z.id}
-          label={z.name}
-          checked={selected.has(z.id)}
-          onChange={(e) => {
-            const next = new Set(selected);
-            if (e.target.checked) next.add(z.id); else next.delete(z.id);
-            onChange(next);
-          }}
-        />
-      ))}
+    <div className="mt-4">
+      <Callout tone="danger" title={down ? t('agents.proxyErr.title') : t('agents.agentError')}>
+        {down && domainCount > 0 && <p>{t('agents.proxyErr.domains', { count: domainCount })}</p>}
+        {body && <p className={down && domainCount > 0 ? 'mt-1' : undefined}>{body}</p>}
+        {info.kind === 'port_in_use' && (
+          <div className="mt-3"><CommandBlock text={portCheckCommand(ports)} label={t('agents.proxyErr.whoHoldsPort')} /></div>
+        )}
+        {info.kind !== 'unknown' && agent.last_error && (
+          <details className="mt-2 text-xs">
+            <summary className="cursor-pointer font-medium">{t('agents.proxyErr.raw')}</summary>
+            <p className="mt-1 break-words font-mono">{agent.last_error}</p>
+          </details>
+        )}
+        <LogLinks agent={agent} className="mt-3 flex flex-wrap gap-2" />
+      </Callout>
     </div>
   );
 }
 
-// DnsModeToggle is a two-way segmented control built on native radios, so the
-// arrow keys and screen readers treat it as one radio group.
-function DnsModeToggle({ name, value, onChange }: { name: string; value: 'static' | 'ddns'; onChange: (v: 'static' | 'ddns') => void }) {
+// DeleteAgentDialog confirms the whole removal in one step: how many servers
+// and domains go with the agent (named), and the command that removes the
+// service from the host afterwards.
+function DeleteAgentDialog({ agent, servers, domains, loading, onClose, onConfirm }: {
+  agent: Agent | null;
+  servers?: Server[];
+  domains: string[];
+  loading: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
   const { t } = useTranslation();
-  const options: ['static' | 'ddns', string][] = [['static', t('setup.static')], ['ddns', t('setup.ddns')]];
+  const [typed, setTyped] = useState('');
+  const agentId = agent?.id;
+  useEffect(() => { setTyped(''); }, [agentId]);
+  const counted = servers !== undefined || agent?.status === 'pending';
+  const nServers = servers?.length ?? 0;
+  const confirmed = !!agent && typed.trim() === agent.name;
   return (
-    <div className="inline-flex rounded-lg border border-border-input bg-bg p-0.5">
-      {options.map(([v, label]) => (
-        <label
-          key={v}
-          className={cn(
-            'flex h-8 min-w-24 cursor-pointer items-center justify-center rounded-md px-4 text-sm font-medium transition-colors',
-            'has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-accent/40',
-            value === v ? 'bg-accent text-accent-fg' : 'text-fg-muted hover:text-fg',
+    <Modal
+      open={agent !== null}
+      onClose={onClose}
+      title={agent ? t('agents.delete.title', { name: agent.name }) : ''}
+      footer={agent && (
+        <>
+          <Button variant="secondary" onClick={onClose} disabled={loading}>{t('common.cancel')}</Button>
+          <Button variant="danger" onClick={onConfirm} loading={loading} disabled={!confirmed || !counted}>{t('common.delete')}</Button>
+        </>
+      )}
+    >
+      {agent && (
+        <div className="space-y-4 text-sm">
+          {!counted ? (
+            <p className="text-fg-muted">{t('common.loading')}</p>
+          ) : nServers === 0 && domains.length === 0 ? (
+            <p className="text-fg">{t('agents.delete.nothingElse')}</p>
+          ) : (
+            <div>
+              <p className="text-fg">{t('agents.delete.alsoRemoves', { servers: t('agents.delete.servers', { count: nServers }), domains: t('agents.delete.domains', { count: domains.length }) })}</p>
+              {domains.length > 0 && (
+                <ul className="mt-2 max-h-40 overflow-y-auto rounded-lg border border-border px-3 py-2 font-mono text-xs text-fg-muted">
+                  {domains.map((d) => <li key={d} className="truncate">{d}</li>)}
+                </ul>
+              )}
+            </div>
           )}
-        >
-          <input type="radio" name={name} value={v} checked={value === v} onChange={() => onChange(v)} className="sr-only" />
-          {label}
-        </label>
-      ))}
-    </div>
-  );
-}
-
-function DdnsIntervalField({ value, onChange }: { value: number; onChange: (v: number) => void }) {
-  const { t } = useTranslation();
-  return (
-    <Field label={t('agents.ddnsIntervalLabel', { seconds: value })} htmlFor="ddns-interval">
-      <input id="ddns-interval" type="range" min={30} max={600} step={10} value={value} onChange={(e) => onChange(Number(e.target.value))} className="w-full" />
-      <div className="flex justify-between text-xs text-fg-muted"><span>30s</span><span>600s</span></div>
-    </Field>
+          <CommandBlock text={AGENT_UNINSTALL_COMMAND} label={t('agents.delete.thenOnHost')} />
+          <Field label={t('agents.delete.typeName', { name: agent.name })} htmlFor="delete-agent-name">
+            <Input id="delete-agent-name" value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete="off" />
+          </Field>
+        </div>
+      )}
+    </Modal>
   );
 }
 
 // DetectedProxy renders the agent's read-only Phase-0 detection: which proxy is
 // installed on the host, its version, the discovered paths, and any bind
 // conflict on :80/:443. Phase 0 manages nothing — this is purely informational.
+// A built-in agent with nothing detected has nothing to show here.
 function DetectedProxy({ agent }: { agent: Agent }) {
   const { t } = useTranslation();
   const d = agent.proxy_detection;
   const [setupOpen, setSetupOpen] = useState(false);
   // Path of the log currently being tailed on-demand (§15); null = no viewer open.
   const [tailPath, setTailPath] = useState<string | null>(null);
-
-  // Compose a one-line summary like "nginx 1.24 at /etc/nginx".
-  const summary = () => {
-    if (!d || !d.installed || !d.kind) return null;
-    const name = d.version ? `${d.kind} ${d.version}` : d.kind;
-    return d.config_dir ? t('agents.proxyAt', { name, dir: d.config_dir }) : name;
-  };
 
   const conflicts = d?.port_conflicts ?? [];
   const detected = !!(d && d.installed && d.kind);
@@ -1056,6 +1100,19 @@ function DetectedProxy({ agent }: { agent: Agent }) {
   // conflict" is the expected steady state, not an error, and the "switch to
   // existing" CTA is already done. Suppress both and confirm the active mode.
   const isExisting = agent.proxy_mode === 'existing';
+  // Built-in mode finds its own bundled Caddy; that is not a second proxy.
+  const ownCaddy = !isExisting && d?.kind === 'caddy';
+  if (!isExisting && (!detected || ownCaddy) && conflicts.length === 0) return null;
+
+  // Compose a one-line summary like "nginx 1.24 at /etc/nginx".
+  const summary = () => {
+    if (!d || !d.installed || !d.kind) return null;
+    const name = d.version ? `${d.kind} ${d.version}` : d.kind;
+    return d.config_dir ? t('agents.proxyAt', { name, dir: d.config_dir }) : name;
+  };
+  // The agent's own log files have their own buttons; list only the proxy's.
+  const hostLogs = (d?.log_paths ?? []).filter((p) => !isOwnAgentLog(p));
+  const offline = agent.status === 'offline';
 
   return (
     <section className="mt-6 border-t border-border pt-6">
@@ -1064,13 +1121,15 @@ function DetectedProxy({ agent }: { agent: Agent }) {
           {t('agents.detectedProxy')} <HelpTip term="proxy-detection" />
         </h3>
         {agent.proxy_detected_at && (
-          <span className="text-xs text-fg-muted">{t('agents.detectedAt', { when: seen(agent.proxy_detected_at) })}</span>
+          <span className="text-xs text-fg-muted">
+            {offline ? t('agents.detectedLastReported', { when: seen(agent.proxy_detected_at) }) : t('agents.detectedAt', { when: seen(agent.proxy_detected_at) })}
+          </span>
         )}
       </div>
 
       {!d ? (
         <p className="mt-2 text-sm text-fg-muted">{t('agents.detectPending')}</p>
-      ) : !d.installed || !d.kind ? (
+      ) : !detected ? (
         <p className="mt-2 text-sm text-fg-muted">{t('agents.noProxyDetected')}</p>
       ) : (
         <div className="mt-3 space-y-3">
@@ -1080,21 +1139,23 @@ function DetectedProxy({ agent }: { agent: Agent }) {
             {d.version && <Row label={t('agents.proxyVersion')} value={d.version} />}
             {d.binary_path && <Row label={t('agents.proxyBinary')} value={<span className="font-mono text-xs">{d.binary_path}</span>} />}
             {d.config_dir && <Row label={t('agents.proxyConfigDir')} value={<span className="font-mono text-xs">{d.config_dir}</span>} />}
-            {d.log_paths && d.log_paths.length > 0 && (
+            {hostLogs.length > 0 && (
               <Row
                 label={t('agents.proxyLogPaths')}
                 value={
                   <span className="font-mono text-xs">
-                    {d.log_paths.map((p) => (
+                    {hostLogs.map((p) => (
                       <span key={p} className="flex items-center gap-2">
                         <span className="truncate">{p}</span>
-                        <button
-                          type="button"
-                          onClick={() => setTailPath(p)}
-                          className="shrink-0 font-sans font-medium text-accent underline underline-offset-2 hover:text-accent-hover"
-                        >
-                          {t('logtail.tailAction')}
-                        </button>
+                        {agent.status === 'adopted' && (
+                          <button
+                            type="button"
+                            onClick={() => setTailPath(p)}
+                            className="shrink-0 font-sans font-medium text-accent underline underline-offset-2 hover:text-accent-hover"
+                          >
+                            {t('logtail.tailAction')}
+                          </button>
+                        )}
                       </span>
                     ))}
                   </span>
@@ -1166,7 +1227,7 @@ function DetectedProxy({ agent }: { agent: Agent }) {
 
       <ExistingSetup agent={agent} open={setupOpen} onClose={() => setSetupOpen(false)} />
       {tailPath && (
-        <LogTailViewer agentId={agent.id} path={tailPath} open={!!tailPath} onClose={() => setTailPath(null)} />
+        <LogTailViewer agentId={agent.id} path={tailPath} open={!!tailPath} onClose={() => setTailPath(null)} title={`${t('logtail.proxyLog')} · ${agent.name}`} />
       )}
     </section>
   );

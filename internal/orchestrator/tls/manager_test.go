@@ -85,7 +85,7 @@ func TestRenewer_RunOnce_renewsSavesAndRepushes(t *testing.T) {
 	fp := newFakeProvider("TXT")
 	store := &fakeStore{
 		due: []RenewTarget{
-			{Host: "a.example.com", Names: []string{"a.example.com"}, Provider: fp},
+			{Host: "a.example.com", Names: []string{"a.example.com"}, Provider: fp, PriorCertPEM: "OLDCERT"},
 		},
 	}
 	acme := &fakeACME{result: &CertResult{CertPEM: []byte("NEWCERT"), KeyPEM: []byte("NEWKEY")}}
@@ -227,7 +227,7 @@ func TestRenewer_RunOnce_oneFailureDoesNotAbortRest(t *testing.T) {
 	store := &fakeStore{
 		due: []RenewTarget{
 			{Host: "bad.example.com", Names: []string{"bad.example.com"}, Provider: bad},
-			{Host: "good.example.com", Names: []string{"good.example.com"}, Provider: good},
+			{Host: "good.example.com", Names: []string{"good.example.com"}, Provider: good, PriorCertPEM: "OLD"},
 		},
 	}
 	acme := &fakeACME{result: &CertResult{CertPEM: []byte("C")}}

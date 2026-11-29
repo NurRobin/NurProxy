@@ -8,9 +8,9 @@ A server belongs to **one agent**: it is something that agent can reach. When tw
 
 Open **Servers** and click **Add server** (or **Add** on an agent's card). Pick the agent if you have more than one, and enter a name, the address (an IP address or hostname, without a port), and optional notes. The name is just a label for you; the address is what the agent connects to. The chips under the address field are the networks the agent sees; clicking one fills in the network part so you only type the host.
 
-The form refuses an address with a port (`10.0.0.5:8080`) or a URL (`http://10.0.0.5/app`): enter only the host and put the port on the domain.
+The form refuses an address with a port (`10.0.0.5:8080`) or a URL (`http://10.0.0.5/app`): enter only the host and put the port on the domain. If you paste a URL or `host:port`, the form keeps only the host and remembers the port for the domain step. It warns (without blocking) when another server on the same agent already has that address.
 
-After adding, the confirmation offers **Create domain**, which opens the new-domain dialog with this server already picked.
+After adding, the confirmation offers **Create domain**, which opens the new-domain dialog with this server already picked. Closing the dialog with Esc after typing something asks before it throws the input away.
 
 ## Editing a server
 
@@ -18,15 +18,18 @@ Click **Edit** on the server's row to change its name, address or notes. The age
 
 ## Which domains use a server
 
-Each row shows **Used by N domains**; the count links to the domain list filtered to that server. Domains that only send a path route to the server, or keep it as a failover backup, are shown as **+N as route or backup** (hover for their names).
+Each row shows **Used by N domains**; the count links to the domain list filtered to that server. Domains that only send a path route to the server, or keep it as a failover backup, are shown as **+N path route** / **+N as backup**; click it for the list, each entry opens that domain on its Path routes or Failover tab.
 
 ## Removing a server
 
 **Remove** opens one dialog that says what goes with the server:
 
 - **Not used:** the server is removed.
-- **Used by domains or as a backup:** the dialog lists those domains. Confirming deletes the domains with the server (DNS record, certificate and proxy config are torn down cleanly) and takes the server off any backup lists. The row shows **Removing…** until the teardown is finished.
-- **Target of a path route on another domain:** the server cannot be removed yet. The dialog names those domains (each one links to its settings); change or remove the routes there first.
+- **Used by domains:** the dialog lists those domains and offers to **move them to another server** first (servers on the same agent are listed first; moving to another agent changes the DNS record). Each domain keeps its port and settings and stays online; then the server is removed. If a domain cannot move, the server stays and the dialog says which one and why. The second choice, **Remove server and N domains**, deletes the domains with the server (DNS record, certificate and proxy config are torn down cleanly).
+- **Used only as a backup:** the server is taken off those backup lists and removed.
+- **Target of a path route on another domain:** the server cannot be removed yet. The dialog names those domains (each one opens its Path routes tab); change or remove the routes there first.
+
+While a cascade delete runs, the row shows **Removing…**, also after a reload: `GET /api/v1/agents/{id}/servers` marks such a server with `"removing": true` until the reconciler has finished.
 
 The API answers the same three cases on `DELETE /api/v1/servers/{id}`: a plain delete of an unused server returns 200; otherwise it returns 409 with a `reason`:
 
@@ -41,12 +44,14 @@ The API answers the same three cases on `DELETE /api/v1/servers/{id}`: a plain d
 
 When an agent manages a host nginx (Existing mode), NurProxy reads that nginx config and lists the backends it already proxies to, under **"Suggested from this agent's nginx config"**. Each suggestion shows the address and the vhost `server_name`s that reference it.
 
-This is read-only. Nothing is created automatically — you click **Add** on a suggestion, which prefills the form with the host and a name taken from the vhost, and you confirm. **Create domain** in the confirmation then carries the port from the nginx config into the new domain. A suggestion disappears once a server with that host exists.
+This is read-only. Nothing is created automatically — you click **Add** on a suggestion, which prefills the form with the host and a name taken from the vhost (`grafana.example.com` → `grafana`), and you confirm. **Create domain** in the confirmation then carries the port and that name as subdomain into the new domain.
+
+Suggestions are kept per host and port. When a server with that host already exists, the suggestion turns into **Create domain** for the port on that server; it disappears once a domain uses that server and port.
 
 The scan resolves both direct `proxy_pass http://host:port` targets and named `upstream { ... }` blocks. Targets that use variables (`proxy_pass $backend`) are skipped, because there is no fixed address to suggest.
 
 ## Importing from Proxmox VE
 
-If your backends run as Proxmox VMs or containers, add the cluster under **Settings → Server discovery**, then use **Discover from Proxmox VE** at the top of **Servers**: pick the agent and the source, run the discovery and tick the machines to import (nothing is ticked at first). See [Server discovery](server-discovery).
+If your backends run as Proxmox VMs or containers, add the cluster under **Settings → Server discovery**, then use **Discover from Proxmox VE** at the top of **Servers**: pick the agent and the source, run the discovery and tick the machines to import (nothing is ticked at first). Each address is checked like in the add form before you import: a row with a port or URL turns red and Import stays off until it is fixed. A machine can be imported once per agent, so a failover agent gets its own server for the same VM. After the import, **Create domain** continues with the new server. See [Server discovery](server-discovery).
 
 See also: [Domains](domains), [Failover](failover), [Server discovery](server-discovery), [Managing existing proxies](existing-proxies).

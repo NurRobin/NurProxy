@@ -24,6 +24,18 @@ type Process struct {
 	mu        sync.Mutex
 	mock      bool
 	running   bool
+	// logOut receives Caddy's stdout and stderr. Nil discards them, as exec does.
+	logOut io.Writer
+}
+
+// WithLogOutput sends the Caddy subprocess's stdout and stderr to w (the
+// agent's rotating proxy log), so the dashboard can tail Caddy without SSH.
+// Call before Start. Returns the receiver for chaining.
+func (p *Process) WithLogOutput(w io.Writer) *Process {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.logOut = w
+	return p
 }
 
 // NewProcess creates a new Caddy process manager.
@@ -64,6 +76,10 @@ func (p *Process) Start(ctx context.Context) error {
 
 	p.cmd = exec.CommandContext(ctx, caddyPath, "run", "--config", "-", "--adapter", "")
 	p.cmd.Stdin = bytes.NewReader(configBytes)
+	if p.logOut != nil {
+		p.cmd.Stdout = p.logOut
+		p.cmd.Stderr = p.logOut
+	}
 
 	if err := p.cmd.Start(); err != nil {
 		return fmt.Errorf("starting caddy: %w", err)

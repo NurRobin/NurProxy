@@ -74,17 +74,19 @@ commands for your host** — with the detected agent user and absolute binary
 paths — whenever a permission is missing, so you can copy them straight off the
 terminal.
 
-### 1. Write the config dir via group ownership
+### 1. Write the managed config dirs via group ownership
 
-Add the agent user to a dedicated group that owns the config dir. No sudo is
-needed by the agent at runtime once this is set.
+Add the agent user to a dedicated group that owns the directories the agent
+writes. No sudo is needed by the agent at runtime once this is set. Only these
+directories get group write, never the whole config tree (Debian layout shown;
+on RHEL it is `/etc/nginx/conf.d` or `/etc/httpd/conf.d` alone):
 
 ```bash
 sudo groupadd -f nurproxy
 sudo usermod -aG nurproxy <agent-user>
-sudo chgrp -R nurproxy <config-dir>
-sudo chmod -R g+w <config-dir>
-sudo chmod g+s <config-dir>     # new files inherit the group
+sudo mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
+sudo chgrp nurproxy /etc/nginx/sites-available /etc/nginx/sites-enabled
+sudo chmod g+ws /etc/nginx/sites-available /etc/nginx/sites-enabled
 ```
 
 The agent only ever writes its own `nurproxy-*.conf` files (plus the matching
@@ -94,23 +96,31 @@ without an explicit **Accept** in the drift-review flow.
 ### 2. Reload via a scoped sudoers entry
 
 The reload is the only privileged command. Grant `NOPASSWD` for **exactly** the
-test and reload commands — no wildcards, no shell.
+test and reload commands — no wildcards, no shell. The line goes to a temporary
+file first and is only installed when `visudo -cf` accepts it, so a typo can
+never lock you out of sudo:
 
 ```bash
 # nginx:
-echo '<agent-user> ALL=(root) NOPASSWD: /usr/sbin/nginx -t, /usr/sbin/nginx -s reload' | sudo tee /etc/sudoers.d/nurproxy-agent
-sudo chmod 0440 /etc/sudoers.d/nurproxy-agent
-sudo visudo -c
+f=$(mktemp)
+echo '<agent-user> ALL=(root) NOPASSWD: /usr/sbin/nginx -t, /usr/sbin/nginx -s reload' > "$f"
+sudo visudo -cf "$f" && sudo install -m 0440 -o root -g root "$f" /etc/sudoers.d/nurproxy-agent
+rm -f "$f"
 ```
 
-For Apache, use the configtest + graceful-reload pair instead:
+For Apache, use the configtest + graceful-reload pair instead (and
+`/etc/apache2/sites-available` / `sites-enabled` in step 1):
 
 ```bash
 # apache:
-echo '<agent-user> ALL=(root) NOPASSWD: /usr/sbin/apachectl configtest, /usr/sbin/apachectl graceful' | sudo tee /etc/sudoers.d/nurproxy-agent
-sudo chmod 0440 /etc/sudoers.d/nurproxy-agent
-sudo visudo -c
+f=$(mktemp)
+echo '<agent-user> ALL=(root) NOPASSWD: /usr/sbin/apachectl configtest, /usr/sbin/apachectl graceful' > "$f"
+sudo visudo -cf "$f" && sudo install -m 0440 -o root -g root "$f" /etc/sudoers.d/nurproxy-agent
+rm -f "$f"
 ```
+
+The dashboard's **Set up Existing** dialog prints exactly these commands with
+your agent user and detected paths filled in.
 
 > Pin **absolute** binary paths in both the sudoers line and the agent's
 > test/reload commands. A bare `nginx` resolved off `$PATH` won't match a sudoers

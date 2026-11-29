@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"time"
@@ -55,6 +56,9 @@ func (s *Server) handleImportDomainCertificate(w http.ResponseWriter, r *http.Re
 	resp, ok := s.storeDomainCertificate(w, dom, host, bundle)
 	if !ok {
 		return
+	}
+	if err := s.db.SetCertOrigin(host, ""); err != nil {
+		log.Printf("api: recording certificate origin for %s: %v", host, err)
 	}
 	s.audit(r, "certificate", host, "cert_imported",
 		fmt.Sprintf("domain %d, %d name(s), expires %s; ACME renewal takes over from %s",
@@ -148,4 +152,42 @@ func (s *Server) storeDomainCertificate(w http.ResponseWriter, dom *models.Domai
 		resp["warning"] = "certificate is already inside the renew window; ACME renewal will replace it on the next scan"
 	}
 	return resp, true
+}
+
+// GET /api/v1/domains/{id}/certificate reports the certificate that serves the
+// domain (F4): the same entry GET /certificates lists for its host, or state
+// "none" when NurProxy provides no certificate for it (TLS off, self-ACME).
+func (s *Server) handleGetDomainCertificate(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(pathParam(r, "id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid domain ID")
+		return
+	}
+	snap, err := s.loadCertSnapshot()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to read certificates")
+		return
+	}
+	dom := snap.domain(id)
+	if dom == nil {
+		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+	host, fqdn := snap.certHostFor(dom)
+	if host == "" {
+		writeJSON(w, http.StatusOK, certificateInfo{
+			Host: fqdn, DomainIDs: []int64{dom.ID}, Domains: []string{fqdn},
+			Names: []string{}, State: certStateNone,
+		})
+		return
+	}
+	for _, info := range s.buildCertificates(snap) {
+		if info.Host == host {
+			writeJSON(w, http.StatusOK, info)
+			return
+		}
+	}
+	// buildCertificates lists every central-TLS host, so this is unreachable
+	// unless the domain changed between the two reads.
+	writeError(w, http.StatusNotFound, "certificate not found")
 }

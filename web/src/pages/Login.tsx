@@ -5,6 +5,8 @@ import Button, { Spinner } from '../components/Button';
 import { Field, PasswordInput } from '../components/Field';
 import Callout from '../components/Callout';
 import BrandMark from '../components/BrandMark';
+import { CommandBlock } from '../components/CommandBlock';
+import { serverErrorText } from '../lib/server-errors';
 
 interface LoginProps {
   onAuth: () => void;
@@ -38,7 +40,7 @@ export default function Login({ onAuth }: LoginProps) {
       if (err.status === 401) return t('login.errWrong');
       if (err.status === 429) return t('login.errRateLimited');
       if (err.status >= 500) return t('login.errUnreachable');
-      return err.message.replace(/^API error \d+:\s*/, '') || t('login.errAuth');
+      return serverErrorText(t, err, t('login.errAuth'));
     }
     // fetch rejects with a TypeError when the server cannot be reached at all.
     if (err instanceof TypeError) return t('login.errUnreachable');
@@ -148,10 +150,18 @@ export default function Login({ onAuth }: LoginProps) {
               {setupRequired ? t('login.createContinue') : t('login.signIn')}
             </Button>
 
-            {setupRequired && (
+            {setupRequired ? (
               <div className="mt-4">
                 <Callout tone="warning">{t('login.noRecovery')}</Callout>
               </div>
+            ) : (
+              <details className="mt-4 text-sm">
+                <summary className="cursor-pointer text-fg-muted underline decoration-dotted underline-offset-2 hover:text-fg">{t('login.forgot')}</summary>
+                <div className="mt-2 space-y-2">
+                  <p className="text-fg-muted">{t('login.forgotBody')}</p>
+                  <CommandBlock text="sudo nurproxy auth reset-password --data-dir /var/lib/nurproxy" label={t('login.forgotCommand')} />
+                </div>
+              </details>
             )}
           </form>
         )}

@@ -78,12 +78,23 @@ func (s *Service) lock(id string) *sync.Mutex {
 	return m
 }
 
-// CandidateView is a candidate annotated with the server imported from it.
+// CandidateView is a candidate annotated with the servers imported from it.
+// A machine can be imported once per agent (e.g. a failover agent reaching the
+// same VM); Imports lists each of them. ServerID / ServerName / AgentID name
+// the first import, for clients that only know one.
 type CandidateView struct {
 	discovery.Candidate
-	ServerID   string `json:"server_id,omitempty"`
-	ServerName string `json:"server_name,omitempty"`
-	AgentID    string `json:"agent_id,omitempty"`
+	ServerID   string         `json:"server_id,omitempty"`
+	ServerName string         `json:"server_name,omitempty"`
+	AgentID    string         `json:"agent_id,omitempty"`
+	Imports    []CandidateUse `json:"imports,omitempty"`
+}
+
+// CandidateUse is one server imported from a candidate.
+type CandidateUse struct {
+	ServerID   string `json:"server_id"`
+	ServerName string `json:"server_name"`
+	AgentID    string `json:"agent_id"`
 }
 
 // View is a source's last result as the dashboard shows it.
@@ -244,8 +255,10 @@ func (s *Service) View(sourceID string) (*View, error) {
 		}
 		for _, srv := range servers {
 			if discovery.SameMachine(d, srv.ExternalID, c.ExternalID) {
-				cv.ServerID, cv.ServerName, cv.AgentID = srv.ID, srv.Name, srv.AgentID
-				break
+				if cv.ServerID == "" {
+					cv.ServerID, cv.ServerName, cv.AgentID = srv.ID, srv.Name, srv.AgentID
+				}
+				cv.Imports = append(cv.Imports, CandidateUse{ServerID: srv.ID, ServerName: srv.Name, AgentID: srv.AgentID})
 			}
 		}
 		v.Candidates = append(v.Candidates, cv)
@@ -281,8 +294,9 @@ type InvalidImportError struct{ Msg string }
 func (e *InvalidImportError) Error() string { return e.Msg }
 
 // Import creates servers under agentID for the selected candidates of the
-// source's last result. Candidates already imported (under any agent) are
-// skipped. Every item is checked before anything is created.
+// source's last result. Candidates already imported under this agent are
+// skipped; one imported under another agent is imported again, so each agent
+// that proxies to the machine has its own server. Every item is checked before anything is created.
 func (s *Service) Import(agentID, sourceID string, items []ImportItem, audit Auditor) (*ImportResult, error) {
 	if len(items) == 0 {
 		return nil, &InvalidImportError{"select at least one machine to import"}
@@ -323,7 +337,7 @@ func (s *Service) Import(agentID, sourceID string, items []ImportItem, audit Aud
 			continue
 		}
 		seen[c.ExternalID] = true
-		if srv := findServer(d, existing, c.ExternalID); srv != nil {
+		if srv := findServer(d, existing, c.ExternalID, agentID); srv != nil {
 			out.Skipped = append(out.Skipped, Skipped{ExternalID: c.ExternalID, ServerID: srv.ID, Reason: "already imported as " + srv.Name})
 			continue
 		}
@@ -357,9 +371,10 @@ func (s *Service) Import(agentID, sourceID string, items []ImportItem, audit Aud
 	return out, nil
 }
 
-func findServer(d discovery.Discoverer, servers []models.Server, externalID string) *models.Server {
+// findServer returns the server imported from the machine under agentID.
+func findServer(d discovery.Discoverer, servers []models.Server, externalID, agentID string) *models.Server {
 	for i := range servers {
-		if discovery.SameMachine(d, servers[i].ExternalID, externalID) {
+		if servers[i].AgentID == agentID && discovery.SameMachine(d, servers[i].ExternalID, externalID) {
 			return &servers[i]
 		}
 	}

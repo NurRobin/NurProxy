@@ -47,6 +47,10 @@ func runCLI(name string, args []string) bool {
 		cmdAPIKey(args)
 	case "auth":
 		cmdAuth(args)
+	case "audit":
+		cmdAudit(args)
+	case "cert":
+		cmdCert(args)
 	default:
 		return false
 	}
@@ -158,10 +162,25 @@ func (c *client) do(method, path string, body interface{}) ([]byte, error) {
 
 	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("%s %s: %s", method, path, apiErrorBytes(resp.StatusCode, data))
+		return nil, &apiStatusError{
+			Status: resp.StatusCode,
+			Body:   data,
+			msg:    fmt.Sprintf("%s %s: %s", method, path, apiErrorBytes(resp.StatusCode, data)),
+		}
 	}
 	return data, nil
 }
+
+// apiStatusError is a non-2xx answer from the API. Error() is the short
+// message; Body keeps the full JSON for commands that print more of it (the
+// domains blocking a server delete, for example).
+type apiStatusError struct {
+	Status int
+	Body   []byte
+	msg    string
+}
+
+func (e *apiStatusError) Error() string { return e.msg }
 
 func (c *client) get(path string) ([]byte, error) { return c.do(http.MethodGet, path, nil) }
 func (c *client) del(path string) ([]byte, error) { return c.do(http.MethodDelete, path, nil) }

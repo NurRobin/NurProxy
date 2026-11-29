@@ -1,4 +1,4 @@
-import type { Provider, Zone, Agent, Server, DiscoveryType, DiscoverySource, DiscoveryView, DiscoveryImportResult, Domain, DNSTakeoverPlan, DomainFailoverStatus, AuditLogEntry, Setting, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, LogTailPoll, AdminOpType, PreparedAdminOp, AdminOpView, RecoveryAction, RecoveryDiagnostic, RecoveryOperation, HardRecoveryPlan, RecoveryHelperInstance, RecoveryHelperStatus, AgentUpgrade, UpgradeRollout, CertCandidates } from './types';
+import type { Provider, Zone, Agent, Server, DiscoveryType, DiscoverySource, DiscoveryView, DiscoveryImportResult, Domain, DNSTakeoverPlan, DomainFailoverStatus, AuditLogEntry, Setting, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, LogTailPoll, AdminOpType, PreparedAdminOp, AdminOpView, RecoveryAction, RecoveryDiagnostic, RecoveryOperation, HardRecoveryPlan, RecoveryHelperInstance, RecoveryHelperStatus, AgentUpgrade, UpgradeRollout, CertCandidates, CertificateInfo } from './types';
 import type { ProxyConfigUpdate } from './proxy-config';
 
 const BASE = '/api/v1';
@@ -83,6 +83,8 @@ export interface HealthResponse {
   // checks carries subsystem states; "acme_ca" is "ok" or an unreachable
   // detail when the orchestrator cannot reach the ACME CA (#91).
   checks?: Record<string, string>;
+  /** When a failing check was first seen failing (RFC 3339), keyed like checks. */
+  since?: Record<string, string>;
 }
 
 export interface TestProviderZone {
@@ -103,6 +105,8 @@ export interface WebhookConfig {
   events: string[];
   custom: boolean;
   default_events: string[];
+  /** Address alerts link back to; empty = no links. */
+  dashboard_url?: string;
 }
 
 export interface DomainConfig {
@@ -139,6 +143,8 @@ export const api = {
   updateProvider: (id: string, data: Partial<Provider>) =>
     request<{ message: string }>(`/providers/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteProvider: (id: string) => request<{ message: string }>(`/providers/${id}`, { method: 'DELETE' }),
+  /** Deletes the provider and its zones; refused (409, zones_with_domains) while a zone still has domains. */
+  deleteProviderWithZones: (id: string) => request<{ message: string }>(`/providers/${id}?with_zones=true`, { method: 'DELETE' }),
   testProvider: (data: { type: string; config: unknown }) =>
     request<{ valid: boolean; message: string; zones?: TestProviderZone[] }>('/providers/test', { method: 'POST', body: JSON.stringify(data) }),
   listProviderZones: (id: string) => request<Zone[]>(`/providers/${id}/zones`),
@@ -241,12 +247,31 @@ export const api = {
     request<{ message: string }>(`/domains/${id}/config`, { method: 'PUT', body: JSON.stringify({ config }) }),
   resetDomainConfig: (id: number) =>
     request<{ message: string }>(`/domains/${id}/config/reset`, { method: 'POST' }),
+  /** Runs the domain's push, DNS pass and certificate issuance again now. */
+  retryDomain: (id: number) =>
+    request<{ message: string; pushed: string[]; offline?: string[]; dns: boolean; certificate: boolean }>(`/domains/${id}/retry`, { method: 'POST' }),
   getCertCandidates: (id: number) => request<CertCandidates>(`/domains/${id}/certificate/candidates`),
   issueCertificateNow: (id: number) =>
     request<{ message: string }>(`/domains/${id}/certificate/issue-now`, { method: 'POST' }),
   adoptCertificate: (id: number, fingerprint: string, agentId: string) =>
     request<{ message: string; expires_at: string; source_path?: string; warning?: string }>(`/domains/${id}/certificate/adopt`, {
       method: 'POST', body: JSON.stringify({ fingerprint, agent_id: agentId }),
+    }),
+  // Certificates (F4)
+  listCertificates: () => request<CertificateInfo[]>('/certificates'),
+  getDomainCertificate: (id: number) => request<CertificateInfo>(`/domains/${id}/certificate`),
+  /** Re-orders every staging certificate now (after switching to production). */
+  reissueStagingCertificates: () =>
+    request<{ count: number }>('/certificates/reissue-staging', { method: 'POST' }),
+  /** Renews (or first-issues) the certificate for host now. done=false: the order
+   *  is still running in the background. */
+  renewCertificate: (host: string) =>
+    request<{ done: boolean; certificate?: CertificateInfo; message: string }>('/certificates/renew', {
+      method: 'POST', body: JSON.stringify({ host }),
+    }),
+  importDomainCertificate: (id: number, certPem: string, keyPem: string) =>
+    request<{ message: string; expires_at: string; warning?: string }>(`/domains/${id}/certificate`, {
+      method: 'PUT', body: JSON.stringify({ cert_pem: certPem, key_pem: keyPem }),
     }),
   /** Lists the records a DNS takeover would delete; changes nothing. */
   previewDnsTakeover: (id: number) =>
@@ -286,6 +311,9 @@ export const api = {
     request<ConfigArtifactVersion>(`/artifacts/${id}/content`, { method: 'PUT', body: JSON.stringify({ content }) }),
   resetArtifactToModel: (id: string) =>
     request<ConfigArtifactVersion>(`/artifacts/${id}/reset-to-model`, { method: 'POST' }),
+  /** What reset-to-model would stage, nothing stored. exact=false: the agent renders it (nginx), no preview. */
+  previewResetArtifactToModel: (id: string) =>
+    request<{ content: string; exact: boolean }>(`/artifacts/${id}/reset-to-model?dry=1`, { method: 'POST' }),
 
   // System
   health: () => request<HealthResponse>('/health'),

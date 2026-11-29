@@ -3,15 +3,120 @@ package api
 import (
 	"context"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/notifier"
 	"github.com/NurRobin/NurProxy/internal/notifier/webhook"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 )
 
 // webhookTestTimeout bounds the dashboard's "Send test" round trip.
 const webhookTestTimeout = 10 * time.Second
+
+// dashboardURLSetting is the address people open the dashboard at. Alerts
+// link back to it; without it they carry no link. The first browser login
+// fills it in when it is empty, and Settings → Notifications can change it.
+const dashboardURLSetting = "dashboard_url"
+
+func init() {
+	writableSettings[dashboardURLSetting] = optionalURLRule("http", "https")
+}
+
+// NotificationEnricher returns the dispatcher hook that names an event's
+// subject (agent name, domain FQDN, server name) and links it into the
+// dashboard, so an alert reads "edge2 is offline" instead of an agent UUID.
+func NotificationEnricher(database *db.DB) func(*notifier.Event) {
+	return func(ev *notifier.Event) {
+		name, path := resolveEntity(database, ev.EntityType, ev.EntityID, ev.Action)
+		if ev.EntityName == "" {
+			ev.EntityName = name
+		}
+		if ev.Link == "" && path != "" {
+			if base := dashboardBase(database); base != "" {
+				ev.Link = base + path
+			}
+		}
+	}
+}
+
+// dashboardBase is the stored dashboard URL without a trailing slash.
+func dashboardBase(database *db.DB) string {
+	v, err := database.GetSetting(dashboardURLSetting)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimRight(strings.TrimSpace(v), "/")
+}
+
+// resolveEntity maps an audit subject to a display name and the dashboard
+// path that shows it. Unknown or deleted subjects keep an empty name.
+func resolveEntity(database *db.DB, entityType, entityID, action string) (name, path string) {
+	switch entityType {
+	case "agent":
+		if a, err := database.GetAgent(entityID); err == nil && a != nil {
+			name = a.Name
+			if name == "" {
+				name = a.FQDN
+			}
+			return name, "/agents?agent=" + url.QueryEscape(name)
+		}
+		return "", "/agents"
+	case "domain":
+		id, err := strconv.ParseInt(entityID, 10, 64)
+		if err != nil {
+			return "", "/domains"
+		}
+		if d, err := database.GetDomain(id); err == nil && d != nil {
+			zone := ""
+			if z, err := database.GetZone(d.ZoneID); err == nil && z != nil {
+				zone = z.Name
+			}
+			name = d.FQDN(zone)
+		}
+		if action == "delete" {
+			return name, "/activity"
+		}
+		return name, "/domains?edit=" + entityID
+	case "server":
+		if sv, err := database.GetServer(entityID); err == nil && sv != nil {
+			name = sv.Name
+		}
+		return name, "/servers?edit=" + url.QueryEscape(entityID)
+	case "certificate":
+		return entityID, "/certificates"
+	case "zone":
+		if z, err := database.GetZone(entityID); err == nil && z != nil {
+			name = z.Name
+		}
+		return name, "/settings#providers"
+	case "provider":
+		if p, err := database.GetProvider(entityID); err == nil && p != nil {
+			name = p.Name
+		}
+		return name, "/settings#providers"
+	}
+	if strings.HasPrefix(action, "cert_") {
+		return "", "/certificates"
+	}
+	return "", "/"
+}
+
+// rememberDashboardURL stores the browser's origin as the dashboard URL when
+// none is set yet, so alerts can link back without extra setup.
+func (s *Server) rememberDashboardURL(r *http.Request) {
+	if dashboardBase(s.db) != "" {
+		return
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return
+	}
+	_ = s.db.SetSetting(dashboardURLSetting, u.Scheme+"://"+u.Host)
+}
 
 // GET /api/v1/notifications/webhook — the webhook configuration as the
 // Notifications settings section shows it. The secret is never returned, only
@@ -40,6 +145,7 @@ func (s *Server) handleGetWebhook(w http.ResponseWriter, r *http.Request) {
 		"events":         events,
 		"custom":         custom,
 		"default_events": notifier.DefaultEvents,
+		"dashboard_url":  dashboardBase(s.db),
 	})
 }
 
@@ -91,8 +197,11 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 		EntityID:   "webhook",
 		Actor:      actor,
 		Source:     source,
-		Details:    "Test notification from NurProxy. Alerts reach this channel.",
+		Details:    "Alerts reach this channel. They name what is affected, e.g. \"edge2 is offline\", and link to it.",
 		Time:       time.Now().UTC(),
+	}
+	if base := dashboardBase(s.db); base != "" {
+		ev.Link = base + "/"
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), webhookTestTimeout)
 	defer cancel()

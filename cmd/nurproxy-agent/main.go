@@ -152,6 +152,10 @@ func main() {
 		log.Fatalf("Configuration error: %v", err)
 	}
 
+	// Mirror the agent log (and, when the bundled Caddy really runs, its output)
+	// into rotating files under the data dir so the dashboard can tail them.
+	own := setupOwnLogs(cfg.DataDir, !cfg.DryRun && cfg.ProxyMode != agentconfig.ProxyModeExisting)
+
 	log.Printf("nurproxy-agent %s starting", version)
 	log.Printf("  Orchestrator: %s", cfg.OrchestratorURL)
 	log.Printf("  FQDN:         %s", cfg.FQDN)
@@ -203,6 +207,7 @@ func main() {
 		return proxy.NewDetector().WithConfigDir(cfg.ProxyConfigDir).WithCertScanner(certScanner, certConfigRefs)
 	}
 	rawDetection, detection := detectProxy(ctx, newDetector())
+	detection = withOwnLogPaths(detection, own.paths())
 	if detection != nil {
 		log.Printf("Proxy detection: installed=%t kind=%q version=%q config_dir=%q",
 			detection.Installed, detection.Kind, detection.Version, detection.ConfigDir)
@@ -269,6 +274,9 @@ func main() {
 	// not fatal. Dry-run skips it entirely: the proxy is simulated in-memory, so no
 	// subprocess is spawned and :80/:443 are never bound (runs unprivileged).
 	caddyProc := caddy.NewProcess(cfg.CaddyAdminPort)
+	if own.proxyOut != nil {
+		caddyProc.WithLogOutput(own.proxyOut)
+	}
 	if cfg.DryRun {
 		log.Printf("Dry-run: not starting the bundled Caddy (proxy simulated in-memory)")
 	} else if existingMode {
@@ -287,7 +295,9 @@ func main() {
 	if cfg.DryRun || caddyProc.IsMock() || !caddyProc.Running() {
 		caddyClient = caddy.NewMockClient()
 		if cfg.DryRun {
-			hs.SetCaddyRunning(false)
+			// The simulated proxy serves from the start; reporting it as stopped
+			// would show every sandbox domain as down until the first apply.
+			hs.SetCaddyRunning(true)
 			hs.SetError("")
 		} else if caddyProc.IsMock() {
 			hs.SetCaddyRunning(false)
@@ -369,8 +379,8 @@ func main() {
 	// the ports would only fail against the host proxy; skip it entirely.
 	if cfg.DryRun {
 		// Dry-run: nothing binds. The mock backend ensures its virtual server when
-		// the stream applies routes; report a clean (non-erroring) state.
-		hs.SetCaddyRunning(false)
+		// the stream applies routes; report the simulated proxy as running.
+		hs.SetCaddyRunning(true)
 		hs.SetError("")
 	} else if existingMode {
 		hs.SetCaddyRunning(false)
@@ -469,7 +479,7 @@ func main() {
 	// artifacts it has applied so the heartbeat can report their checksums for
 	// drift detection (§11).
 	streamClient := stream.New(cfg.OrchestratorURL, mgr.AgentID(), mgr.Token(), holder, hs).
-		WithLogPaths(cfg.ProxyLogPaths).
+		WithLogPaths(append(append([]string(nil), cfg.ProxyLogPaths...), own.paths()...)).
 		WithCertStore(certStore).
 		WithCertLoader(func(fingerprint string) (*certdiscover.Bundle, error) {
 			s, _ := newDetector().CertScanner()
@@ -569,7 +579,10 @@ func main() {
 	hb := ddns.New(cfg.OrchestratorURL, mgr.AgentID(), mgr.Token(), version, heartbeatInterval, hs.Snapshot)
 	// Re-report detection on every beat so the orchestrator's stored copy tracks
 	// host changes (e.g. a previously-conflicting proxy releasing :443).
-	hb.SetDetectionFn(func() *models.ProxyDetection { _, m := detectProxy(ctx, newDetector()); return m })
+	hb.SetDetectionFn(func() *models.ProxyDetection {
+		_, m := detectProxy(ctx, newDetector())
+		return withOwnLogPaths(m, own.paths())
+	})
 	// Re-report the capability matrix on each beat so module changes (e.g.
 	// caddy-ratelimit installed later) propagate. The probe reuses the same caddy
 	// backend the agent reconciles through, so the report matches what Render emits.

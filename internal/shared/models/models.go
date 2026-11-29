@@ -779,6 +779,14 @@ type AuditLogEntry struct {
 	Source    string    `json:"source,omitempty"`
 	Details   string    `json:"details,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+	// Severity is derived from the action when listing: info, warn or error.
+	Severity string `json:"severity,omitempty"`
+	// EntityName is the subject's readable name (FQDN, agent or server name),
+	// resolved when listing; empty when it cannot be resolved.
+	EntityName string `json:"entity_name,omitempty"`
+	// EntityGone reports that the subject no longer exists, so the dashboard
+	// shows the name without a link.
+	EntityGone bool `json:"entity_gone,omitempty"`
 }
 
 // ArtifactSource records whether a managed config artifact is model-backed

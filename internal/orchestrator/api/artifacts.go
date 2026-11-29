@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
@@ -118,10 +119,7 @@ func (s *Server) handleAcceptArtifact(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	note := "accept drift"
-	if art.Source == models.ArtifactSourceGenerated && art.DomainID != nil {
-		note = "accept drift (generated → manual)"
-	}
+	note := versionNote(noteAcceptDrift, nil, art.Source == models.ArtifactSourceGenerated && art.DomainID != nil)
 	ver, err := s.db.AppendConfigArtifactVersion(id, body.Content, models.ArtifactSourceManual,
 		actorFromCtx(r), note)
 	if err != nil {
@@ -170,10 +168,8 @@ func (s *Server) handleRollbackArtifact(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusNotFound, "artifact not found")
 		return
 	}
-	note := fmt.Sprintf("rollback to version %d", body.Version)
-	if art.Source == models.ArtifactSourceGenerated && art.DomainID != nil {
-		note += " (pinned, generated → manual)"
-	}
+	note := versionNote(noteRollback, map[string]string{"version": strconv.Itoa(body.Version)},
+		art.Source == models.ArtifactSourceGenerated && art.DomainID != nil)
 	ver, err := s.db.RollbackConfigArtifact(id, body.Version, actorFromCtx(r), note)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -243,7 +239,8 @@ func (s *Server) handleBulkArtifacts(w http.ResponseWriter, r *http.Request) {
 				skipped++
 				continue
 			}
-			if _, aErr := s.db.AppendConfigArtifactVersion(art.ID, art.DriftContent, models.ArtifactSourceManual, actorFromCtx(r), "bulk accept drift"); aErr != nil {
+			if _, aErr := s.db.AppendConfigArtifactVersion(art.ID, art.DriftContent, models.ArtifactSourceManual, actorFromCtx(r),
+				versionNote(noteBulkAcceptDrift, nil, art.Source == models.ArtifactSourceGenerated && art.DomainID != nil)); aErr != nil {
 				continue
 			}
 			s.audit(r, "config_artifact", art.ID, "accept", "bulk accept drift")
@@ -323,4 +320,33 @@ func actorFromCtx(r *http.Request) string {
 		return a
 	}
 	return "unknown"
+}
+
+// Version notes are stored as a code plus query-style parameters
+// ("rollback?pinned=1&version=3") so the dashboard can show them in the
+// operator's language. Notes written before this scheme, and the agent's own
+// "apply" / "initial apply", stay plain text; the dashboard maps those too.
+const (
+	noteRawEdit         = "raw_edit"
+	noteAcceptDrift     = "accept_drift"
+	noteBulkAcceptDrift = "bulk_accept_drift"
+	noteRollback        = "rollback"
+	noteResetToModel    = "reset_to_model"
+	noteAdopted         = "adopted"
+)
+
+// versionNote encodes a note code with its parameters. pinned marks a change
+// that turned a domain's generated route into a pinned (manual) one.
+func versionNote(code string, params map[string]string, pinned bool) string {
+	v := url.Values{}
+	for k, p := range params {
+		v.Set(k, p)
+	}
+	if pinned {
+		v.Set("pinned", "1")
+	}
+	if len(v) == 0 {
+		return code
+	}
+	return code + "?" + v.Encode()
 }

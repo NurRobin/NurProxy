@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -584,6 +585,10 @@ func cmdServer(args []string) {
 			url += "?cascade=true"
 		}
 		raw, err := c.del(url)
+		var conflict *apiStatusError
+		if errors.As(err, &conflict) && conflict.Status == http.StatusConflict && !c.asJSON {
+			fatalf("%s", serverDeleteConflict(conflict.Body, id))
+		}
 		if err != nil {
 			fatalf("%v", err)
 		}
@@ -633,14 +638,23 @@ func cmdDomain(args []string) {
 			c.emit(mustJSON(domains), "")
 			return
 		}
+		servers, zones := serverNames(c), zoneNames(c)
 		rows := make([][]string, len(domains))
 		for i, d := range domains {
+			name := d.Subdomain
+			if z, ok := zones[d.ZoneID]; ok {
+				name = d.FQDN(z)
+			}
+			server := d.ServerID
+			if n, ok := servers[d.ServerID]; ok {
+				server = n
+			}
 			rows[i] = []string{
-				strconv.FormatInt(d.ID, 10), d.Subdomain, d.ServerID,
+				strconv.FormatInt(d.ID, 10), name, server,
 				strconv.Itoa(d.Port), proxiedCell(d.Proxied), dnsCell(d), string(d.Status), dash(d.ErrorMsg),
 			}
 		}
-		printTable([]string{"ID", "SUBDOMAIN", "SERVER", "PORT", "PROXIED", "DNS", "STATUS", "REASON"}, rows)
+		printTable([]string{"ID", "DOMAIN", "SERVER", "PORT", "PROXIED", "DNS", "STATUS", "REASON"}, rows)
 
 	case "get":
 		c, _, id := parseClient("domain get", rest, "domain id", nil)
@@ -1185,14 +1199,17 @@ func cmdAuth(args []string) {
 
 	case "status":
 		c, _, _ := parseClient("auth status", rest, "", nil)
-		raw, err := c.postNoAuthGet("/api/v1/auth/status")
+		st, err := authStatus(c)
 		if err != nil {
 			fatalf("%v", err)
 		}
-		c.emit(raw, prettyJSON(raw))
+		printAuthStatus(c, st)
+
+	case "reset-password":
+		cmdResetPassword(rest)
 
 	default:
-		usage("auth", "setup", "status")
+		usage("auth", "setup", "status", "reset-password [--data-dir DIR]   on the orchestrator host: set a new admin password")
 	}
 }
 

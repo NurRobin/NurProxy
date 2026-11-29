@@ -129,3 +129,43 @@ export function proxyBinary(kind: string, detectedBinary?: string): string {
   const wanted = fallback.slice(fallback.lastIndexOf('/') + 1);
   return name === wanted ? detected : fallback;
 }
+
+// The host command that removes the agent service and its data after the agent
+// was deleted in the dashboard (the token it holds is useless by then).
+export const AGENT_UNINSTALL_COMMAND = 'sudo nurproxy-agent uninstall --purge';
+
+// normalizeFqdn lower-cases a hostname and drops a trailing dot and spaces.
+export function normalizeFqdn(fqdn: string): string {
+  return fqdn.trim().toLowerCase().replace(/\.$/, '');
+}
+
+// firstLabel is the short name an agent gets by default: "edge9" for
+// "edge9.example.com". The agent list uses these short names.
+export function firstLabel(fqdn: string): string {
+  const host = normalizeFqdn(fqdn);
+  const dot = host.indexOf('.');
+  return dot > 0 ? host.slice(0, dot) : host;
+}
+
+// fqdnInZone reports whether host is the zone apex or lies below it.
+export function fqdnInZone(fqdn: string, zoneName: string): boolean {
+  const host = normalizeFqdn(fqdn);
+  const zone = normalizeFqdn(zoneName);
+  return host !== '' && zone !== '' && (host === zone || host.endsWith('.' + zone));
+}
+
+// adoptZonePreselection picks the zones that contain the agent's hostname, or
+// the only zone when there is just one, so approving with one click gives the
+// agent working DNS.
+export function adoptZonePreselection(fqdn: string, zones: { id: string; name: string }[]): Set<string> {
+  const inside = zones.filter((z) => fqdnInZone(fqdn, z.name));
+  if (inside.length > 0) return new Set(inside.map((z) => z.id));
+  return zones.length === 1 ? new Set([zones[0].id]) : new Set();
+}
+
+// fqdnTaken reports whether another approved agent already uses the hostname.
+// Pending agents do not count: they are the ones being set up.
+export function fqdnTaken(fqdn: string, agents: { id: string; fqdn: string; status: string }[], exceptId?: string): boolean {
+  const host = normalizeFqdn(fqdn);
+  return host !== '' && agents.some((a) => a.id !== exceptId && a.status !== 'pending' && normalizeFqdn(a.fqdn) === host);
+}

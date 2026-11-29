@@ -165,3 +165,43 @@ func TestUpdateServer_pushesOnAddressChange(t *testing.T) {
 		})
 	}
 }
+
+// TestListServers_removingSurvivesReload checks that a cascade delete in
+// progress is part of the list response, so a reloaded dashboard still shows
+// the server as being removed.
+func TestListServers_removingSurvivesReload(t *testing.T) {
+	srv, _ := testServer(t)
+	h := srv.Handler()
+	cookie := setupAdmin(t, h)
+	seedDomainTopology(t, srv, cookie)
+
+	list := func() map[string]bool {
+		t.Helper()
+		w := doRequest(t, h, http.MethodGet, "/api/v1/agents/agent-1/servers", nil, cookie)
+		if w.Code != http.StatusOK {
+			t.Fatalf("list: %d %s", w.Code, w.Body.String())
+		}
+		var got []struct {
+			ID       string `json:"id"`
+			Removing bool   `json:"removing"`
+		}
+		if err := json.NewDecoder(w.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]bool{}
+		for _, s := range got {
+			out[s.ID] = s.Removing
+		}
+		return out
+	}
+
+	if got := list(); got["srv-1"] {
+		t.Fatalf("removing before any delete: %v", got)
+	}
+	if w := doRequest(t, h, http.MethodDelete, "/api/v1/servers/srv-1?cascade=true", nil, cookie); w.Code != http.StatusAccepted {
+		t.Fatalf("cascade delete: %d %s", w.Code, w.Body.String())
+	}
+	if got := list(); !got["srv-1"] {
+		t.Errorf("removing = false after cascade delete, want true: %v", got)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 
@@ -112,10 +113,7 @@ func (s *Server) handleEditArtifactContent(w http.ResponseWriter, r *http.Reques
 	// A raw edit always lands as manual: even a generated artifact, once
 	// hand-edited, can no longer be re-rendered without losing the edit (§6).
 	wasGenerated := art.Source == models.ArtifactSourceGenerated
-	note := "raw edit"
-	if wasGenerated {
-		note = "raw edit (generated → manual)"
-	}
+	note := versionNote(noteRawEdit, nil, wasGenerated && art.DomainID != nil)
 
 	ver, changed, err := s.db.StageConfigArtifactVersion(id, body.Content, models.ArtifactSourceManual, actorFromCtx(r), note)
 	if err != nil {
@@ -126,7 +124,11 @@ func (s *Server) handleEditArtifactContent(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusOK, ver)
 		return
 	}
-	s.audit(r, "config_artifact", id, "edit", note)
+	audit := "raw edit"
+	if wasGenerated {
+		audit = "raw edit (generated → manual)"
+	}
+	s.audit(r, "config_artifact", id, "edit", audit)
 
 	if updated, gErr := s.db.GetConfigArtifact(id); gErr == nil {
 		s.reapplyArtifact(updated)
@@ -169,10 +171,265 @@ func validateCaddyRouteJSON(content string) error {
 		}
 		return fmt.Errorf("invalid JSON: %v", err)
 	}
-	if _, ok := v.(map[string]any); !ok {
+	obj, ok := v.(map[string]any)
+	if !ok {
 		return errors.New("a Caddy route must be one JSON object ({ ... })")
 	}
+	return checkCaddyRoute(obj, "")
+}
+
+// checkCaddyRoute checks the parts of a route Caddy would refuse to load with
+// a type error: matchers, handlers and their routes, upstream dial addresses,
+// headers. It follows the shapes caddygen renders (and Caddy's own field
+// types) and leaves unknown handlers alone, so it catches the usual slip
+// (`"dial": 3001`) without second-guessing every Caddy module. path names the
+// field in JSON notation for the error ("handle[0].upstreams[0].dial").
+func checkCaddyRoute(route map[string]any, path string) error {
+	if m, ok := route["match"]; ok {
+		if err := checkCaddyMatchers(m, caddyPath(path, "match")); err != nil {
+			return err
+		}
+	}
+	if t, ok := route["terminal"]; ok {
+		if _, isBool := t.(bool); !isBool {
+			return typeErr(caddyPath(path, "terminal"), "true or false", t)
+		}
+	}
+	if g, ok := route["group"]; ok {
+		if _, isStr := g.(string); !isStr {
+			return typeErr(caddyPath(path, "group"), "a string", g)
+		}
+	}
+	h, ok := route["handle"]
+	if !ok {
+		return nil
+	}
+	handlers, ok := h.([]any)
+	if !ok {
+		return typeErr(caddyPath(path, "handle"), "a list of handlers ([ ... ])", h)
+	}
+	for i, raw := range handlers {
+		hp := fmt.Sprintf("%s[%d]", caddyPath(path, "handle"), i)
+		if err := checkCaddyHandler(raw, hp); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func checkCaddyMatchers(m any, path string) error {
+	sets, ok := m.([]any)
+	if !ok {
+		return typeErr(path, "a list of matcher objects ([ { ... } ])", m)
+	}
+	for i, raw := range sets {
+		mp := fmt.Sprintf("%s[%d]", path, i)
+		set, ok := raw.(map[string]any)
+		if !ok {
+			return typeErr(mp, "a matcher object ({ ... })", raw)
+		}
+		for _, key := range []string{"host", "path", "method", "remote_ip"} {
+			if v, ok := set[key]; ok && key != "remote_ip" {
+				if err := checkStringList(v, mp+"."+key); err != nil {
+					return err
+				}
+			}
+		}
+		if v, ok := set["remote_ip"]; ok {
+			obj, isObj := v.(map[string]any)
+			if !isObj {
+				return typeErr(mp+".remote_ip", `an object like {"ranges": ["10.0.0.0/8"]}`, v)
+			}
+			if r, ok := obj["ranges"]; ok {
+				if err := checkStringList(r, mp+".remote_ip.ranges"); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func checkCaddyHandler(raw any, path string) error {
+	h, ok := raw.(map[string]any)
+	if !ok {
+		return typeErr(path, "a handler object ({ ... })", raw)
+	}
+	name, ok := h["handler"].(string)
+	if !ok || name == "" {
+		if _, present := h["handler"]; !present {
+			return fmt.Errorf("%s: every handler needs a \"handler\" name, e.g. \"reverse_proxy\"", path)
+		}
+		return typeErr(path+".handler", "a handler name like \"reverse_proxy\"", h["handler"])
+	}
+	switch name {
+	case "subroute":
+		routes, present := h["routes"]
+		if !present {
+			return nil
+		}
+		list, ok := routes.([]any)
+		if !ok {
+			return typeErr(path+".routes", "a list of routes ([ ... ])", routes)
+		}
+		for i, r := range list {
+			rp := fmt.Sprintf("%s.routes[%d]", path, i)
+			obj, ok := r.(map[string]any)
+			if !ok {
+				return typeErr(rp, "a route object ({ ... })", r)
+			}
+			if err := checkCaddyRoute(obj, rp); err != nil {
+				return err
+			}
+		}
+	case "reverse_proxy":
+		ups, present := h["upstreams"]
+		if !present {
+			return fmt.Errorf("%s: reverse_proxy needs \"upstreams\", e.g. [{\"dial\": \"10.0.0.5:3000\"}]", path)
+		}
+		list, ok := ups.([]any)
+		if !ok || len(list) == 0 {
+			return typeErr(path+".upstreams", `a list like [{"dial": "10.0.0.5:3000"}]`, ups)
+		}
+		for i, u := range list {
+			up := fmt.Sprintf("%s.upstreams[%d]", path, i)
+			obj, ok := u.(map[string]any)
+			if !ok {
+				return typeErr(up, `an object like {"dial": "10.0.0.5:3000"}`, u)
+			}
+			dial, ok := obj["dial"].(string)
+			if !ok {
+				return typeErr(up+".dial", `a string like "10.0.0.5:3000"`, obj["dial"])
+			}
+			if _, _, err := net.SplitHostPort(dial); err != nil && !strings.HasPrefix(dial, "{") {
+				return fmt.Errorf("%s.dial: %q needs host and port, like \"10.0.0.5:3000\"", up, dial)
+			}
+		}
+		if hd, ok := h["headers"]; ok {
+			if err := checkHeaderOps(hd, path+".headers"); err != nil {
+				return err
+			}
+		}
+	case "headers":
+		for _, k := range []string{"request", "response"} {
+			if v, ok := h[k]; ok {
+				if err := checkHeaderMod(v, path+"."+k); err != nil {
+					return err
+				}
+			}
+		}
+	case "request_body":
+		if v, ok := h["max_size"]; ok {
+			switch v.(type) {
+			case float64, string:
+			default:
+				return typeErr(path+".max_size", "a size in bytes", v)
+			}
+		}
+	case "static_response":
+		if v, ok := h["headers"]; ok {
+			if err := checkHeaderMap(v, path+".headers"); err != nil {
+				return err
+			}
+		}
+		if v, ok := h["body"]; ok {
+			if _, isStr := v.(string); !isStr {
+				return typeErr(path+".body", "a string", v)
+			}
+		}
+	}
+	return nil
+}
+
+func checkHeaderOps(v any, path string) error {
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return typeErr(path, "an object with \"request\" / \"response\"", v)
+	}
+	for _, k := range []string{"request", "response"} {
+		if m, ok := obj[k]; ok {
+			if err := checkHeaderMod(m, path+"."+k); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkHeaderMod(v any, path string) error {
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return typeErr(path, "an object like {\"set\": {\"X-Name\": [\"value\"]}}", v)
+	}
+	for _, k := range []string{"set", "add"} {
+		if m, ok := obj[k]; ok {
+			if err := checkHeaderMap(m, path+"."+k); err != nil {
+				return err
+			}
+		}
+	}
+	if d, ok := obj["delete"]; ok {
+		return checkStringList(d, path+".delete")
+	}
+	return nil
+}
+
+// checkHeaderMap checks {"Name": ["value", ...]}: Caddy wants a list of
+// strings per header, a bare string is a type error.
+func checkHeaderMap(v any, path string) error {
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return typeErr(path, "an object like {\"X-Name\": [\"value\"]}", v)
+	}
+	for name, vals := range obj {
+		if err := checkStringList(vals, path+"."+name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkStringList(v any, path string) error {
+	list, ok := v.([]any)
+	if !ok {
+		return typeErr(path, "a list of strings ([\"...\"])", v)
+	}
+	for i, e := range list {
+		if _, isStr := e.(string); !isStr {
+			return typeErr(fmt.Sprintf("%s[%d]", path, i), "a string", e)
+		}
+	}
+	return nil
+}
+
+func caddyPath(path, key string) string {
+	if path == "" {
+		return key
+	}
+	return path + "." + key
+}
+
+// typeErr says which field has the wrong type, what it needs and what it got.
+func typeErr(path, want string, got any) error {
+	return fmt.Errorf("%s must be %s, not %s", path, want, jsonKind(got))
+}
+
+func jsonKind(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return "true/false"
+	case float64:
+		return fmt.Sprintf("the number %v", x)
+	case string:
+		return fmt.Sprintf("the string %q", x)
+	case []any:
+		return "a list"
+	case map[string]any:
+		return "an object"
+	}
+	return fmt.Sprintf("%T", v)
 }
 
 // lineCol turns a byte offset (as json.SyntaxError reports it, pointing just
@@ -294,7 +551,20 @@ func (s *Server) handleResetArtifactToModel(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	ver, _, err := s.db.StageConfigArtifactVersion(id, content, models.ArtifactSourceGenerated, actorFromCtx(r), "reset to model")
+	// ?dry=1 is the preview for the confirm dialog: the content the reset would
+	// stage, nothing stored or pushed. Only the built-in Caddy route is rendered
+	// here byte for byte; file backends are re-rendered by the agent, so their
+	// preview says it cannot show the exact result.
+	if v := r.URL.Query().Get("dry"); v == "1" || v == "true" {
+		exact := art.Backend == "caddy"
+		if !exact {
+			content = ""
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"content": content, "exact": exact})
+		return
+	}
+
+	ver, _, err := s.db.StageConfigArtifactVersion(id, content, models.ArtifactSourceGenerated, actorFromCtx(r), versionNote(noteResetToModel, nil, false))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to reset to model")
 		return

@@ -1,17 +1,24 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, ChevronRight, Circle, CircleCheck, CircleX, Minus, X } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Check, ChevronRight, Circle, CircleCheck, CircleX, Minus, RotateCcw, X } from 'lucide-react';
 import { api } from '../lib/api';
+import { refreshAttention } from '../lib/attention';
 import type { Agent, AgentUpgrade, UpgradeRollout, UpgradeRolloutAgent } from '../lib/types';
-import { upgradeActive, upgradeAvailability, upgradeTone } from '../lib/upgrade';
+import { isPrerelease, upgradeActive, upgradeAvailability, upgradeTone } from '../lib/upgrade';
 import { formatRelativeTime } from '../lib/utils';
 import Button, { Spinner } from './Button';
 import Modal from './Modal';
 import { Checkbox, Field, Input } from './Field';
 import { useToast, errMessage } from './toast-context';
+import { LogLinks } from './LogTailViewer';
 
-/** One-line state of an upgrade attempt: spinner while running, check or cross once terminal. */
-export function UpgradeStatusLine({ upgrade }: { upgrade: AgentUpgrade }) {
+/**
+ * One-line state of an upgrade attempt: spinner while running, check or cross
+ * once terminal. With `agent`, a failed or rolled-back attempt offers the
+ * agent log, where the reason is.
+ */
+export function UpgradeStatusLine({ upgrade, agent }: { upgrade: AgentUpgrade; agent?: Agent }) {
   const { t } = useTranslation();
   const tone = upgradeTone(upgrade.state);
   const color = tone === 'success' ? 'text-success-fg' : tone === 'danger' ? 'text-danger-fg' : 'text-fg';
@@ -29,6 +36,7 @@ export function UpgradeStatusLine({ upgrade }: { upgrade: AgentUpgrade }) {
       <p className="mt-0.5 pl-6 text-xs text-fg-muted">
         {t(`agents.upgrade.trigger.${upgrade.trigger}`)} · {formatRelativeTime(upgrade.updated_at)}
       </p>
+      {agent && tone === 'danger' && <LogLinks agent={agent} kinds={['agent']} className="mt-2 flex pl-6" />}
     </div>
   );
 }
@@ -80,6 +88,7 @@ export function AgentUpgradePanel({ agent, orchestratorVersion, onAgentChanged }
       toast.success(t('agents.upgrade.requested', { name: agent.name }));
       setDialogOpen(false);
       setHistory(null);
+      void refreshAttention();
       await onAgentChanged();
     } catch (err) {
       toast.error(errMessage(err, t('agents.upgrade.requestFailed')));
@@ -136,7 +145,7 @@ export function AgentUpgradePanel({ agent, orchestratorVersion, onAgentChanged }
 
       {agent.upgrade && (
         <div className="mt-4 rounded-lg bg-surface-2 px-3 py-2.5">
-          <UpgradeStatusLine upgrade={agent.upgrade} />
+          <UpgradeStatusLine upgrade={agent.upgrade} agent={agent} />
         </div>
       )}
 
@@ -259,11 +268,47 @@ function RolloutAgentIcon({ state }: { state: UpgradeRolloutAgent['state'] }) {
   }
 }
 
-/** Compact progress of the latest bulk upgrade rollout, one line per agent. */
-export function UpgradeRolloutPanel({ rollout, onDismiss }: { rollout: UpgradeRollout; onDismiss?: () => void }) {
+/**
+ * Compact progress of the latest bulk upgrade rollout, one line per agent.
+ * Skipped agents are counted apart and shown neutral: they were never meant to
+ * be upgraded by this rollout. A failed agent can be retried on its own.
+ */
+export function UpgradeRolloutPanel({ rollout, agents = [], onDismiss, onChanged }: {
+  rollout: UpgradeRollout;
+  /** Current agents, to link rows by name. */
+  agents?: Agent[];
+  onDismiss?: () => void;
+  /** Called after a retry was requested. */
+  onChanged?: () => void;
+}) {
   const { t } = useTranslation();
+  const toast = useToast();
+  const [retrying, setRetrying] = useState<string | null>(null);
   const finished = rollout.agents.filter((a) => a.state === 'done').length;
+  const skipped = rollout.agents.filter((a) => a.state === 'skipped').length;
+  const total = rollout.agents.length - skipped;
   const border = rollout.state === 'failed' ? 'border-danger/40' : rollout.state === 'done' ? 'border-success/35' : 'border-border';
+
+  async function retry(a: UpgradeRolloutAgent) {
+    setRetrying(a.agent_id);
+    try {
+      await api.upgradeAgent(a.agent_id, rollout.target_version, isPrerelease(rollout.target_version));
+      toast.success(t('agents.upgrade.requested', { name: a.name }));
+      void refreshAttention();
+      onChanged?.();
+    } catch (err) {
+      toast.error(errMessage(err, t('agents.upgrade.requestFailed')));
+    } finally {
+      setRetrying(null);
+    }
+  }
+
+  const agentLink = (a: UpgradeRolloutAgent) => {
+    const current = agents.find((x) => x.id === a.agent_id);
+    const ref = current && agents.filter((x) => x.name === current.name).length === 1 ? current.name : a.agent_id;
+    return `/agents?agent=${encodeURIComponent(ref)}`;
+  };
+
   return (
     <div className={`rounded-xl border ${border} bg-surface p-4 shadow-card`} aria-live={rollout.state === 'running' ? 'polite' : undefined}>
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -275,7 +320,8 @@ export function UpgradeRolloutPanel({ rollout, onDismiss }: { rollout: UpgradeRo
             {t(`agents.upgrade.rollout.${rollout.state}`, { version: rollout.target_version })}
           </p>
           <p className="mt-0.5 text-xs text-fg-faint">
-            {t('agents.upgrade.rollout.progress', { done: finished, total: rollout.agents.length })}
+            {t('agents.upgrade.rollout.progress', { done: finished, total })}
+            {skipped > 0 && <>{' · '}{t('agents.upgrade.rollout.skippedCount', { count: skipped })}</>}
             {' · '}
             {formatRelativeTime(rollout.finished_at || rollout.started_at)}
           </p>
@@ -295,19 +341,27 @@ export function UpgradeRolloutPanel({ rollout, onDismiss }: { rollout: UpgradeRo
       {rollout.error && <p className="mt-2 break-words text-sm text-danger-fg">{rollout.error}</p>}
       {rollout.agents.length > 0 && (
         <ul className="mt-3 space-y-1.5">
-          {rollout.agents.map((a) => (
-            <li key={a.agent_id} className="text-sm">
-              <div className="flex items-center gap-2">
-                <RolloutAgentIcon state={a.state} />
-                <span className="min-w-0 truncate text-fg">{a.name}</span>
-                <span className="font-mono text-xs text-fg-faint">{a.from_version}</span>
-                <span className={`ml-auto text-xs ${a.state === 'failed' ? 'text-danger-fg' : 'text-fg-muted'}`}>
-                  {t(`agents.upgrade.rollout.agentState.${a.state}`)}
-                </span>
-              </div>
-              {a.error && <p className="mt-0.5 break-words pl-6 text-xs text-danger-fg">{a.error}</p>}
-            </li>
-          ))}
+          {rollout.agents.map((a) => {
+            const failed = a.state === 'failed';
+            return (
+              <li key={a.agent_id} className="text-sm">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <RolloutAgentIcon state={a.state} />
+                  <Link to={agentLink(a)} className={`min-w-0 truncate hover:text-accent hover:underline ${a.state === 'skipped' ? 'text-fg-muted' : 'text-fg'}`}>{a.name}</Link>
+                  <span className="font-mono text-xs text-fg-faint">{a.from_version}</span>
+                  <span className={`ml-auto text-xs ${failed ? 'text-danger-fg' : 'text-fg-muted'}`}>
+                    {t(`agents.upgrade.rollout.agentState.${a.state}`)}
+                  </span>
+                  {failed && rollout.state !== 'running' && (
+                    <Button size="sm" variant="secondary" loading={retrying === a.agent_id} onClick={() => retry(a)}>
+                      <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" /> {t('agents.upgrade.rollout.retry', { name: a.name })}
+                    </Button>
+                  )}
+                </div>
+                {a.error && <p className={`mt-0.5 break-words pl-6 text-xs ${failed ? 'text-danger-fg' : 'text-fg-muted'}`}>{a.error}</p>}
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>

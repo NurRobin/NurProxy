@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net/http"
 	"strconv"
@@ -16,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
+	orchtls "github.com/NurRobin/NurProxy/internal/orchestrator/tls"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
@@ -235,4 +238,313 @@ func TestImportDomainCertificate_replacesIssuedCert(t *testing.T) {
 	if !found {
 		t.Error("no cert_imported audit entry")
 	}
+}
+
+// renewingIssuer stands in for the TLS renewer's RenewNow.
+type renewingIssuer struct {
+	lockingIssuer
+	renewed []string
+	err     error
+	onRenew func(host string)
+}
+
+func (f *renewingIssuer) RenewNow(_ context.Context, host string) error {
+	f.renewed = append(f.renewed, host)
+	if f.onRenew != nil {
+		f.onRenew(host)
+	}
+	return f.err
+}
+
+// certFixture seeds a zone with central-TLS domains app (cert on file), new
+// (no cert, just created), co (cert-only, no cert), off (TLS off) and two
+// wildcard domains w1/w2 sharing *.example.com.
+type certFixture struct {
+	handler http.Handler
+	cookie  *http.Cookie
+	ids     map[string]int64
+}
+
+func seedCertFixture(t *testing.T, issuer CertIssuer, acmeEmail bool) (*certFixture, *Server) {
+	t.Helper()
+	srv, database := testServer(t)
+	if issuer != nil {
+		srv.SetCertIssuer(issuer)
+	}
+	handler := srv.Handler()
+	cookie := setupAdmin(t, handler)
+	if acmeEmail {
+		if err := database.SetSetting("acme_email", "ops@example.com"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	database.CreateProvider(&models.Provider{ID: "prov-1", Type: "cloudflare", Name: "CF", Config: `{"api_token":"test"}`})
+	database.CreateZone(&models.Zone{ID: "zone-1", ProviderID: "prov-1", ExternalID: "ext-1", Name: "example.com"})
+	database.CreateAgent(&models.Agent{ID: "agent-1", Name: "Agent", FQDN: "agent.example.com", DNSMode: models.DNSModeStatic, Status: models.AgentStatusAdopted})
+	database.CreateServer(&models.Server{ID: "srv-1", AgentID: "agent-1", Name: "S1", Address: "10.0.0.1"})
+
+	ids := map[string]int64{}
+	add := func(sub string, mut func(*models.Domain)) {
+		dom := &models.Domain{Subdomain: sub, ZoneID: "zone-1", ServerID: "srv-1", Port: 80, SSLMode: models.SSLModeAuto, Status: models.DomainStatusActive}
+		if mut != nil {
+			mut(dom)
+		}
+		if err := database.CreateDomain(dom); err != nil {
+			t.Fatalf("CreateDomain %s: %v", sub, err)
+		}
+		ids[sub] = dom.ID
+	}
+	add("app", nil)
+	add("new", nil)
+	add("off", func(d *models.Domain) { d.SSLMode = models.SSLModeOff })
+	add("w1", func(d *models.Domain) { d.ProxyConfig.TLSWildcard = true })
+	add("w2", func(d *models.Domain) { d.ProxyConfig.TLSWildcard = true })
+	add("co", func(d *models.Domain) { d.CertOnly = true; d.Port = 0 })
+
+	appCert, _ := selfSignedPEM(t, time.Now().Add(60*24*time.Hour), "app.example.com")
+	if err := database.UpsertCertificate(&models.Certificate{ID: "app.example.com", Host: "app.example.com", Names: []string{"app.example.com"}, CertPEM: appCert, KeyPEM: "K", ExpiresAt: time.Now().Add(60 * 24 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	wildCert, _ := selfSignedPEM(t, time.Now().Add(10*24*time.Hour), "*.example.com")
+	if err := database.UpsertCertificate(&models.Certificate{ID: "*.example.com", Host: "*.example.com", Names: []string{"*.example.com"}, IsWildcard: true, CertPEM: wildCert, KeyPEM: "K", ExpiresAt: time.Now().Add(10 * 24 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	return &certFixture{handler: handler, cookie: cookie, ids: ids}, srv
+}
+
+func listCerts(t *testing.T, f *certFixture) map[string]certificateInfo {
+	t.Helper()
+	w := doRequest(t, f.handler, "GET", "/api/v1/certificates", nil, f.cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /certificates: %d %s", w.Code, w.Body.String())
+	}
+	var infos []certificateInfo
+	if err := json.Unmarshal(w.Body.Bytes(), &infos); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]certificateInfo{}
+	for _, i := range infos {
+		out[i.Host] = i
+	}
+	return out
+}
+
+func TestListCertificates(t *testing.T) {
+	f, srv := seedCertFixture(t, nil, true)
+	certs := listCerts(t, f)
+
+	tests := []struct {
+		host      string
+		state     string
+		domains   int
+		shared    int
+		certPath  bool
+		hasExpiry bool
+	}{
+		{"app.example.com", certStateValid, 1, 0, false, true},
+		{"*.example.com", certStateExpiring, 2, 2, false, true},
+		{"new.example.com", certStatePending, 1, 0, false, false},
+		{"co.example.com", certStatePending, 1, 0, true, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.host, func(t *testing.T) {
+			c, ok := certs[tc.host]
+			if !ok {
+				t.Fatalf("host missing from list: %v", certs)
+			}
+			if c.State != tc.state {
+				t.Errorf("state = %q, want %q", c.State, tc.state)
+			}
+			if len(c.DomainIDs) != tc.domains || len(c.Domains) != tc.domains {
+				t.Errorf("domains = %v / %v, want %d", c.DomainIDs, c.Domains, tc.domains)
+			}
+			if c.SharedWith != tc.shared {
+				t.Errorf("shared_with = %d, want %d", c.SharedWith, tc.shared)
+			}
+			if (c.CertPath != "") != tc.certPath {
+				t.Errorf("cert_path = %q, want present=%v", c.CertPath, tc.certPath)
+			}
+			if (c.ExpiresAt != nil) != tc.hasExpiry || (c.RenewAfter != nil) != tc.hasExpiry {
+				t.Errorf("expires_at/renew_after presence wrong: %v %v", c.ExpiresAt, c.RenewAfter)
+			}
+		})
+	}
+	if _, ok := certs["off.example.com"]; ok {
+		t.Error("a TLS-off domain must not be listed")
+	}
+	if _, ok := certs["w1.example.com"]; ok {
+		t.Error("wildcard consumers must not get their own row")
+	}
+	if c := certs["app.example.com"]; c.Source != models.CertSourceACME || c.Issuer == "" || c.Staging {
+		t.Errorf("app cert source/issuer = %q / %q staging=%v", c.Source, c.Issuer, c.Staging)
+	}
+	if strings.Contains(fmt.Sprint(certs), "PRIVATE KEY") {
+		t.Fatal("listing leaks key material")
+	}
+
+	// A recorded failure and an active rate-limit hold change the state.
+	if err := srv.db.RecordCertFailure("app.example.com", "tls: obtaining certificate: 403 forbidden", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.db.UpsertCertBackoff(&db.CertBackoff{Host: "new.example.com", Attempts: 1, NextAttemptAt: time.Now().Add(time.Hour), LastError: "too many certificates"}); err != nil {
+		t.Fatal(err)
+	}
+	certs = listCerts(t, f)
+	if c := certs["app.example.com"]; c.State != certStateFailed || c.LastError == "" || c.LastErrorAt == nil {
+		t.Errorf("after failure: %+v", c)
+	}
+	if c := certs["new.example.com"]; c.State != certStateBackoff || c.NextAttemptAt == nil || !strings.Contains(c.LastError, "too many") {
+		t.Errorf("after backoff: %+v", c)
+	}
+
+	// Success (ClearCertStatus) and an import clear the failure.
+	if err := srv.db.ClearCertStatus("app.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if c := listCerts(t, f)["app.example.com"]; c.State != certStateValid || c.LastError != "" {
+		t.Errorf("after clear: %+v", c)
+	}
+
+	// Past the grace period a host without a certificate is missing.
+	prev := certPendingGrace
+	certPendingGrace = 0
+	t.Cleanup(func() { certPendingGrace = prev })
+	if c := listCerts(t, f)["co.example.com"]; c.State != certStateMissing {
+		t.Errorf("cert-less host past the grace period: state %q, want missing", c.State)
+	}
+}
+
+func TestListCertificates_noACMEEmail(t *testing.T) {
+	f, _ := seedCertFixture(t, nil, false)
+	c := listCerts(t, f)["new.example.com"]
+	if c.State != certStateMissing || !strings.Contains(c.LastError, "ACME not configured") {
+		t.Fatalf("without an ACME email a cert-less host is missing with a reason, got %+v", c)
+	}
+}
+
+func TestGetDomainCertificate(t *testing.T) {
+	f, _ := seedCertFixture(t, nil, true)
+	tests := []struct {
+		name       string
+		id         string
+		wantStatus int
+		wantHost   string
+		wantState  string
+	}{
+		{"own cert", strconv.FormatInt(f.ids["app"], 10), http.StatusOK, "app.example.com", certStateValid},
+		{"wildcard consumer", strconv.FormatInt(f.ids["w2"], 10), http.StatusOK, "*.example.com", certStateExpiring},
+		{"tls off", strconv.FormatInt(f.ids["off"], 10), http.StatusOK, "off.example.com", certStateNone},
+		{"unknown", "999", http.StatusNotFound, "", ""},
+		{"bad id", "x", http.StatusBadRequest, "", ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			w := doRequest(t, f.handler, "GET", "/api/v1/domains/"+tc.id+"/certificate", nil, f.cookie)
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", w.Code, tc.wantStatus, w.Body.String())
+			}
+			if tc.wantStatus != http.StatusOK {
+				return
+			}
+			var c certificateInfo
+			if err := json.Unmarshal(w.Body.Bytes(), &c); err != nil {
+				t.Fatal(err)
+			}
+			if c.Host != tc.wantHost || c.State != tc.wantState {
+				t.Errorf("got host=%q state=%q, want %q %q", c.Host, c.State, tc.wantHost, tc.wantState)
+			}
+		})
+	}
+	if w := doRequest(t, f.handler, "GET", "/api/v1/certificates", nil); w.Code != http.StatusUnauthorized {
+		t.Errorf("unauthenticated list: %d", w.Code)
+	}
+}
+
+func TestRenewCertificate(t *testing.T) {
+	tests := []struct {
+		name       string
+		host       string
+		noRenewer  bool
+		renewErr   error
+		backoff    bool
+		wantStatus int
+		wantRenew  bool
+	}{
+		{name: "renews", host: "app.example.com", wantStatus: http.StatusOK, wantRenew: true},
+		{name: "first issuance", host: "new.example.com", wantStatus: http.StatusOK, wantRenew: true},
+		{name: "unknown host", host: "nope.example.com", wantStatus: http.StatusNotFound},
+		{name: "rate limited", host: "app.example.com", backoff: true, wantStatus: http.StatusConflict},
+		{name: "nothing to do", host: "app.example.com", renewErr: orchtls.ErrNothingToRenew, wantStatus: http.StatusConflict, wantRenew: true},
+		{name: "order failed", host: "app.example.com", renewErr: fmt.Errorf("dns 403"), wantStatus: http.StatusBadGateway, wantRenew: true},
+		{name: "no renewer", host: "app.example.com", noRenewer: true, wantStatus: http.StatusServiceUnavailable},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			issuer := &renewingIssuer{err: tc.renewErr}
+			var ci CertIssuer = issuer
+			if tc.noRenewer {
+				ci = &lockingIssuer{}
+			}
+			f, srv := seedCertFixture(t, ci, true)
+			if tc.backoff {
+				if err := srv.db.UpsertCertBackoff(&db.CertBackoff{Host: tc.host, Attempts: 1, NextAttemptAt: time.Now().Add(time.Hour)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w := doRequest(t, f.handler, "POST", "/api/v1/certificates/renew", map[string]string{"host": tc.host}, f.cookie)
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", w.Code, tc.wantStatus, w.Body.String())
+			}
+			if got := len(issuer.renewed) == 1; got != tc.wantRenew {
+				t.Errorf("renewed = %v, want renew=%v", issuer.renewed, tc.wantRenew)
+			}
+		})
+	}
+}
+
+func TestReissueStagingCertificates(t *testing.T) {
+	done := make(chan string, 4)
+	issuer := &renewingIssuer{onRenew: func(h string) { done <- h }}
+	f, srv := seedCertFixture(t, issuer, true)
+	staging := stagingPEM(t, "app.example.com")
+	if err := srv.db.UpsertCertificate(&models.Certificate{ID: "app.example.com", Host: "app.example.com", Names: []string{"app.example.com"}, CertPEM: staging, KeyPEM: "K", ExpiresAt: time.Now().Add(60 * 24 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if c := listCerts(t, f)["app.example.com"]; !c.Staging || c.Issuer != "Let's Encrypt" {
+		t.Fatalf("staging cert not detected: %+v", c)
+	}
+	w := doRequest(t, f.handler, "POST", "/api/v1/certificates/reissue-staging", nil, f.cookie)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"count":1`) {
+		t.Fatalf("reissue-staging: %d %s", w.Code, w.Body.String())
+	}
+	select {
+	case h := <-done:
+		if h != "app.example.com" {
+			t.Errorf("re-issued %q", h)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("staging certificate was not re-ordered")
+	}
+}
+
+// stagingPEM mints a cert whose issuer looks like Let's Encrypt staging.
+func stagingPEM(t *testing.T, host string) string {
+	t.Helper()
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
+	ca := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "(STAGING) Counterfeit Cashew R10", Organization: []string{"(STAGING) Let's Encrypt"}},
+		NotBefore:    time.Now().Add(-time.Hour), NotAfter: time.Now().Add(90 * 24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
+	leaf := x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: host}, DNSNames: []string{host},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(60 * 24 * time.Hour),
+	}
+	der, err := x509.CreateCertificate(cryptorand.Reader, &leaf, &ca, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 }

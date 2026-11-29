@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { LayoutDashboard, Network, Server, Globe, FileCode, Settings } from 'lucide-react';
+import { LayoutDashboard, Network, Server, Globe, ShieldCheck, FileCode, History, Settings } from 'lucide-react';
 
 export interface NavItem {
   to: string;
@@ -15,6 +15,8 @@ export const NAV: NavItem[] = [
   { to: '/agents', label: 'nav.agents', icon: <Network className={cls} /> },
   { to: '/servers', label: 'nav.servers', icon: <Server className={cls} /> },
   { to: '/domains', label: 'nav.domains', icon: <Globe className={cls} /> },
+  { to: '/certificates', label: 'nav.certificates', icon: <ShieldCheck className={cls} /> },
   { to: '/config', label: 'nav.config', icon: <FileCode className={cls} /> },
+  { to: '/activity', label: 'nav.activity', icon: <History className={cls} /> },
   { to: '/settings', label: 'nav.settings', icon: <Settings className={cls} /> },
 ];

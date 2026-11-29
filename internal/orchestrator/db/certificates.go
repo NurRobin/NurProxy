@@ -283,3 +283,123 @@ func (d *DB) scanCertificate(s scanner) (*models.Certificate, error) {
 
 	return &c, nil
 }
+
+// CertStatus is the outcome of the last issuance or renewal attempt for a
+// certificate host (migration 42). A zero LastError means the last attempt
+// succeeded or none failed since the row was cleared.
+type CertStatus struct {
+	Host        string
+	LastError   string
+	LastErrorAt time.Time
+	// Attempts counts consecutive failed attempts since the last success.
+	Attempts int
+	// AdoptedFrom names the agent and path an adopted certificate came from.
+	AdoptedFrom string
+}
+
+// RecordCertFailure stores err as the host's last failure and counts the
+// attempt. It keeps AdoptedFrom: a failed renewal does not replace the cert.
+func (d *DB) RecordCertFailure(host, msg string, at time.Time) error {
+	if host == "" {
+		return fmt.Errorf("cert status needs a host")
+	}
+	_, err := d.sql.Exec(`
+		INSERT INTO cert_status (host, last_error, last_error_at, attempts, updated_at)
+		VALUES (?, ?, ?, 1, datetime('now'))
+		ON CONFLICT(host) DO UPDATE SET
+			last_error = excluded.last_error,
+			last_error_at = excluded.last_error_at,
+			attempts = cert_status.attempts + 1,
+			updated_at = excluded.updated_at`,
+		host, msg, at.UTC().Format(time.RFC3339))
+	if err != nil {
+		return fmt.Errorf("recording cert failure for %q: %w", host, err)
+	}
+	return nil
+}
+
+// ClearCertStatus forgets the host's last failure and adoption origin after a
+// certificate was issued for it. Missing rows are a no-op.
+func (d *DB) ClearCertStatus(host string) error {
+	if _, err := d.sql.Exec("DELETE FROM cert_status WHERE host = ?", host); err != nil {
+		return fmt.Errorf("clearing cert status for %q: %w", host, err)
+	}
+	return nil
+}
+
+// SetCertOrigin records where the host's current certificate came from after
+// an import ("" for an upload) or an adoption from an agent's disk, and clears
+// any earlier failure because a working certificate is now on file.
+func (d *DB) SetCertOrigin(host, adoptedFrom string) error {
+	_, err := d.sql.Exec(`
+		INSERT INTO cert_status (host, adopted_from, updated_at)
+		VALUES (?, ?, datetime('now'))
+		ON CONFLICT(host) DO UPDATE SET
+			last_error = '',
+			last_error_at = '',
+			attempts = 0,
+			adopted_from = excluded.adopted_from,
+			updated_at = excluded.updated_at`,
+		host, adoptedFrom)
+	if err != nil {
+		return fmt.Errorf("recording cert origin for %q: %w", host, err)
+	}
+	return nil
+}
+
+// ListCertStatus returns every recorded cert status keyed by host.
+func (d *DB) ListCertStatus() (map[string]CertStatus, error) {
+	rows, err := d.read.Query(`SELECT host, last_error, last_error_at, attempts, adopted_from FROM cert_status`)
+	if err != nil {
+		return nil, fmt.Errorf("listing cert status: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]CertStatus{}
+	for rows.Next() {
+		var s CertStatus
+		var at string
+		if err := rows.Scan(&s.Host, &s.LastError, &at, &s.Attempts, &s.AdoptedFrom); err != nil {
+			return nil, fmt.Errorf("scanning cert status: %w", err)
+		}
+		if at != "" {
+			s.LastErrorAt, _ = time.Parse(time.RFC3339, at)
+		}
+		out[s.Host] = s
+	}
+	return out, rows.Err()
+}
+
+// ListCertificateMeta returns all stored certificates without decrypting
+// their private keys. For read-only views that never need the key.
+func (d *DB) ListCertificateMeta() ([]models.Certificate, error) {
+	rows, err := d.read.Query(`
+		SELECT id, host, names, is_wildcard, cert_pem, issued_at, expires_at, updated_at, source
+		FROM certificates ORDER BY host`)
+	if err != nil {
+		return nil, fmt.Errorf("listing certificates: %w", err)
+	}
+	defer rows.Close()
+	var certs []models.Certificate
+	for rows.Next() {
+		var (
+			c                              models.Certificate
+			names                          string
+			wild                           int
+			issuedAt, expiresAt, updatedAt string
+		)
+		if err := rows.Scan(&c.ID, &c.Host, &names, &wild, &c.CertPEM, &issuedAt, &expiresAt, &updatedAt, &c.Source); err != nil {
+			return nil, fmt.Errorf("scanning certificate: %w", err)
+		}
+		c.IsWildcard = wild != 0
+		if err := json.Unmarshal([]byte(names), &c.Names); err != nil {
+			return nil, fmt.Errorf("unmarshaling certificate names: %w", err)
+		}
+		c.IssuedAt, _ = time.Parse(time.RFC3339, issuedAt)
+		if expiresAt != "" {
+			c.ExpiresAt, _ = time.Parse(time.RFC3339, expiresAt)
+		}
+		c.UpdatedAt, _ = time.Parse(time.RFC3339, updatedAt)
+		certs = append(certs, c)
+	}
+	return certs, rows.Err()
+}

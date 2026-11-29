@@ -7,7 +7,12 @@ servers, CI, and automation.
 
 The CLI is a thin client over the orchestrator's REST API. It does not touch the
 database directly, so it works against a local *or* remote orchestrator, and
-every change still lands in the audit log.
+every change still lands in the audit log. The exceptions are the host-side
+commands (`backup`, `restore`, `db version`, `auth reset-password`): they work
+on the data directory and need no running server.
+
+`nurproxy help` (or `--help`) lists every command; `nurproxy <command>` without
+an action lists that command's actions, and each action takes `-h`.
 
 ## Connecting
 
@@ -49,9 +54,21 @@ From here on, the exported `NP_API_KEY` authenticates every command.
 ### auth
 
 ```bash
-nurproxy auth status                       # is setup required? are we authed?
-nurproxy auth setup --password <pw>        # one-time admin password bootstrap
+nurproxy auth status [--key k | --password p]  # do these credentials work?
+nurproxy auth setup --password <pw>            # one-time admin password bootstrap
+nurproxy auth reset-password [--data-dir DIR] [--password new]
+                                               # on the orchestrator host: forgotten password
 ```
+
+`auth status` signs in with the given key or password and says whether that
+worked (exit code 1 if not). Without credentials it only checks that the
+orchestrator answers and whether setup is still open.
+
+`auth reset-password` writes a new admin password straight into the database
+in the data directory (default `$NP_DATA_DIR` or `./data`), signs out every
+session and logs `reset_password` in the activity log. It asks twice with
+hidden input unless `--password` is given. See
+[Security → Forgot the password](security#forgot-the-password).
 
 ### apikey
 
@@ -107,8 +124,20 @@ point of view.
 nurproxy server list   <agent-id>
 nurproxy server add    <agent-id> --name app --address 10.0.0.5 [--notes "..."]
 nurproxy server update <server-id> [--name n] [--address a] [--notes "..."]
-nurproxy server delete <server-id>
+nurproxy server delete <server-id> [--cascade]
 ```
+
+A server that is still in use is not deleted. The CLI prints why and which
+domains hold it, for example:
+
+```text
+error: server still has 1 domain(s); delete them first
+  domain app1.example.com (id 1)
+to delete those domains too: nurproxy server delete --cascade <server-id>
+```
+
+Path routes that point at the server block the delete too; `--cascade` does not
+remove those, so take the routes off first (`nurproxy domain route remove`).
 
 ### discovery
 
@@ -129,7 +158,37 @@ nurproxy discovery import <source-id> --agent <agent-id> (--id <external-id> ...
 nurproxy discovery delete <source-id>       # imported servers are kept
 ```
 
+### cert
+
+```bash
+nurproxy cert list              # every certificate: state, expiry, issuer, domains, last error
+nurproxy cert reissue-staging   # replace Let's Encrypt staging certificates with trusted ones
+```
+
+`STATE` is `valid`, `expiring` (under 14 days), `expired`, `failed`, `backoff`
+(with the next try), `pending` or `missing`. Staging certificates are marked
+"staging, untrusted".
+
+### audit
+
+```bash
+nurproxy audit [--problems] [--type agent,domain] [--entity <id>] [--q text]
+               [--since 24h|7d|<RFC 3339>] [--until …] [--source ui|api|mcp|agent|system]
+               [--limit 50]
+```
+
+Lists the activity log, newest first, with the object's name. `--problems`
+keeps failures and warnings only. Examples:
+
+```bash
+nurproxy audit --problems --since 24h      # what went wrong today
+nurproxy audit --type domain --entity 3    # history of domain 3
+nurproxy audit --q token --since 7d        # who touched a token this week
+```
+
 ### domain
+
+`domain list` shows the full domain name and the server's name.
 
 ```bash
 nurproxy domain list [--agent <id>] [--server <id>] [--status <s>]

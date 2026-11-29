@@ -74,9 +74,13 @@ so a stored secret is never sent to another host or over a weaker TLS check.
 On **Servers**, each agent has **Discover from Proxmox VE**. The dialog shows
 the last result of the source; **Discover now** asks the cluster again. Tick
 the machines this agent should proxy to, adjust names and addresses, and
-import. Machines that are already imported (under any agent) are greyed out,
-so a VM is never imported twice. A selected machine without an address blocks
-the import until you enter one or untick it.
+import. A machine already imported for this agent is greyed out, so it is
+never imported twice there; one imported for another agent stays selectable
+("also on edge3") and becomes a second server, for example for
+[failover](failover). A selected machine without an address, or with an address
+that carries a port or URL (the row turns red), blocks the import until you fix
+it or untick it. `GET /api/v1/discovery/sources/{id}/candidates` lists every
+import of a machine in `imports` (`server_id`, `server_name`, `agent_id`).
 
 Imported servers carry a small badge with the source name. You can edit or
 delete them like any other server; a re-sync never overwrites your edits.

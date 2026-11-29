@@ -1,0 +1,144 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { groupActivity, overviewGroups, sinceFor, severityOf } from '../src/lib/activity.ts';
+import type { AuditLogEntry } from '../src/lib/types.ts';
+
+let nextId = 1000;
+const at = (sec: number) => new Date(Date.UTC(2026, 10, 29, 20, 0, sec)).toISOString();
+const e = (sec: number, entity_type: string, entity_id: string, action: string, extra: Partial<AuditLogEntry> = {}) =>
+  ({ id: nextId--, entity_type, entity_id, action, actor: 'admin', source: 'system', created_at: at(sec), ...extra }) as AuditLogEntry;
+
+test('deleting a domain is one line: name, user action, the parts it took along', () => {
+  const host = 'app4.sandbox.test';
+  const g = groupActivity([
+    e(30, 'certificate', host, 'deleted', { entity_name: host }),
+    e(30, 'domain', '21', 'deleted', { entity_name: host, entity_gone: true }),
+    e(30, 'config_artifact', 'dom-21', 'remove', { entity_name: host, entity_gone: true }),
+    e(30, 'domain', '21', 'dns_deleted', { entity_name: host, entity_gone: true, source: 'dryrun' }),
+    e(21, 'domain', '21', 'delete', { entity_name: host, entity_gone: true, source: 'ui' }),
+  ]);
+  assert.equal(g.length, 1);
+  assert.equal(g[0].primary.action, 'delete');
+  assert.equal(g[0].name, host);
+  assert.deepEqual([...g[0].parts].sort(), ['certificate', 'config', 'dns']);
+  assert.equal(g[0].link, undefined, 'a deleted domain has nothing to open');
+  assert.equal(g[0].severity, 'info');
+});
+
+test('a failure heads its group and colours it', () => {
+  const g = groupActivity([
+    e(5, 'config_artifact', 'dom-3', 'apply_failed', { entity_name: 'app3.test', severity: 'error' }),
+    e(1, 'domain', '3', 'update', { entity_name: 'app3.test', source: 'ui', severity: 'info' }),
+  ]);
+  assert.equal(g.length, 1);
+  assert.equal(g[0].primary.action, 'apply_failed');
+  assert.equal(g[0].severity, 'error');
+  assert.equal(g[0].link, '/domains?edit=3');
+});
+
+test('state reports do not swallow each other, identical repeats fold', () => {
+  const g = groupActivity([
+    e(50, 'agent', 'a1', 'status_change', { details: 'agent came back online' }),
+    e(40, 'agent', 'a1', 'status_change', { details: 'marked offline: no heartbeat', severity: 'warn' }),
+    e(20, 'agent', 'a1', 'caddy_state', { details: 'caddy_running=true' }),
+    e(10, 'agent', 'a1', 'caddy_state', { details: 'caddy_running=true' }),
+  ]);
+  assert.equal(g.length, 3);
+  assert.equal(g[1].severity, 'warn');
+  assert.equal(g[2].entries.length, 2);
+});
+
+test('events of one object far apart stay separate; different objects never merge', () => {
+  const g = groupActivity([
+    e(500, 'server', 's1', 'update', { source: 'ui' }),
+    e(10, 'server', 's1', 'update', { source: 'ui' }),
+    e(9, 'server', 's2', 'update', { source: 'ui' }),
+  ]);
+  assert.equal(g.length, 3);
+  assert.equal(g[0].link, '/servers?edit=s1');
+});
+
+test('overview puts recent problems first and caps the list', () => {
+  const groups = groupActivity([
+    e(9, 'server', 's1', 'update'),
+    e(8, 'server', 's2', 'update'),
+    e(7, 'certificate', 'x.test', 'renew_failed', { severity: 'error' }),
+    e(6, 'server', 's3', 'update'),
+  ]);
+  const now = new Date(at(60)).getTime();
+  const top = overviewGroups(groups, 2, now);
+  assert.equal(top.length, 2);
+  assert.equal(top[0].primary.action, 'renew_failed');
+});
+
+test('severity falls back to the action name for older servers', () => {
+  assert.equal(severityOf({ action: 'issue_failed' }), 'error');
+  assert.equal(severityOf({ action: 'renewed' }), 'info');
+  assert.equal(severityOf({ action: 'renewed', severity: 'warn' }), 'warn');
+});
+
+test('time ranges', () => {
+  const now = Date.UTC(2026, 10, 29, 12, 0, 0);
+  assert.equal(sinceFor('24h', now), '2026-11-28T12:00:00Z');
+  assert.equal(sinceFor('7d', now), '2026-11-22T12:00:00Z');
+  assert.equal(sinceFor('', now), undefined);
+});
+
+test('create and delete of one domain within a minute stay two lines', () => {
+  const host = 'z.test';
+  const g = groupActivity([
+    e(100, 'domain', '5', 'deleted', { entity_name: host }),
+    e(60, 'domain', '5', 'delete', { entity_name: host, source: 'ui' }),
+    e(1, 'config_artifact', 'dom-5', 'apply', { entity_name: host, source: 'agent' }),
+    e(0, 'domain', '5', 'create', { entity_name: host, source: 'ui' }),
+  ]);
+  assert.deepEqual(g.map((x) => x.primary.action), ['delete', 'create']);
+});
+
+test('overview does not pull up a problem that its object already got past', () => {
+  const groups = groupActivity([
+    e(300, 'server', 's9', 'update'),
+    e(200, 'agent', 'a1', 'status_change', { details: 'agent came back online' }),
+    e(100, 'agent', 'a1', 'status_change', { details: 'marked offline: no heartbeat', severity: 'warn' }),
+    e(50, 'agent', 'a2', 'status_change', { details: 'marked offline: no heartbeat', severity: 'warn' }),
+  ]);
+  const top = overviewGroups(groups, 4, new Date(at(400)).getTime());
+  assert.equal(top[0].primary.entity_id, 'a2');
+  assert.deepEqual(top.slice(1).map((g) => g.primary.entity_id), ['s9', 'a1', 'a1']);
+});
+
+test('a teardown seen without its delete does not swallow the creation', () => {
+  const g = groupActivity([
+    e(100, 'certificate', 'y.test', 'deleted', { entity_name: 'y.test' }),
+    e(10, 'domain', '6', 'create', { entity_name: 'y.test', source: 'ui' }),
+  ]);
+  assert.equal(g.length, 2);
+});
+
+test('follow-ups in the same second as the creation stay with the creation', () => {
+  const host = 'w.test';
+  // Same timestamp, newest id first, as the API orders them.
+  const g = groupActivity([
+    e(90, 'domain', '7', 'deleted', { entity_name: host }),
+    e(60, 'domain', '7', 'delete', { entity_name: host, source: 'ui' }),
+    e(0, 'config_artifact', 'dom-7', 'apply', { entity_name: host, source: 'agent' }),
+    e(0, 'certificate', host, 'renewed', { entity_name: host }),
+    e(0, 'domain', '7', 'dns_created', { entity_name: host }),
+    e(0, 'domain', '7', 'create', { entity_name: host, source: 'ui' }),
+  ]);
+  assert.deepEqual(g.map((x) => [x.primary.action, x.entries.length]), [['delete', 2], ['create', 4]]);
+  assert.deepEqual([...g[1].parts].sort(), ['certificate', 'config', 'dns']);
+});
+
+test('a removal is headed by the domain, not its certificate; settings saved together are one line', () => {
+  const g = groupActivity([
+    e(30, 'certificate', 'v.test', 'deleted', { entity_name: 'v.test' }),
+    e(30, 'domain', '8', 'deleted', { entity_name: 'v.test', entity_gone: true }),
+  ]);
+  assert.equal(g[0].primary.entity_type, 'domain');
+  const s = groupActivity([
+    e(5, 'setting', 'webhook_url', 'update', { source: 'ui', entity_name: 'webhook_url' }),
+    e(5, 'setting', 'webhook_format', 'update', { source: 'ui', entity_name: 'webhook_format' }),
+  ]);
+  assert.equal(s.length, 1);
+});

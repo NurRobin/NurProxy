@@ -149,7 +149,7 @@ func selfSignedCert(names []string) (certPEM, keyPEM []byte, err error) {
 	now := time.Now()
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: names[0], Organization: []string{"NurProxy dry-run"}},
+		Subject:      pkix.Name{CommonName: names[0], Organization: []string{DryRunIssuerOrg}},
 		NotBefore:    now.Add(-1 * time.Hour),
 		NotAfter:     now.Add(dryRunCertValidity),
 		// ECDSA leaf for TLS server auth: DigitalSignature is the correct (and

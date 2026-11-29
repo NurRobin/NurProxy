@@ -7,12 +7,13 @@ import { api } from '../lib/api';
 import type { Agent, Server, Domain, Zone } from '../lib/types';
 import { formatRelativeTime, domainFqdn } from '../lib/utils';
 import { usePolling } from '../lib/usePolling';
-import { statusMeta, agentHealth, healthMeta } from '../lib/status';
+import { statusMeta, agentHealth, healthMeta, domainServing, effectiveDomainStatus } from '../lib/status';
 import { cn } from '../lib/cn';
 import { Input } from '../components/Field';
 import { HealthSummary } from './Overview';
-import StatusBadge from '../components/StatusBadge';
+import StatusBadge, { AgentHealthBadge } from '../components/StatusBadge';
 import EmptyState from '../components/EmptyState';
+import LoadError from '../components/LoadError';
 import Button from '../components/Button';
 import { buttonClass } from '../components/button-styles';
 import ConfirmDialog from '../components/ConfirmDialog';
@@ -51,7 +52,8 @@ export default function Topology() {
   const [serversByAgent, setServersByAgent] = useState<Record<string, Server[]>>({});
   const [loading, setLoading] = useState(true);
   const [stale, setStale] = useState(false);
-  const failedOnce = useRef(false);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const loadedOnce = useRef(false);
 
   const [selected, setSelected] = useState<Selection | null>(null);
   const [menu, setMenu] = useState<MenuState | null>(null);
@@ -70,23 +72,26 @@ export default function Topology() {
       }));
       setServersByAgent(Object.fromEntries(entries));
       setStale(false);
-      failedOnce.current = false;
+      setLoadError(null);
+      loadedOnce.current = true;
     } catch (err) {
-      // Toast the first failure only; while it persists, an inline note says the
-      // graph is stale instead of a new toast every poll.
-      if (!failedOnce.current) toast.error(errMessage(err, t('topology.loadFailed')));
-      failedOnce.current = true;
-      setStale(true);
+      // No toast per failed poll: the error card (nothing loaded yet) or the
+      // stale note (older graph still shown) says what is wrong.
+      setLoadError(err);
+      setStale(loadedOnce.current);
     } finally {
       setLoading(false);
     }
-  }, [toast, t]);
+  }, []);
 
   usePolling(fetchData, 30000);
 
   const allServers = useMemo(() => Object.values(serversByAgent).flat(), [serversByAgent]);
   const zoneName = (id: string) => zones.find((z) => z.id === id)?.name ?? '';
   const fqdn = (d: Domain) => domainFqdn(d.subdomain, zoneName(d.zone_id));
+  const agentOfServer = (sid: string) => { const sv = allServers.find((x) => x.id === sid); return sv ? agents.find((a) => a.id === sv.agent_id) : undefined; };
+  // A domain on an agent that cannot serve it shows "not served", whatever its own status says.
+  const shownStatus = (d: Domain) => effectiveDomainStatus(d, domainServing(d, agentOfServer));
 
   // Ordered columns (grouped so connectors cross as little as possible).
   const orderedServers = useMemo(() => agents.flatMap((a) => serversByAgent[a.id] ?? []), [agents, serversByAgent]);
@@ -103,10 +108,12 @@ export default function Topology() {
 
   const edges = useMemo<Edge[]>(() => {
     const e: Edge[] = [];
-    for (const a of agents) e.push({ from: 'internet', to: `agent:${a.id}`, active: a.status === 'adopted' });
-    for (const a of agents) for (const s of serversByAgent[a.id] ?? []) e.push({ from: `agent:${a.id}`, to: `server:${s.id}`, active: a.status === 'adopted' });
-    for (const d of domains) { if (allServers.some((s) => s.id === d.server_id)) e.push({ from: `server:${d.server_id}`, to: `domain:${d.id}`, active: d.status === 'active' }); }
+    for (const a of agents) e.push({ from: 'internet', to: `agent:${a.id}`, active: agentHealth(a) === 'online' || agentHealth(a) === 'degraded' });
+    for (const a of agents) for (const s of serversByAgent[a.id] ?? []) e.push({ from: `agent:${a.id}`, to: `server:${s.id}`, active: agentHealth(a) === 'online' || agentHealth(a) === 'degraded' });
+    for (const d of domains) { if (allServers.some((s) => s.id === d.server_id)) e.push({ from: `server:${d.server_id}`, to: `domain:${d.id}`, active: shownStatus(d) === 'active' }); }
     return e;
+    // shownStatus only reads agents/allServers, which are listed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agents, serversByAgent, domains, allServers]);
 
   // ---- connector geometry ----
@@ -222,25 +229,29 @@ export default function Topology() {
     const a = s ? agentOf(s) : undefined;
     return mDomain(d) || (!!s && mServer(s)) || (!!a && mAgent(a));
   });
-  const errorCount = agents.filter((a) => a.status === 'error').length + domains.filter((d) => d.status === 'error').length;
-  const degradedCount = agents.filter((a) => agentHealth(a) === 'degraded').length;
 
   // Accessible names (the connector SVG is decorative, so relationships live here).
   const agentLabel = (a: Agent) => t('topology.agentAria', { name: a.name, status: t(`status.${a.status}`), count: serversOf(a.id).length });
   const serverLabel = (s: Server) => { const a = agentOf(s); return t('topology.serverAria', { name: s.name, address: s.address, agent: a ? ` on agent ${a.name}` : '', count: domainsOfServer(s.id).length }); };
-  const domainLabel = (d: Domain) => { const s = allServers.find((x) => x.id === d.server_id); const a = s ? agentOf(s) : undefined; return t('topology.domainAria', { fqdn: fqdn(d), status: t(`status.${d.status}`), target: s ? formatTarget(s.address, d.port) : `port ${d.port}`, agent: a ? ` on agent ${a.name}` : '' }); };
+  const domainLabel = (d: Domain) => { const s = allServers.find((x) => x.id === d.server_id); const a = s ? agentOf(s) : undefined; return t('topology.domainAria', { fqdn: fqdn(d), status: t(`status.${shownStatus(d)}`), target: s ? formatTarget(s.address, d.port) : `port ${d.port}`, agent: a ? ` on agent ${a.name}` : '' }); };
 
   if (loading) return <div className="py-12 text-center text-sm text-fg-muted">{t('topology.loading')}</div>;
+  // Nothing ever loaded: an empty graph would read as "nothing set up".
+  if (loadError != null && !loadedOnce.current) {
+    return (
+      <div className="space-y-6">
+        <h1 className="font-display text-3xl font-bold tracking-tight text-fg">{t('overview.title')}</h1>
+        <LoadError error={loadError} onRetry={() => void fetchData()} what={t('topology.what')} />
+      </div>
+    );
+  }
 
   const hasAnything = agents.length > 0;
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="font-display text-3xl font-bold tracking-tight text-fg">{t('overview.title')}</h1>
-          <p className="mt-1 text-sm text-fg-muted">{t('topology.subtitle')}</p>
-        </div>
+        <h1 className="font-display text-3xl font-bold tracking-tight text-fg">{t('overview.title')}</h1>
         <button onClick={() => navigate('/domains')} className={buttonClass('primary')}>{t('topology.newDomain')}</button>
       </div>
 
@@ -250,21 +261,19 @@ export default function Topology() {
         <EmptyState
           title={t('topology.nothing')}
           description={t('topology.nothingBody')}
-          action={<button onClick={() => navigate('/agents')} className={buttonClass('primary')}>{t('topology.connectAgent')}</button>}
+          action={<button onClick={() => navigate('/agents?add=1')} className={buttonClass('primary')}>{t('topology.connectAgent')}</button>}
         />
       ) : (
         <div className="flex gap-4">
           <div className="min-w-0 flex-1 space-y-3">
             {/* Aggregate health + filter */}
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <p className="text-sm text-fg-muted">
-                <span className="font-medium text-fg">{t('counts.agents', { count: agents.length })}</span> ·{' '}
-                <span className="font-medium text-fg">{t('counts.servers', { count: allServers.length })}</span> ·{' '}
-                <span className="font-medium text-fg">{t('counts.domains', { count: domains.length })}</span>
-                {errorCount > 0 && <> · <span className="font-medium text-danger-fg">{t('counts.errors', { count: errorCount })}</span></>}
-                {degradedCount > 0 && <> · <span className="font-medium text-warning-fg">{t('topology.degradedCount', { count: degradedCount })}</span></>}
+              {/* Counts and problems live in the summary above; only the right-click hint stays here. */}
+              <p className="hidden text-sm text-fg-muted md:block">
+                {t('topology.hint')}
                 {stale && <span className="text-danger-fg"> · {t('overview.staleNote')}</span>}
               </p>
+              {stale && <p className="text-sm text-danger-fg md:hidden">{t('overview.staleNote')}</p>}
               <div className="relative">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-muted" />
                 <Input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder={t('topology.filter')} aria-label={t('topology.filterAria')}
@@ -315,7 +324,7 @@ export default function Topology() {
                   })}
                 </Column>
 
-                <Column title={t('topology.colUpstreams')}>
+                <Column title={t('nav.servers')}>
                   {visibleServers.length === 0 ? <Hint>{q ? t('topology.noMatches') : t('topology.noServers')}</Hint> : visibleServers.map((s) => (
                     <NodeCard key={s.id} innerRef={setNodeRef(`server:${s.id}`)} ariaLabel={serverLabel(s)} selected={selected?.kind === 'server' && selected.id === s.id}
                       onClick={() => setSelected({ kind: 'server', id: s.id })}
@@ -329,7 +338,7 @@ export default function Topology() {
                     <NodeCard key={d.id} innerRef={setNodeRef(`domain:${d.id}`)} ariaLabel={domainLabel(d)} selected={selected?.kind === 'domain' && selected.id === String(d.id)}
                       onClick={() => setSelected({ kind: 'domain', id: String(d.id) })}
                       onContextMenu={(e) => openMenu(e, { kind: 'domain', id: String(d.id) })}
-                      status={d.status} title={fqdn(d)} sub={`→ ${formatTarget(allServers.find((x) => x.id === d.server_id)?.address, d.port)}`} />
+                      status={shownStatus(d)} title={fqdn(d)} sub={`→ ${formatTarget(allServers.find((x) => x.id === d.server_id)?.address, d.port)}`} />
                   ))}
                 </Column>
               </div>
@@ -340,7 +349,7 @@ export default function Topology() {
             <Inspector
               onClose={() => setSelected(null)}
               title={labelFor(selected)}
-              body={renderInspector(selected, { agents, allServers, domains, serversByAgent, zoneName, fqdn, t })}
+              body={renderInspector(selected, { agents, allServers, domains, serversByAgent, zoneName, fqdn, shownStatus, t })}
               onManage={() => navigate(selected.kind === 'domain' ? '/domains' : selected.kind === 'server' ? '/domains' : '/agents')}
               manageLabel={selected.kind === 'internet' ? undefined : selected.kind === 'domain' ? t('topology.editInDomains') : selected.kind === 'server' ? t('topology.manageInDomains') : t('topology.manageInAgents')}
             />
@@ -369,6 +378,7 @@ interface InspectorCtx {
   agents: Agent[]; allServers: Server[]; domains: Domain[];
   serversByAgent: Record<string, Server[]>;
   zoneName: (id: string) => string; fqdn: (d: Domain) => string;
+  shownStatus: (d: Domain) => string;
   t: TFunction;
 }
 
@@ -382,7 +392,7 @@ function renderInspector(sel: Selection, ctx: InspectorCtx) {
     const servers = ctx.serversByAgent[a.id] ?? [];
     return (
       <div className="space-y-3">
-        <StatusBadge status={a.status} />
+        <AgentHealthBadge agent={a} />
         <Rows rows={[
           [t('topology.rowFqdn'), a.fqdn], [t('agents.dnsMode'), a.dns_mode === 'ddns' ? t('setup.ddns') : t('setup.static')], [t('agents.ip'), a.public_ip || '—'],
           [t('agents.version'), a.version || '—'], [t('agents.lastSeen'), seen(t, a.last_seen)], [t('nav.servers'), String(servers.length)],
@@ -404,7 +414,7 @@ function renderInspector(sel: Selection, ctx: InspectorCtx) {
   const srv = ctx.allServers.find((s) => s.id === d.server_id);
   return (
     <div className="space-y-3">
-      <StatusBadge status={d.status} />
+      <StatusBadge status={ctx.shownStatus(d)} />
       {d.error_msg && <div className="rounded-lg border border-danger/40 bg-danger-soft px-3 py-2 text-sm text-danger-fg">{d.error_msg}</div>}
       <Rows rows={[
         [t('topology.target'), formatTarget(srv?.address, d.port)], [t('domains.zone'), ctx.zoneName(d.zone_id) || '—'],

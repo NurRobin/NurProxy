@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { existingManagedDirs, existingPermBlock, localHostname, proxyBinary } from '../src/lib/install.ts';
+import { adoptZonePreselection, existingManagedDirs, existingPermBlock, firstLabel, fqdnInZone, fqdnTaken, localHostname, proxyBinary } from '../src/lib/install.ts';
 
 test('existingManagedDirs mirrors the agent layouts and never returns the whole config root', () => {
   const cases: [string, string, string[]][] = [
@@ -50,4 +50,44 @@ test('localHostname flags loopback orchestrator URLs only', () => {
   assert.equal(localHostname('http://127.0.0.1:8080'), '127.0.0.1');
   assert.equal(localHostname('https://proxy.example.com'), null);
   assert.equal(localHostname('not a url'), null);
+});
+
+test('firstLabel gives the short agent name', () => {
+  const cases: [string, string][] = [
+    ['edge9.sandbox.test', 'edge9'],
+    ['Edge1.Example.com.', 'edge1'],
+    ['localhost', 'localhost'],
+    ['  ', ''],
+  ];
+  for (const [input, want] of cases) assert.equal(firstLabel(input), want, input);
+});
+
+test('fqdnInZone matches the apex and names below it, not look-alikes', () => {
+  const cases: [string, string, boolean][] = [
+    ['edge1.sandbox.test', 'sandbox.test', true],
+    ['sandbox.test', 'sandbox.test', true],
+    ['EDGE1.SANDBOX.TEST.', 'sandbox.test', true],
+    ['edge9.local', 'sandbox.test', false],
+    ['edge1.notsandbox.test', 'sandbox.test', false],
+    ['', 'sandbox.test', false],
+  ];
+  for (const [host, zone, want] of cases) assert.equal(fqdnInZone(host, zone), want, `${host} in ${zone}`);
+});
+
+test('adoptZonePreselection picks containing zones, else the only zone', () => {
+  const zones = [{ id: 'z1', name: 'sandbox.test' }, { id: 'z2', name: 'other.test' }];
+  assert.deepEqual([...adoptZonePreselection('edge1.sandbox.test', zones)], ['z1']);
+  assert.deepEqual([...adoptZonePreselection('edge9.local', zones)], []);
+  assert.deepEqual([...adoptZonePreselection('edge9.local', [zones[0]])], ['z1']);
+});
+
+test('fqdnTaken ignores pending agents and the agent being edited', () => {
+  const agents = [
+    { id: 'a1', fqdn: 'edge1.sandbox.test', status: 'adopted' },
+    { id: 'a2', fqdn: 'edge2.sandbox.test', status: 'pending' },
+  ];
+  assert.equal(fqdnTaken('EDGE1.sandbox.test', agents), true);
+  assert.equal(fqdnTaken('edge1.sandbox.test', agents, 'a1'), false);
+  assert.equal(fqdnTaken('edge2.sandbox.test', agents), false);
+  assert.equal(fqdnTaken('', agents), false);
 });

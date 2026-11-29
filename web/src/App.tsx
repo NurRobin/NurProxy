@@ -4,7 +4,7 @@ import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import { api, onUnauthorized } from './lib/api';
 import { useUIVariant } from './lib/ui-variant-context';
 import { Spinner } from './components/Button';
-import { buttonClass } from './components/button-styles';
+import LoadError from './components/LoadError';
 import Login from './pages/Login';
 import SetupWizard from './pages/SetupWizard';
 import ClassicShell from './shells/Classic';
@@ -24,6 +24,7 @@ type AuthState = 'loading' | 'error' | 'setup_required' | 'unauthenticated' | 'n
 
 function App() {
   const [authState, setAuthState] = useState<AuthState>('loading');
+  const [loadError, setLoadError] = useState<unknown>(null);
   const { variant } = useUIVariant();
   const { t } = useTranslation();
 
@@ -32,8 +33,9 @@ function App() {
       const settings = await api.getSettings();
       const setupComplete = settings.find((s) => s.key === 'setup_complete');
       setAuthState(setupComplete?.value === 'true' ? 'authenticated' : 'needs_setup_wizard');
-    } catch {
+    } catch (err) {
       // Don't fail open into the dashboard — surface the outage and let the user retry.
+      setLoadError(err);
       setAuthState('error');
     }
   }, []);
@@ -74,16 +76,13 @@ function App() {
   if (authState === 'error') {
     return (
       <div className="flex min-h-screen items-center justify-center bg-bg px-4">
-        <div className="w-full max-w-sm rounded-xl border border-border bg-surface p-6 text-center shadow-card">
-          <h1 className="font-display text-lg font-semibold text-fg">{t('auth.cantReachTitle')}</h1>
-          <p className="mt-1 text-sm text-fg-muted">{t('auth.cantReachBody')}</p>
-          <button
-            onClick={() => { setAuthState('loading'); checkAuth(); }}
-            className={buttonClass('primary', 'md', 'mt-5')}
-          >
-            {t('common.retry')}
-          </button>
-        </div>
+        {/* A network failure and a server error (e.g. 500 "database is locked") read differently. */}
+        <LoadError
+          className="w-full max-w-md"
+          error={loadError}
+          what={t('loadError.dashboard')}
+          onRetry={() => { setAuthState('loading'); checkAuth(); }}
+        />
       </div>
     );
   }

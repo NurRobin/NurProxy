@@ -34,7 +34,7 @@ permissions.
 Let's Encrypt asks for a contact email before it issues certificates. **Without
 it, NurProxy issues no HTTPS certificates** and your domains stay on plain HTTP.
 The address only goes to Let's Encrypt. You can skip the step and add it later
-under **Settings**.
+under **Settings → TLS certificates** (`/settings#tls`).
 
 ## 3. Connect an agent
 
@@ -97,7 +97,10 @@ for `.deb`/`.rpm`, Homebrew, and Docker Compose instructions.
   record and configures the proxy.
 - **Servers** — add, edit or remove the backends your agents forward to.
 - **Agents** — review status, change DNS mode, upgrade.
-- **Settings** — add more providers, change the admin password, manage API keys.
+- **Settings** — add more providers, notifications, the admin password, the API
+  key. Open problems (no TLS email, Let's Encrypt unreachable) are listed at the
+  top.
+- **Back up** the orchestrator once it holds real data: [Backup & restore](backup).
 
 Press **Ctrl+K** (⌘K on macOS) anywhere to jump to a domain, agent or server by
 name or IP address.

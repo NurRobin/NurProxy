@@ -117,3 +117,23 @@ func TestActionAllowed(t *testing.T) {
 		})
 	}
 }
+
+func TestDispatcher_enrichBeforeDelivery(t *testing.T) {
+	sink := &captureSink{}
+	d := New(sink, nil, nil).WithEnrich(func(ev *Event) {
+		if ev.EntityType == "agent" && ev.EntityID == "1f63" {
+			ev.EntityName = "edge2"
+			ev.Link = "https://np.example.com/agents?agent=edge2"
+		}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d.Start(ctx)
+
+	d.Publish(Event{Action: "status_change", EntityType: "agent", EntityID: "1f63", Details: "marked offline"})
+	waitFor(t, func() bool { return len(sink.list()) >= 1 })
+	got := sink.list()[0]
+	if got.EntityName != "edge2" || got.Link == "" {
+		t.Errorf("delivered = %+v, want name and link filled in", got)
+	}
+}

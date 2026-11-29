@@ -273,10 +273,10 @@ func TestSandboxEndToEnd(t *testing.T) {
 	api.get("/api/v1/audit-log?limit=200", &wildAudit)
 	issued := 0
 	for _, e := range wildAudit.Entries {
-		if e.Action == "renewed" && e.EntityID == "*.sandbox.test" {
+		if isIssuance(e.Action) && e.EntityID == "*.sandbox.test" {
 			issued++
 		}
-		if e.Action == "renewed" && (e.EntityID == "w1.sandbox.test" || e.EntityID == "w2.sandbox.test") {
+		if isIssuance(e.Action) && (e.EntityID == "w1.sandbox.test" || e.EntityID == "w2.sandbox.test") {
 			t.Fatalf("wildcard domain got a per-host certificate: %+v", e)
 		}
 	}
@@ -310,7 +310,7 @@ func TestSandboxEndToEnd(t *testing.T) {
 		if e.Source == "dryrun" && (e.Action == "dns_created" || e.Action == "a_record_created") {
 			sawDryRunDNS = true
 		}
-		if e.Source == "dryrun" && (e.Action == "renewed" || e.Action == "issue_failed") {
+		if e.Source == "dryrun" && (isIssuance(e.Action) || e.Action == "issue_failed") {
 			sawIssuance = true
 		}
 	}
@@ -599,7 +599,7 @@ func TestSandboxEndToEnd(t *testing.T) {
 			switch {
 			case e.Source == "dryrun" && e.Action == "dns_deleted" && e.EntityType == "domain" && e.EntityID == fmt.Sprint(apex.ID):
 				sawOldDeleted = true
-			case e.Source == "dryrun" && e.Action == "renewed" && e.EntityID == "www.sandbox.test":
+			case e.Source == "dryrun" && isIssuance(e.Action) && e.EntityID == "www.sandbox.test":
 				sawRenamedIssued = true
 			case e.Action == "deleted" && e.EntityType == "certificate" && e.EntityID == "sandbox.test":
 				sawOldCertDropped = true
@@ -1296,4 +1296,10 @@ func findFileWithContent(root, name, want string) string {
 		return nil
 	})
 	return found
+}
+
+// isIssuance reports whether an audit action records a certificate being
+// issued: cert_issued for a host's first certificate, renewed afterwards.
+func isIssuance(action string) bool {
+	return action == "cert_issued" || action == "renewed"
 }

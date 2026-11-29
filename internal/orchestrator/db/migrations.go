@@ -974,6 +974,32 @@ var migrations = []string{
 	ALTER TABLE domains ADD COLUMN cert_adoption_skipped INTEGER NOT NULL DEFAULT 0
 		CHECK (cert_adoption_skipped IN (0, 1));
 	`,
+
+	// Migration 42: cert_status keeps the outcome of the last issuance or
+	// renewal per certificate host (F4), so the dashboard can show why a host
+	// has no current certificate instead of only an audit line. last_error and
+	// attempts are set on every failed order and cleared by the next success.
+	// adopted_from names the agent and path an adopted certificate came from;
+	// the certificates row only knows it was imported.
+	`
+	CREATE TABLE IF NOT EXISTS cert_status (
+		host          TEXT PRIMARY KEY,
+		last_error    TEXT NOT NULL DEFAULT '',
+		last_error_at TEXT NOT NULL DEFAULT '',
+		attempts      INTEGER NOT NULL DEFAULT 0,
+		adopted_from  TEXT NOT NULL DEFAULT '',
+		updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+	);
+	`,
+
+	// Migration 43: a discovered machine can be imported once per agent
+	// instead of once overall, so a failover agent gets its own server for the
+	// same VM (discovery "lock per agent and guest").
+	`
+	DROP INDEX IF EXISTS idx_servers_discovery_external;
+	CREATE UNIQUE INDEX idx_servers_discovery_external_agent
+		ON servers(discovery_source_id, external_id, agent_id) WHERE external_id <> '';
+	`,
 }
 
 // migrationRestrictParentFKs is the placeholder text of the migration that

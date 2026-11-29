@@ -1,4 +1,4 @@
-import { useState, type InputHTMLAttributes, type SelectHTMLAttributes, type TextareaHTMLAttributes, type ReactNode } from 'react';
+import { Children, cloneElement, isValidElement, useId, useState, type ReactElement, type InputHTMLAttributes, type SelectHTMLAttributes, type TextareaHTMLAttributes, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Eye, EyeOff } from 'lucide-react';
 import HelpTip from './HelpTip';
@@ -76,18 +76,39 @@ interface FieldProps {
   className?: string;
 }
 
-/** A labelled field row with an optional inline help affordance and hint text. */
+// Form controls a Field links its label to (function declarations are hoisted).
+const CONTROLS = new Set<unknown>(['input', 'select', 'textarea', Input, PasswordInput, Textarea, Select]);
+
+/**
+ * A labelled field row with an optional inline help affordance and hint text.
+ * The label is tied to its control: `htmlFor` when given, otherwise the first
+ * Input/PasswordInput/Select/Textarea child without an id gets a generated one.
+ * The hint is linked as the control's description.
+ */
 export function Field({ label, htmlFor, hint, help, children, className }: FieldProps) {
+  const autoId = useId();
+  const hintId = `${autoId}-hint`;
+  type ControlProps = { id?: string; 'aria-describedby'?: string };
+  const list = Children.toArray(children);
+  const at = list.findIndex((c) => isValidElement(c) && CONTROLS.has(c.type));
+  const control = at >= 0 ? (list[at] as ReactElement<ControlProps>) : null;
+  const controlId = control ? (control.props.id ?? htmlFor ?? autoId) : htmlFor;
+  const content = control
+    ? list.map((c, i) => (i !== at ? c : cloneElement(control, {
+      id: controlId,
+      'aria-describedby': [control.props['aria-describedby'], hint ? hintId : undefined].filter(Boolean).join(' ') || undefined,
+    })))
+    : children;
   return (
     <div className={className}>
       <div className="mb-1.5 flex items-center gap-1.5">
-        <label htmlFor={htmlFor} className="text-sm font-medium text-fg">
+        <label htmlFor={controlId} className="text-sm font-medium text-fg">
           {label}
         </label>
         {help && <HelpTip term={help} />}
       </div>
-      {children}
-      {hint && <p className="mt-1.5 text-xs text-fg-faint">{hint}</p>}
+      {content}
+      {hint && <p id={hintId} className="mt-1.5 text-xs text-fg-faint">{hint}</p>}
     </div>
   );
 }

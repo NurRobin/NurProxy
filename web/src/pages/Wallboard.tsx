@@ -3,9 +3,12 @@ import { CloudOff } from 'lucide-react';
 import { formatRelativeTime } from '../lib/utils';
 import { useTick } from '../lib/usePolling';
 import { useAttention, servingServer } from '../lib/attention';
-import { agentHealth, healthMeta, type AgentHealth } from '../lib/status';
+import { agentHealth, domainServing, effectiveDomainStatus, healthMeta, type AgentHealth } from '../lib/status';
 import { cn } from '../lib/cn';
 import { AttentionChips } from '../components/StatusBadge';
+import { LoadErrorText } from '../components/LoadError';
+import { Link } from 'react-router-dom';
+import { buttonClass } from '../components/button-styles';
 
 const count = (arr: { status: string }[], s: string) => arr.filter((x) => x.status === s).length;
 
@@ -14,7 +17,7 @@ const HEALTH_ORDER: Record<AgentHealth, number> = { error: 0, offline: 1, degrad
 
 export default function Wallboard() {
   const { t } = useTranslation();
-  const { agents, domains, serverAgent, attention: a, loaded, lastOk, failing } = useAttention();
+  const { agents, domains: stored, serverAgent, attention: a, loaded, lastOk, failing, error } = useAttention();
   useTick(5000);
 
   if (!loaded) return <div className="flex h-[60vh] items-center justify-center text-fg-muted">{t('wallboard.loading')}</div>;
@@ -22,14 +25,17 @@ export default function Wallboard() {
   const health = agents.map(agentHealth);
   const online = health.filter((h) => h === 'online' || h === 'degraded').length;
   const healthy = a.total === 0 && agents.length > 0;
+  // What each domain shows: a domain on a down agent is "not served", however its own status reads.
+  const byId = new Map(agents.map((x) => [x.id, x]));
+  const domains = stored.map((d) => ({ ...d, status: effectiveDomainStatus(d, domainServing(d, (sid) => byId.get(serverAgent[sid] ?? ''))) }));
   const active = count(domains, 'active');
-  // Domains each offline agent was serving: what is actually down right now.
+  // Domains each agent that cannot serve was carrying: what is actually down right now.
   const serving = new Map<string, number>();
-  for (const d of domains) {
+  for (const d of stored) {
     const owner = serverAgent[servingServer(d)];
     if (owner && d.status !== 'deleting') serving.set(owner, (serving.get(owner) ?? 0) + 1);
   }
-  const severe = a.domainErrors + a.agentsOffline + a.agentErrors + a.applyFailed > 0;
+  const severe = a.severe;
 
   const sorted = agents
     .map((agent, i) => ({ agent, h: health[i] }))
@@ -39,7 +45,7 @@ export default function Wallboard() {
   if (failing) {
     banner = { tone: 'border-border-strong bg-surface-2', dot: 'bg-fg-faint', title: t('attention.statusUnknown') };
   } else if (agents.length === 0) {
-    banner = { tone: 'border-border bg-surface', dot: 'bg-fg-faint', title: t('wallboard.noAgents') };
+    banner = { tone: 'border-border bg-surface', dot: 'bg-fg-faint', title: t('attention.notSetUp') };
   } else if (healthy) {
     banner = { tone: 'border-success-border bg-success-soft', dot: 'bg-success', title: t('wallboard.allNormal') };
   } else if (severe) {
@@ -56,11 +62,15 @@ export default function Wallboard() {
           <p className="font-display text-2xl font-bold tracking-tight text-fg">{banner.title}</p>
           <p className="text-sm text-fg-muted">
             {failing
-              ? <>{t('attention.unreachable')} · {lastOk ? t('attention.lastUpdate', { time: formatRelativeTime(lastOk) }) : t('attention.noData')}</>
+              ? <><LoadErrorText error={error} /> · {lastOk ? t('attention.lastUpdate', { time: formatRelativeTime(lastOk) }) : t('attention.noData')}</>
+              : agents.length === 0 ? t('overview.noAgentsBody')
               : t('wallboard.summaryOnline', { online, agents: agents.length, active, domains: domains.length })}
           </p>
         </div>
-        {lastOk && !failing && (
+        {!failing && agents.length === 0 && (
+          <Link to="/agents?add=1" className={buttonClass('primary')}>{t('overview.connectAgent')}</Link>
+        )}
+        {lastOk && !failing && agents.length > 0 && (
           <p className="text-xs text-fg-muted">{t('wallboard.updated', { time: formatRelativeTime(lastOk) })}</p>
         )}
         {a.total > 0 && <div className="basis-full sm:pl-8"><AttentionChips attention={a} dim={failing} size="lg" /></div>}
@@ -77,15 +87,17 @@ export default function Wallboard() {
           </p>
           <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-sm text-fg-muted">
             {count(domains, 'pending') > 0 && <span className="text-warning-fg">{t('wallboard.pending', { count: count(domains, 'pending') })}</span>}
+            {count(domains, 'not_served') > 0 && <span className="text-danger-fg">{t('wallboard.notServed', { count: count(domains, 'not_served') })}</span>}
             {count(domains, 'error') > 0 && <span className="text-danger-fg">{t('wallboard.error', { count: count(domains, 'error') })}</span>}
-            {a.domainDegraded > 0 && <span className="text-warning-fg">{t('wallboard.limited', { count: a.domainDegraded })}</span>}
+            {count(domains, 'degraded') > 0 && <span className="text-warning-fg">{t('wallboard.limited', { count: count(domains, 'degraded') })}</span>}
             {count(domains, 'deleting') > 0 && <span>{t('wallboard.deleting', { count: count(domains, 'deleting') })}</span>}
           </div>
         </div>
 
         {sorted.map(({ agent, h }) => {
           const m = healthMeta(h);
-          const down = h === 'offline' ? (serving.get(agent.id) ?? 0) : 0;
+          const down = h === 'offline' || h === 'error' ? (serving.get(agent.id) ?? 0) : 0;
+          const proxyStopped = h === 'error' && agent.status === 'adopted';
           return (
             <div key={agent.id} className={cn('rounded-2xl border bg-surface p-5 shadow-card', h === 'online' ? 'border-border' : h === 'error' || h === 'offline' ? 'border-danger-border' : 'border-warning-border')}>
               <div className="flex items-center gap-2.5">
@@ -93,7 +105,7 @@ export default function Wallboard() {
                 <p className="min-w-0 truncate text-lg font-semibold text-fg">{agent.name}</p>
               </div>
               <p className="mt-0.5 truncate pl-5.5 font-mono text-xs text-fg-muted">{agent.fqdn}</p>
-              <p className={cn('mt-4 font-display text-3xl font-bold tracking-tight', m.text)}>{t(`wallboard.health.${h}`)}</p>
+              <p className={cn('mt-4 font-display text-3xl font-bold tracking-tight', m.text)}>{proxyStopped ? t('wallboard.proxyDown') : t(`wallboard.health.${h}`)}</p>
               {down > 0 && <p className="mt-1 text-sm font-medium text-danger-fg">{t('attention.affected', { count: down })}</p>}
               <p className="mt-1 text-sm text-fg-muted">
                 {t('wallboard.lastSeen', { time: agent.last_seen ? formatRelativeTime(agent.last_seen) : t('time.neverLower') })}

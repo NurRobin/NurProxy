@@ -162,3 +162,145 @@ export function helperBootstrapCommand(orchestratorUrl: string, proxyKind?: stri
   const kind = proxyKind === 'nginx' || proxyKind === 'apache' ? proxyKind : '<nginx|apache>';
   return `sudo nurproxy-agent helper-bootstrap --orchestrator ${orchestratorUrl.trim()} --proxy-kind ${kind}`;
 }
+
+// File names of the logs a built-in agent writes under its data dir (see
+// internal/agent/logtail). They arrive among the agent's reported log paths.
+const AGENT_LOG_NAME = 'nurproxy-agent.log';
+const OWN_PROXY_LOG_SUFFIX = '/logs/caddy.log';
+
+export interface AgentLogPaths {
+  /** The agent's own log, when the agent writes one. */
+  agent?: string;
+  /** The proxy's log: the bundled Caddy's, else the host proxy's error log. */
+  proxy?: string;
+}
+
+/** isOwnAgentLog reports whether a path is one of the agent's own log files. */
+export function isOwnAgentLog(path: string): boolean {
+  return path.endsWith('/' + AGENT_LOG_NAME) || path.endsWith(OWN_PROXY_LOG_SUFFIX);
+}
+
+/**
+ * agentLogPaths picks the files behind the "Agent log" and "Proxy log" buttons
+ * from what the agent reported. Only reported paths can be tailed. A built-in
+ * agent's own Caddy log wins; in existing mode the host proxy's error log is
+ * preferred over its access log.
+ */
+export function agentLogPaths(agent: Pick<Agent, 'proxy_detection' | 'proxy_mode'>): AgentLogPaths {
+  const paths = agent.proxy_detection?.log_paths ?? [];
+  const own = paths.find((p) => p.endsWith('/' + AGENT_LOG_NAME));
+  const ownProxy = agent.proxy_mode === 'existing' ? undefined : paths.find((p) => p.endsWith(OWN_PROXY_LOG_SUFFIX));
+  const host = paths.filter((p) => !isOwnAgentLog(p));
+  const proxy = ownProxy ?? host.find((p) => /error/i.test(p)) ?? host[0];
+  return { agent: own, proxy };
+}
+
+/** proxyDown: a built-in agent that is connected but whose bundled Caddy is not running. */
+export function proxyDown(agent: Pick<Agent, 'status' | 'proxy_mode' | 'caddy_running'>): boolean {
+  return agent.status === 'adopted' && agent.proxy_mode !== 'existing' && agent.caddy_running === false;
+}
+
+export type AgentErrorInfo =
+  | { kind: 'port_in_use'; ports: number[] }
+  | { kind: 'port_denied'; ports: number[] }
+  | { kind: 'caddy_missing' }
+  | { kind: 'caddy_start' }
+  | { kind: 'unknown' };
+
+function portsIn(raw: string): number[] {
+  const found = new Set<number>();
+  for (const m of raw.matchAll(/:(\d{2,5})\b/g)) {
+    const port = Number(m[1]);
+    if (port > 0 && port < 65536) found.add(port);
+  }
+  return [...found];
+}
+
+/**
+ * agentErrorInfo recognises the agent's local-proxy failures so the page can
+ * say them in plain words and offer the right host command. Unknown text is
+ * shown as reported.
+ */
+export function agentErrorInfo(raw: string | undefined): AgentErrorInfo {
+  const text = (raw ?? '').trim();
+  if (!text) return { kind: 'unknown' };
+  const lower = text.toLowerCase();
+  if (lower.includes('address already in use') || lower.includes('ports already in use') || lower.includes('could not bind')) {
+    const ports = portsIn(text);
+    return { kind: 'port_in_use', ports: ports.length > 0 ? ports : [80, 443] };
+  }
+  if (lower.includes('bind: permission denied')) {
+    const ports = portsIn(text);
+    return { kind: 'port_denied', ports: ports.length > 0 ? ports : [80, 443] };
+  }
+  if (lower.includes('caddy binary not found')) return { kind: 'caddy_missing' };
+  if (lower.includes('failed to start caddy')) return { kind: 'caddy_start' };
+  return { kind: 'unknown' };
+}
+
+/** portCheckCommand lists which process listens on the given TCP ports. */
+export function portCheckCommand(ports: number[]): string {
+  const list = ports.length > 0 ? ports : [80, 443];
+  const filter = list.map((p) => `sport = :${p}`).join(' or ');
+  return list.length === 1 ? `sudo ss -ltnp '${filter}'` : `sudo ss -ltnp '( ${filter} )'`;
+}
+
+/** What needs a look on an approved agent, worst first; null when it is fine. */
+export type AgentProblem = 'offline' | 'error' | 'degraded' | 'outdated';
+
+/**
+ * agentProblem ranks an agent's state for the list, the filter chips and the
+ * preselection: unreachable, then serving nothing or reporting open error
+ * diagnostics, then limited, then outdated.
+ */
+export function agentProblem(agent: Pick<Agent, 'status' | 'proxy_mode' | 'caddy_running' | 'open_issues' | 'last_error' | 'proxy_permissions' | 'version_status'>): AgentProblem | null {
+  if (agent.status === 'offline') return 'offline';
+  if (agent.status === 'error' || proxyDown(agent) || (agent.open_issues ?? 0) > 0) return 'error';
+  if (agent.status === 'pending') return null;
+  if (agent.last_error || (agent.proxy_permissions?.checked && !agent.proxy_permissions.ok)) return 'degraded';
+  if (agent.version_status === 'outdated') return 'outdated';
+  return null;
+}
+
+const PROBLEM_RANK: Record<AgentProblem, number> = { offline: 0, error: 1, degraded: 3, outdated: 4 };
+
+/**
+ * problemRank sorts worst first; healthy agents come last. Among errors, an
+ * agent that serves nothing (proxy down) comes before one with open findings.
+ */
+export function problemRank(agent: Parameters<typeof agentProblem>[0]): number {
+  const p = agentProblem(agent);
+  if (!p) return 5;
+  if (p === 'error' && agent.status !== 'error' && !proxyDown(agent)) return 2;
+  return PROBLEM_RANK[p];
+}
+
+/** diagnosticHostPath is the file to look at on the host: the line from the evidence, else the first affected path. */
+export function diagnosticHostPath(diagnostic: RecoveryDiagnostic): string | null {
+  return diagnosticLocation(diagnostic) ?? diagnostic.affected_paths[0] ?? null;
+}
+
+/**
+ * helperEnrollmentNeeded: the root helper only matters for privileged changes,
+ * so the enrollment card is offered when an open finding needs one.
+ */
+export function helperEnrollmentNeeded(activeDiagnostics: RecoveryDiagnostic[]): boolean {
+  return activeDiagnostics.some((d) => d.hard_change && d.repair_eligible);
+}
+
+/** resolveAgentRef finds an agent by id, name or hostname (case-insensitive). */
+export function resolveAgentRef<T extends Pick<Agent, 'id' | 'name' | 'fqdn'>>(agents: T[], ref: string | null): T | undefined {
+  if (!ref) return undefined;
+  const r = ref.trim().toLowerCase().replace(/\.$/, '');
+  return agents.find((a) => a.id === ref)
+    ?? agents.find((a) => a.name.toLowerCase() === r)
+    ?? agents.find((a) => a.fqdn.toLowerCase().replace(/\.$/, '') === r);
+}
+
+/** agentRef is how an agent appears in the URL: its name when unique, else its id. */
+export function agentRef(agent: Pick<Agent, 'id' | 'name'>, agents: Pick<Agent, 'id' | 'name'>[]): string {
+  const name = agent.name.trim();
+  if (!name) return agent.id;
+  const same = agents.filter((a) => a.name.trim().toLowerCase() === name.toLowerCase());
+  return same.length === 1 ? name : agent.id;
+}

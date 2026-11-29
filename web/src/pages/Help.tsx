@@ -5,7 +5,7 @@ import { ChevronLeft, ChevronRight } from 'lucide-react';
 import Markdown from '../components/Markdown';
 import { Select } from '../components/Field';
 import { cn } from '../lib/cn';
-import { TOPICS, TOPIC_GROUPS, getTopic, getHeadings, type Heading } from '../lib/wiki';
+import { TOPICS, TOPIC_GROUPS, TOPIC_GROUP_TITLES, getTopic, getHeadings, type Heading } from '../lib/wiki';
 
 /** Smoothly scrolls to a heading and records it in the URL without a history entry. */
 function useJumpTo() {
@@ -109,7 +109,7 @@ function Toc({ headings, active, onJump }: { headings: Heading[]; active: string
 }
 
 export default function Help() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { slug } = useParams();
   const navigate = useNavigate();
   const known = TOPICS.some((t) => t.slug === slug);
@@ -142,7 +142,7 @@ export default function Help() {
     <div className="space-y-6">
       <div>
         <h1 className="font-display text-3xl font-bold tracking-tight text-fg">{t('help.title')}</h1>
-        <p className="mt-1 text-sm text-fg-muted">{t('help.subtitle')}</p>
+        {!i18n.resolvedLanguage?.startsWith('en') && <p className="mt-1 text-sm text-fg-muted">{t('help.englishOnly')}</p>}
       </div>
 
       <div ref={gridRef} style={{ '--help-sticky-top': `${stickyTop}px` } as CSSProperties} className="grid gap-6 lg:grid-cols-[13.5rem_minmax(0,1fr)] lg:gap-8 xl:gap-6 xl:grid-cols-[13.5rem_minmax(0,1fr)_11rem]">
@@ -151,7 +151,7 @@ export default function Help() {
           <label htmlFor="help-topic" className="mb-1.5 block text-sm font-medium text-fg">{t('help.topic')}</label>
           <Select id="help-topic" value={current.slug} onChange={(e) => navigate(`/help/${e.target.value}`)}>
             {TOPIC_GROUPS.map((g) => (
-              <optgroup key={g} label={t(`help.groups.${g}`)}>
+              <optgroup key={g} label={TOPIC_GROUP_TITLES[g]}>
                 {TOPICS.filter((x) => x.group === g).map((x) => <option key={x.slug} value={x.slug}>{x.title}</option>)}
               </optgroup>
             ))}
@@ -161,7 +161,7 @@ export default function Help() {
         <nav aria-label={t('help.topics')} className="hidden lg:sticky lg:top-(--help-sticky-top) lg:-ml-3 lg:block lg:max-h-[calc(100dvh-var(--banner-h)-var(--help-sticky-top)-1rem)] lg:self-start lg:overflow-y-auto lg:pb-4">
           {TOPIC_GROUPS.map((g) => (
             <div key={g} className="mb-5 last:mb-0">
-              <p className="mb-1 px-3 text-xs font-semibold text-fg-faint">{t(`help.groups.${g}`)}</p>
+              <p className="mb-1 px-3 text-xs font-semibold text-fg-faint">{TOPIC_GROUP_TITLES[g]}</p>
               {/* The nav is pulled left by the pill padding, so item text lines up with the page title. */}
               <ul className="space-y-0.5">
                 {TOPICS.filter((x) => x.group === g).map((x) => {
@@ -187,7 +187,7 @@ export default function Help() {
         </nav>
 
         <div className="min-w-0">
-          <article className="rounded-xl border border-border bg-surface p-5 shadow-card sm:p-8">
+          <article lang="en" className="rounded-xl border border-border bg-surface p-5 shadow-card sm:p-8">
             {showToc && (
               <details className="group mb-6 rounded-lg border border-border xl:hidden">
                 <summary className="flex min-h-10 cursor-pointer list-none items-center justify-between gap-2 px-4 text-sm font-medium text-fg">

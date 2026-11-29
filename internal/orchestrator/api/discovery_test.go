@@ -153,13 +153,29 @@ func TestDiscoveryRunImportAndResync(t *testing.T) {
 		t.Fatalf("import result = %+v", imp)
 	}
 
-	// Importing the same machine again, even under another agent, is skipped.
-	w = call("POST", "/api/v1/agents/agent-2/servers/import", map[string]any{
+	// Importing the same machine again under the same agent is skipped.
+	w = call("POST", "/api/v1/agents/agent-1/servers/import", map[string]any{
 		"source_id": src.ID, "items": []map[string]string{{"external_id": "pve/n1/qemu/101"}},
 	})
 	imp = decode[discoverysvc.ImportResult](t, w)
 	if w.code != http.StatusOK || len(imp.Created) != 0 || len(imp.Skipped) != 1 {
 		t.Fatalf("duplicate import: %d %+v", w.code, imp)
+	}
+
+	// Another agent (e.g. a failover edge) gets its own server for the machine,
+	// and the view lists both imports.
+	w = call("POST", "/api/v1/agents/agent-2/servers/import", map[string]any{
+		"source_id": src.ID, "items": []map[string]string{{"external_id": "pve/n1/qemu/101"}},
+	})
+	imp = decode[discoverysvc.ImportResult](t, w)
+	if w.code != http.StatusCreated || len(imp.Created) != 1 || imp.Created[0].AgentID != "agent-2" {
+		t.Fatalf("import under a second agent: %d %+v", w.code, imp)
+	}
+	w = call("GET", "/api/v1/discovery/sources/"+src.ID+"/candidates", nil)
+	for _, c := range decode[discoverysvc.View](t, w).Candidates {
+		if c.ExternalID == "pve/n1/qemu/101" && len(c.Imports) != 2 {
+			t.Fatalf("imports of web = %+v, want one per agent", c.Imports)
+		}
 	}
 
 	// Imported servers stay editable.

@@ -185,7 +185,9 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 
 // DELETE /api/v1/providers/{id} — refuses with 409 and the zone names while
 // zones still belong to the provider: those zones' domains depend on its
-// token, so they have to be removed (or their domains moved) first.
+// token, so they have to be removed (or their domains moved) first. With
+// ?with_zones=true empty zones are removed together with the provider; a zone
+// that still has domains keeps blocking (listed in zones_with_domains).
 func (s *Server) handleDeleteProvider(w http.ResponseWriter, r *http.Request) {
 	id := pathParam(r, "id")
 
@@ -204,11 +206,38 @@ func (s *Server) handleDeleteProvider(w http.ResponseWriter, r *http.Request) {
 		for i, z := range zones {
 			names[i] = z.Name
 		}
-		writeJSON(w, http.StatusConflict, map[string]any{
-			"error": fmt.Sprintf("provider still has %d zone(s): %s. Remove them first", len(zones), strings.Join(names, ", ")),
-			"zones": names,
-		})
-		return
+		// Zones that still carry domains block the delete in every mode; only
+		// empty zones can go along with the provider.
+		var inUse []string
+		for _, z := range zones {
+			doms, err := s.db.ListDomains(db.DomainFilter{ZoneID: z.ID})
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "failed to check the zones for domains")
+				return
+			}
+			if len(doms) > 0 {
+				inUse = append(inUse, z.Name)
+			}
+		}
+		if r.URL.Query().Get("with_zones") != "true" || len(inUse) > 0 {
+			msg := fmt.Sprintf("provider still has %d zone(s): %s. Remove them first", len(zones), strings.Join(names, ", "))
+			if len(inUse) > 0 {
+				msg = fmt.Sprintf("zone(s) %s still have domains. Delete or move those domains first", strings.Join(inUse, ", "))
+			}
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":              msg,
+				"zones":              names,
+				"zones_with_domains": nonNilStrings(inUse),
+			})
+			return
+		}
+		for _, z := range zones {
+			if err := s.db.DeleteZone(z.ID); err != nil {
+				writeParentDeleteError(w, "zone "+z.Name, err)
+				return
+			}
+			s.audit(r, "zone", z.ID, "delete", z.Name+" (with its provider)")
+		}
 	}
 
 	if err := s.db.DeleteProvider(id); err != nil {
@@ -223,6 +252,13 @@ func (s *Server) handleDeleteProvider(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, "provider", id, "delete", p.Name)
 
 	writeJSON(w, http.StatusOK, map[string]string{"message": "provider deleted"})
+}
+
+func nonNilStrings(v []string) []string {
+	if v == nil {
+		return []string{}
+	}
+	return v
 }
 
 // POST /api/v1/providers/{id}/test — checks a provider's credentials and lists

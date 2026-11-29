@@ -1,30 +1,33 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { TriangleAlert } from 'lucide-react';
-import { api } from '../lib/api';
-import { usePolling } from '../lib/usePolling';
-
-// Re-checked about once a minute, so the CA banner appears and clears without a reload.
-const HEALTH_POLL_MS = 60_000;
+import { FlaskConical, TriangleAlert } from 'lucide-react';
+import { useAttention, caFailure } from '../lib/attention';
+import { describeReason } from '../lib/reasons';
 
 // DryRunBanner renders a persistent strip across the top of the dashboard while
 // the orchestrator runs in sandbox mode (#93), so an operator can never mistake a
 // dry-run instance — where DNS/ACME calls are simulated — for a live one. It
 // stays out of the way (and renders nothing) on a normal instance.
 //
+// It reads /health from the shared attention poll, so the CA line appears and
+// clears without a reload.
+//
 // Its height is published as the CSS variable --banner-h on <html>, so shells
 // can size full-height layouts (min-h / sidebars / fixed toolbars) to the space
 // below the banner instead of overflowing the viewport by its height.
+/** "14:20" today, otherwise "28.11., 14:20": a point in time, not "12m ago" that goes stale on screen. */
+function clockTime(iso: string) {
+  const d = new Date(iso);
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return sameDay
+    ? d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleString(undefined, { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
 export default function DryRunBanner() {
   const { t } = useTranslation();
-  const [health, setHealth] = useState<{ dns_dry_run?: boolean; acme_dry_run?: boolean; discovery_dry_run?: boolean; checks?: Record<string, string> } | null>(null);
+  const { health } = useAttention();
   const ref = useRef<HTMLDivElement>(null);
-
-  const fetchHealth = useCallback(async () => {
-    try { setHealth(await api.health()); }
-    catch { /* best-effort: keep the last answer; outages show in the health summary */ }
-  }, []);
-  usePolling(fetchHealth, HEALTH_POLL_MS);
 
   useLayoutEffect(() => {
     const root = document.documentElement;
@@ -45,8 +48,9 @@ export default function DryRunBanner() {
   // ACME-CA unreachable (#91): the orchestrator's egress to the CA is broken —
   // every issuance/renewal fails while agents keep serving. Surfacing it here
   // stops it from masquerading as per-domain issuance flakiness.
-  const caCheck = health.checks?.acme_ca;
-  const caDown = !!caCheck && caCheck !== 'ok';
+  const caCheck = caFailure(health);
+  const caSince = health.since?.acme_ca;
+  const caReason = caCheck ? describeReason(t, caCheck) : undefined;
 
   const parts: string[] = [];
   if (health.dns_dry_run) parts.push(t('banner.dns'));
@@ -54,26 +58,26 @@ export default function DryRunBanner() {
   if (health.discovery_dry_run) parts.push(t('banner.discovery'));
   const dryRun = parts.length > 0;
 
-  if (!dryRun && !caDown) return null;
+  if (!dryRun && !caCheck) return null;
 
+  const line = 'flex items-center justify-center gap-2 border-b px-4 py-1 text-xs font-medium';
   return (
     <div ref={ref}>
       {dryRun && (
-        <div
-          role="status"
-          className="flex items-center justify-center gap-2 border-b border-warning-border bg-warning-soft px-4 py-1.5 text-center text-xs font-medium text-warning-fg"
-        >
-          <TriangleAlert className="h-3.5 w-3.5 flex-shrink-0" aria-hidden="true" />
-          <span>{t('banner.dryRun', { scope: parts.join(t('banner.and')) })}</span>
+        <div role="status" className={`${line} border-warning-border bg-warning-soft text-warning-fg`}>
+          <FlaskConical className="h-3.5 w-3.5 flex-shrink-0" aria-hidden="true" />
+          {/* One line; which subsystems are simulated is in the tooltip. */}
+          <span className="truncate" title={t('banner.dryRunDetail', { scope: parts.join(t('banner.and')) })}>{t('banner.testMode')}</span>
         </div>
       )}
-      {caDown && (
-        <div
-          role="alert"
-          className="flex items-center justify-center gap-2 border-b border-danger-border bg-danger-soft px-4 py-1.5 text-center text-xs font-medium text-danger-fg"
-        >
+      {caCheck && (
+        <div role="alert" className={`${line} border-danger-border bg-danger-soft text-danger-fg`}>
           <TriangleAlert className="h-3.5 w-3.5 flex-shrink-0" aria-hidden="true" />
-          <span>{t('banner.caUnreachable')} <span className="font-mono">{caCheck}</span></span>
+          <span className="min-w-0 truncate" title={caCheck}>
+            {t('banner.caDown')}
+            {caSince && <> · {t('banner.since', { time: clockTime(caSince) })}</>}
+            {caReason?.text && <> · {caReason.text}</>}
+          </span>
         </div>
       )}
     </div>

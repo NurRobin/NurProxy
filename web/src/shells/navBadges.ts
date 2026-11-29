@@ -21,14 +21,16 @@ export function useNavBadges(): Record<string, NavBadgeInfo> {
 
   if (a.unknown) badges['/'] = { count: '?', tone: 'neutral', label: t('attention.statusUnknown') };
 
-  const agentCount = a.agentsOffline + a.agentErrors + a.agentsDegraded + a.pendingAgents;
+  const agentCount = a.agentsOffline + a.agentsProxyDown + a.agentErrors + a.agentsWithIssues + a.agentsDegraded + a.pendingAgents;
   if (agentCount > 0) {
     badges['/agents'] = {
       count: agentCount,
-      tone: a.agentsOffline + a.agentErrors > 0 ? 'danger' : 'warning',
+      tone: a.agentsOffline + a.agentsProxyDown + a.agentErrors + a.agentsWithIssues > 0 ? 'danger' : 'warning',
       label: join([
         a.agentsOffline > 0 && t('attention.agentsOffline', { count: a.agentsOffline }),
+        a.agentsProxyDown > 0 && t('attention.proxyDown', { count: a.agentsProxyDown }),
         a.agentErrors > 0 && t('attention.agentErrors', { count: a.agentErrors }),
+        a.agentsWithIssues > 0 && t('attention.agentsWithIssues', { count: a.agentsWithIssues }),
         a.agentsDegraded > 0 && t('attention.agentsDegraded', { count: a.agentsDegraded }),
         a.pendingAgents > 0 && t('overview.awaiting', { count: a.pendingAgents }),
       ]),
@@ -47,6 +49,19 @@ export function useNavBadges(): Record<string, NavBadgeInfo> {
     };
   }
 
+  const certCount = a.certsFailing + a.certsExpiring + (a.caUnreachable ? 1 : 0);
+  if (certCount > 0) {
+    badges['/certificates'] = {
+      count: certCount,
+      tone: a.certsFailing > 0 || a.caUnreachable ? 'danger' : 'warning',
+      label: join([
+        a.caUnreachable && t('attention.caUnreachable'),
+        a.certsFailing > 0 && t('attention.certsFailing', { count: a.certsFailing }),
+        a.certsExpiring > 0 && t('attention.certsExpiring', { count: a.certsExpiring }),
+      ]),
+    };
+  }
+
   const configCount = a.drifted + a.applyFailed;
   if (configCount > 0) {
     badges['/config'] = {
@@ -58,5 +73,7 @@ export function useNavBadges(): Record<string, NavBadgeInfo> {
       ]),
     };
   }
+
+  if (a.noAcmeEmail) badges['/settings'] = { count: 1, tone: 'warning', label: t('attention.noAcmeEmail') };
   return badges;
 }

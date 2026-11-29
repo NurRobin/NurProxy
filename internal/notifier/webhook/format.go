@@ -41,22 +41,30 @@ const discordLimit = 2000
 func buildPayload(format string, ev notifier.Event) (payload, error) {
 	switch format {
 	case "", FormatGeneric:
-		body, err := json.Marshal(ev)
+		// The event as-is, plus the same headline the chat formats use, so a
+		// script can forward it without rebuilding the wording.
+		body, err := json.Marshal(struct {
+			notifier.Event
+			Title string `json:"title"`
+		}{ev, Title(ev)})
 		if err != nil {
 			return payload{}, fmt.Errorf("webhook: encoding event: %w", err)
 		}
 		return payload{body: body, contentType: "application/json"}, nil
 	case FormatNtfy:
 		// ntfy takes the message as the plain-text body and the title,
-		// priority and tags as headers on a POST to the topic URL.
-		h := map[string]string{"Title": "NurProxy: " + Title(ev)}
+		// priority, tags and tap target as headers on a POST to the topic URL.
+		h := map[string]string{"Title": Title(ev)}
 		if IsFailure(ev) {
 			h["Priority"] = "high"
 			h["Tags"] = "warning"
 		}
+		if ev.Link != "" {
+			h["Click"] = ev.Link
+		}
 		return payload{body: []byte(Body(ev)), contentType: "text/plain; charset=utf-8", headers: h}, nil
 	case FormatDiscord:
-		msg := "**NurProxy: " + Title(ev) + "**\n" + Body(ev)
+		msg := "**" + Title(ev) + "**\n" + withLink(Body(ev), ev.Link)
 		if r := []rune(msg); len(r) > discordLimit {
 			msg = string(r[:discordLimit-1]) + "…"
 		}
@@ -66,7 +74,11 @@ func buildPayload(format string, ev notifier.Event) (payload, error) {
 		}
 		return payload{body: body, contentType: "application/json"}, nil
 	case FormatSlack:
-		body, err := json.Marshal(map[string]string{"text": "*NurProxy: " + Title(ev) + "*\n" + Body(ev)})
+		text := "*" + Title(ev) + "*\n" + Body(ev)
+		if ev.Link != "" {
+			text += "\n<" + ev.Link + "|Open in NurProxy>"
+		}
+		body, err := json.Marshal(map[string]string{"text": text})
 		if err != nil {
 			return payload{}, fmt.Errorf("webhook: encoding slack message: %w", err)
 		}
@@ -75,25 +87,85 @@ func buildPayload(format string, ev notifier.Event) (payload, error) {
 	return payload{}, fmt.Errorf("webhook: unknown format %q", format)
 }
 
-// Title turns an event into a short headline, e.g. "agent status change".
-func Title(ev notifier.Event) string {
-	action := strings.ReplaceAll(ev.Action, "_", " ")
-	if ev.EntityType == "" {
-		return action
+func withLink(body, link string) string {
+	if link == "" {
+		return body
 	}
-	return strings.ReplaceAll(ev.EntityType, "_", " ") + " " + action
+	return body + "\n" + link
 }
 
-// Body is the message text: the event's description and what it is about.
+// subject names what an event is about: the resolved name, else the raw ID,
+// else the entity type.
+func subject(ev notifier.Event) string {
+	switch {
+	case ev.EntityName != "":
+		return ev.EntityName
+	case ev.EntityID != "":
+		return ev.EntityID
+	case ev.EntityType != "":
+		return strings.ReplaceAll(ev.EntityType, "_", " ")
+	}
+	return "NurProxy"
+}
+
+// headlines words the events an operator subscribes to as a sentence about
+// the subject; %s is the subject. Other actions fall back to "<subject>:
+// <action>".
+var headlines = map[string]string{
+	"upgrade_failed":      "%s: upgrade failed",
+	"failover":            "%s: switched to a backup server",
+	"failover_all_down":   "%s: all servers down",
+	"issue_failed":        "%s: certificate could not be issued",
+	"renew_failed":        "%s: certificate renewal failed",
+	"renewed":             "%s: certificate renewed",
+	"cert_issued":         "%s: certificate issued",
+	"cert_rate_limited":   "%s: Let's Encrypt rate limit hit",
+	"dns_create_failed":   "%s: DNS record could not be created",
+	"dns_update_failed":   "%s: DNS update failed",
+	"dns_takeover":        "%s: DNS record taken over",
+	"apply_failed":        "%s: config could not be applied",
+	"route_push_failed":   "%s: config could not be pushed",
+	"drifted":             "%s: config was changed on the host",
+	"drift_detected":      "%s: config was changed on the host",
+	"adopt":               "%s adopted",
+	"delete":              "%s deleted",
+	"cert_ca_unreachable": "Let's Encrypt is not reachable",
+}
+
+// Title is the headline of a notification, e.g. "edge2 is offline" or
+// "app1.example.com: DNS update failed".
+func Title(ev notifier.Event) string {
+	name := subject(ev)
+	switch ev.Action {
+	case "test":
+		return "NurProxy test notification"
+	case "status_change":
+		details := strings.ToLower(ev.Details)
+		switch {
+		case strings.Contains(details, "offline"):
+			return name + " is offline"
+		case strings.Contains(details, "online"):
+			return name + " is back online"
+		}
+		return name + ": status changed"
+	}
+	if h, ok := headlines[ev.Action]; ok {
+		if strings.Contains(h, "%s") {
+			return fmt.Sprintf(h, name)
+		}
+		return h
+	}
+	return name + ": " + strings.ReplaceAll(ev.Action, "_", " ")
+}
+
+// Body is the message text: what happened in detail, and when. The subject
+// is already named in the title.
 func Body(ev notifier.Event) string {
 	var b strings.Builder
 	if ev.Details != "" {
 		b.WriteString(ev.Details)
 	} else {
-		b.WriteString(ev.Action)
-	}
-	if ev.EntityID != "" {
-		fmt.Fprintf(&b, "\n%s: %s", ev.EntityType, ev.EntityID)
+		b.WriteString(strings.ReplaceAll(ev.Action, "_", " "))
 	}
 	if !ev.Time.IsZero() {
 		fmt.Fprintf(&b, "\n%s", ev.Time.UTC().Format("2006-01-02 15:04:05 MST"))

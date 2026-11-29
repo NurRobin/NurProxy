@@ -41,6 +41,7 @@ interface Saved {
   format: Format;
   events: Set<string>;
   secretSet: boolean;
+  dashboardUrl: string;
 }
 
 type TestResult = { ok: true } | { ok: false; error: string } | null;
@@ -49,12 +50,13 @@ type TestResult = { ok: true } | { ok: false; error: string } | null;
  * Settings card for the outbound webhook: where alerts go, in which format,
  * which events, plus a test that reports the receiver's real answer.
  */
-export default function NotificationSettings() {
+export default function NotificationSettings({ id, onDirtyChange }: { id?: string; onDirtyChange?: (dirty: boolean) => void }) {
   const { t } = useTranslation();
   const toast = useToast();
   const [config, setConfig] = useState<WebhookConfig | null>(null);
   const [loadError, setLoadError] = useState('');
-  const [saved, setSaved] = useState<Saved>({ url: '', format: 'generic', events: new Set(), secretSet: false });
+  const [saved, setSaved] = useState<Saved>({ url: '', format: 'generic', events: new Set(), secretSet: false, dashboardUrl: '' });
+  const [dashboardUrl, setDashboardUrl] = useState('');
   const [url, setUrl] = useState('');
   const [format, setFormat] = useState<Format>('generic');
   const [events, setEvents] = useState<Set<string>>(new Set());
@@ -68,8 +70,8 @@ export default function NotificationSettings() {
   const apply = useCallback((c: WebhookConfig) => {
     const ev = new Set(c.events);
     setConfig(c);
-    setSaved({ url: c.url, format: c.format, events: ev, secretSet: c.secret_set });
-    setUrl(c.url); setFormat(c.format); setEvents(new Set(ev));
+    setSaved({ url: c.url, format: c.format, events: ev, secretSet: c.secret_set, dashboardUrl: c.dashboard_url ?? '' });
+    setUrl(c.url); setFormat(c.format); setEvents(new Set(ev)); setDashboardUrl(c.dashboard_url ?? '');
     setSecret(''); setClearSecret(false);
   }, []);
 
@@ -83,7 +85,10 @@ export default function NotificationSettings() {
   // Actions stored via the API that have no checkbox here; kept on save.
   const extras = useMemo(() => [...saved.events].filter((e) => !CATALOG.includes(e)), [saved.events]);
 
-  const dirty = url.trim() !== saved.url || format !== saved.format || !sameSet(events, saved.events) || secret !== '' || clearSecret;
+  const dirty = url.trim() !== saved.url || format !== saved.format || !sameSet(events, saved.events) || secret !== '' || clearSecret
+    || dashboardUrl.trim() !== saved.dashboardUrl;
+  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
   function toggle(action: string, on: boolean) {
     setEvents((prev) => {
@@ -114,6 +119,8 @@ export default function NotificationSettings() {
   async function handleSave() {
     const urlError = validateUrl(url);
     if (urlError) { setErrors({ webhook_url: urlError }); return; }
+    const linkError = validateUrl(dashboardUrl);
+    if (linkError) { setErrors({ dashboard_url: linkError }); return; }
     setErrors({});
     setSaving(true);
     try {
@@ -127,6 +134,7 @@ export default function NotificationSettings() {
       await api.updateSetting('webhook_events', eventsValue);
       if (secret !== '') await api.updateSetting('webhook_secret', secret);
       else if (clearSecret) await api.updateSetting('webhook_secret', '');
+      if (dashboardUrl.trim() !== saved.dashboardUrl) await api.updateSetting('dashboard_url', dashboardUrl.trim().replace(/\/+$/, ''));
       apply(await api.getWebhook());
       toast.success(t('settings.notifSaved'));
     } catch (err) {
@@ -176,16 +184,16 @@ export default function NotificationSettings() {
 
   return (
     <SettingsSection
+      id={id}
       title={t('settings.notifTitle')}
       help="notifications"
-      description={t('settings.notifSub')}
       action={statusChip}
       footer={config ? (
         <>
           {testResult && (
             <span role="status" className={cn('mr-auto inline-flex min-w-0 items-center gap-1.5 text-xs', testResult.ok ? 'text-success-fg' : 'text-danger-fg')}>
               {testResult.ok ? <CheckCircle2 className="h-3.5 w-3.5 flex-shrink-0" aria-hidden="true" /> : <XCircle className="h-3.5 w-3.5 flex-shrink-0" aria-hidden="true" />}
-              <span className="break-words">{testResult.ok ? t('settings.notifTestOk') : t('settings.notifTestFailed', { error: testResult.error })}</span>
+              <span className="break-words">{testResult.ok ? (dirty ? t('settings.notifTestOkUnsaved') : t('settings.notifTestOk')) : t('settings.notifTestFailed', { error: testResult.error })}</span>
             </span>
           )}
           <Button variant="secondary" onClick={handleTest} loading={testing} className="max-sm:h-10">{t('settings.notifTest')}</Button>
@@ -232,7 +240,9 @@ export default function NotificationSettings() {
                 value={secret}
                 onChange={(e) => { setSecret(e.target.value); setClearSecret(false); }}
                 placeholder={saved.secretSet && !clearSecret ? t('settings.notifSecretStored') : t('common.optional')}
-                autoComplete="new-password"
+                autoComplete="off"
+                data-1p-ignore
+                data-lpignore="true"
                 aria-invalid={!!errors.webhook_secret}
               />
               <FieldError>{errors.webhook_secret}</FieldError>
@@ -243,6 +253,21 @@ export default function NotificationSettings() {
               )}
             </Field>
           )}
+
+          <Field label={t('settings.notifDashboardUrl')} htmlFor="notif-dashboard-url" hint={errors.dashboard_url ? undefined : t('settings.notifDashboardUrlHint')} className="max-w-md">
+            <Input
+              id="notif-dashboard-url"
+              type="url"
+              inputMode="url"
+              value={dashboardUrl}
+              onChange={(e) => { setDashboardUrl(e.target.value); setErrors((p) => ({ ...p, dashboard_url: '' })); }}
+              onBlur={() => setErrors((p) => ({ ...p, dashboard_url: validateUrl(dashboardUrl) }))}
+              placeholder={window.location.origin}
+              aria-invalid={!!errors.dashboard_url}
+              className="font-mono text-sm placeholder:font-sans"
+            />
+            <FieldError>{errors.dashboard_url}</FieldError>
+          </Field>
 
           {/* The event list is long and the defaults suit most setups, so it
               stays folded behind a summary of what is selected. */}

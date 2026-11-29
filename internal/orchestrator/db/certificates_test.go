@@ -261,3 +261,78 @@ func hosts(certs []models.Certificate) []string {
 	}
 	return out
 }
+
+// TestCertStatus covers migration 42: failures accumulate per host, an import
+// or adoption records its origin and clears the failure, and a successful
+// order clears the row.
+func TestCertStatus(t *testing.T) {
+	d := testDB(t)
+	at := time.Now().UTC().Truncate(time.Second)
+
+	steps := []struct {
+		name     string
+		do       func() error
+		wantRow  bool
+		wantErr  string
+		attempts int
+		origin   string
+	}{
+		{"first failure", func() error { return d.RecordCertFailure("a.example.com", "dns 403", at) }, true, "dns 403", 1, ""},
+		{"second failure", func() error { return d.RecordCertFailure("a.example.com", "rate limited", at) }, true, "rate limited", 2, ""},
+		{"adoption clears the failure", func() error { return d.SetCertOrigin("a.example.com", "edge1:/etc/letsencrypt/live/a/fullchain.pem") }, true, "", 0, "edge1:/etc/letsencrypt/live/a/fullchain.pem"},
+		{"renewal failure keeps the origin", func() error { return d.RecordCertFailure("a.example.com", "timeout", at) }, true, "timeout", 1, "edge1:/etc/letsencrypt/live/a/fullchain.pem"},
+		{"success clears the row", func() error { return d.ClearCertStatus("a.example.com") }, false, "", 0, ""},
+		{"clearing a missing row is a no-op", func() error { return d.ClearCertStatus("a.example.com") }, false, "", 0, ""},
+	}
+	for _, s := range steps {
+		if err := s.do(); err != nil {
+			t.Fatalf("%s: %v", s.name, err)
+		}
+		all, err := d.ListCertStatus()
+		if err != nil {
+			t.Fatalf("%s: ListCertStatus: %v", s.name, err)
+		}
+		row, ok := all["a.example.com"]
+		if ok != s.wantRow {
+			t.Fatalf("%s: row present = %v, want %v", s.name, ok, s.wantRow)
+		}
+		if !ok {
+			continue
+		}
+		if row.LastError != s.wantErr || row.Attempts != s.attempts || row.AdoptedFrom != s.origin {
+			t.Errorf("%s: got %+v", s.name, row)
+		}
+		if s.wantErr != "" && !row.LastErrorAt.Equal(at) {
+			t.Errorf("%s: last_error_at = %v, want %v", s.name, row.LastErrorAt, at)
+		}
+	}
+	if err := d.RecordCertFailure("", "x", at); err == nil {
+		t.Error("a failure without a host must be rejected")
+	}
+}
+
+func TestListCertificateMetaAndBackoffs(t *testing.T) {
+	d := testDB(t)
+	if err := d.UpsertCertificate(&models.Certificate{ID: "a", Host: "a.example.com", Names: []string{"a.example.com"}, CertPEM: "C", KeyPEM: "secret", ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	certs, err := d.ListCertificateMeta()
+	if err != nil || len(certs) != 1 {
+		t.Fatalf("ListCertificateMeta = %v, %v", certs, err)
+	}
+	if certs[0].KeyPEM != "" || certs[0].ExpiresAt.IsZero() || certs[0].Source != models.CertSourceACME {
+		t.Errorf("meta row: %+v", certs[0])
+	}
+
+	past := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	if err := d.UpsertCertBackoff(&CertBackoff{Host: "a.example.com", Attempts: 2, NextAttemptAt: past, LastError: "limit"}); err != nil {
+		t.Fatal(err)
+	}
+	all, err := d.ListCertBackoffs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := all["a.example.com"]; b.Attempts != 2 || !b.NextAttemptAt.Equal(past) || b.LastError != "limit" {
+		t.Errorf("elapsed backoff must still be listed: %+v", b)
+	}
+}

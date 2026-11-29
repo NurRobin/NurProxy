@@ -8,6 +8,7 @@ import Modal from './Modal';
 import ConfirmDialog from './ConfirmDialog';
 import Button from './Button';
 import Callout from './Callout';
+import LoadError from './LoadError';
 import SettingsSection from './SettingsSection';
 import { Checkbox, Field, Input, PasswordInput, Select, Textarea } from './Field';
 import { useToast, errMessage } from './toast-context';
@@ -45,10 +46,11 @@ function configOf(f: Form): Record<string, unknown> {
  * delete Proxmox VE sources, and run them on demand. The token secret is write
  * only; the API never returns it.
  */
-export default function DiscoverySources() {
+export default function DiscoverySources({ id }: { id?: string }) {
   const { t, i18n } = useTranslation();
   const toast = useToast();
   const [sources, setSources] = useState<DiscoverySource[]>([]);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [editing, setEditing] = useState<DiscoverySource | null>(null);
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState<Form>(EMPTY);
@@ -63,9 +65,9 @@ export default function DiscoverySources() {
   const [deleteId, setDeleteId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    try { setSources(await api.listDiscoverySources()); }
-    catch (err) { toast.error(errMessage(err, t('discovery.loadFailed'))); }
-  }, [toast, t]);
+    try { setSources(await api.listDiscoverySources()); setLoadError(null); }
+    catch (err) { setLoadError(err); }
+  }, []);
   useEffect(() => { load(); }, [load]);
 
   function openAdd() {
@@ -156,12 +158,16 @@ export default function DiscoverySources() {
 
   return (
     <SettingsSection
+      id={id}
       title={t('discovery.sectionTitle')}
-      description={t('discovery.sectionSub')}
-      action={<Button variant="secondary" size="sm" className="max-sm:h-10" onClick={openAdd}>{t('discovery.addSource')}</Button>}
+      help="server-discovery"
+      action={<Button variant="secondary" size="sm" className="max-sm:h-10" onClick={openAdd} disabled={!!loadError}>{t('discovery.addSource')}</Button>}
     >
-      {sources.length === 0 ? (
-        <p className="text-sm text-fg-muted">{t('discovery.none')}</p>
+      {loadError ? (
+        <LoadError error={loadError} onRetry={load} what={t('discovery.sectionTitle')} />
+      ) : sources.length === 0 ? (
+        // The explanation only matters before the first source exists.
+        <p className="max-w-prose text-sm text-fg-muted">{t('discovery.sectionSub')}</p>
       ) : (
         <ul className="divide-y divide-border rounded-lg border border-border">
           {sources.map((s) => {
