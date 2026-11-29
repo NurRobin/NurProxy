@@ -103,7 +103,7 @@ point of view.
 
 ```bash
 nurproxy server list   <agent-id>
-nurproxy server add    <agent-id> --name app --address 10.0.0.5:8080 [--notes "..."]
+nurproxy server add    <agent-id> --name app --address 10.0.0.5 [--notes "..."]
 nurproxy server update <server-id> [--name n] [--address a] [--notes "..."]
 nurproxy server delete <server-id>
 ```
@@ -197,7 +197,7 @@ ZID=$(nurproxy zone add --provider "$PID" --name example.com --json | jq -r .id)
 # 2. Adopt the edge agent and give it a backend
 AID=$(nurproxy agent list --json | jq -r '.[0].id')
 nurproxy agent adopt "$AID" --name edge1 --zones "$ZID"
-SID=$(nurproxy server add "$AID" --name app --address 10.0.0.5:8080 --json | jq -r .id)
+SID=$(nurproxy server add "$AID" --name app --address 10.0.0.5 --json | jq -r .id)
 
 # 3. Publish a domain
 nurproxy domain add --subdomain api --zone "$ZID" --server "$SID" --port 8080

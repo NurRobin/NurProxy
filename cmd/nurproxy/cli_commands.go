@@ -463,7 +463,7 @@ func cmdServer(args []string) {
 		var name, address, notes string
 		c, _, agentID := parseClient("server add", rest, "agent id", func(fs *flag.FlagSet) {
 			fs.StringVar(&name, "name", "", "Server name")
-			fs.StringVar(&address, "address", "", "Backend address (host:port from the agent's view)")
+			fs.StringVar(&address, "address", "", "Backend IP address or hostname as the agent reaches it, without a port (the port is set per domain)")
 			fs.StringVar(&notes, "notes", "", "Notes (optional)")
 		})
 		if name == "" || address == "" {

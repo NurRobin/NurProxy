@@ -256,7 +256,7 @@ nurproxy provider add --type cloudflare --name "CF" --config '{"api_token":"..."
 nurproxy zone add --provider <provider-id> --name example.com
 nurproxy agent list
 nurproxy agent adopt <agent-id> --name edge1 --zones <zone-id>
-nurproxy server add <agent-id> --name app --address 10.0.0.5:8080
+nurproxy server add <agent-id> --name app --address 10.0.0.5
 nurproxy domain add --subdomain api --zone <zone-id> --server <server-id> --port 8080
 ```
 

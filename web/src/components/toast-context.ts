@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react';
-import { UnauthorizedError } from '../lib/api';
+import { ApiError, UnauthorizedError } from '../lib/api';
 
 export type ToastVariant = 'error' | 'success' | 'info';
 
@@ -62,6 +62,11 @@ export function errMessage(err: unknown, fallback = 'Something went wrong'): str
   // Session expiry is handled globally (the app returns to the login screen) —
   // return an empty message so the toast layer drops it instead of toasting.
   if (err instanceof UnauthorizedError) return '';
+  // The API answers errors as {"error": "..."}; show that text, not the JSON.
+  if (err instanceof ApiError) {
+    const data = err.data as { error?: unknown } | undefined;
+    if (data && typeof data.error === 'string' && data.error.trim()) return data.error.trim();
+  }
   if (err instanceof Error) {
     return err.message.replace(/^API error \d+:\s*/, '').trim() || fallback;
   }

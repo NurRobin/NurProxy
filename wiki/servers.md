@@ -1,10 +1,10 @@
 # Servers
 
-A **server** is a backend an agent forwards traffic to — an address like `192.168.1.10:8080` or `app.internal:3000`. Servers belong to an agent: each one represents something reachable from that edge host. Domains then point at a server, and the agent proxies the subdomain to it.
+A **server** is a backend an agent forwards traffic to — a host such as `192.168.1.10` or `app.internal`. The port is not part of the server: each domain sets the port it proxies to, so one server can back several services. Servers belong to an agent: each one represents something reachable from that edge host. Domains then point at a server, and the agent proxies the subdomain to it.
 
 ## Adding a server
 
-Open **Servers**, pick the agent, and enter a name, the address (`host:port`), and optional notes. The name is just a label for you; the address is what the agent connects to.
+Open **Servers**, pick the agent, and enter a name, the address (an IP address or hostname, without a port), and optional notes. The name is just a label for you; the address is what the agent connects to. An address with a port (`10.0.0.5:8080`) is rejected: put the port on the domain instead.
 
 ## Suggestions from an existing nginx config
 
