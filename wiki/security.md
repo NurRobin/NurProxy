@@ -7,19 +7,34 @@ traffic. A few things worth knowing.
 
 - There is **one admin password**, set on first launch. There is **no email
   reset** — store it somewhere safe.
-- Change it anytime in **Settings → Authentication**.
+- Change it anytime in **Settings → Authentication**. Changing it signs out
+  every other device; the browser you changed it in stays signed in.
+
+## Sessions
+
+- A sign-in lasts 7 days by default (setting `session_expiry_hours`, 1–8760).
+- **Log out** ends the session of this browser only. The cookie is revoked on
+  the server too, so a copied cookie stops working. Other devices, such as a
+  wallboard, stay signed in.
+- **Settings → Authentication → Sign out everywhere** ends every session on
+  every device, this one included. Use it when a device is lost or you suspect
+  someone else has a session. API: `POST /api/v1/auth/logout-all`.
 
 ## DNS provider tokens
 
 - Tokens are encrypted at rest (AES-256-GCM) before storage.
 - Use the **least privilege** that works: Zone → Read and DNS → Edit, scoped to
   only the zones you manage. See [Creating a Cloudflare API token](cloudflare-token).
+- **Rotate** a token in **Settings → DNS providers → Edit**: paste the new
+  token, NurProxy tests it with the provider and only then replaces the old
+  one. From a shell: `nurproxy provider update <id> --config '{"api_token":"…"}'`.
+- A provider that still has zones cannot be deleted. Remove its zones first.
 - Revoke the token in your provider if you stop using NurProxy.
 
 ## Admin API key
 
 - The API key in **Settings** is a `Bearer` token for programmatic access and the
-  MCP server. It's shown **once** at creation — copy it then.
+  MCP server. It's shown **once** at creation, with a copy button. Copy it then.
 - **Regenerate** to roll it; **Revoke** to disable programmatic access entirely.
 
 ## Agent trust
@@ -27,6 +42,15 @@ traffic. A few things worth knowing.
 - Only **approve** agents you installed yourself. Approving an agent lets it
   receive proxy and DNS configuration from the orchestrator.
 - Reject anything unexpected in the pending list.
+
+## Settings and secrets
+
+- `GET /api/v1/settings` never returns the password hash, the API key, the
+  session secret or the webhook signing secret. Write-only settings such as
+  `webhook_secret` are listed with an empty value and `is_set`.
+- `PUT /api/v1/settings/{key}` only accepts known keys and checks each value
+  (numbers and their range, true/false, e-mail address, URL). Anything else
+  gets `400` with `{"error": "…", "field": "<key>"}`.
 
 ## Agent self-update
 

@@ -5,9 +5,15 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/mail"
+	"net/url"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/NurRobin/NurProxy/internal/notifier"
+	"github.com/NurRobin/NurProxy/internal/notifier/webhook"
 	"github.com/NurRobin/NurProxy/internal/shared/auth"
 )
 
@@ -169,17 +175,23 @@ func (s *Server) handleListSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Filter out sensitive settings
+	// Filter out credentials and internal state; write-only secrets are listed
+	// with an empty value and a flag saying whether one is stored.
 	filtered := make([]map[string]interface{}, 0, len(settings))
 	for _, setting := range settings {
-		if setting.Key == "admin_password_hash" || setting.Key == "admin_api_key" || setting.Key == apiKeyHintSetting || setting.Key == sessionSecretSetting {
+		if hiddenSettings[setting.Key] {
 			continue
 		}
-		filtered = append(filtered, map[string]interface{}{
+		entry := map[string]interface{}{
 			"key":        setting.Key,
 			"value":      setting.Value,
 			"updated_at": setting.UpdatedAt,
-		})
+		}
+		if writeOnlySettings[setting.Key] {
+			entry["value"] = ""
+			entry["is_set"] = setting.Value != ""
+		}
+		filtered = append(filtered, entry)
 	}
 
 	writeJSON(w, http.StatusOK, filtered)
@@ -214,14 +226,12 @@ func (s *Server) handleUpdateSetting(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if key == "safe_auto_repair" && req.Value != "true" && req.Value != "false" {
-		writeError(w, http.StatusBadRequest, "safe_auto_repair must be true or false")
+	value, err := validateSetting(key, req.Value)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error(), "field": key})
 		return
 	}
-	if err := validFailoverSetting(key, req.Value); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
+	req.Value = value
 
 	if err := s.db.SetSetting(key, req.Value); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update setting")
@@ -240,8 +250,172 @@ func (s *Server) handleUpdateSetting(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]string{
-		"key":   key,
-		"value": req.Value,
-	})
+	resp := map[string]string{"key": key, "value": req.Value}
+	if writeOnlySettings[key] {
+		resp["value"] = ""
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// hiddenSettings never leave the server through GET /settings: credentials and
+// internal session state.
+var hiddenSettings = map[string]bool{
+	"admin_password_hash": true,
+	"admin_api_key":       true,
+	apiKeyHintSetting:     true,
+	sessionSecretSetting:  true,
+	revokedSessionsKey:    true,
+}
+
+// writeOnlySettings can be set through PUT /settings/{key} but are listed
+// without their value.
+var writeOnlySettings = map[string]bool{
+	"webhook_secret": true,
+}
+
+// settingRule validates (and may normalize) one writable setting value.
+type settingRule func(value string) (string, error)
+
+// writableSettings is the allow-list for PUT /settings/{key}. Every key the
+// orchestrator reads is here with its type and range; anything else is
+// rejected so a typo ("acme_emial") cannot silently create a dead setting.
+var writableSettings = map[string]settingRule{
+	"reconciler_interval":     intRule(5, 86400, "seconds"),
+	"agent_offline_timeout":   intRule(10, 86400, "seconds"),
+	"session_expiry_hours":    intRule(1, 8760, "hours"),
+	"failover_grace":          failoverRule("failover_grace"),
+	"failover_failback_delay": failoverRule("failover_failback_delay"),
+	"failover_settle":         failoverRule("failover_settle"),
+	"failover_failback":       failoverRule("failover_failback"),
+	"safe_auto_repair":        boolRule,
+	"mcp_enabled":             boolRule,
+	"setup_complete":          boolRule,
+	"secure_cookies":          optionalBoolRule,
+	"acme_email":              emailRule,
+	"acme_directory":          optionalURLRule("https"),
+	"webhook_url":             optionalURLRule("http", "https"),
+	"webhook_secret":          maxLenRule(256),
+	"webhook_format":          webhookFormatRule,
+	"webhook_events":          webhookEventsRule,
+}
+
+// validateSetting checks a PUT /settings/{key} write and returns the value to
+// store. The error text is shown to the operator next to the field.
+func validateSetting(key, value string) (string, error) {
+	rule, ok := writableSettings[key]
+	if !ok {
+		return "", fmt.Errorf("unknown setting %q", key)
+	}
+	return rule(value)
+}
+
+func intRule(min, max int, unit string) settingRule {
+	return func(value string) (string, error) {
+		v := strings.TrimSpace(value)
+		n, err := strconv.Atoi(v)
+		if err != nil || n < min || n > max {
+			return "", fmt.Errorf("must be a whole number of %s between %d and %d", unit, min, max)
+		}
+		return strconv.Itoa(n), nil
+	}
+}
+
+// failoverRule reuses the failover package's own setting checks.
+func failoverRule(key string) settingRule {
+	return func(value string) (string, error) {
+		v := strings.TrimSpace(value)
+		if err := validFailoverSetting(key, v); err != nil {
+			return "", err
+		}
+		return v, nil
+	}
+}
+
+func boolRule(value string) (string, error) {
+	if value != "true" && value != "false" {
+		return "", fmt.Errorf("must be true or false")
+	}
+	return value, nil
+}
+
+func optionalBoolRule(value string) (string, error) {
+	if value == "" {
+		return "", nil
+	}
+	return boolRule(value)
+}
+
+// emailRule accepts an empty value (no ACME contact) or one bare address with
+// a dotted domain. Let's Encrypt rejects account registration for anything
+// else, so a typo here would make every later issuance fail.
+func emailRule(value string) (string, error) {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return "", nil
+	}
+	addr, err := mail.ParseAddress(v)
+	if err != nil || addr.Address != v || addr.Name != "" {
+		return "", fmt.Errorf("must be an e-mail address like you@example.com")
+	}
+	at := strings.LastIndexByte(v, '@')
+	domain := v[at+1:]
+	if !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") {
+		return "", fmt.Errorf("must be an e-mail address like you@example.com")
+	}
+	return v, nil
+}
+
+func optionalURLRule(schemes ...string) settingRule {
+	return func(value string) (string, error) {
+		v := strings.TrimSpace(value)
+		if v == "" {
+			return "", nil
+		}
+		u, err := url.Parse(v)
+		if err != nil || u.Host == "" || !slices.Contains(schemes, u.Scheme) {
+			return "", fmt.Errorf("must be a full %s:// URL", strings.Join(schemes, ":// or "))
+		}
+		return v, nil
+	}
+}
+
+func maxLenRule(n int) settingRule {
+	return func(value string) (string, error) {
+		if len(value) > n {
+			return "", fmt.Errorf("must be at most %d characters", n)
+		}
+		return value, nil
+	}
+}
+
+func webhookFormatRule(value string) (string, error) {
+	if !webhook.ValidFormat(value) {
+		return "", fmt.Errorf("must be one of generic, ntfy, discord, slack")
+	}
+	return value, nil
+}
+
+// webhookEventsRule accepts a comma-separated list of audit actions, empty
+// (the curated defaults) or notifier.NoEvents. It normalizes spacing and case
+// and drops duplicates.
+func webhookEventsRule(value string) (string, error) {
+	var out []string
+	for _, part := range strings.Split(value, ",") {
+		a := strings.ToLower(strings.TrimSpace(part))
+		if a == "" {
+			continue
+		}
+		for _, c := range a {
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+				return "", fmt.Errorf("%q is not an event name", a)
+			}
+		}
+		if !slices.Contains(out, a) {
+			out = append(out, a)
+		}
+	}
+	if slices.Contains(out, notifier.NoEvents) && len(out) > 1 {
+		return "", fmt.Errorf("%q cannot be combined with other events", notifier.NoEvents)
+	}
+	return strings.Join(out, ","), nil
 }

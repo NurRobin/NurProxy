@@ -14,6 +14,7 @@ import serversDoc from '../../../wiki/servers.md?raw';
 import serverDiscovery from '../../../wiki/server-discovery.md?raw';
 import troubleshooting from '../../../wiki/troubleshooting.md?raw';
 import cli from '../../../wiki/cli.md?raw';
+import notifications from '../../../wiki/notifications.md?raw';
 
 /** Sidebar sections; labels live in locales under help.groups.<id>. */
 export type TopicGroup = 'start' | 'concepts' | 'operations' | 'reference' | 'troubleshooting';
@@ -41,6 +42,7 @@ export const TOPICS: Topic[] = [
   { slug: 'server-discovery', title: 'Server discovery (Proxmox)', group: 'operations', blurb: 'Import VMs and containers from Proxmox VE as servers.', content: serverDiscovery },
   { slug: 'existing-proxies', title: 'Managing existing proxies', group: 'operations', blurb: 'Built-in vs Existing, and the apply-code flow.', content: existingProxies },
   { slug: 'existing-proxy-permissions', title: 'Existing-mode permissions', group: 'operations', blurb: 'Least-privilege grants for nginx/Apache, no blanket sudo.', content: existingProxyPermissions },
+  { slug: 'notifications', title: 'Notifications', group: 'operations', blurb: 'Alerts to a webhook, ntfy, Discord or Slack.', content: notifications },
   { slug: 'security', title: 'Security', group: 'operations', blurb: 'Passwords, tokens, API keys, agent trust.', content: security },
   { slug: 'cli', title: 'CLI', group: 'reference', blurb: 'Headless setup and the apply-code flow from a shell.', content: cli },
   { slug: 'glossary', title: 'Glossary', group: 'reference', blurb: 'Every term in one place.', content: glossary },

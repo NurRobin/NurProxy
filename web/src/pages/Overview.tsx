@@ -2,15 +2,15 @@ import { useState, useCallback } from 'react';
 import i18n from '../lib/i18n';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { CircleCheck, TriangleAlert } from 'lucide-react';
+import { CircleCheck, CloudOff, TriangleAlert } from 'lucide-react';
 import { api } from '../lib/api';
-import { usePolling } from '../lib/usePolling';
-import type { Agent, Domain, AuditLogEntry } from '../lib/types';
+import { usePolling, useTick } from '../lib/usePolling';
+import { useAttention, refreshAttention } from '../lib/attention';
+import type { Agent, AuditLogEntry } from '../lib/types';
 import { formatRelativeTime, formatVersion } from '../lib/utils';
-import { isDegraded } from '../lib/status';
 import { cn } from '../lib/cn';
 import { buttonClass } from '../components/button-styles';
-import { AgentHealthBadge } from '../components/StatusBadge';
+import { AgentHealthBadge, AttentionChips } from '../components/StatusBadge';
 import EmptyState from '../components/EmptyState';
 
 function seen(date?: string) {
@@ -25,62 +25,40 @@ const ACTIVITY_FETCH = '30';
 
 export default function Overview() {
   const { t } = useTranslation();
-  const [agents, setAgents] = useState<Agent[]>([]);
-  const [domains, setDomains] = useState<Domain[]>([]);
+  const { agents, loaded, lastOk, failing } = useAttention();
   const [auditLog, setAuditLog] = useState<AuditLogEntry[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [updatedAt, setUpdatedAt] = useState<string | null>(null);
-  const [stale, setStale] = useState(false);
 
-  const fetchData = useCallback(async () => {
+  const fetchLog = useCallback(async () => {
     try {
-      const [a, d, log] = await Promise.all([
-        api.listAgents(),
-        api.listDomains(),
-        api.getAuditLog({ limit: ACTIVITY_FETCH }),
-      ]);
-      setAgents(a);
-      setDomains(d);
+      const log = await api.getAuditLog({ limit: ACTIVITY_FETCH });
       setAuditLog(log.entries ?? []);
-      setUpdatedAt(new Date().toISOString());
-      setStale(false);
-    } catch {
-      setStale(true); // surface the outage instead of showing stale data as fresh
-    } finally {
-      setLoading(false);
-    }
+    } catch { /* the health summary already reports an unreachable orchestrator */ }
   }, []);
 
-  usePolling(fetchData, 30000);
+  usePolling(fetchLog, 30000);
 
-  if (loading) {
+  if (!loaded) {
     return <div className="py-12 text-center text-sm text-fg-muted">{t('common.loading')}</div>;
   }
 
   return (
     <div className="space-y-8">
       <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="font-display text-3xl font-bold tracking-tight text-fg">{t('overview.title')}</h1>
-          <p className="mt-1 text-sm text-fg-muted">
-            {updatedAt && !stale ? t('overview.updated', { time: seen(updatedAt) }) : t('overview.glance')}
-            {stale && <span className="text-danger-fg"> · {t('overview.staleNote')}</span>}
-          </p>
-        </div>
+        <h1 className="font-display text-3xl font-bold tracking-tight text-fg">{t('overview.title')}</h1>
         <Link to="/domains" className={buttonClass('primary')}>{t('overview.newDomain')}</Link>
       </div>
 
-      <HealthSummary agents={agents} domains={domains} />
+      <HealthSummary />
 
-      {/* Agents */}
-      {agents.length === 0 ? (
+      {/* Nothing ever loaded: the summary says why; an empty "connect an agent" state would lie. */}
+      {lastOk && (agents.length === 0 ? (
         <EmptyState
           title={t('overview.noAgents')}
           description={t('overview.noAgentsBody')}
           action={<Link to="/agents" className={buttonClass('primary')}>{t('overview.connectAgent')}</Link>}
         />
       ) : (
-        <section>
+        <section className={cn(failing && 'opacity-60')}>
           <h2 className={sectionLabel}>{t('overview.agents')}</h2>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {agents.map((agent) => (
@@ -105,7 +83,7 @@ export default function Overview() {
             ))}
           </div>
         </section>
-      )}
+      ))}
 
       {auditLog.length > 0 && <ActivityFeed entries={auditLog} agents={agents} />}
     </div>
@@ -113,64 +91,53 @@ export default function Overview() {
 }
 
 /**
- * One-panel health summary: a headline (all normal / N need attention) plus
- * links to whatever needs a look. Shared by the Classic overview and the
- * Workbench topology so both shells surface the same warnings.
+ * One-panel health summary: a headline (all normal / N need attention /
+ * status unknown) plus links to whatever needs a look. Reads the shared
+ * attention store, so Classic, Workbench and Spreadsheet show the same counts
+ * as the nav badges and the tab title.
  */
-export function HealthSummary({ agents, domains }: { agents: Agent[]; domains: Domain[] }) {
+export function HealthSummary({ hideWhenEmpty = false }: { hideWhenEmpty?: boolean }) {
   const { t } = useTranslation();
-  const count = (arr: { status: string }[], s: string) => arr.filter((x) => x.status === s).length;
-  const errors = count(agents, 'error') + count(domains, 'error');
-  const offline = count(agents, 'offline');
-  const pendingAgents = count(agents, 'pending');
-  // A degraded agent is connected (status adopted) but reporting an operational
-  // error or a failed §12 permission self-test — e.g. existing-mode nginx it
-  // can't reload. Status alone misses these. isDegraded already excludes
-  // offline/error agents, so offline is not double-counted.
-  const degraded = agents.filter(isDegraded).length;
-  const problemCount = errors + offline + degraded;
-  const healthy = problemCount === 0;
+  const { agents, domains, attention: a, loaded, lastOk, failing } = useAttention();
+  useTick(failing ? 5000 : 30000);
+  if (!loaded || (hideWhenEmpty && !failing && agents.length === 0)) return null;
 
-  const chip = 'inline-flex min-h-9 items-center rounded-lg px-3 py-1.5 text-sm font-medium';
+  const healthy = !failing && a.total === 0;
+  const severe = a.domainErrors + a.agentsOffline + a.agentErrors + a.applyFailed > 0;
+  const tone = failing ? 'bg-surface-2 text-fg-muted' : healthy ? 'bg-success-soft text-success-fg' : severe ? 'bg-danger-soft text-danger-fg' : 'bg-warning-soft text-warning-fg';
+  const Icon = failing ? CloudOff : healthy ? CircleCheck : TriangleAlert;
 
   return (
     <section className="rounded-xl border border-border bg-surface p-4 shadow-card">
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
-        <div className="flex items-center gap-3">
-          <span className={cn('flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full', healthy ? 'bg-success-soft text-success-fg' : 'bg-warning-soft text-warning-fg')}>
-            {healthy ? <CircleCheck className="h-5 w-5" /> : <TriangleAlert className="h-5 w-5" />}
+        <div className="flex min-w-0 items-center gap-3" role="status">
+          <span className={cn('flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full', tone)}>
+            <Icon className="h-5 w-5" aria-hidden="true" />
           </span>
-          <div>
+          <div className="min-w-0">
             <p className="font-medium text-fg">
-              {healthy ? t('overview.allNormal') : t('overview.attention', { count: problemCount })}
+              {failing ? t('attention.statusUnknown') : healthy ? t('overview.allNormal') : t('overview.attention', { count: a.total })}
             </p>
             <p className="text-sm text-fg-muted">
-              {t('overview.summary', { agents: t('counts.agents', { count: agents.length }), domains: t('counts.domains', { count: domains.length }) })}
-              {pendingAgents > 0 && <> · {t('overview.awaiting', { count: pendingAgents })}</>}
+              {failing
+                ? (lastOk ? t('attention.lastUpdate', { time: formatRelativeTime(lastOk) }) : t('attention.noData'))
+                : <>
+                    {t('overview.summary', { agents: t('counts.agents', { count: agents.length }), domains: t('counts.domains', { count: domains.length }) })}
+                    {lastOk && <> · {t('overview.updated', { time: formatRelativeTime(lastOk) })}</>}
+                  </>}
             </p>
           </div>
         </div>
-        <div className="flex flex-wrap gap-2">
-          {errors > 0 && (
-            <Link to="/domains" className={cn(chip, 'bg-danger-soft text-danger-fg hover:brightness-105')}>
-              {t('overview.errorsLink', { count: errors })}
+        <div className="flex flex-wrap items-center gap-2">
+          {failing && (
+            <button type="button" onClick={() => void refreshAttention()} className={buttonClass('secondary', 'sm')}>{t('common.retry')}</button>
+          )}
+          {!failing && a.pendingAgents > 0 && (
+            <Link to="/agents" className="inline-flex min-h-9 items-center rounded-lg bg-warning-soft px-3 py-1.5 text-sm font-medium text-warning-fg hover:brightness-105">
+              {t('overview.reviewPending', { count: a.pendingAgents })}
             </Link>
           )}
-          {degraded > 0 && (
-            <Link to="/agents" className={cn(chip, 'bg-warning-soft text-warning-fg hover:brightness-105')}>
-              {t('overview.degradedLink', { count: degraded })}
-            </Link>
-          )}
-          {offline > 0 && (
-            <Link to="/agents" className={cn(chip, 'bg-surface-2 text-fg-muted hover:text-fg')}>
-              {t('overview.offlineLink', { count: offline })}
-            </Link>
-          )}
-          {pendingAgents > 0 && (
-            <Link to="/agents" className={cn(chip, 'bg-warning-soft text-warning-fg hover:brightness-105')}>
-              {t('overview.reviewPending', { count: pendingAgents })}
-            </Link>
-          )}
+          <AttentionChips attention={a} dim={failing} />
         </div>
       </div>
     </section>

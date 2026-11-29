@@ -43,6 +43,9 @@ type SessionManager struct {
 	// version returns the current server-side session version. Tokens carrying a
 	// lower version are rejected. nil means "no revocation tracking" (version 0).
 	version func() int
+	// revoked reports whether one session (by its unsigned token) was ended on
+	// its own, e.g. by logging out of that browser only. nil = none tracked.
+	revoked func(token string) bool
 }
 
 // NewSessionManager creates a SessionManager with the given HMAC key and the
@@ -76,6 +79,14 @@ func (sm *SessionManager) WithTTLFunc(fn func() time.Duration) *SessionManager {
 // outstanding cookie. Returns the receiver for chaining.
 func (sm *SessionManager) WithVersion(fn func() int) *SessionManager {
 	sm.version = fn
+	return sm
+}
+
+// WithRevocation wires a check for individually revoked sessions: Verify
+// rejects a token for which fn returns true, without touching any other
+// session. Returns the receiver for chaining.
+func (sm *SessionManager) WithRevocation(fn func(token string) bool) *SessionManager {
+	sm.revoked = fn
 	return sm
 }
 
@@ -150,8 +161,35 @@ func (sm *SessionManager) Verify(signedToken string) (string, error) {
 	if sm.now().Unix() >= exp {
 		return "", ErrSessionExpired
 	}
+	if sm.revoked != nil && sm.revoked(token) {
+		return "", ErrSessionRevoked
+	}
 
 	return token, nil
+}
+
+// Expiry returns the expiry embedded in a signed token, without verifying the
+// signature. Callers use it on a token Verify already accepted, to know how
+// long a revocation entry for it has to be kept.
+func Expiry(signedToken string) (time.Time, error) {
+	sigIdx := strings.LastIndex(signedToken, ".")
+	if sigIdx < 0 {
+		return time.Time{}, errors.New("invalid signed token format: missing separator")
+	}
+	payload := signedToken[:sigIdx]
+	metaIdx := strings.LastIndex(payload, ".")
+	if metaIdx < 0 {
+		return time.Time{}, errors.New("invalid signed token format: missing metadata")
+	}
+	metaBytes, err := base64.RawURLEncoding.DecodeString(payload[metaIdx+1:])
+	if err != nil {
+		return time.Time{}, errors.New("invalid signed token format: bad metadata encoding")
+	}
+	_, exp, err := parseMeta(string(metaBytes))
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.Unix(exp, 0), nil
 }
 
 // parseMeta splits the "version:expiryUnix" payload metadata.

@@ -35,6 +35,11 @@ export const glossary: Record<string, GlossaryEntry> = {
     short: 'Approving a server that has registered itself, so NurProxy trusts it and starts managing its proxy + DNS.',
     doc: 'agents',
   },
+  notifications: {
+    term: 'Notifications',
+    short: 'NurProxy sends a message to your webhook, ntfy topic, Discord or Slack channel when a chosen event happens, also while nobody has the dashboard open.',
+    doc: 'notifications',
+  },
   reconciler: {
     term: 'Reconciler',
     short: 'The background loop that keeps DNS records and proxy configs matching your desired settings.',
@@ -77,7 +82,7 @@ export const glossary: Record<string, GlossaryEntry> = {
   },
   server: {
     term: 'Server (upstream)',
-    short: 'A backend address an agent proxies to, like 192.168.1.10. Domains point at a server + port.',
+    short: 'A backend address one agent proxies to, like 192.168.1.10. No port here: each domain sets its own. If two agents reach the same backend, add it on both.',
     doc: 'servers',
   },
   agent: {

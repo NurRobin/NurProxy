@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, type ReactNode } from 'react';
 import { useTranslation, Trans } from 'react-i18next';
-import { Link } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import { api } from '../lib/api';
 import { agentInstallCommand, agentInstallPlaceholders, ORCHESTRATOR_URL_PLACEHOLDER } from '../lib/install';
 import { cn } from '../lib/cn';
@@ -16,6 +16,7 @@ import MultiSelect from '../components/MultiSelect';
 import StatusBadge from '../components/StatusBadge';
 import { CommandBlock } from '../components/CommandBlock';
 import { formatVersion } from '../lib/utils';
+import { useHelp } from '../components/help-context';
 
 interface SetupWizardProps {
   onComplete: () => void;
@@ -54,11 +55,49 @@ interface Summary {
   zones: string[];
   acmeEmail: string;
   agents: string[];
+  servers: number;
+}
+
+// Loose shape check, the same one an <input type="email"> applies: catches
+// "kein-mail" or a missing domain before Let's Encrypt refuses the account.
+const EMAIL_RE = /^[^\s@]+@[^\s@.]+(\.[^\s@.]+)+$/;
+
+// zonesForFqdn returns the zones an agent hostname lies in (edge1.example.com
+// lies in example.com). Those are the zones the agent's A record can go into.
+function zonesForFqdn(fqdn: string, zones: Zone[]): Zone[] {
+  const f = fqdn.trim().toLowerCase().replace(/\.$/, '');
+  return zones.filter((z) => {
+    const n = z.name.toLowerCase();
+    return f === n || f.endsWith(`.${n}`);
+  });
+}
+
+// Wizard progress survives a reload. The server state decides which steps are
+// done; the stored step only remembers how far the user got past skipped ones.
+const PROGRESS_KEY = 'nurproxy-setup-progress';
+
+function readProgress(): { step: number; skipped: StepKey[] } | null {
+  try {
+    const raw = sessionStorage.getItem(PROGRESS_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch { return null; }
+}
+
+function writeProgress(step: number, skipped: Set<StepKey>) {
+  try { sessionStorage.setItem(PROGRESS_KEY, JSON.stringify({ step, skipped: [...skipped] })); } catch { /* storage unavailable */ }
+}
+
+function clearProgress() {
+  try { sessionStorage.removeItem(PROGRESS_KEY); } catch { /* storage unavailable */ }
 }
 
 export default function SetupWizard({ onComplete }: SetupWizardProps) {
   const { t } = useTranslation();
+  const navigate = useNavigate();
+  const { openHelp } = useHelp();
   const [currentStep, setCurrentStep] = useState(0);
+  // False until the server state told us where to resume.
+  const [resumed, setResumed] = useState(false);
   // Steps left with "Skip"; every other step before currentStep counts as done.
   const [skipped, setSkipped] = useState<Set<StepKey>>(new Set());
 
@@ -85,6 +124,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
   const [acmeSaved, setAcmeSaved] = useState('');
   const [acmeSaving, setAcmeSaving] = useState(false);
   const [acmeError, setAcmeError] = useState('');
+  const [acmeTouched, setAcmeTouched] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const [orchestratorUrl, setOrchestratorUrl] = useState(window.location.origin);
   const [agentFqdn, setAgentFqdn] = useState('');
@@ -104,6 +144,34 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
   const [summaryLoaded, setSummaryLoaded] = useState(false);
 
   const [completing, setCompleting] = useState(false);
+
+  // Resume where the server state says the setup stands, so a reload on step 2
+  // neither shows step 1 again nor invites connecting the same account twice.
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([api.listAllZones(), api.getSettings(), api.listAgents()])
+      .then(([zs, settings, ags]) => {
+        if (cancelled) return;
+        const email = settings.find((st) => st.key === 'acme_email')?.value ?? '';
+        const adopted = ags.filter((a) => a.status !== 'pending');
+        if (zs.length > 0) { setZonesCreated(zs.map((z) => z.name)); setProvStep('saved'); }
+        if (email) { setAcmeEmail(email); setAcmeSaved(email); }
+        if (adopted.length > 0) setAdoptedNames(adopted.map((a) => a.name || a.fqdn));
+        const done: Record<StepKey, boolean> = { provider: zs.length > 0, tls: !!email, agent: adopted.length > 0, done: false };
+        const firstOpen = STEPS.findIndex((st) => !done[st.key]);
+        const stored = readProgress();
+        const step = Math.min(Math.max(firstOpen, stored?.step ?? 0), STEPS.length - 1);
+        setCurrentStep(step);
+        setSkipped(new Set((stored?.skipped ?? []).filter((k) => !done[k])));
+      })
+      .catch(() => { /* start at step 1 */ })
+      .finally(() => { if (!cancelled) setResumed(true); });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (resumed) writeProgress(currentStep, skipped);
+  }, [resumed, currentStep, skipped]);
 
   const fetchZones = useCallback(async () => {
     try { setZones(await api.listAllZones()); } catch { /* ignore */ }
@@ -130,12 +198,15 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     if (stepKey !== 'done') return;
     let cancelled = false;
     Promise.all([api.listAllZones(), api.getSettings(), api.listAgents()])
-      .then(([zs, settings, ags]) => {
+      .then(async ([zs, settings, ags]) => {
+        const managed = ags.filter((a) => a.status !== 'pending');
+        const servers = await Promise.all(managed.map((a) => api.listServers(a.id).catch(() => [])));
         if (cancelled) return;
         setServerSummary({
           zones: zs.map((z) => z.name),
           acmeEmail: settings.find((s) => s.key === 'acme_email')?.value ?? '',
-          agents: ags.filter((a) => a.status !== 'pending').map((a) => a.name || a.fqdn),
+          agents: managed.map((a) => a.name || a.fqdn),
+          servers: servers.reduce((n, list) => n + list.length, 0),
         });
       })
       .catch(() => { /* fall back to what this session did */ })
@@ -192,10 +263,16 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     setProvSaveLoading(true);
     setProvError('');
     try {
-      const provider = await api.createProvider({ type: provType, name: provType, config: { api_token: provApiToken } });
-      const zonesToCreate = provZones.filter((z) => selectedZones.has(z.id)).map((z) => ({ external_id: z.id, name: z.name }));
-      const created = await api.createZonesBatch({ provider_id: provider.id, zones: zonesToCreate });
-      setZonesCreated(created.map((z) => z.name));
+      const chosen = provZones.filter((z) => selectedZones.has(z.id)).map((z) => ({ external_id: z.id, name: z.name }));
+      // Zones that are already connected (the same token entered again) are
+      // reused; a provider is only added for zones that are new.
+      const known = new Set((await api.listAllZones()).map((z) => z.external_id));
+      const fresh = chosen.filter((z) => !known.has(z.external_id));
+      if (fresh.length > 0) {
+        const provider = await api.createProvider({ type: provType, name: provType, config: { api_token: provApiToken } });
+        await api.createZonesBatch({ provider_id: provider.id, zones: fresh });
+      }
+      setZonesCreated(chosen.map((z) => z.name));
       setProvStep('saved');
     } catch (err) {
       setProvError(err instanceof Error ? err.message.replace(/^API error \d+:\s*/, '') : t('setup.saveFailed'));
@@ -209,6 +286,8 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     // An empty field means "skip": nothing is written, so an address that was
     // set before the wizard ran is not wiped.
     if (!email) { skipStep(); return; }
+    setAcmeTouched(true);
+    if (!EMAIL_RE.test(email)) return;
     setAcmeSaving(true);
     setAcmeError('');
     try {
@@ -223,10 +302,16 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     }
   }
 
-  function startAdopt(agent: Agent) {
+  async function startAdopt(agent: Agent) {
     setAdoptingId(agent.id);
     setAdoptName(agent.fqdn);
-    setAdoptZoneIds(new Set());
+    // Preselect the zones the agent's hostname lies in, or the only zone there
+    // is: approving without a zone leaves the agent without its A record.
+    const zs = zones.length > 0 ? zones : await api.listAllZones().catch(() => [] as Zone[]);
+    if (zs !== zones) setZones(zs);
+    const match = zonesForFqdn(agent.fqdn, zs);
+    const pre = match.length > 0 ? match : zs.length === 1 ? zs : [];
+    setAdoptZoneIds(new Set(pre.map((z) => z.id)));
     setAdoptDnsMode('static');
     setAdoptError('');
   }
@@ -252,9 +337,12 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     }
   }
 
-  async function handleFinish() {
+  async function handleFinish(next?: string) {
     setCompleting(true);
     try { await api.updateSetting('setup_complete', 'true'); } catch { /* proceed anyway */ }
+    clearProgress();
+    // The dashboard's router starts from the current URL once the wizard is gone.
+    if (next) navigate(next);
     onComplete();
   }
 
@@ -269,7 +357,15 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
 
   const pendingAgents = agents.filter((a) => a.status === 'pending');
 
-  const summary: Summary = serverSummary ?? { zones: zonesCreated, acmeEmail: acmeSaved, agents: adoptedNames };
+  const summary: Summary = serverSummary ?? { zones: zonesCreated, acmeEmail: acmeSaved, agents: adoptedNames, servers: 0 };
+  // A domain needs an agent; without a server the domain dialog has nothing to
+  // point at, so the first stop is adding one and the domain follows from there.
+  const firstDomainPath = summary.servers > 0 ? '/domains?new=1' : '/servers?add=1&next=domain';
+  const acmeInvalid = acmeEmail.trim() !== '' && !EMAIL_RE.test(acmeEmail.trim());
+  const adoptAgent = agents.find((a) => a.id === adoptingId);
+  const adoptOutsideZones = !!adoptAgent && adoptZoneIds.size > 0
+    && zonesForFqdn(adoptAgent.fqdn, zones.filter((z) => adoptZoneIds.has(z.id))).length === 0;
+  const helpLink = 'font-medium text-accent hover:underline';
   const allConfigured = summary.zones.length > 0 && !!summary.acmeEmail && summary.agents.length > 0;
 
   return (
@@ -281,7 +377,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
           <BrandMark size={34} />
           <h1 className="mt-3 font-display text-2xl font-bold tracking-tight text-fg">{t('setup.title')}</h1>
           <p className="mt-1.5 text-sm text-fg-muted">
-            <Trans i18nKey="setup.intro" components={[<Link to="/help/getting-started" className="font-medium text-accent hover:underline" />]} />
+            <Trans i18nKey="setup.intro" components={[<button type="button" onClick={() => openHelp('getting-started')} className={helpLink} />]} />
           </p>
         </div>
 
@@ -341,8 +437,11 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
         </ol>
 
         <div className="rounded-xl border border-border bg-surface p-5 shadow-card sm:p-6">
+          {!resumed && (
+            <div className="flex justify-center py-16 text-fg-muted"><Spinner className="h-6 w-6" /></div>
+          )}
           {/* STEP 1 — provider */}
-          {stepKey === 'provider' && (
+          {resumed && stepKey === 'provider' && (
             <div className="space-y-5">
               <StepHeading title={t('setup.providerTitle')} sub={t('setup.providerSub')} />
 
@@ -383,7 +482,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                         <a href={CF_TOKEN_URL} target="_blank" rel="noreferrer" className="font-medium text-accent hover:underline" />,
                         <strong className="font-semibold text-fg" />,
                         <strong className="font-semibold text-fg" />,
-                        <Link to="/help/cloudflare-token" className="font-medium text-accent hover:underline" />,
+                        <button type="button" onClick={() => openHelp('cloudflare-token')} className={helpLink} />,
                       ]}
                     />
                   </Callout>
@@ -437,23 +536,29 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
           )}
 
           {/* STEP 2 — TLS / ACME contact email */}
-          {stepKey === 'tls' && (
+          {resumed && stepKey === 'tls' && (
             <div className="space-y-5">
               <StepHeading title={t('setup.tlsTitle')} sub={t('setup.tlsSub')} />
 
               {acmeError && <div role="alert"><Callout tone="danger">{acmeError}</Callout></div>}
 
               <div>
-                <Field label={t('setup.tlsEmailLabel')} htmlFor="wiz-acme" hint={t('setup.tlsEmailHelp')}>
+                <Field label={t('setup.tlsEmailLabel')} htmlFor="wiz-acme">
                   <Input
                     id="wiz-acme"
                     type="email"
                     value={acmeEmail}
                     onChange={(e) => { setAcmeEmail(e.target.value); setAcmeError(''); }}
+                    onBlur={() => setAcmeTouched(true)}
                     onKeyDown={(e) => { if (e.key === 'Enter') handleSaveAcme(); }}
                     placeholder="you@example.com"
                     autoComplete="email"
+                    aria-invalid={acmeTouched && acmeInvalid ? true : undefined}
+                    aria-describedby="wiz-acme-hint"
                   />
+                  <p id="wiz-acme-hint" className={cn('mt-1.5 text-xs', acmeTouched && acmeInvalid ? 'text-danger-fg' : 'text-fg-faint')}>
+                    {acmeTouched && acmeInvalid ? t('setup.tlsEmailInvalid') : t('setup.tlsEmailHelp')}
+                  </p>
                 </Field>
                 <p className="mt-3 flex gap-2 text-xs leading-5 text-fg-muted">
                   <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -462,13 +567,17 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
               </div>
 
               <WizardFooter onBack={goBack}>
-                <Button onClick={handleSaveAcme} loading={acmeSaving}>{t('common.continue')}</Button>
+                {acmeEmail.trim() === '' ? (
+                  <Button variant="secondary" onClick={skipStep}>{t('setup.tlsSkip')}</Button>
+                ) : (
+                  <Button onClick={handleSaveAcme} loading={acmeSaving} disabled={acmeTouched && acmeInvalid}>{t('common.continue')}</Button>
+                )}
               </WizardFooter>
             </div>
           )}
 
           {/* STEP 3 — agent */}
-          {stepKey === 'agent' && (
+          {resumed && stepKey === 'agent' && (
             <div className="space-y-5">
               <StepHeading title={t('setup.agentTitle')} sub={t('setup.agentSub')} />
 
@@ -529,7 +638,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                             <li>{t('setup.troubleFirewall')}</li>
                             <li>{t('setup.troubleLogs')}</li>
                           </ul>
-                          <Link to="/help/agent-reachability" className="mt-1.5 inline-block font-medium underline">{t('setup.troubleGuide')}</Link>
+                          <button type="button" onClick={() => openHelp('agent-reachability')} className="mt-1.5 inline-block font-medium underline">{t('setup.troubleGuide')}</button>
                         </Callout>
                       </div>
                     )}
@@ -570,6 +679,11 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                               emptyHint={t('setup.noZonesYet')}
                             />
                           </Field>
+                          {zones.length > 0 && (adoptZoneIds.size === 0 || adoptOutsideZones) && (
+                            <Callout tone="warning">
+                              {adoptZoneIds.size === 0 ? t('setup.adoptNoZone') : t('setup.adoptOutsideZone', { fqdn: agent.fqdn })}
+                            </Callout>
+                          )}
                           <Field label={t('setup.dnsMode')} help="dns-mode">
                             <div className="flex gap-4">
                               <label className="flex min-h-8 cursor-pointer items-center gap-2 text-sm text-fg">
@@ -604,10 +718,10 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
           )}
 
           {/* STEP 4 — done */}
-          {stepKey === 'done' && !summaryLoaded && (
+          {resumed && stepKey === 'done' && !summaryLoaded && (
             <div className="flex justify-center py-16 text-fg-muted"><Spinner className="h-6 w-6" /></div>
           )}
-          {stepKey === 'done' && summaryLoaded && (
+          {resumed && stepKey === 'done' && summaryLoaded && (
             <div>
               <div className="text-center">
                 <div
@@ -631,7 +745,14 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
               </ul>
               {!allConfigured && <p className="mt-3 text-xs text-fg-muted">{t('setup.addLater')}</p>}
 
-              <Button onClick={handleFinish} loading={completing} className="mt-6 w-full">{t('setup.goDashboard')}</Button>
+              {summary.agents.length > 0 ? (
+                <div className="mt-6 flex flex-col gap-2">
+                  <Button onClick={() => handleFinish(firstDomainPath)} loading={completing} className="w-full">{t('setup.firstDomain')}</Button>
+                  <Button variant="ghost" onClick={() => handleFinish()} disabled={completing} className="w-full">{t('setup.goDashboard')}</Button>
+                </div>
+              ) : (
+                <Button onClick={() => handleFinish()} loading={completing} className="mt-6 w-full">{t('setup.goDashboard')}</Button>
+              )}
             </div>
           )}
         </div>

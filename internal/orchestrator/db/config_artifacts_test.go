@@ -180,11 +180,11 @@ func TestConfigArtifact_AppendVersion_noPhantomVersionOnReserialization(t *testi
 	if got.LiveVersion != 1 {
 		t.Errorf("LiveVersion = %d, want 1 (no phantom version)", got.LiveVersion)
 	}
-	// The stored content is the original — we did not rewrite it with the
-	// re-serialized bytes (they are semantically identical, so it doesn't matter,
-	// and not rewriting keeps the checksum stable).
-	if got.Content != art.Content {
-		t.Errorf("content was rewritten on no-op append: %q", got.Content)
+	// The stored bytes follow the host's form (no new version): the agent's
+	// heartbeat checksums the bytes it applied, so keeping the old byte layout
+	// would read as checksum-only drift on the next beat.
+	if got.Content != reserialized || got.Checksum != ChecksumContent(reserialized) {
+		t.Errorf("stored bytes do not follow the host's form: %q", got.Content)
 	}
 
 	versions, err := d.ListConfigArtifactVersions("art-1")

@@ -4,11 +4,12 @@ import { ChevronRight, CircleCheck, TriangleAlert } from 'lucide-react';
 import type { Agent, HardRecoveryPlan, RecoveryDiagnostic, RecoveryHelperStatus, RecoveryOperation } from '../lib/types';
 import { api } from '../lib/api';
 import { formatRelativeTime } from '../lib/utils';
-import { diagnosticActionVisible, diagnosticBreaker, diagnosticLocation, diagnosticResolutionLabelKey, diagnosticStateLabelKey, hardPlanAvailability, newestHardPlan, recoveryErrorCode, recoveryHistory, RecoveryHistoryCardSummary, recoveryOperationTerminal, repairAvailability } from '../lib/recovery-ui';
+import { diagnosticActionVisible, diagnosticBreaker, diagnosticLocation, diagnosticResolutionLabelKey, diagnosticStateLabelKey, hardPlanAvailability, helperBootstrapCommand, newestHardPlan, parseHelperHello, recoveryErrorCode, recoveryHistory, RecoveryHistoryCardSummary, recoveryOperationTerminal, repairAvailability, type RecoveryErrorKind } from '../lib/recovery-ui';
 import { usePolling } from '../lib/usePolling';
 import { useToast, errMessage } from './toast-context';
 import Button from './Button';
 import Callout from './Callout';
+import { CommandBlock } from './CommandBlock';
 import ConfirmDialog from './ConfirmDialog';
 import { Select, Textarea } from './Field';
 
@@ -64,14 +65,17 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
   const [loadError, setLoadError] = useState('');
   const [repair, setRepair] = useState<RecoveryDiagnostic | null>(null);
   const [repairing, setRepairing] = useState(false);
-  const [operationError, setOperationError] = useState<{ code: string; message: string } | null>(null);
+  // Which action failed decides the title: a failed repair, a refused
+  // privileged-plan confirmation and a rejected helper enrollment are different
+  // problems with different next steps. Enrollment errors sit at the paste field.
+  const [operationError, setOperationError] = useState<{ kind: RecoveryErrorKind; code: string; message: string } | null>(null);
   const [policySaving, setPolicySaving] = useState(false);
   const [hardConfirm, setHardConfirm] = useState<{ plan: HardRecoveryPlan; phase: 1 | 2 } | null>(null);
   const [hardConfirming, setHardConfirming] = useState(false);
   const [helperHello, setHelperHello] = useState('');
   const [helperEnrolling, setHelperEnrolling] = useState(false);
   const [enrollOpen, setEnrollOpen] = useState(false);
-  const [helloMissing, setHelloMissing] = useState(false);
+  const [helloError, setHelloError] = useState('');
 
   const fetchRecovery = useCallback(async () => {
     try {
@@ -113,7 +117,7 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
       await fetchRecovery();
     } catch (error) {
       const code = recoveryErrorCode(error);
-      setOperationError({ code, message: errMessage(error, t('recovery.repairFailed')) });
+      setOperationError({ kind: 'repair', code, message: errMessage(error, t('recovery.repairFailed')) });
       setRepair(null);
     } finally {
       setRepairing(false);
@@ -151,7 +155,7 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
       toast.success(t(hardConfirm.phase === 1 ? 'recovery.hardFirstConfirmed' : 'recovery.hardExecutionAuthorized'));
       await fetchRecovery();
     } catch (error) {
-      setOperationError({ code: recoveryErrorCode(error), message: errMessage(error, t('recovery.hardConfirmFailed')) });
+      setOperationError({ kind: 'hard', code: recoveryErrorCode(error), message: errMessage(error, t('recovery.hardConfirmFailed')) });
       setHardConfirm(null);
     } finally {
       setHardConfirming(false);
@@ -159,20 +163,21 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
   }
 
   async function enrollHelper() {
-    if (helperHello.trim() === '') {
-      setHelloMissing(true);
+    const parsed = parseHelperHello(helperHello);
+    if (!parsed.ok) {
+      setHelloError(parsed.reason === 'empty' ? t('recovery.helperHelloRequired') : t('recovery.helperHelloInvalid', { detail: parsed.detail }));
       return;
     }
     setHelperEnrolling(true);
     setOperationError(null);
+    setHelloError('');
     try {
-      const signedHello = JSON.parse(helperHello) as unknown;
-      await api.enrollRecoveryHelper(agent.id, signedHello);
+      await api.enrollRecoveryHelper(agent.id, parsed.value);
       setHelperHello('');
       toast.success(t('recovery.helperEnrolled'));
       await fetchRecovery();
     } catch (error) {
-      setOperationError({ code: recoveryErrorCode(error), message: errMessage(error, t('recovery.helperEnrollFailed')) });
+      setHelloError(errMessage(error, t('recovery.helperEnrollFailed')));
     } finally {
       setHelperEnrolling(false);
     }
@@ -182,10 +187,144 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
     ? 'inherit'
     : agent.safe_auto_repair_override ? 'enabled' : 'disabled';
 
+  const activeDiagnostics = diagnostics.filter((diagnostic) => activeIDs.has(diagnostic.id));
+  const resolvedDiagnostics = diagnostics.filter((diagnostic) => !activeIDs.has(diagnostic.id));
+
+  function renderDiagnostic(diagnostic: RecoveryDiagnostic) {
+    const isActive = activeIDs.has(diagnostic.id);
+    const related = recoveryHistory(operations, diagnostic.id);
+    const availability = isActive
+      ? repairAvailability(agent, diagnostic, operations)
+      : { enabled: false, reason: 'diagnostic_resolved' };
+    const location = diagnosticLocation(diagnostic);
+    const breaker = diagnosticBreaker(diagnostic);
+    const validationEscape = breaker.open && breaker.reason === 'rollback_failed_latched';
+    const hardPlan = newestHardPlan(hardPlans, diagnostic.id);
+    const hardAvailability = hardPlanAvailability(diagnostic, hardPlan);
+    const resolutionLabelKey = diagnosticResolutionLabelKey(diagnostic);
+    return (
+      <article key={diagnostic.id} className="rounded-lg border border-border bg-surface-2 p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className={`rounded px-2 py-0.5 text-xs font-semibold ${isActive ? 'bg-warning-soft text-warning-fg' : 'bg-success-soft text-success-fg'}`}>
+                {t(diagnosticStateLabelKey(isActive))}
+              </span>
+              {isActive && (
+                <span className={`rounded px-2 py-0.5 text-xs font-medium ${
+                  severityTone(diagnostic.severity) === 'danger' ? 'bg-danger-soft text-danger-fg' :
+                  severityTone(diagnostic.severity) === 'warning' ? 'bg-warning-soft text-warning-fg' : 'bg-info-soft text-info-fg'
+                }`}>{t(`recovery.severity.${diagnostic.severity}`)}</span>
+              )}
+              <code className="font-mono text-xs text-fg-faint">{diagnostic.code}</code>
+            </div>
+            <p className="mt-2 font-medium text-fg">{diagnostic.summary}</p>
+            <p className="mt-1 text-xs text-fg-faint">
+              {t('recovery.ownership')}: {t(`recovery.ownershipValues.${diagnostic.ownership}`)}
+              {diagnostic.ownership_confidence && ` (${t(`recovery.ownershipConfidence.${diagnostic.ownership_confidence}`)})`}
+              {' · '}{diagnostic.subsystem} · {t('recovery.lastSeen')} {formatRelativeTime(diagnostic.last_seen_at)} · {t('recovery.occurrences', { count: diagnostic.occurrences })}
+            </p>
+            {!isActive && resolutionLabelKey && (
+              <p className="mt-2 text-xs font-medium text-success-fg">{t('recovery.resolvedBecause')}: {t(resolutionLabelKey)}</p>
+            )}
+            {related[0] && (
+              <p className="mt-2 text-xs text-fg-muted"><RecoveryHistoryCardSummary operation={related[0]} translate={(key) => t(key)} formatTime={formatRelativeTime} /></p>
+            )}
+          </div>
+          {diagnosticActionVisible(diagnostic) && (
+            diagnostic.hard_change ? (
+              <Button
+                size="sm"
+                disabled={!hardAvailability.enabled || !hardPlan || !hardAvailability.phase}
+                onClick={() => hardPlan && hardAvailability.phase && setHardConfirm({ plan: hardPlan, phase: hardAvailability.phase })}
+                title={hardAvailability.reason ? t(`recovery.reasons.${hardAvailability.reason}`, { defaultValue: hardAvailability.reason }) : undefined}
+              >
+                {hardPlan && hardAvailability.phase
+                  ? t(hardAvailability.phase === 1 ? `recovery.hardActions.${hardPlan.action}` : 'recovery.hardConfirmAction', { action: t(`recovery.hardActions.${hardPlan.action}`) })
+                  : t('recovery.hardDisabled')}
+              </Button>
+            ) : (
+              <Button size="sm" disabled={!availability.enabled} onClick={() => setRepair(diagnostic)} title={availability.reason ? t(`recovery.reasons.${availability.reason}`) : undefined}>
+                {diagnostic.ownership !== 'nurproxy' || !diagnostic.proposed_action
+                  ? t('recovery.hardDisabled')
+                  : validationEscape ? t('recovery.validateRepair') : t('recovery.repair')}
+              </Button>
+            )
+          )}
+        </div>
+
+        {isActive && diagnostic.hard_change && !hardAvailability.enabled && hardAvailability.reason && (
+          <p className="mt-3 text-xs text-fg-muted">{t(`recovery.reasons.${hardAvailability.reason}`, { defaultValue: diagnostic.repair_refusal_code || hardAvailability.reason })}</p>
+        )}
+        {isActive && !diagnostic.hard_change && !availability.enabled && availability.reason && (
+          <p className="mt-3 text-xs text-fg-muted">{t(`recovery.reasons.${availability.reason}`)}</p>
+        )}
+
+        {diagnostic.hard_change && hardPlan && (
+          <div className="mt-3 rounded border border-warning-border bg-warning-soft p-3 text-xs">
+            <p className="font-semibold text-warning-fg">{t(`recovery.hardActions.${hardPlan.action}`)}</p>
+            <p className="mt-1 text-fg-muted">{t('recovery.hardTarget')}: <code>{hardPlan.logical_target}</code> · {t('recovery.rollback')}: {hardPlan.rollback_coverage}</p>
+            <ol className="mt-2 list-decimal space-y-1 pl-5 text-fg-muted">
+              {hardPlan.signed_plan.envelope.payload.steps.map((step, index) => <li key={`${step.kind}-${index}`}>{step.summary}</li>)}
+            </ol>
+            <p className="mt-2 break-all font-mono text-fg-faint">{t('recovery.planHash')}: {hardPlan.display_plan_hash}</p>
+            <p className="mt-1 text-fg-faint">{t('recovery.planExpires')}: {new Date(hardPlan.expires_at).toLocaleString()} · {t('recovery.confirmations')}: {hardPlan.confirmation_event_ids.length}/2</p>
+          </div>
+        )}
+
+        {breaker.open && (
+          <div className="mt-3"><Callout tone="danger" title={t('recovery.breakerOpen')}>
+            <p>{t(`recovery.breakerReasons.${breaker.reason ?? 'failure_threshold'}`)}</p>
+            {breaker.expires_at && <p className="mt-1 text-xs">{t('recovery.breakerExpires', { time: new Date(breaker.expires_at).toLocaleString() })}</p>}
+            {validationEscape && <p className="mt-1 font-semibold">{t('recovery.manualValidationEscape')}</p>}
+          </Callout></div>
+        )}
+
+        <details className="group mt-4 border-t border-border pt-3">
+          <summary className="flex cursor-pointer list-none items-center gap-1 text-sm font-medium text-fg-muted hover:text-fg [&::-webkit-details-marker]:hidden">
+            <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
+            {t('recovery.viewDetails')}
+          </summary>
+          <div className="mt-3 space-y-3">
+            <dl className="grid gap-2 text-xs sm:grid-cols-2">
+              <div><dt className="text-fg-faint">{t('recovery.firstSeen')}</dt><dd className="text-fg-muted">{new Date(diagnostic.first_seen_at).toLocaleString()}</dd></div>
+              <div><dt className="text-fg-faint">{t('recovery.lastSeen')}</dt><dd className="text-fg-muted">{new Date(diagnostic.last_seen_at).toLocaleString()}</dd></div>
+              {diagnostic.resolved_at && <div><dt className="text-fg-faint">{t('recovery.resolvedAt')}</dt><dd className="text-fg-muted">{new Date(diagnostic.resolved_at).toLocaleString()}</dd></div>}
+              {diagnostic.resolution_operation_id && <div><dt className="text-fg-faint">{t('recovery.resolutionOperation')}</dt><dd className="break-all font-mono text-fg-muted">{diagnostic.resolution_operation_id}</dd></div>}
+            </dl>
+            <p className="break-all font-mono text-xs text-fg-faint">{t('recovery.fingerprint')}: {diagnostic.resource_fingerprint}</p>
+            {location && <p className="break-all font-mono text-xs text-fg-muted">{t('recovery.location')}: {location}</p>}
+            {diagnostic.evidence && (
+              <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded bg-surface px-3 py-2 font-mono text-xs text-fg-muted">{diagnostic.evidence}</pre>
+            )}
+            {diagnostic.affected_paths.length > 0 && (
+              <div>
+                <p className="text-xs font-medium text-fg-muted">{t('recovery.affectedPaths')}</p>
+                <ul className="mt-1 space-y-1">{diagnostic.affected_paths.map((path) => <li key={path}><code className="break-all font-mono text-xs text-fg-faint">{path}</code></li>)}</ul>
+              </div>
+            )}
+            {related.length > 0 && (
+              <div>
+                <p className="text-sm font-medium text-fg">{t('recovery.history', { count: related.length })}</p>
+                <div className="mt-2 space-y-2">
+                  {related.map((operation) => (
+                    <details key={operation.operation_id} className="rounded border border-border bg-surface p-3">
+                      <summary className="cursor-pointer text-sm font-medium text-fg-muted"><RecoveryHistoryCardSummary operation={operation} translate={(key) => t(key)} formatTime={formatRelativeTime} /></summary>
+                      <OperationDetails operation={operation} />
+                    </details>
+                  ))}
+                </div>
+              </div>
+            )}
+            </div>
+        </details>
+      </article>
+    );
+  }
+
   return (
     <section className="mt-6 border-t border-border pt-6" aria-live={nonTerminal ? 'polite' : undefined}>
       <h3 className="text-base font-semibold text-fg">{t('recovery.title')}</h3>
-      <p className="mt-0.5 text-sm text-fg-muted">{t('recovery.subtitle')}</p>
 
       <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1.5">
         <label className="text-sm text-fg" htmlFor={`recovery-policy-${agent.id}`}>{t('recovery.agentPolicy')}</label>
@@ -232,29 +371,34 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
             <TriangleAlert className="mt-0.5 h-4 w-4 flex-shrink-0 text-warning-fg" aria-hidden="true" />
             <div className="min-w-0 flex-1">
               <p className="font-medium text-fg">{t('recovery.helperEnrollmentTitle')}</p>
-              <p className="mt-0.5 text-fg-muted">{t('recovery.helperEnrollmentBody')}</p>
               {!enrollOpen ? (
                 <Button className="mt-3" variant="secondary" size="sm" onClick={() => setEnrollOpen(true)}>
                   {t('recovery.helperEnrollOpen')}
                 </Button>
               ) : (
-                <div className="mt-3">
+                <div className="mt-3 space-y-3">
+                  <CommandBlock
+                    text={helperBootstrapCommand(window.location.origin, agent.proxy_detection?.kind)}
+                    label={t('recovery.helperBootstrapLabel')}
+                    explanation={t('recovery.helperEnrollmentBody')}
+                  />
                   <Textarea
                     value={helperHello}
-                    onChange={(event) => { setHelperHello(event.target.value); setHelloMissing(false); }}
+                    onChange={(event) => { setHelperHello(event.target.value); setHelloError(''); }}
                     rows={5}
                     className="font-mono sm:text-xs"
                     spellCheck={false}
                     aria-label={t('recovery.helperEnrollmentPlaceholder')}
-                    aria-invalid={helloMissing || undefined}
+                    aria-invalid={helloError ? true : undefined}
+                    aria-describedby={helloError ? `helper-hello-error-${agent.id}` : undefined}
                     placeholder={t('recovery.helperEnrollmentPlaceholder')}
                   />
-                  {helloMissing && <p className="mt-1.5 text-xs text-danger-fg">{t('recovery.helperHelloRequired')}</p>}
-                  <div className="mt-3 flex flex-wrap gap-2">
+                  {helloError && <p id={`helper-hello-error-${agent.id}`} role="alert" className="-mt-1.5 break-words text-xs text-danger-fg">{helloError}</p>}
+                  <div className="flex flex-wrap gap-2">
                     <Button size="sm" loading={helperEnrolling} onClick={enrollHelper}>
                       {t('recovery.helperEnrollAction')}
                     </Button>
-                    <Button variant="ghost" size="sm" onClick={() => { setEnrollOpen(false); setHelloMissing(false); }}>
+                    <Button variant="ghost" size="sm" onClick={() => { setEnrollOpen(false); setHelloError(''); }}>
                       {t('common.cancel')}
                     </Button>
                   </div>
@@ -286,7 +430,7 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
         </Callout></div>
       )}
       {operationError && (
-        <div className="mt-4"><Callout tone="danger" title={t('recovery.repairFailed')}>
+        <div className="mt-4"><Callout tone="danger" title={t(operationError.kind === 'hard' ? 'recovery.hardConfirmFailed' : 'recovery.repairFailed')}>
           <p>{operationError.message}</p>
           <code className="mt-1 block font-mono text-xs">{operationError.code}</code>
         </Callout></div>
@@ -295,143 +439,29 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
 
       {loading ? (
         <p className="mt-4 text-sm text-fg-muted">{t('common.loading')}</p>
-      ) : diagnostics.length === 0 && (managedBreaker?.open || managedLeftovers) ? null : diagnostics.length === 0 ? (
-        <div className="mt-4 flex gap-2.5 text-sm">
-          <CircleCheck className="mt-0.5 h-4 w-4 flex-shrink-0 text-success-fg" aria-hidden="true" />
-          <p className="min-w-0 text-fg-muted"><span className="font-medium text-fg">{t('recovery.healthy')}.</span> {t('recovery.healthyBody')}</p>
-        </div>
       ) : (
-        <div className="mt-4 space-y-3">
-          {diagnostics.map((diagnostic) => {
-            const isActive = activeIDs.has(diagnostic.id);
-            const related = recoveryHistory(operations, diagnostic.id);
-            const availability = isActive
-              ? repairAvailability(agent, diagnostic, operations)
-              : { enabled: false, reason: 'diagnostic_resolved' };
-            const location = diagnosticLocation(diagnostic);
-            const breaker = diagnosticBreaker(diagnostic);
-            const validationEscape = breaker.open && breaker.reason === 'rollback_failed_latched';
-            const hardPlan = newestHardPlan(hardPlans, diagnostic.id);
-            const hardAvailability = hardPlanAvailability(diagnostic, hardPlan);
-            const resolutionLabelKey = diagnosticResolutionLabelKey(diagnostic);
-            return (
-              <article key={diagnostic.id} className="rounded-lg border border-border bg-surface-2 p-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className={`rounded px-2 py-0.5 text-xs font-semibold ${isActive ? 'bg-warning-soft text-warning-fg' : 'bg-success-soft text-success-fg'}`}>
-                        {t(diagnosticStateLabelKey(isActive))}
-                      </span>
-                      <span className={`rounded px-2 py-0.5 text-xs font-medium ${
-                        severityTone(diagnostic.severity) === 'danger' ? 'bg-danger-soft text-danger-fg' :
-                        severityTone(diagnostic.severity) === 'warning' ? 'bg-warning-soft text-warning-fg' : 'bg-info-soft text-info-fg'
-                      }`}>{t(`recovery.severity.${diagnostic.severity}`)}</span>
-                      <code className="font-mono text-xs text-fg-faint">{diagnostic.code}</code>
-                    </div>
-                    <p className="mt-2 font-medium text-fg">{diagnostic.summary}</p>
-                    <p className="mt-1 text-xs text-fg-faint">
-                      {t('recovery.ownership')}: {t(`recovery.ownershipValues.${diagnostic.ownership}`)}
-                      {diagnostic.ownership_confidence && ` (${t(`recovery.ownershipConfidence.${diagnostic.ownership_confidence}`)})`}
-                      {' · '}{diagnostic.subsystem} · {t('recovery.lastSeen')} {formatRelativeTime(diagnostic.last_seen_at)} · {t('recovery.occurrences', { count: diagnostic.occurrences })}
-                    </p>
-                    {!isActive && resolutionLabelKey && (
-                      <p className="mt-2 text-xs font-medium text-success-fg">{t('recovery.resolvedBecause')}: {t(resolutionLabelKey)}</p>
-                    )}
-                    {related[0] && (
-                      <p className="mt-2 text-xs text-fg-muted"><RecoveryHistoryCardSummary operation={related[0]} translate={(key) => t(key)} formatTime={formatRelativeTime} /></p>
-                    )}
-                  </div>
-                  {diagnosticActionVisible(diagnostic) && (
-                    diagnostic.hard_change ? (
-                      <Button
-                        size="sm"
-                        disabled={!hardAvailability.enabled || !hardPlan || !hardAvailability.phase}
-                        onClick={() => hardPlan && hardAvailability.phase && setHardConfirm({ plan: hardPlan, phase: hardAvailability.phase })}
-                        title={hardAvailability.reason ? t(`recovery.reasons.${hardAvailability.reason}`, { defaultValue: hardAvailability.reason }) : undefined}
-                      >
-                        {hardPlan && hardAvailability.phase
-                          ? t(hardAvailability.phase === 1 ? `recovery.hardActions.${hardPlan.action}` : 'recovery.hardConfirmAction', { action: t(`recovery.hardActions.${hardPlan.action}`) })
-                          : t('recovery.hardDisabled')}
-                      </Button>
-                    ) : (
-                      <Button size="sm" disabled={!availability.enabled} onClick={() => setRepair(diagnostic)} title={availability.reason ? t(`recovery.reasons.${availability.reason}`) : undefined}>
-                        {diagnostic.ownership !== 'nurproxy' || !diagnostic.proposed_action
-                          ? t('recovery.hardDisabled')
-                          : validationEscape ? t('recovery.validateRepair') : t('recovery.repair')}
-                      </Button>
-                    )
-                  )}
-                </div>
-
-                {isActive && diagnostic.hard_change && !hardAvailability.enabled && hardAvailability.reason && (
-                  <p className="mt-3 text-xs text-fg-muted">{t(`recovery.reasons.${hardAvailability.reason}`, { defaultValue: diagnostic.repair_refusal_code || hardAvailability.reason })}</p>
-                )}
-                {isActive && !diagnostic.hard_change && !availability.enabled && availability.reason && (
-                  <p className="mt-3 text-xs text-fg-muted">{t(`recovery.reasons.${availability.reason}`)}</p>
-                )}
-
-                {diagnostic.hard_change && hardPlan && (
-                  <div className="mt-3 rounded border border-warning-border bg-warning-soft p-3 text-xs">
-                    <p className="font-semibold text-warning-fg">{t(`recovery.hardActions.${hardPlan.action}`)}</p>
-                    <p className="mt-1 text-fg-muted">{t('recovery.hardTarget')}: <code>{hardPlan.logical_target}</code> · {t('recovery.rollback')}: {hardPlan.rollback_coverage}</p>
-                    <ol className="mt-2 list-decimal space-y-1 pl-5 text-fg-muted">
-                      {hardPlan.signed_plan.envelope.payload.steps.map((step, index) => <li key={`${step.kind}-${index}`}>{step.summary}</li>)}
-                    </ol>
-                    <p className="mt-2 break-all font-mono text-fg-faint">{t('recovery.planHash')}: {hardPlan.display_plan_hash}</p>
-                    <p className="mt-1 text-fg-faint">{t('recovery.planExpires')}: {new Date(hardPlan.expires_at).toLocaleString()} · {t('recovery.confirmations')}: {hardPlan.confirmation_event_ids.length}/2</p>
-                  </div>
-                )}
-
-                {breaker.open && (
-                  <div className="mt-3"><Callout tone="danger" title={t('recovery.breakerOpen')}>
-                    <p>{t(`recovery.breakerReasons.${breaker.reason ?? 'failure_threshold'}`)}</p>
-                    {breaker.expires_at && <p className="mt-1 text-xs">{t('recovery.breakerExpires', { time: new Date(breaker.expires_at).toLocaleString() })}</p>}
-                    {validationEscape && <p className="mt-1 font-semibold">{t('recovery.manualValidationEscape')}</p>}
-                  </Callout></div>
-                )}
-
-                <details className="group mt-4 border-t border-border pt-3">
-                  <summary className="flex cursor-pointer list-none items-center gap-1 text-sm font-medium text-fg-muted hover:text-fg [&::-webkit-details-marker]:hidden">
-                    <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
-                    {t('recovery.viewDetails')}
-                  </summary>
-                  <div className="mt-3 space-y-3">
-                    <dl className="grid gap-2 text-xs sm:grid-cols-2">
-                      <div><dt className="text-fg-faint">{t('recovery.firstSeen')}</dt><dd className="text-fg-muted">{new Date(diagnostic.first_seen_at).toLocaleString()}</dd></div>
-                      <div><dt className="text-fg-faint">{t('recovery.lastSeen')}</dt><dd className="text-fg-muted">{new Date(diagnostic.last_seen_at).toLocaleString()}</dd></div>
-                      {diagnostic.resolved_at && <div><dt className="text-fg-faint">{t('recovery.resolvedAt')}</dt><dd className="text-fg-muted">{new Date(diagnostic.resolved_at).toLocaleString()}</dd></div>}
-                      {diagnostic.resolution_operation_id && <div><dt className="text-fg-faint">{t('recovery.resolutionOperation')}</dt><dd className="break-all font-mono text-fg-muted">{diagnostic.resolution_operation_id}</dd></div>}
-                    </dl>
-                    <p className="break-all font-mono text-xs text-fg-faint">{t('recovery.fingerprint')}: {diagnostic.resource_fingerprint}</p>
-                    {location && <p className="break-all font-mono text-xs text-fg-muted">{t('recovery.location')}: {location}</p>}
-                    {diagnostic.evidence && (
-                      <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded bg-surface px-3 py-2 font-mono text-xs text-fg-muted">{diagnostic.evidence}</pre>
-                    )}
-                    {diagnostic.affected_paths.length > 0 && (
-                      <div>
-                        <p className="text-xs font-medium text-fg-muted">{t('recovery.affectedPaths')}</p>
-                        <ul className="mt-1 space-y-1">{diagnostic.affected_paths.map((path) => <li key={path}><code className="break-all font-mono text-xs text-fg-faint">{path}</code></li>)}</ul>
-                      </div>
-                    )}
-                    {related.length > 0 && (
-                      <div>
-                        <p className="text-sm font-medium text-fg">{t('recovery.history', { count: related.length })}</p>
-                        <div className="mt-2 space-y-2">
-                          {related.map((operation) => (
-                            <details key={operation.operation_id} className="rounded border border-border bg-surface p-3">
-                              <summary className="cursor-pointer text-sm font-medium text-fg-muted"><RecoveryHistoryCardSummary operation={operation} translate={(key) => t(key)} formatTime={formatRelativeTime} /></summary>
-                              <OperationDetails operation={operation} />
-                            </details>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                    </div>
-                </details>
-              </article>
-            );
-          })}
-        </div>
+        <>
+          {activeDiagnostics.length === 0 && !managedBreaker?.open && !managedLeftovers && (
+            <div className="mt-4 flex gap-2.5 text-sm">
+              <CircleCheck className="mt-0.5 h-4 w-4 flex-shrink-0 text-success-fg" aria-hidden="true" />
+              <p className="min-w-0 font-medium text-fg">{t('recovery.healthy')}</p>
+            </div>
+          )}
+          {activeDiagnostics.length > 0 && (
+            <div className="mt-4 space-y-3">{activeDiagnostics.map(renderDiagnostic)}</div>
+          )}
+          {/* Resolved findings are history: folded away so a run of automatic
+              repairs does not read as a wall of errors. */}
+          {resolvedDiagnostics.length > 0 && (
+            <details className="group mt-4">
+              <summary className="flex min-h-8 cursor-pointer list-none items-center gap-1 text-xs font-medium text-fg-muted hover:text-fg [&::-webkit-details-marker]:hidden">
+                <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
+                {t('recovery.resolvedHistory', { count: resolvedDiagnostics.length })}
+              </summary>
+              <div className="mt-2 space-y-3">{resolvedDiagnostics.map(renderDiagnostic)}</div>
+            </details>
+          )}
+        </>
       )}
 
       <ConfirmDialog

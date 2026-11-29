@@ -618,10 +618,14 @@ type Domain struct {
 	Port         int         `json:"port"`
 	ProxyConfig  ProxyConfig `json:"proxy_config"`
 	ManualConfig bool        `json:"manual_config"`
-	WebSocket    bool        `json:"websocket"`
-	ForceHTTPS   bool        `json:"force_https"`
-	SSLMode      SSLMode     `json:"ssl_mode"`
-	DNSRecordID  string      `json:"dns_record_id,omitempty"`
+	// ManualArtifact is filled in by the domain list API, never stored: the
+	// domain's config artifact is pinned manual (raw edit, kept host change,
+	// pinned rollback), so like ManualConfig its settings do not take effect.
+	ManualArtifact bool    `json:"manual_artifact,omitempty"`
+	WebSocket      bool    `json:"websocket"`
+	ForceHTTPS     bool    `json:"force_https"`
+	SSLMode        SSLMode `json:"ssl_mode"`
+	DNSRecordID    string  `json:"dns_record_id,omitempty"`
 	// DNSManaged reports whether NurProxy created this domain's DNS record (true)
 	// or adopted a matching pre-existing one (false). On delete, only created
 	// records are removed from the provider — an adopted record predates NurProxy
@@ -804,6 +808,10 @@ const (
 	// ArtifactStateDrifted means the on-disk content diverged from the accepted
 	// state and is awaiting operator review (§11).
 	ArtifactStateDrifted ArtifactApplyState = "drifted"
+	// ArtifactStateApplying means an operator change (edit, rollback, reject,
+	// reset) is stored but the agent has not confirmed applying it yet. The
+	// next apply-ACK moves it to live or apply_failed.
+	ArtifactStateApplying ArtifactApplyState = "applying"
 )
 
 // TargetKind names where an artifact lives on the host (§4).
@@ -856,7 +864,7 @@ type ConfigArtifact struct {
 	// Drifted is true when on-disk content diverges from the accepted state and
 	// the artifact awaits review (§11). Mirrors ApplyState == drifted.
 	Drifted bool `json:"drifted"`
-	// ApplyState is the lifecycle status (live | apply_failed | drifted).
+	// ApplyState is the lifecycle status (live | applying | apply_failed | drifted).
 	ApplyState ArtifactApplyState `json:"apply_state"`
 	// LastError is the most recent apply/validate/reload error, if any.
 	LastError string `json:"last_error,omitempty"`

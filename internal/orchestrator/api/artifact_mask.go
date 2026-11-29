@@ -1,8 +1,11 @@
 package api
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/NurRobin/NurProxy/internal/shared/caddygen"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
@@ -16,9 +19,11 @@ import (
 //     the structured Route view (the toggleable form). Never destroys text: the
 //     response carries `ok`, the recovered `route`, plus any `unparsed` bytes and
 //     `notes` so the UI can fall back to raw where the mask is uncertain.
-//   - PUT  /artifacts/{id}/content     — raw-edit an artifact. Editing a
+//   - PUT  /artifacts/{id}/content     — raw-edit an artifact. The content is
+//     syntax-checked first (400 with line/column on failure). Editing a
 //     `generated` artifact's text flips its source to `manual` (we can no longer
-//     re-render without losing the edit). Audited; re-pushed.
+//     re-render without losing the edit). Audited; re-pushed; applying until the
+//     agent's ACK.
 //   - POST /artifacts/{id}/reset-to-model — re-render a (formerly generated)
 //     artifact from its domain intent and re-attach it as `generated`, discarding
 //     the manual edit. Audited; re-pushed.
@@ -96,6 +101,14 @@ func (s *Server) handleEditArtifactContent(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// Refuse content the agent could never apply, before it becomes the live
+	// version and takes the domain down (the reconciler would push it and the
+	// agent would fail the whole route).
+	if vErr := validateArtifactContent(art.Backend, body.Content); vErr != nil {
+		writeError(w, http.StatusBadRequest, vErr.Error())
+		return
+	}
+
 	// A raw edit always lands as manual: even a generated artifact, once
 	// hand-edited, can no longer be re-rendered without losing the edit (§6).
 	wasGenerated := art.Source == models.ArtifactSourceGenerated
@@ -104,9 +117,13 @@ func (s *Server) handleEditArtifactContent(w http.ResponseWriter, r *http.Reques
 		note = "raw edit (generated → manual)"
 	}
 
-	ver, err := s.db.AppendConfigArtifactVersion(id, body.Content, models.ArtifactSourceManual, actorFromCtx(r), note)
+	ver, changed, err := s.db.StageConfigArtifactVersion(id, body.Content, models.ArtifactSourceManual, actorFromCtx(r), note)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save edit")
+		return
+	}
+	if !changed {
+		writeJSON(w, http.StatusOK, ver)
 		return
 	}
 	s.audit(r, "config_artifact", id, "edit", note)
@@ -115,6 +132,144 @@ func (s *Server) handleEditArtifactContent(w http.ResponseWriter, r *http.Reques
 		s.reapplyArtifact(updated)
 	}
 	writeJSON(w, http.StatusOK, ver)
+}
+
+// validateArtifactContent checks raw config text before it is stored as a new
+// version, with the same bar the agent applies first: built-in Caddy needs one
+// JSON route object (caddygen refuses anything else), the file backends need
+// non-empty text with balanced braces / sections. It is a cheap syntax check;
+// the proxy's own config test on the host stays the final word.
+func validateArtifactContent(backend, content string) error {
+	if strings.TrimSpace(content) == "" {
+		return errors.New("config is empty")
+	}
+	switch backend {
+	case "caddy":
+		return validateCaddyRouteJSON(content)
+	case "nginx":
+		return checkBalancedBraces(content)
+	case "apache":
+		return checkApacheSections(content)
+	}
+	return nil
+}
+
+// validateCaddyRouteJSON reports a JSON syntax error with its line and column,
+// so the editor can point at it.
+func validateCaddyRouteJSON(content string) error {
+	var v any
+	if err := json.Unmarshal([]byte(content), &v); err != nil {
+		if strings.Contains(err.Error(), "unexpected end of JSON input") {
+			return errors.New("invalid JSON: the config ends early (missing closing bracket or quote?)")
+		}
+		var syn *json.SyntaxError
+		if errors.As(err, &syn) {
+			line, col := lineCol(content, syn.Offset)
+			return fmt.Errorf("invalid JSON at line %d, column %d: %s", line, col, syn.Error())
+		}
+		return fmt.Errorf("invalid JSON: %v", err)
+	}
+	if _, ok := v.(map[string]any); !ok {
+		return errors.New("a Caddy route must be one JSON object ({ ... })")
+	}
+	return nil
+}
+
+// lineCol turns a byte offset (as json.SyntaxError reports it, pointing just
+// past the bad byte) into a 1-based line and column.
+func lineCol(s string, offset int64) (int, int) {
+	if offset > int64(len(s)) {
+		offset = int64(len(s))
+	}
+	if offset > 0 {
+		offset--
+	}
+	line, col := 1, 1
+	for _, c := range s[:offset] {
+		if c == '\n' {
+			line++
+			col = 1
+		} else {
+			col++
+		}
+	}
+	return line, col
+}
+
+// checkBalancedBraces finds an unmatched { or } in nginx config, skipping
+// comments and quoted strings.
+func checkBalancedBraces(content string) error {
+	depth, line, openLine := 0, 1, 0
+	var quote rune
+	comment := false
+	escaped := false
+	for _, c := range content {
+		if c == '\n' {
+			line++
+			comment = false
+		}
+		switch {
+		case comment:
+		case quote != 0:
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == quote {
+				quote = 0
+			}
+		case c == '#':
+			comment = true
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '{':
+			if depth == 0 {
+				openLine = line
+			}
+			depth++
+		case c == '}':
+			depth--
+			if depth < 0 {
+				return fmt.Errorf("unexpected } at line %d", line)
+			}
+		}
+	}
+	if depth > 0 {
+		return fmt.Errorf("block opened at line %d is never closed (missing })", openLine)
+	}
+	return nil
+}
+
+// checkApacheSections finds an unmatched <Section> / </Section> pair in
+// Apache config.
+func checkApacheSections(content string) error {
+	type open struct {
+		name string
+		line int
+	}
+	var stack []open
+	for i, raw := range strings.Split(content, "\n") {
+		l := strings.TrimSpace(raw)
+		if !strings.HasPrefix(l, "<") || !strings.HasSuffix(l, ">") {
+			continue
+		}
+		inner := strings.TrimSuffix(strings.TrimPrefix(l, "<"), ">")
+		if strings.HasPrefix(inner, "/") {
+			name := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(inner, "/")))
+			if len(stack) == 0 || stack[len(stack)-1].name != name {
+				return fmt.Errorf("unexpected </%s> at line %d", name, i+1)
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		name := strings.ToLower(strings.Fields(inner + " ")[0])
+		stack = append(stack, open{name: name, line: i + 1})
+	}
+	if len(stack) > 0 {
+		top := stack[len(stack)-1]
+		return fmt.Errorf("<%s> opened at line %d is never closed", top.name, top.line)
+	}
+	return nil
 }
 
 // POST /api/v1/artifacts/{id}/reset-to-model — re-render a (formerly generated)
@@ -139,7 +294,7 @@ func (s *Server) handleResetArtifactToModel(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	ver, err := s.db.AppendConfigArtifactVersion(id, content, models.ArtifactSourceGenerated, actorFromCtx(r), "reset to model")
+	ver, _, err := s.db.StageConfigArtifactVersion(id, content, models.ArtifactSourceGenerated, actorFromCtx(r), "reset to model")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to reset to model")
 		return

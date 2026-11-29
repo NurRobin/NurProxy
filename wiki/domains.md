@@ -8,8 +8,14 @@ configures the agent's proxy (Caddy) to forward traffic to your backend.
 
 - **Subdomain** — the host part, like `app` for `app.example.com`.
 - **Zone** — the parent domain the record lives in.
-- **Server** — the backend address the agent forwards to (grouped by agent).
+- **Server** — the backend address the agent forwards to, shown as
+  `name · agent (address)`.
 - **Port** — the port your backend listens on.
+
+Server, port and upstream scheme (http/https) stay editable in the domain's
+**General** tab under **Target**. Picking a server on another agent moves the
+domain: the DNS record and certificate follow, and the old agent removes the
+route.
 
 ## Proxy settings
 
@@ -106,8 +112,11 @@ shortcut. A refused combination returns `400` with a message that starts with
 
 The **Advanced** tab lets you edit the raw Caddy JSON for a domain. This overrides
 the automatic config entirely. It's an expert escape hatch — the editor validates
-the JSON before saving and tells you if it's malformed. Use **Reset to automatic**
-to drop your overrides and go back to the generated config.
+the JSON before saving and tells you if it's malformed. While an override is
+active, the dialog says so above its tabs and the domain list marks the domain
+**Manual**: changes in General, Headers and Path routes are stored but do not take
+effect. Use **Reset to generated** (it asks first) to drop the override and go
+back to the generated config.
 
 ## Advanced: raw nginx config
 

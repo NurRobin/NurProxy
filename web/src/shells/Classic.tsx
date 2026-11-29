@@ -8,6 +8,9 @@ import Overview from '../pages/Overview';
 import { AppRoutes } from './appRoutes';
 import MobileNav from './MobileNav';
 import { NAV } from './nav';
+import NavBadge from './NavBadge';
+import { useNavBadges } from './navBadges';
+import { useAttentionTitle } from '../lib/attention';
 
 function navLinkClass({ isActive }: { isActive: boolean }) {
   return `rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
@@ -17,6 +20,8 @@ function navLinkClass({ isActive }: { isActive: boolean }) {
 
 export default function ClassicShell({ onLogout }: { onLogout: () => void }) {
   const { t } = useTranslation();
+  const badges = useNavBadges();
+  useAttentionTitle();
   return (
     <BrowserRouter>
       <div className="flex min-h-[calc(100dvh-var(--banner-h))] flex-col bg-bg text-fg">
@@ -29,7 +34,7 @@ export default function ClassicShell({ onLogout }: { onLogout: () => void }) {
               </span>
               <nav aria-label={t('nav.main')} className="hidden items-center gap-1 lg:flex">
                 {NAV.map(({ to, label }) => (
-                  <NavLink key={to} to={to} end={to === '/'} className={navLinkClass}>{t(label)}</NavLink>
+                  <NavLink key={to} to={to} end={to === '/'} className={(st) => `${navLinkClass(st)} inline-flex items-center gap-1.5`}>{t(label)}<NavBadge badge={badges[to]} /></NavLink>
                 ))}
               </nav>
             </div>

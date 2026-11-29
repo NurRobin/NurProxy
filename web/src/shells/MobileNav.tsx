@@ -4,6 +4,8 @@ import { useTranslation } from 'react-i18next';
 import { HelpCircle, LogOut, MoreHorizontal } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { NAV } from './nav';
+import NavBadge from './NavBadge';
+import { useNavBadges } from './navBadges';
 
 // The first four destinations get their own tab; the rest live behind "More".
 // Six tabs do not fit 390px with German labels ("Einstellungen").
@@ -28,6 +30,9 @@ const tabActive = 'text-accent';
 export default function MobileNav({ onLogout, hideFrom = 'lg' }: { onLogout: () => void; hideFrom?: keyof typeof HIDE_FROM }) {
   const { t } = useTranslation();
   const { pathname } = useLocation();
+  const badges = useNavBadges();
+  // Problems on pages behind "More" (e.g. config drift) still show on the More tab.
+  const moreBadge = SECONDARY.map((n) => badges[n.to]).find(Boolean);
   const [open, setOpen] = useState(false);
   const navRef = useRef<HTMLElement>(null);
   const sheetRef = useRef<HTMLDivElement>(null);
@@ -92,7 +97,7 @@ export default function MobileNav({ onLogout, hideFrom = 'lg' }: { onLogout: () 
                 to={to}
                 className={({ isActive }) => cn(sheetItem, isActive ? 'bg-accent-soft text-accent' : 'text-fg hover:bg-surface-2')}
               >
-                {icon}{t(label)}
+                {icon}<span className="flex-1">{t(label)}</span><NavBadge badge={badges[to]} />
               </NavLink>
             ))}
             <NavLink
@@ -118,7 +123,9 @@ export default function MobileNav({ onLogout, hideFrom = 'lg' }: { onLogout: () 
           <NavLink key={to} to={to} end={to === '/'} className={({ isActive }) => cn(tabBase, isActive ? tabActive : tabIdle)}>
             {({ isActive }) => (
               <>
-                <span className={cn('flex h-7 w-12 items-center justify-center rounded-full transition-colors', isActive && 'bg-accent-soft')}>{icon}</span>
+                <span className={cn('relative flex h-7 w-12 items-center justify-center rounded-full transition-colors', isActive && 'bg-accent-soft')}>
+                  {icon}<span className="absolute right-2 top-0"><NavBadge badge={badges[to]} variant="corner" /></span>
+                </span>
                 <span className="max-w-full truncate">{t(label)}</span>
               </>
             )}
@@ -133,8 +140,9 @@ export default function MobileNav({ onLogout, hideFrom = 'lg' }: { onLogout: () 
           aria-current={activeSecondary ? 'page' : undefined}
           className={cn(tabBase, activeSecondary || open ? tabActive : tabIdle)}
         >
-          <span className={cn('flex h-7 w-12 items-center justify-center rounded-full transition-colors', (activeSecondary || open) && 'bg-accent-soft')}>
+          <span className={cn('relative flex h-7 w-12 items-center justify-center rounded-full transition-colors', (activeSecondary || open) && 'bg-accent-soft')}>
             {activeSecondary && !open ? activeSecondary.icon : <MoreHorizontal className="h-5 w-5" />}
+            {!open && <span className="absolute right-2 top-0"><NavBadge badge={moreBadge} variant="corner" /></span>}
           </span>
           <span className="max-w-full truncate">{activeSecondary && !open ? t(activeSecondary.label) : t('nav.more')}</span>
         </button>

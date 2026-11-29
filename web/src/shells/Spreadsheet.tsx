@@ -8,6 +8,9 @@ import SpreadsheetOverview from '../pages/SpreadsheetOverview';
 import { AppRoutes } from './appRoutes';
 import MobileNav from './MobileNav';
 import { NAV } from './nav';
+import NavBadge from './NavBadge';
+import { useNavBadges } from './navBadges';
+import { useAttentionTitle } from '../lib/attention';
 
 function navLinkClass({ isActive }: { isActive: boolean }) {
   return `rounded-md px-2.5 py-1.5 text-sm font-medium transition-colors ${
@@ -18,6 +21,8 @@ function navLinkClass({ isActive }: { isActive: boolean }) {
 /** Dense, table-first shell for power users. Overview is a sortable grid. */
 export default function SpreadsheetShell({ onLogout }: { onLogout: () => void }) {
   const { t } = useTranslation();
+  const badges = useNavBadges();
+  useAttentionTitle();
   return (
     <BrowserRouter>
       <div className="flex min-h-[calc(100dvh-var(--banner-h))] flex-col bg-bg text-fg">
@@ -26,7 +31,7 @@ export default function SpreadsheetShell({ onLogout }: { onLogout: () => void })
             <div className="flex min-w-0 items-center gap-4">
               <span className="flex items-center gap-2"><BrandMark size={22} /><span className="font-display text-base font-bold tracking-tight">NurProxy</span></span>
               <nav aria-label={t('nav.main')} className="hidden items-center gap-0.5 lg:flex">
-                {NAV.map(({ to, label }) => <NavLink key={to} to={to} end={to === '/'} className={navLinkClass}>{t(label)}</NavLink>)}
+                {NAV.map(({ to, label }) => <NavLink key={to} to={to} end={to === '/'} className={(st) => `${navLinkClass(st)} inline-flex items-center gap-1.5`}>{t(label)}<NavBadge badge={badges[to]} /></NavLink>)}
               </nav>
             </div>
             <div className="-mr-1.5 flex items-center gap-1 lg:-mr-2.5">

@@ -244,7 +244,7 @@ export default function Topology() {
         <button onClick={() => navigate('/domains')} className={buttonClass('primary')}>{t('topology.newDomain')}</button>
       </div>
 
-      {hasAnything && <HealthSummary agents={agents} domains={domains} />}
+      <HealthSummary hideWhenEmpty />
 
       {!hasAnything ? (
         <EmptyState

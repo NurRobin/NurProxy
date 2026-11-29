@@ -3,18 +3,27 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { Bell, BellOff } from 'lucide-react';
-import { useToastHistory } from './toast-context';
+import { useToastHistory, type ToastRecord } from './toast-context';
 import { formatRelativeTime } from '../lib/utils';
 import { cn } from '../lib/cn';
 
 const dotColor = { error: 'bg-danger', success: 'bg-success', info: 'bg-info' } as const;
+
+// Failed background requests ("Failed to fetch") are connection noise, not
+// events: the health summary already reports an unreachable orchestrator.
+const NOISE = /failed to fetch|networkerror|load failed|network request failed/i;
+const isNoise = (r: ToastRecord) => r.variant === 'error' && NOISE.test(r.message);
 
 const PANEL_W = 320;
 const GAP = 8;
 
 export default function NotificationBell() {
   const { t } = useTranslation();
-  const { history, unseen, markSeen, clearHistory } = useToastHistory();
+  const { history: all, markSeen, clearHistory } = useToastHistory();
+  const history = all.filter((r) => !isNoise(r));
+  // Counted here rather than taken from the provider so filtered noise never lights the badge.
+  const [seenAt, setSeenAt] = useState(() => new Date().toISOString());
+  const unseen = history.filter((r) => r.variant === 'error' && r.at > seenAt).length;
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ top?: number; bottom?: number; left: number; width: number; maxHeight: number }>({ top: 0, left: 0, width: PANEL_W, maxHeight: 400 });
   const btnRef = useRef<HTMLButtonElement>(null);
@@ -49,6 +58,7 @@ export default function NotificationBell() {
       }
     }
     markSeen();
+    setSeenAt(new Date().toISOString());
     setOpen(true);
   }
 
@@ -99,10 +109,7 @@ export default function NotificationBell() {
           className="animate-pop-in fixed z-[90] flex flex-col overflow-hidden rounded-xl border border-border bg-surface shadow-[0_8px_24px_oklch(0_0_0/0.18)] dark:shadow-[0_8px_24px_oklch(0_0_0/0.4)]"
         >
           <div className="flex min-h-12 flex-shrink-0 items-center justify-between gap-3 border-b border-border py-1.5 pl-4 pr-1.5">
-            <div className="min-w-0">
-              <p className="text-sm font-semibold text-fg">{t('notifications.title')}</p>
-              <p className="text-xs text-fg-muted">{t('notifications.sessionHint')}</p>
-            </div>
+            <p className="min-w-0 text-sm font-semibold text-fg">{t('notifications.title')}</p>
             {/* The slot is always there so the header doesn't jump when the list fills. */}
             <button
               type="button"

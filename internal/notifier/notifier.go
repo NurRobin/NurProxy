@@ -46,12 +46,23 @@ type Sink interface {
 // wants to hear about, WITHOUT the high-frequency routine noise (apply,
 // heartbeat-driven status flaps would drown a chat channel). Keep this list
 // boring: adding a noisy action here spams every default-configured webhook.
+//
+// status_change covers an agent going offline and coming back; failover and
+// DNS/route failures are included because they are exactly the events an
+// operator who is not looking at the dashboard needs to hear about.
 var DefaultEvents = []string{
+	"status_change", "failover", "failover_all_down", "upgrade_failed",
 	"renewed", "renew_failed", "issue_failed",
 	"cert_rate_limited", "cert_ca_unreachable",
-	"apply_failed", "drift_detected",
-	"adopt", "delete", "dns_takeover",
+	"dns_create_failed", "dns_update_failed", "dns_takeover",
+	"apply_failed", "route_push_failed", "drift_detected", "drifted",
+	"adopt", "delete",
 }
+
+// NoEvents is the stored filter value meaning "deliver nothing". An empty
+// filter falls back to DefaultEvents, so switching every event off needs an
+// explicit marker; it matches no real action.
+const NoEvents = "none"
 
 // queueSize bounds the in-memory event buffer. A burst beyond it drops the
 // OLDEST queued events (the newest state is the interesting one) — an

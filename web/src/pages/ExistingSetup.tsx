@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, ChevronDown, ChevronRight, Loader2 } from 'lucide-react';
 import Modal from '../components/Modal';
@@ -7,6 +7,8 @@ import Callout from '../components/Callout';
 import { Field, Input, Select, Textarea } from '../components/Field';
 import { CommandBlock } from '../components/CommandBlock';
 import { api } from '../lib/api';
+import { errMessage } from '../components/toast-context';
+import { existingPermBlock, proxyBinary } from '../lib/install';
 import { usePolling } from '../lib/usePolling';
 import type { Agent, ProxyDetection, PreparedAdminOp } from '../lib/types';
 
@@ -15,37 +17,47 @@ type ProxyKind = 'nginx' | 'apache' | 'caddy';
 interface Defaults {
   configDir: string;
   logPaths: string[];
-  reloadCmd: string;
-  testCmd: string;
+  reloadArgs: string;
+  testArgs: string;
   service: string;
 }
 
 // OS defaults per backend, mirroring §9 of the design (Debian/Ubuntu first
 // target). These are only the *fallback* when detection (§2.1) didn't surface a
-// value, so the guided flow is always pre-filled — confirm-not-type.
+// value, so the guided flow is always pre-filled — confirm-not-type. The test
+// and reload commands get an absolute binary path in front (proxyBinary): the
+// sudoers entry that lets the agent run them only matches absolute paths.
 const DEFAULTS: Record<ProxyKind, Defaults> = {
   nginx: {
     configDir: '/etc/nginx/sites-available',
     logPaths: ['/var/log/nginx/error.log', '/var/log/nginx/access.log'],
-    reloadCmd: 'nginx -s reload',
-    testCmd: 'nginx -t',
+    reloadArgs: '-s reload',
+    testArgs: '-t',
     service: 'nginx',
   },
   apache: {
     configDir: '/etc/apache2/sites-available',
     logPaths: ['/var/log/apache2/error.log', '/var/log/apache2/access.log'],
-    reloadCmd: 'apachectl graceful',
-    testCmd: 'apachectl configtest',
+    reloadArgs: 'graceful',
+    testArgs: 'configtest',
     service: 'apache2',
   },
   caddy: {
     configDir: '/etc/caddy',
     logPaths: ['/var/log/caddy/access.log'],
-    reloadCmd: 'caddy reload --config /etc/caddy/Caddyfile',
-    testCmd: 'caddy validate --config /etc/caddy/Caddyfile',
+    reloadArgs: 'reload --config /etc/caddy/Caddyfile',
+    testArgs: 'validate --config /etc/caddy/Caddyfile',
     service: 'caddy',
   },
 };
+
+// commandNeedsPath reports a test/reload command whose binary is not an
+// absolute path (a leading sudo is ignored; the agent adds sudo itself).
+function commandNeedsPath(cmd: string): boolean {
+  const fields = cmd.trim().split(/\s+/).filter(Boolean);
+  if (fields[0] === 'sudo') fields.shift();
+  return fields.length > 0 && !fields[0].startsWith('/');
+}
 
 const KINDS: ProxyKind[] = ['nginx', 'apache', 'caddy'];
 
@@ -61,7 +73,7 @@ function asKind(k?: string): ProxyKind {
 // agent config key (§9) — it lives on the agent, not in the orchestrator DB —
 // so the *advanced* fallback hands the operator the exact, ready-to-apply config
 // for editing agent.yaml by hand.
-function buildYaml(kind: ProxyKind, v: Defaults): string {
+function buildYaml(kind: ProxyKind, v: { configDir: string; logPaths: string[]; reloadCmd: string; testCmd: string; service: string }): string {
   const logs = v.logPaths.length
     ? `proxy_log_paths:\n${v.logPaths.map((p) => `  - ${p}`).join('\n')}`
     : 'proxy_log_paths: []';
@@ -73,21 +85,6 @@ function buildYaml(kind: ProxyKind, v: Defaults): string {
     `proxy_test_cmd: ${v.testCmd}`,
     `proxy_service: ${v.service}`,
     logs,
-  ].join('\n');
-}
-
-// Build the least-privilege permission grants for THIS form (§12/§19): a
-// group-owned config dir plus a scoped sudoers line for exactly the test +
-// reload commands. <agent-user> and group nurproxy are placeholders — the exact
-// commands for the host (with the detected user) are printed by `apply`.
-function buildPermBlock(configDir: string, testCmd: string, reloadCmd: string): string {
-  const cmds = [testCmd, reloadCmd].filter(Boolean).join(', ');
-  return [
-    'sudo groupadd -f nurproxy',
-    'sudo usermod -aG nurproxy <agent-user>',
-    `sudo chgrp -R nurproxy ${configDir} && sudo chmod -R g+w ${configDir} && sudo chmod g+s ${configDir}`,
-    `echo '<agent-user> ALL=(root) NOPASSWD: ${cmds}' | sudo tee /etc/sudoers.d/nurproxy-agent`,
-    'sudo chmod 0440 /etc/sudoers.d/nurproxy-agent',
   ].join('\n');
 }
 
@@ -130,6 +127,11 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
   // the op vanished from the pending list (the agent applied it).
   const [applied, setApplied] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  // The code and commands appear below the form; bring them into view.
+  const resultRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (prepared) resultRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  }, [prepared]);
 
   // Re-seed every field from detection (falling back to OS defaults) whenever the
   // dialog opens or the chosen proxy kind changes. Detection wins so the operator
@@ -140,8 +142,9 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
     const detKindMatches = asKind(det?.kind) === kind;
     setConfigDir((detKindMatches && det?.config_dir) || def.configDir);
     setLogPaths(((detKindMatches && det?.log_paths) || def.logPaths).join('\n'));
-    setReloadCmd(def.reloadCmd);
-    setTestCmd(def.testCmd);
+    const bin = proxyBinary(kind, detKindMatches ? det?.binary_path : undefined);
+    setReloadCmd(`${bin} ${def.reloadArgs}`);
+    setTestCmd(`${bin} ${def.testArgs}`);
     setService(def.service);
   }, [open, kind, det]);
 
@@ -166,10 +169,16 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
     [kind, configDir, logList, reloadCmd, testCmd, service],
   );
 
+  // The host user the grants are for: what the agent reported, else the
+  // installer's default. A root agent needs no group or sudoers grant.
+  const runtimeEnv = agent.proxy_permissions?.runtime_env;
+  const agentIsRoot = runtimeEnv?.is_root === true;
   const permBlock = useMemo(
-    () => buildPermBlock(configDir, testCmd, reloadCmd),
-    [configDir, testCmd, reloadCmd],
+    () => existingPermBlock({ kind, configDir, testCmd, reloadCmd, user: runtimeEnv?.user }),
+    [kind, configDir, testCmd, reloadCmd, runtimeEnv?.user],
   );
+  const testNeedsPath = commandNeedsPath(testCmd);
+  const reloadNeedsPath = commandNeedsPath(reloadCmd);
 
   const binaryCmd = prepared ? `nurproxy-agent apply ${prepared.code}` : '';
   const dockerCmd = prepared
@@ -183,6 +192,7 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
   const fromDetection = (val: string | undefined) => detKindMatches && !!val;
 
   async function prepare() {
+    if (testNeedsPath || reloadNeedsPath) return;
     setPreparing(true);
     setPrepareError('');
     setApplied(false);
@@ -198,7 +208,7 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
       });
       setPrepared(res);
     } catch (e) {
-      setPrepareError(e instanceof Error ? e.message : String(e));
+      setPrepareError(errMessage(e, t('existing.prepareFailed')));
     } finally {
       setPreparing(false);
     }
@@ -246,7 +256,7 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
             {t('common.close')}
           </Button>
           {!prepared && (
-            <Button onClick={prepare} loading={preparing}>
+            <Button onClick={prepare} loading={preparing} disabled={testNeedsPath || reloadNeedsPath}>
               {t('existing.prepare')}
             </Button>
           )}
@@ -254,8 +264,6 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
       }
     >
       <div className="space-y-5">
-        <Callout tone="info">{t('existing.intro')}</Callout>
-
         {det?.installed && detKindMatches ? (
           <Callout tone="success" title={t('existing.detectedTitle')}>
             {t('existing.detectedBody', {
@@ -303,6 +311,7 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
             onChange={setTestCmd}
             confirmed={false}
             disabled={!!prepared}
+            error={testNeedsPath ? t('existing.needsAbsolutePath') : undefined}
             mono
           />
           <ConfirmField
@@ -311,6 +320,7 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
             onChange={setReloadCmd}
             confirmed={false}
             disabled={!!prepared}
+            error={reloadNeedsPath ? t('existing.needsAbsolutePath') : undefined}
             mono
           />
         </div>
@@ -333,15 +343,17 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
         {prepareError && <Callout tone="danger">{prepareError}</Callout>}
 
         {prepared && (
-          <ResultPanel
-            code={prepared.code}
-            expiresAt={prepared.expires_at}
-            binaryCmd={binaryCmd}
-            dockerCmd={dockerCmd}
-            permBlock={permBlock}
-            applied={applied}
-            onCancel={cancel}
-          />
+          <div ref={resultRef} className="scroll-mt-4">
+            <ResultPanel
+              code={prepared.code}
+              expiresAt={prepared.expires_at}
+              binaryCmd={binaryCmd}
+              dockerCmd={dockerCmd}
+              permBlock={agentIsRoot ? '' : permBlock}
+              applied={applied}
+              onCancel={cancel}
+            />
+          </div>
         )}
 
         {/* Advanced fallback: the raw agent.yaml snippet, for operators who
@@ -419,13 +431,11 @@ function ResultPanel({
         </div>
       </div>
 
-      <div>
-        <p className="mb-1 text-sm font-medium text-fg">{t('existing.permsTitle')}</p>
-        <p className="mb-2 text-xs text-fg-faint">{t('existing.permsIntro')}</p>
-        <CommandBlock text={permBlock} label={t('existing.permsTitle')} />
-        <p className="mt-1.5 text-xs text-fg-faint">{t('existing.permsHostNote')}</p>
-        <p className="mt-1 text-xs text-fg-faint">{t('existing.permsWiki')}</p>
-      </div>
+      {permBlock ? (
+        <CommandBlock text={permBlock} label={t('existing.permsTitle')} explanation={t('existing.permsExplain')} />
+      ) : (
+        <p className="text-xs text-fg-muted">{t('existing.permsRoot')}</p>
+      )}
 
       <div className="border-t border-border pt-3">
         {applied ? (
@@ -457,6 +467,7 @@ function ConfirmField({
   onChange,
   confirmed,
   disabled,
+  error,
   mono,
 }: {
   label: string;
@@ -464,6 +475,7 @@ function ConfirmField({
   onChange: (v: string) => void;
   confirmed: boolean;
   disabled?: boolean;
+  error?: string;
   mono?: boolean;
 }) {
   const { t } = useTranslation();
@@ -473,9 +485,11 @@ function ConfirmField({
         value={value}
         onChange={(e) => onChange(e.target.value)}
         disabled={disabled}
+        aria-invalid={error ? true : undefined}
         className={mono ? 'font-mono sm:text-xs' : ''}
       />
-      {confirmed && (
+      {error && <p className="mt-1.5 text-xs text-danger-fg">{error}</p>}
+      {confirmed && !error && (
         <p className="mt-1.5 flex items-center gap-1 text-xs text-success-fg">
           <Check className="h-3 w-3" /> {t('existing.confirmedFromDetection')}
         </p>

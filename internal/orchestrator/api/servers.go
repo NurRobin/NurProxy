@@ -103,8 +103,14 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Name != nil {
-		srv.Name = *req.Name
+		name := strings.TrimSpace(*req.Name)
+		if name == "" {
+			writeError(w, http.StatusBadRequest, "name must not be empty")
+			return
+		}
+		srv.Name = name
 	}
+	oldAddress := srv.Address
 	if req.Address != nil {
 		addr := strings.TrimSpace(*req.Address)
 		if addr == "" {
@@ -127,6 +133,13 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.audit(r, "server", id, "update", srv.Name)
+
+	// Every route to this server lives on its own agent: its domains, path
+	// routes (same-agent rule) and failover standby routes. Push now so a new
+	// address takes effect without waiting for the next reconcile tick.
+	if srv.Address != oldAddress {
+		s.pushAgent(srv.AgentID)
+	}
 
 	writeJSON(w, http.StatusOK, srv)
 }
@@ -162,10 +175,48 @@ func validateServerAddress(addr string) error {
 	return nil
 }
 
+// serverDeleteRef names one domain that blocks a server delete, so a UI can
+// say which domain to change instead of only how many.
+type serverDeleteRef struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+// Reasons a server delete is refused with 409. The UI keys its dialog on them:
+// only serverInUse can be resolved with ?cascade=true.
+const (
+	// serverInUse: domains use the server as their upstream or as a failover
+	// backup. ?cascade=true deletes those domains and drops the backup entries.
+	serverInUse = "in_use"
+	// serverPathRoutes: other domains send a path route to the server. Refused
+	// even with ?cascade=true; the routes have to be changed first.
+	serverPathRoutes = "path_routes"
+)
+
+// domainRefs turns domains into id + FQDN pairs. A zone that cannot be read
+// leaves the bare subdomain as the name.
+func (s *Server) domainRefs(doms []models.Domain) []serverDeleteRef {
+	zoneNames := map[string]string{}
+	if zones, err := s.db.ListZones(); err == nil {
+		for _, z := range zones {
+			zoneNames[z.ID] = z.Name
+		}
+	}
+	refs := make([]serverDeleteRef, 0, len(doms))
+	for _, d := range doms {
+		name := d.Subdomain
+		if zn, ok := zoneNames[d.ZoneID]; ok {
+			name = d.FQDN(zn)
+		}
+		refs = append(refs, serverDeleteRef{ID: d.ID, Name: name})
+	}
+	return refs
+}
+
 // guardRouteServer refuses to delete a server that other domains still use as
 // a path route upstream. It writes a 409 listing those domains and returns
 // true when deletion must abort. Domains whose own server is this one are
-// left to guardChildDomains and the cascade.
+// left to the in-use check and the cascade.
 func (s *Server) guardRouteServer(w http.ResponseWriter, id string) bool {
 	doms, err := s.db.ListDomains(db.DomainFilter{RouteServerID: id})
 	if err != nil {
@@ -173,9 +224,11 @@ func (s *Server) guardRouteServer(w http.ResponseWriter, id string) bool {
 		return true
 	}
 	var names []string
+	var blocking []models.Domain
 	for _, d := range doms {
 		if d.ServerID != id {
 			names = append(names, d.Subdomain)
+			blocking = append(blocking, d)
 		}
 	}
 	if len(names) == 0 {
@@ -183,7 +236,55 @@ func (s *Server) guardRouteServer(w http.ResponseWriter, id string) bool {
 	}
 	writeJSON(w, http.StatusConflict, map[string]any{
 		"error":   fmt.Sprintf("server is the upstream of path routes on %d domain(s); remove those routes first", len(names)),
+		"reason":  serverPathRoutes,
+		"cascade": false,
 		"domains": names,
+		"refs":    s.domainRefs(blocking),
+	})
+	return true
+}
+
+// guardServerInUse refuses a plain delete while domains use the server as
+// their upstream or as a failover backup. Both are answered in one 409 so the
+// operator sees everything a cascade would touch before confirming it.
+// "domains" keeps the upstream subdomains (the shape agents and zones answer
+// with); "refs" and "backup_refs" carry id + FQDN for the dialog.
+func (s *Server) guardServerInUse(w http.ResponseWriter, id string) bool {
+	own, err := s.db.ListDomains(db.DomainFilter{ServerID: id})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to check for dependent domains")
+		return true
+	}
+	backupIDs, err := s.db.DomainsBackedByServer(id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to check backup references")
+		return true
+	}
+	if len(own) == 0 && len(backupIDs) == 0 {
+		return false
+	}
+	var backups []models.Domain
+	for _, bid := range backupIDs {
+		if d, err := s.db.GetDomain(bid); err == nil {
+			backups = append(backups, *d)
+		}
+	}
+	names := make([]string, 0, len(own))
+	for _, d := range own {
+		names = append(names, d.Subdomain)
+	}
+	msg := fmt.Sprintf("server still has %d domain(s); delete them first", len(own))
+	if len(own) == 0 {
+		msg = fmt.Sprintf("server is a backup for %d domain(s); remove it from their backup servers first", len(backupIDs))
+	}
+	writeJSON(w, http.StatusConflict, map[string]any{
+		"error":          msg,
+		"reason":         serverInUse,
+		"cascade":        true,
+		"domains":        names,
+		"refs":           s.domainRefs(own),
+		"backup_domains": backupIDs,
+		"backup_refs":    s.domainRefs(backups),
 	})
 	return true
 }
@@ -199,18 +300,19 @@ func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Refuse while domains still reference this server; they must be torn down
-	// through the reconciler first (see guardChildDomains).
-	// A server that is a failover backup (#74) holds standby routes on its
-	// agent; it leaves the backup lists before it can go.
-	if s.guardBackupServer(w, id, cascadeRequested(r)) {
-		return
-	}
 	if cascadeRequested(r) {
+		// A server that is a failover backup (#74) holds standby routes on its
+		// agent; it leaves the backup lists before the domains are torn down.
+		if s.guardBackupServer(w, id, true) {
+			return
+		}
 		s.cascadeDeleteParent(w, r, "server", id, db.DomainFilter{ServerID: id})
 		return
 	}
-	if s.guardChildDomains(w, "server", db.DomainFilter{ServerID: id}) {
+
+	// Refuse while domains still reference this server; they must be torn down
+	// through the reconciler first (see guardChildDomains).
+	if s.guardServerInUse(w, id) {
 		return
 	}
 

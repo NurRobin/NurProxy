@@ -180,7 +180,7 @@ func main() {
 	// Webhook notifier (#72 MVP): mirror a curated subset of audit events to an
 	// operator-configured webhook. Config lives in settings (webhook_url,
 	// optional webhook_secret for HMAC signing, optional webhook_events filter
-	// as comma-separated actions) and is resolved per delivery, so setting a
+	// as comma-separated actions, optional webhook_format for chat services) and is resolved per delivery, so setting a
 	// URL post-boot enables delivery without restart. The dispatcher consumes
 	// the audit insert — the one choke point every subsystem's lifecycle events
 	// already flow through — asynchronously and best-effort.
@@ -188,6 +188,9 @@ func main() {
 		url, _ := database.GetSetting("webhook_url")
 		secret, _ := database.GetSetting("webhook_secret")
 		return url, secret
+	}).WithFormat(func() string {
+		format, _ := database.GetSetting("webhook_format")
+		return format
 	})
 	dispatcher := notifier.New(webhookSink, func() []string {
 		raw, _ := database.GetSetting("webhook_events")

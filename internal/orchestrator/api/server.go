@@ -65,11 +65,13 @@ type Server struct {
 	version  string
 	mux      *http.ServeMux
 	sessions *auth.SessionManager
-	hub      *agenthub.Hub
-	pusher   RoutePusher
-	takeover DNSTakeover
-	issuer   CertIssuer
-	logs     *logbroker.Broker
+	// revocations holds sessions ended individually (single-device logout).
+	revocations *sessionRevocations
+	hub         *agenthub.Hub
+	pusher      RoutePusher
+	takeover    DNSTakeover
+	issuer      CertIssuer
+	logs        *logbroker.Broker
 	// certUploads pairs operator adoption requests with the bundle the agent
 	// uploads in answer (#80).
 	certUploads *certUploadBroker
@@ -177,6 +179,11 @@ func NewServer(database *db.DB, version string) *Server {
 	s.upgrades = newUpgradeCoordinator(s)
 	s.sessions.WithTTLFunc(s.sessionDuration)
 	s.sessions.WithVersion(func() int { return s.currentSessionVersion() })
+	s.revocations = newSessionRevocations(
+		func() string { v, _ := database.GetSetting(revokedSessionsKey); return v },
+		func(v string) error { return database.SetSetting(revokedSessionsKey, v) },
+	)
+	s.sessions.WithRevocation(s.revocations.isRevoked)
 
 	s.registerRoutes()
 	return s
@@ -258,6 +265,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/setup", s.handleSetup)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+	s.mux.HandleFunc("POST /api/v1/auth/logout-all", s.requireAuth(s.handleLogoutAll))
 	s.mux.HandleFunc("POST /api/v1/auth/change-password", s.requireAuth(s.handleChangePassword))
 
 	// Agent registration (no auth — agent is registering its token)
@@ -271,6 +279,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/providers/{id}", s.requireAuth(s.handleUpdateProvider))
 	s.mux.HandleFunc("DELETE /api/v1/providers/{id}", s.requireAuth(s.handleDeleteProvider))
 	s.mux.HandleFunc("GET /api/v1/providers/{id}/zones", s.requireAuth(s.handleListProviderZones))
+	s.mux.HandleFunc("POST /api/v1/providers/{id}/test", s.requireAuth(s.handleTestExistingProvider))
 
 	// Server discovery sources (#25)
 	s.mux.HandleFunc("GET /api/v1/discovery/types", s.requireAuth(s.handleListDiscoveryTypes))
@@ -393,6 +402,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/audit-log", s.requireAuth(s.handleAuditLog))
 	s.mux.HandleFunc("GET /api/v1/settings", s.requireAuth(s.handleListSettings))
 	s.mux.HandleFunc("PUT /api/v1/settings/{key}", s.requireAuth(s.handleUpdateSetting))
+	s.mux.HandleFunc("GET /api/v1/notifications/webhook", s.requireAuth(s.handleGetWebhook))
+	s.mux.HandleFunc("POST /api/v1/notifications/webhook/test", s.requireAuth(s.handleTestWebhook))
 	s.mux.HandleFunc("GET /api/v1/api-key", s.requireAuth(s.handleGetAPIKey))
 	s.mux.HandleFunc("POST /api/v1/api-key", s.requireAuth(s.handleGenerateAPIKey))
 	s.mux.HandleFunc("DELETE /api/v1/api-key", s.requireAuth(s.handleRevokeAPIKey))

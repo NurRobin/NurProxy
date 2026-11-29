@@ -842,6 +842,14 @@ func (r *Reconciler) buildDesiredRoutes(agent *models.Agent) (map[string]desired
 				if artErr == nil && storedArt.Target.Path != "" {
 					keepExtra = append(keepExtra, storedArt.Target.Path)
 				}
+				// An operator change waiting for this route (e.g. reset to model)
+				// will not be applied while the settings are invalid; say so on the
+				// artifact instead of leaving it "applying" forever.
+				if artErr == nil && storedArt.ApplyState == models.ArtifactStateApplying {
+					if sErr := r.db.SetConfigArtifactApplyState(artifactID, models.ArtifactStateApplyFailed, fmt.Sprintf("not applied: the domain's proxy settings are invalid: %v", vErr)); sErr != nil {
+						log.Printf("reconciler: failed to flag artifact %s: %v", artifactID, sErr)
+					}
+				}
 				continue
 			}
 		}

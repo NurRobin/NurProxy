@@ -2,7 +2,7 @@
  * Single source of truth for entity status presentation (badge + topology dot).
  * Keeps StatusBadge and the topology node dots from drifting apart.
  */
-export type Status = 'active' | 'adopted' | 'pending' | 'error' | 'offline' | 'deleting';
+export type Status = 'active' | 'adopted' | 'pending' | 'error' | 'offline' | 'deleting' | 'degraded';
 
 export interface StatusMeta {
   label: string;
@@ -19,12 +19,22 @@ const META: Record<Status, StatusMeta> = {
   adopted:  { label: 'Adopted',  badge: 'bg-success-soft text-success-fg', dot: 'bg-success',  pulse: false },
   pending:  { label: 'Pending',  badge: 'bg-warning-soft text-warning-fg', dot: 'bg-warning',  pulse: true },
   error:    { label: 'Error',    badge: 'bg-danger-soft text-danger-fg',   dot: 'bg-danger',   pulse: false },
-  offline:  { label: 'Offline',  badge: 'bg-surface-2 text-fg-muted',      dot: 'bg-fg-faint', pulse: false },
+  // Offline means "not serving": it reads as a fault, not as a quiet grey.
+  offline:  { label: 'Offline',  badge: 'bg-danger-soft text-danger-fg',   dot: 'bg-danger',   pulse: false },
   deleting: { label: 'Deleting', badge: 'bg-info-soft text-info-fg',       dot: 'bg-info',     pulse: true },
+  // Domain serves, but with options dropped (e.g. plain HTTP until a cert exists).
+  degraded: { label: 'Limited',  badge: 'bg-warning-soft text-warning-fg', dot: 'bg-warning',  pulse: false },
 };
 
+// A status this build does not know yet: neutral, never "Offline" or green.
+const UNKNOWN: StatusMeta = { label: 'Unknown', badge: 'bg-surface-2 text-fg-muted', dot: 'bg-fg-faint', pulse: false };
+
+export function isKnownStatus(status: string): status is Status {
+  return Object.prototype.hasOwnProperty.call(META, status);
+}
+
 export function statusMeta(status: string): StatusMeta {
-  return META[status as Status] ?? META.offline;
+  return isKnownStatus(status) ? META[status] : UNKNOWN;
 }
 
 /**
@@ -75,7 +85,7 @@ const HEALTH_META: Record<AgentHealth, HealthMeta> = {
   degraded: { dot: 'bg-warning',  pulse: false, text: 'text-warning-fg' },
   pending:  { dot: 'bg-warning',  pulse: true,  text: 'text-warning-fg' },
   error:    { dot: 'bg-danger',   pulse: false, text: 'text-danger-fg' },
-  offline:  { dot: 'bg-fg-faint', pulse: false, text: 'text-fg-muted' },
+  offline:  { dot: 'bg-danger',   pulse: false, text: 'text-danger-fg' },
 };
 
 export function healthMeta(health: AgentHealth): HealthMeta {

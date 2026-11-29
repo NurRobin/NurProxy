@@ -1,12 +1,12 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation, Trans } from 'react-i18next';
-import { Check, Moon, Sun, Trash2, X } from 'lucide-react';
+import { Check, Moon, Pencil, Plus, Sun, Trash2, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { LANGUAGES } from '../lib/i18n';
 import { cn } from '../lib/cn';
 import type { Provider, Zone, Setting } from '../lib/types';
-import type { HealthResponse, TestProviderZone } from '../lib/api';
+import type { HealthResponse, ProviderZoneCandidate, TestProviderZone } from '../lib/api';
 import Modal from '../components/Modal';
 import ConfirmDialog from '../components/ConfirmDialog';
 import Button from '../components/Button';
@@ -14,7 +14,9 @@ import Callout from '../components/Callout';
 import { Checkbox, Field, Input, PasswordInput, Select } from '../components/Field';
 import MultiSelect from '../components/MultiSelect';
 import DiscoverySources from '../components/DiscoverySources';
-import SettingsSection from '../components/SettingsSection';
+import SettingsSection, { FieldError, SaveFooter } from '../components/SettingsSection';
+import NotificationSettings from '../components/NotificationSettings';
+import { CommandBlock } from '../components/CommandBlock';
 import { useToast, errMessage } from '../components/toast-context';
 import { useUIVariant, UI_VARIANTS } from '../lib/ui-variant-context';
 import { useTheme, type Theme } from '../lib/theme-context';
@@ -28,22 +30,9 @@ const LE_STAGING_URL = 'https://acme-staging-v02.api.letsencrypt.org/directory';
 // Row actions are 32px on desktop and grow to 40px touch targets on phones.
 const rowAction = 'max-sm:h-10';
 
-/**
- * Footer of a section that holds server settings: says whether there are
- * unsaved changes (which also explains a disabled Save) next to the button.
- */
-function SaveFooter({ dirty, saving, onSave }: { dirty: boolean; saving: boolean; onSave: () => void }) {
-  const { t } = useTranslation();
-  return (
-    <>
-      <span className={cn('inline-flex items-center gap-1.5 text-xs', dirty ? 'text-warning-fg' : 'text-fg-muted')} aria-live="polite">
-        {dirty && <span className="h-1.5 w-1.5 rounded-full bg-warning" aria-hidden="true" />}
-        {dirty ? t('settings.unsaved') : t('settings.noChanges')}
-      </span>
-      <Button onClick={onSave} loading={saving} disabled={!dirty} className="max-sm:h-10">{t('common.save')}</Button>
-    </>
-  );
-}
+// Mirrors the server's acme_email rule closely enough to catch typos before
+// saving; the server has the final word.
+const EMAIL_RE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
 
 export default function Settings() {
   const toast = useToast();
@@ -67,6 +56,20 @@ export default function Settings() {
   const provType = 'cloudflare';
 
   const [deleteProviderId, setDeleteProviderId] = useState<string | null>(null);
+  // Zones that block a provider delete (known locally or from the 409).
+  const [providerBlockingZones, setProviderBlockingZones] = useState<{ name: string; zones: string[] } | null>(null);
+
+  // Edit provider (rename / rotate token) and add-zones modals.
+  const [editProvider, setEditProvider] = useState<Provider | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editToken, setEditToken] = useState('');
+  const [editErrors, setEditErrors] = useState<{ name?: string; token?: string }>({});
+  const [editSaving, setEditSaving] = useState(false);
+  const [zonesProvider, setZonesProvider] = useState<Provider | null>(null);
+  const [zoneCandidates, setZoneCandidates] = useState<ProviderZoneCandidate[] | null>(null);
+  const [zoneCandidatesError, setZoneCandidatesError] = useState('');
+  const [zonePick, setZonePick] = useState<Set<string>>(new Set());
+  const [zonesSaving, setZonesSaving] = useState(false);
   const [deleteZoneId, setDeleteZoneId] = useState<string | null>(null);
   const [zoneCascadeDomains, setZoneCascadeDomains] = useState<string[] | null>(null);
 
@@ -75,6 +78,7 @@ export default function Settings() {
   const [reconcilerInterval, setReconcilerInterval] = useState('');
   const [savedInterval, setSavedInterval] = useState('');
   const [reconcilerSaving, setReconcilerSaving] = useState(false);
+  const [intervalError, setIntervalError] = useState('');
   const [safeAutoRepair, setSafeAutoRepair] = useState(true);
   const [savedSafeAutoRepair, setSavedSafeAutoRepair] = useState(true);
   const [safeAutoRepairSaving, setSafeAutoRepairSaving] = useState(false);
@@ -83,12 +87,16 @@ export default function Settings() {
   const [acmeStaging, setAcmeStaging] = useState(false);
   const [savedAcme, setSavedAcme] = useState({ email: '', staging: false });
   const [acmeSaving, setAcmeSaving] = useState(false);
+  const [acmeEmailError, setAcmeEmailError] = useState('');
 
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [passwordError, setPasswordError] = useState('');
   const [passwordLoading, setPasswordLoading] = useState(false);
+  const [passwordChanged, setPasswordChanged] = useState(false);
+  const [confirmLogoutAll, setConfirmLogoutAll] = useState(false);
+  const [logoutAllBusy, setLogoutAllBusy] = useState(false);
 
   const [apiKeyInfo, setApiKeyInfo] = useState<{ exists: boolean; masked?: string }>({ exists: false });
   const [apiKeyPlaintext, setApiKeyPlaintext] = useState('');
@@ -161,10 +169,93 @@ export default function Settings() {
     }
   }
 
+  // A provider with zones cannot be deleted (the API answers 409); say so
+  // up front with the zone names instead of offering a delete that fails.
+  function requestDeleteProvider(p: Provider) {
+    const names = zones.filter((z) => z.provider_id === p.id).map((z) => z.name);
+    if (names.length > 0) setProviderBlockingZones({ name: p.name, zones: names });
+    else setDeleteProviderId(p.id);
+  }
+
   async function handleDeleteProvider() {
     if (!deleteProviderId) return;
     try { await api.deleteProvider(deleteProviderId); toast.success(t('settings.providerDeleted')); setDeleteProviderId(null); fetchData(); }
-    catch (err) { toast.error(errMessage(err, t('settings.providerDeleteFailed'))); }
+    catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        const data = err.data as { zones?: string[] } | undefined;
+        const name = providers.find((p) => p.id === deleteProviderId)?.name ?? '';
+        setDeleteProviderId(null);
+        setProviderBlockingZones({ name, zones: data?.zones ?? [] });
+        fetchData();
+      } else {
+        toast.error(errMessage(err, t('settings.providerDeleteFailed')));
+      }
+    }
+  }
+
+  function openEditProvider(p: Provider) {
+    setEditProvider(p); setEditName(p.name); setEditToken(''); setEditErrors({});
+  }
+
+  // A new token is tested against the provider before anything is saved, so a
+  // typo never replaces a working token.
+  async function handleSaveProvider() {
+    if (!editProvider) return;
+    const name = editName.trim();
+    if (!name) { setEditErrors({ name: t('settings.providerNameRequired') }); return; }
+    setEditErrors({});
+    setEditSaving(true);
+    try {
+      const data: { name?: string; config?: unknown } = {};
+      if (name !== editProvider.name) data.name = name;
+      if (editToken.trim()) {
+        const config = { api_token: editToken.trim() };
+        const res = await api.testExistingProvider(editProvider.id, config);
+        if (!res.valid) { setEditErrors({ token: t('settings.tokenRejected', { message: res.message }) }); return; }
+        data.config = config;
+      }
+      if (data.name !== undefined || data.config !== undefined) {
+        await api.renameOrRotateProvider(editProvider.id, data);
+        toast.success(data.config ? t('settings.providerTokenRotated') : t('settings.providerSaved'));
+        fetchData();
+      }
+      setEditProvider(null);
+    } catch (err) {
+      const field = err instanceof ApiError ? (err.data as { field?: string } | undefined)?.field : undefined;
+      if (field === 'name') setEditErrors({ name: errMessage(err) });
+      else if (field === 'config') setEditErrors({ token: errMessage(err) });
+      else toast.error(errMessage(err, t('settings.saveFailedGeneric')));
+    } finally {
+      setEditSaving(false);
+    }
+  }
+
+  async function openAddZones(p: Provider) {
+    setZonesProvider(p); setZoneCandidates(null); setZoneCandidatesError(''); setZonePick(new Set());
+    try {
+      const res = await api.testExistingProvider(p.id);
+      if (!res.valid) { setZoneCandidatesError(t('settings.tokenRejected', { message: res.message })); return; }
+      if (!res.zones) { setZoneCandidatesError(res.message); return; }
+      setZoneCandidates(res.zones);
+    } catch (err) {
+      setZoneCandidatesError(errMessage(err, t('setup.connFailed')));
+    }
+  }
+
+  async function handleAddZones() {
+    if (!zonesProvider || !zoneCandidates || zonePick.size === 0) return;
+    setZonesSaving(true);
+    try {
+      const picked = zoneCandidates.filter((z) => zonePick.has(z.id)).map((z) => ({ external_id: z.id, name: z.name }));
+      await api.createZonesBatch({ provider_id: zonesProvider.id, zones: picked });
+      toast.success(t('setup.zonesAdded', { count: picked.length }));
+      setZonesProvider(null);
+      fetchData();
+    } catch (err) {
+      setZoneCandidatesError(errMessage(err, t('setup.saveFailed')));
+    } finally {
+      setZonesSaving(false);
+    }
   }
   async function handleDeleteZone() {
     if (!deleteZoneId) return;
@@ -190,13 +281,19 @@ export default function Settings() {
   }
 
   async function handleSaveReconciler() {
+    const n = Number(reconcilerInterval.trim());
+    if (!Number.isInteger(n) || n < 5 || n > 86400) { setIntervalError(t('settings.intervalInvalid')); return; }
+    setIntervalError('');
     setReconcilerSaving(true);
     try {
-      await api.updateSetting('reconciler_interval', reconcilerInterval);
-      setSavedInterval(reconcilerInterval);
+      await api.updateSetting('reconciler_interval', String(n));
+      setReconcilerInterval(String(n)); setSavedInterval(String(n));
       toast.success(t('settings.intervalSaved'));
     }
-    catch (err) { toast.error(errMessage(err, t('settings.saveFailedGeneric'))); }
+    catch (err) {
+      if (err instanceof ApiError && err.status === 400) setIntervalError(errMessage(err));
+      else toast.error(errMessage(err, t('settings.saveFailedGeneric')));
+    }
     finally { setReconcilerSaving(false); }
   }
 
@@ -214,10 +311,17 @@ export default function Settings() {
   }
 
   async function handleSaveAcme() {
-    setAcmeSaving(true);
     const email = acmeEmail.trim();
+    if (email && !EMAIL_RE.test(email)) { setAcmeEmailError(t('settings.acmeEmailInvalid')); return; }
+    setAcmeEmailError('');
+    setAcmeSaving(true);
     try {
-      await api.updateSetting('acme_email', email);
+      try {
+        await api.updateSetting('acme_email', email);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 400) { setAcmeEmailError(t('settings.acmeEmailInvalid')); return; }
+        throw err;
+      }
       // Empty directory = Let's Encrypt production (the default); the staging
       // toggle writes the LE staging URL so operators can test issuance
       // without burning production rate limits.
@@ -235,14 +339,28 @@ export default function Settings() {
     if (newPassword.length < 8) { setPasswordError(t('settings.pwTooShort')); return; }
     if (newPassword !== confirmPassword) { setPasswordError(t('settings.pwMismatch')); return; }
     setPasswordLoading(true);
+    setPasswordChanged(false);
     try {
       await api.changePassword(currentPassword, newPassword);
-      toast.success(t('settings.pwUpdated'));
+      setPasswordChanged(true);
       setCurrentPassword(''); setNewPassword(''); setConfirmPassword('');
     } catch (err) {
       setPasswordError(errMessage(err, t('settings.pwFailed')));
     } finally {
       setPasswordLoading(false);
+    }
+  }
+
+  async function handleLogoutAll() {
+    setLogoutAllBusy(true);
+    try {
+      await api.logoutAll();
+      // This session ended too: reload into the login screen.
+      window.location.assign('/');
+    } catch (err) {
+      toast.error(errMessage(err, t('settings.signOutEverywhereFailed')));
+      setLogoutAllBusy(false);
+      setConfirmLogoutAll(false);
     }
   }
 
@@ -365,10 +483,20 @@ export default function Settings() {
                       <span className="whitespace-nowrap rounded border border-border px-1.5 py-0.5 text-xs text-fg-muted">{p.type}</span>
                       {p.is_default && <span className="whitespace-nowrap rounded bg-accent-soft px-1.5 py-0.5 text-xs text-accent">{t('settings.default')}</span>}
                     </div>
-                    <Button variant="danger-ghost" size="sm" className={cn('flex-shrink-0', rowAction)} onClick={() => setDeleteProviderId(p.id)}>
-                      <Trash2 className="h-4 w-4" aria-hidden="true" />
-                      {t('common.delete')}
-                    </Button>
+                    <div className="flex flex-shrink-0 items-center gap-1">
+                      <Button variant="ghost" size="sm" className={rowAction} onClick={() => openAddZones(p)} title={t('settings.addZones')}>
+                        <Plus className="h-4 w-4" aria-hidden="true" />
+                        <span className="max-sm:sr-only">{t('settings.addZones')}</span>
+                      </Button>
+                      <Button variant="ghost" size="sm" className={rowAction} onClick={() => openEditProvider(p)} title={t('settings.editProvider')}>
+                        <Pencil className="h-4 w-4" aria-hidden="true" />
+                        <span className="max-sm:sr-only">{t('settings.editProvider')}</span>
+                      </Button>
+                      <Button variant="danger-ghost" size="sm" className={rowAction} onClick={() => requestDeleteProvider(p)} title={t('common.delete')}>
+                        <Trash2 className="h-4 w-4" aria-hidden="true" />
+                        <span className="max-sm:sr-only">{t('common.delete')}</span>
+                      </Button>
+                    </div>
                   </div>
                   {providerZones.length > 0 ? (
                     <ul className="mt-2 border-l-2 border-border pl-3">
@@ -406,8 +534,20 @@ export default function Settings() {
         description={t('settings.reconcilerSub')}
         footer={<SaveFooter dirty={intervalDirty} saving={reconcilerSaving} onSave={handleSaveReconciler} />}
       >
-        <Field label={t('settings.intervalSeconds')} className="w-40">
-          <Input type="number" value={reconcilerInterval} onChange={(e) => setReconcilerInterval(e.target.value)} min={5} />
+        <Field label={t('settings.intervalSeconds')} htmlFor="reconciler-interval" className="max-w-xs">
+          <Input
+            id="reconciler-interval"
+            type="number"
+            inputMode="numeric"
+            className="w-40"
+            value={reconcilerInterval}
+            onChange={(e) => { setReconcilerInterval(e.target.value); setIntervalError(''); }}
+            min={5}
+            max={86400}
+            aria-invalid={!!intervalError}
+            aria-describedby={intervalError ? 'reconciler-interval-error' : undefined}
+          />
+          <FieldError id="reconciler-interval-error">{intervalError}</FieldError>
         </Field>
       </SettingsSection>
 
@@ -431,8 +571,19 @@ export default function Settings() {
         footer={<SaveFooter dirty={acmeDirty} saving={acmeSaving} onSave={handleSaveAcme} />}
       >
         {!savedAcme.email && <Callout tone="warning">{t('settings.acmeEmailMissing')}</Callout>}
-        <Field label={t('settings.acmeEmail')} hint={t('settings.acmeEmailHint')} className="max-w-sm">
-          <Input type="email" value={acmeEmail} onChange={(e) => setAcmeEmail(e.target.value)} placeholder="you@example.com" autoComplete="email" />
+        <Field label={t('settings.acmeEmail')} htmlFor="acme-email" hint={acmeEmailError ? undefined : t('settings.acmeEmailHint')} className="max-w-sm">
+          <Input
+            id="acme-email"
+            type="email"
+            value={acmeEmail}
+            onChange={(e) => { setAcmeEmail(e.target.value); setAcmeEmailError(''); }}
+            onBlur={() => { const v = acmeEmail.trim(); setAcmeEmailError(v && !EMAIL_RE.test(v) ? t('settings.acmeEmailInvalid') : ''); }}
+            placeholder="you@example.com"
+            autoComplete="email"
+            aria-invalid={!!acmeEmailError}
+            aria-describedby={acmeEmailError ? 'acme-email-error' : undefined}
+          />
+          <FieldError id="acme-email-error">{acmeEmailError}</FieldError>
         </Field>
         <Checkbox label={t('settings.acmeStaging')} checked={acmeStaging} onChange={(e) => setAcmeStaging(e.target.checked)} hint={t('settings.acmeStagingHelp')} />
         <div className="max-w-2xl">
@@ -440,9 +591,16 @@ export default function Settings() {
         </div>
       </SettingsSection>
 
+      <NotificationSettings />
+
       <SettingsSection
         title={t('settings.authentication')}
-        footer={<Button onClick={handleChangePassword} loading={passwordLoading} className="max-sm:h-10">{t('settings.changePassword')}</Button>}
+        footer={(
+          <>
+            <Button variant="danger-ghost" onClick={() => setConfirmLogoutAll(true)} className="mr-auto max-sm:h-10">{t('settings.signOutEverywhere')}</Button>
+            <Button onClick={handleChangePassword} loading={passwordLoading} className="max-sm:h-10">{t('settings.changePassword')}</Button>
+          </>
+        )}
       >
         <div className="max-w-sm space-y-3">
           <Field label={t('settings.currentPassword')}><PasswordInput value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} autoComplete="current-password" /></Field>
@@ -450,6 +608,7 @@ export default function Settings() {
           <Field label={t('settings.confirmNewPassword')}><PasswordInput value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} autoComplete="new-password" /></Field>
         </div>
         {passwordError && <div className="max-w-sm"><Callout tone="danger">{passwordError}</Callout></div>}
+        {passwordChanged && <div className="max-w-sm"><Callout tone="success">{t('settings.pwUpdated')}</Callout></div>}
       </SettingsSection>
 
       <SettingsSection
@@ -457,11 +616,7 @@ export default function Settings() {
         help="admin-api-key"
         description={<Trans i18nKey="settings.adminApiKeySub" components={[<code className="rounded bg-surface-2 px-1 text-fg" />]} />}
       >
-        {apiKeyPlaintext && (
-          <Callout tone="success" title={t('settings.copyNow')}>
-            <code className="mt-1 block break-all font-mono text-xs">{apiKeyPlaintext}</code>
-          </Callout>
-        )}
+        {apiKeyPlaintext && <CommandBlock text={apiKeyPlaintext} label={t('settings.copyNow')} />}
         {apiKeyInfo.exists ? (
           <div className="flex flex-col gap-3 rounded-lg border border-border px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0 text-sm">
@@ -556,6 +711,87 @@ export default function Settings() {
         </div>
       </Modal>
 
+      <Modal
+        open={editProvider !== null}
+        onClose={() => setEditProvider(null)}
+        title={t('settings.editProviderTitle')}
+        footer={(
+          <>
+            <Button variant="secondary" onClick={() => setEditProvider(null)}>{t('common.cancel')}</Button>
+            <Button onClick={handleSaveProvider} loading={editSaving} disabled={!editName.trim() || (editName.trim() === editProvider?.name && !editToken.trim())}>{t('common.save')}</Button>
+          </>
+        )}
+      >
+        <form className="space-y-4" onSubmit={(e) => { e.preventDefault(); handleSaveProvider(); }}>
+          <Field label={t('common.name')} htmlFor="provider-name">
+            <Input id="provider-name" value={editName} onChange={(e) => { setEditName(e.target.value); setEditErrors((p) => ({ ...p, name: undefined })); }} aria-invalid={!!editErrors.name} />
+            <FieldError>{editErrors.name}</FieldError>
+          </Field>
+          <Field label={t('settings.newToken')} htmlFor="provider-token" help="api-token" hint={editErrors.token ? undefined : t('settings.newTokenHint')}>
+            <PasswordInput id="provider-token" value={editToken} onChange={(e) => { setEditToken(e.target.value); setEditErrors((p) => ({ ...p, token: undefined })); }} className="font-mono placeholder:font-sans" placeholder={t('settings.newTokenPlaceholder')} autoComplete="off" aria-invalid={!!editErrors.token} />
+            <FieldError>{editErrors.token}</FieldError>
+          </Field>
+          <button type="submit" hidden />
+        </form>
+      </Modal>
+
+      <Modal
+        open={zonesProvider !== null}
+        onClose={() => setZonesProvider(null)}
+        title={t('settings.addZonesTitle', { name: zonesProvider?.name ?? '' })}
+        footer={(
+          <>
+            <Button variant="secondary" onClick={() => setZonesProvider(null)}>{t('common.cancel')}</Button>
+            <Button onClick={handleAddZones} loading={zonesSaving} disabled={zonePick.size === 0}>{t('setup.addZones', { count: zonePick.size })}</Button>
+          </>
+        )}
+      >
+        <div className="space-y-3">
+          {zoneCandidatesError && <Callout tone="danger">{zoneCandidatesError}</Callout>}
+          {!zoneCandidates && !zoneCandidatesError && <p className="text-sm text-fg-muted">{t('settings.zonesLoading')}</p>}
+          {zoneCandidates && (
+            zoneCandidates.every((z) => z.added) ? (
+              <p className="text-sm text-fg-muted">{t('settings.allZonesAdded')}</p>
+            ) : (
+              <ul className="max-h-72 space-y-0.5 overflow-y-auto">
+                {zoneCandidates.map((z) => (
+                  <li key={z.id}>
+                    <Checkbox
+                      label={<span className="flex items-center gap-2">{z.name}{z.added && <span className="rounded border border-border px-1.5 text-xs text-fg-faint">{t('settings.zoneAlreadyAdded')}</span>}</span>}
+                      checked={z.added || zonePick.has(z.id)}
+                      disabled={z.added}
+                      onChange={(e) => setZonePick((prev) => { const next = new Set(prev); if (e.target.checked) next.add(z.id); else next.delete(z.id); return next; })}
+                    />
+                  </li>
+                ))}
+              </ul>
+            )
+          )}
+        </div>
+      </Modal>
+
+      <Modal
+        open={providerBlockingZones !== null}
+        onClose={() => setProviderBlockingZones(null)}
+        title={t('settings.providerHasZonesTitle')}
+        footer={<Button onClick={() => setProviderBlockingZones(null)}>{t('common.close')}</Button>}
+      >
+        <p className="text-sm text-fg-muted">{t('settings.providerHasZonesMsg', { name: providerBlockingZones?.name ?? '', count: providerBlockingZones?.zones.length ?? 0 })}</p>
+        <ul className="mt-3 list-disc space-y-0.5 pl-5 font-mono text-sm text-fg">
+          {(providerBlockingZones?.zones ?? []).map((z) => <li key={z}>{z}</li>)}
+        </ul>
+      </Modal>
+
+      <ConfirmDialog
+        open={confirmLogoutAll}
+        onClose={() => setConfirmLogoutAll(false)}
+        onConfirm={handleLogoutAll}
+        title={t('settings.signOutEverywhereTitle')}
+        message={t('settings.signOutEverywhereMsg')}
+        confirmLabel={t('settings.signOutEverywhere')}
+        loading={logoutAllBusy}
+        danger
+      />
       <ConfirmDialog open={deleteProviderId !== null} onClose={() => setDeleteProviderId(null)} onConfirm={handleDeleteProvider} title={t('settings.deleteProviderTitle')} message={t('settings.deleteProviderMsg')} confirmLabel={t('common.delete')} danger confirmText={providers.find((p) => p.id === deleteProviderId)?.name} />
       <ConfirmDialog open={deleteZoneId !== null && zoneCascadeDomains === null} onClose={() => setDeleteZoneId(null)} onConfirm={handleDeleteZone} title={t('settings.removeZoneTitle')} message={t('settings.removeZoneMsg')} confirmLabel={t('common.remove')} danger />
       <ConfirmDialog open={zoneCascadeDomains !== null} onClose={() => { setZoneCascadeDomains(null); setDeleteZoneId(null); }} onConfirm={handleCascadeDeleteZone} title={t('common.cascadeTitle')} message={`${t('common.cascadeMessage')} ${(zoneCascadeDomains ?? []).join(', ')}`} confirmLabel={t('common.cascadeConfirm')} danger />

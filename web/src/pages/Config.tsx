@@ -1,17 +1,19 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronLeft, ChevronDown, ChevronRight, FileCode, RotateCcw, History, LayoutGrid, Code, Save, X, Search, Pencil, Copy, MousePointerClick } from 'lucide-react';
-import { api } from '../lib/api';
+import { useSearchParams } from 'react-router-dom';
+import { ChevronLeft, ChevronDown, ChevronRight, FileCode, RotateCcw, History, LayoutGrid, Code, Save, X, Search, Pencil, Copy, MousePointerClick, Pin } from 'lucide-react';
+import { api, ApiError } from '../lib/api';
 import type { Agent, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, Domain, Server, Zone } from '../lib/types';
 import { formatRelativeTime, domainFqdn } from '../lib/utils';
 import { usePolling } from '../lib/usePolling';
 import { copyText } from '../lib/clipboard';
 import { cn } from '../lib/cn';
+import { diffLines, diffStats, prettyContent } from '../lib/diff';
 import ArtifactStatusBadge from '../components/ArtifactStatusBadge';
 import DiffView, { CodeView } from '../components/DiffView';
 import Modal from '../components/Modal';
 import EmptyState from '../components/EmptyState';
-import Button from '../components/Button';
+import Button, { Spinner } from '../components/Button';
 import Callout from '../components/Callout';
 import HelpTip from '../components/HelpTip';
 import { Input, Checkbox } from '../components/Field';
@@ -19,12 +21,17 @@ import { useToast, errMessage } from '../components/toast-context';
 
 // Config (Phase 3): the central versioned config store surfaced for operators.
 // Per-artifact view (content + status + last_error), version history with a diff
-// between any two versions, rollback-to-version, and the drift-review flow
-// (diff + Accept/Reject). When more than three artifacts drift at once a bulk
-// review banner offers accept-all / reject-all (§11). Every action routes through
-// the audited orchestrator endpoints; the dashboard never touches a host directly.
+// between any two versions, restore-a-version, and the drift-review flow. Every
+// change goes through one confirm dialog that shows what will change on the
+// host before it happens. The selection lives in the URL (?artifact=, ?drift=1)
+// so it survives a reload and can be linked from elsewhere.
 
 const BULK_THRESHOLD = 3;
+
+// Poll faster while a change waits for the agent's confirmation, so "Applying…"
+// turns into the real outcome within seconds.
+const POLL_MS = 15000;
+const POLL_APPLYING_MS = 3000;
 
 // The detail pane and the list sit side by side from this width on; below it
 // the page shows either the list or one artifact.
@@ -44,43 +51,105 @@ interface ArtifactLabel {
   dir?: string;
 }
 
+/** A change waiting for the operator's confirmation in ConfirmChange. */
+interface PendingChange {
+  title: string;
+  confirmLabel: string;
+  danger?: boolean;
+  /** Short consequence lines, shown above the diff. */
+  notes: ReactNode[];
+  diff?: { before: string; after: string; beforeLabel: string; afterLabel: string };
+  run: () => Promise<void>;
+}
+
+/** isPinned: a manual artifact that belongs to a domain overrides that domain's settings. */
+function isPinned(a: ConfigArtifact): boolean {
+  return a.source === 'manual' && a.domain_id != null;
+}
+
+function sourceLabelKey(a: ConfigArtifact): string {
+  return isPinned(a) ? 'config.source.pinned' : `config.source.${a.source}`;
+}
+
 export default function Config() {
   const { t } = useTranslation();
   const toast = useToast();
+  const [params, setParams] = useSearchParams();
   const [artifacts, setArtifacts] = useState<ConfigArtifact[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [domains, setDomains] = useState<Domain[]>([]);
   const [zones, setZones] = useState<Zone[]>([]);
   const [serversById, setServersById] = useState<Record<string, Server>>({});
   const [loading, setLoading] = useState(true);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // loadError: the first load failed (nothing to show). staleSince: a later
+  // refresh failed, the list stays but is marked as old.
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [staleSince, setStaleSince] = useState<string | null>(null);
+  const lastOk = useRef<string | null>(null);
   const [bulkOpen, setBulkOpen] = useState(false);
-  const [bulkBusy, setBulkBusy] = useState(false);
   // The first load preselects an artifact on wide screens, so the detail pane
   // shows content instead of an empty placeholder. Later polls never do.
   const preselected = useRef(false);
+  // Previous apply state per artifact, to tell the operator when a pending
+  // change was confirmed or failed on the host.
+  const prevStates = useRef<Map<string, string> | null>(null);
+
+  const selectedId = params.get('artifact');
+  const driftedOnly = params.get('drift') === '1';
+
+  const updateParams = useCallback((patch: Record<string, string | null>) => {
+    setParams((prev) => {
+      const next = new URLSearchParams(prev);
+      for (const [k, v] of Object.entries(patch)) {
+        if (v == null) next.delete(k); else next.set(k, v);
+      }
+      return next;
+    }, { replace: true });
+  }, [setParams]);
+  const select = useCallback((id: string | null) => updateParams({ artifact: id }), [updateParams]);
 
   // Scale controls (§53): a free-text filter and a drifted-only toggle keep the
   // list usable at 100+ artifacts, and agent/server groups collapse.
   const [query, setQuery] = useState('');
-  const [driftedOnly, setDriftedOnly] = useState(false);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
 
+  const agentsRef = useRef<Agent[]>([]);
   const fetchData = useCallback(async () => {
     try {
       const [arts, ags, doms] = await Promise.all([api.listArtifacts(), api.listAgents(), api.listDomains()]);
+      agentsRef.current = ags;
+      const name = (id: string) => ags.find((a) => a.id === id)?.name ?? id;
+
+      // Report pending changes that reached their outcome since the last poll.
+      const prev = prevStates.current;
+      if (prev) {
+        for (const a of arts) {
+          if (prev.get(a.id) !== 'applying') continue;
+          if (a.apply_state === 'live') toast.success(t('config.appliedToast', { agent: name(a.agent_id) }));
+          else if (a.apply_state === 'apply_failed') toast.error(t('config.applyFailedToast', { agent: name(a.agent_id) }));
+        }
+      }
+      prevStates.current = new Map(arts.map((a) => [a.id, a.apply_state]));
+
       setArtifacts(arts);
       setAgents(ags);
       setDomains(doms);
+      setLoadError(null);
+      setStaleSince(null);
+      lastOk.current = new Date().toISOString();
       if (!preselected.current) {
         preselected.current = true;
         if (arts.length > 0 && window.matchMedia(SPLIT_QUERY).matches) {
           // Drift is what needs attention, so a drifted artifact wins; otherwise
           // the first one in list order (agents sorted by name).
-          const name = (id: string) => ags.find((a) => a.id === id)?.name ?? id;
           const ordered = [...arts].sort((x, y) => name(x.agent_id).localeCompare(name(y.agent_id)));
           const pick = ordered.find((a) => a.drifted) ?? ordered[0];
-          setSelectedId((prev) => prev ?? pick.id);
+          setParams((p) => {
+            if (p.get('artifact')) return p;
+            const next = new URLSearchParams(p);
+            next.set('artifact', pick.id);
+            return next;
+          }, { replace: true });
         }
       }
       // Zones only serve to spell a linked domain's full name; best-effort.
@@ -96,14 +165,16 @@ export default function Config() {
       for (const list of lists) for (const s of list) map[s.id] = s;
       setServersById(map);
     } catch (err) {
-      toast.error(errMessage(err, t('config.loadFailed')));
+      if (lastOk.current) setStaleSince(lastOk.current);
+      else setLoadError(errMessage(err, t('config.loadFailed')));
     } finally {
       setLoading(false);
     }
-  }, [toast, t]);
+  }, [toast, t, setParams]);
 
+  const anyApplying = artifacts.some((a) => a.apply_state === 'applying');
   // Poll so drift flagged on the next agent heartbeat surfaces without a reload.
-  usePolling(fetchData, 15000);
+  usePolling(fetchData, anyApplying ? POLL_APPLYING_MS : POLL_MS);
 
   const agentName = useCallback(
     (id: string) => agents.find((a) => a.id === id)?.name ?? id,
@@ -184,36 +255,50 @@ export default function Config() {
       return next;
     });
 
-  async function handleBulk(action: 'accept' | 'reject') {
-    setBulkBusy(true);
-    try {
-      const res = await api.bulkArtifacts(action);
-      toast.success(t('config.bulkDone', { resolved: res.resolved, total: res.total }));
-      setBulkOpen(false);
-      fetchData();
-    } catch (err) {
-      toast.error(errMessage(err, t('config.bulkFailed')));
-    } finally {
-      setBulkBusy(false);
-    }
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center gap-2 py-12 text-sm text-fg-muted">
+        <Spinner /> {t('common.loading')}
+      </div>
+    );
   }
 
-  if (loading) return <div className="py-12 text-center text-sm text-fg-muted">{t('common.loading')}</div>;
+  const header = (
+    <div>
+      <h1 className="flex items-center gap-2 font-display text-3xl font-bold tracking-tight text-fg">
+        {t('config.title')} <HelpTip term="config-artifact" />
+      </h1>
+      {staleSince && (
+        <p className="mt-1.5 text-sm text-warning-fg" role="status">
+          {t('config.stale', { time: formatRelativeTime(staleSince) })}
+        </p>
+      )}
+    </div>
+  );
+
+  // Initial load failed: an error card, never the "no artifacts yet" state.
+  if (loadError) {
+    return (
+      <div className="space-y-6">
+        {header}
+        <Callout tone="danger" title={t('config.unreachable')}>
+          <p>{loadError}</p>
+          <div className="mt-2">
+            <Button size="sm" variant="secondary" onClick={() => { setLoading(true); fetchData(); }}>{t('common.retry')}</Button>
+          </div>
+        </Callout>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="flex items-center gap-2 font-display text-3xl font-bold tracking-tight text-fg">
-          {t('config.title')} <HelpTip term="config-artifact" />
-        </h1>
-        <p className="mt-1.5 max-w-prose text-sm text-fg-muted">{t('config.subtitle')}</p>
-      </div>
+      {header}
 
-      {/* Bulk-review banner: >3 drift at once (e.g. after an OS package update). */}
+      {/* Bulk review: >3 drift at once (e.g. after an OS package update). */}
       {drifted.length > BULK_THRESHOLD && (
         <Callout tone="warning" title={t('config.bulkBannerTitle', { count: drifted.length })}>
-          <p>{t('config.bulkBannerBody')}</p>
-          <div className="mt-2">
+          <div className="mt-1">
             <Button size="sm" variant="secondary" onClick={() => setBulkOpen(true)}>
               {t('config.bulkReview')}
             </Button>
@@ -256,7 +341,7 @@ export default function Config() {
               <div className="flex items-center justify-between gap-3">
                 <Checkbox
                   checked={driftedOnly}
-                  onChange={(e) => setDriftedOnly(e.target.checked)}
+                  onChange={(e) => updateParams({ drift: e.target.checked ? '1' : null })}
                   label={<span className="text-fg-muted">{t('config.driftedOnly')}{drifted.length > 0 && ` (${drifted.length})`}</span>}
                 />
                 <span className="shrink-0 text-xs tabular-nums text-fg-muted">{t('config.shownOfTotal', { shown, total: artifacts.length })}</span>
@@ -307,7 +392,7 @@ export default function Config() {
                                     artifact={a}
                                     label={labelFor(a)}
                                     server={!splitByServer && sg.key !== '__other__' ? sg.label : undefined}
-                                    onClick={() => setSelectedId(a.id)}
+                                    onClick={() => select(a.id)}
                                   />
                                 ))}
                               </div>
@@ -324,19 +409,23 @@ export default function Config() {
 
           {/* Detail. Sticky on wide screens, so the selected artifact stays in
               view while the list scrolls; long content scrolls inside it. */}
-          <div className={`min-w-0 md:sticky md:top-20 md:max-h-[calc(100dvh-6rem)] md:self-start md:overflow-y-auto md:rounded-xl ${selected ? 'block' : 'hidden md:block'}`}>
+          <div className={`min-w-0 md:sticky md:top-20 md:max-h-[calc(100dvh-6rem)] md:self-start md:overflow-y-auto md:rounded-xl ${selected || selectedId ? 'block' : 'hidden md:block'}`}>
             {!selected ? (
               <div className="flex h-56 flex-col items-center justify-center gap-3 rounded-xl border border-border bg-surface px-6 text-center text-sm text-fg-muted">
                 <MousePointerClick className="h-6 w-6 text-fg-faint" aria-hidden="true" />
-                {t('config.select')}
+                {selectedId ? t('config.notFound') : t('config.select')}
+                {selectedId && (
+                  <Button size="sm" variant="secondary" onClick={() => select(null)}>{t('common.back')}</Button>
+                )}
               </div>
             ) : (
               <ArtifactDetail
                 artifact={selected}
                 label={labelFor(selected)}
+                agent={agents.find((a) => a.id === selected.agent_id)}
                 agentName={agentName(selected.agent_id)}
                 agentNameById={agentName}
-                onBack={() => setSelectedId(null)}
+                onBack={() => select(null)}
                 onChanged={fetchData}
               />
             )}
@@ -344,42 +433,14 @@ export default function Config() {
         </div>
       )}
 
-      {/* Bulk review modal: combined accept-all / reject-all over all drifted. */}
-      <Modal
+      <BulkReview
         open={bulkOpen}
         onClose={() => setBulkOpen(false)}
-        title={t('config.bulkReview')}
-        description={t('config.bulkModalDesc', { count: drifted.length })}
-        wide
-        footer={
-          <>
-            <Button variant="danger-ghost" className="mr-auto" onClick={() => handleBulk('reject')} loading={bulkBusy}>{t('config.rejectAll')}</Button>
-            <Button variant="secondary" onClick={() => setBulkOpen(false)}>{t('common.cancel')}</Button>
-            <Button onClick={() => handleBulk('accept')} loading={bulkBusy}>{t('config.acceptAll')}</Button>
-          </>
-        }
-      >
-        <div className="space-y-4">
-          <Callout tone="warning">{t('config.bulkModalWarn')}</Callout>
-          <div className="space-y-3">
-            {drifted.map((a) => {
-              const l = labelFor(a);
-              return (
-                <div key={a.id} className="rounded-lg border border-border">
-                  <div className="flex items-center justify-between gap-2 border-b border-border bg-surface-2 px-3 py-1.5 text-xs">
-                    <span className={cn('truncate text-fg', l.mono && 'font-mono')} title={a.target.path}>{l.title}</span>
-                    <span className="shrink-0 font-mono text-fg-muted">{agentName(a.agent_id)}</span>
-                  </div>
-                  <div className="p-2">
-                    <CodeView content={a.content} empty={t('config.empty')} className="max-h-40" />
-                    <p className="mt-1 px-1 text-xs text-fg-muted">{t('config.bulkRowNote')}</p>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      </Modal>
+        drifted={drifted}
+        labelFor={labelFor}
+        agentName={agentName}
+        onDone={fetchData}
+      />
     </div>
   );
 }
@@ -406,7 +467,7 @@ function ArtifactRow({
     label.upstream ? `→ ${label.upstream}` : undefined,
     label.dir,
     server,
-    t(`config.source.${artifact.source}`),
+    t(sourceLabelKey(artifact)),
   ].filter(Boolean).join(' · ');
   return (
     <button
@@ -431,9 +492,80 @@ function ArtifactRow({
   );
 }
 
+// ConfirmChange is the one confirm step before anything is sent to a host:
+// what happens (one or two lines) and, where it is known, the diff from what
+// the host runs now to what it will run.
+function ConfirmChange({ change, onClose }: { change: PendingChange | null; onClose: () => void }) {
+  const { t } = useTranslation();
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { if (!change) setBusy(false); }, [change]);
+  async function confirm() {
+    if (!change) return;
+    setBusy(true);
+    try {
+      await change.run();
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Modal
+      open={change !== null}
+      onClose={onClose}
+      title={change?.title ?? ''}
+      wide={!!change?.diff}
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>{t('common.cancel')}</Button>
+          <Button variant={change?.danger ? 'danger' : 'primary'} onClick={confirm} loading={busy} data-autofocus>
+            {change?.confirmLabel}
+          </Button>
+        </>
+      }
+    >
+      {change && (
+        <div className="space-y-3">
+          {change.notes.map((n, i) => (
+            <p key={i} className="text-sm leading-relaxed text-fg-muted">{n}</p>
+          ))}
+          {change.diff && (
+            <DiffView
+              before={change.diff.before}
+              after={change.diff.after}
+              beforeLabel={change.diff.beforeLabel}
+              afterLabel={change.diff.afterLabel}
+              capHeight={false}
+            />
+          )}
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+// editorError returns why the draft cannot be saved, or null. Built-in Caddy
+// routes are JSON, checked here at once; the server checks every backend again.
+function editorError(backend: string, draft: string, t: (k: string, o?: Record<string, unknown>) => string): string | null {
+  if (draft.trim() === '') return t('config.editorEmpty');
+  if (backend !== 'caddy') return null;
+  try {
+    const v: unknown = JSON.parse(draft);
+    if (v === null || typeof v !== 'object' || Array.isArray(v)) return t('config.editorNotObject');
+  } catch (e) {
+    return t('config.invalidJson', { msg: e instanceof Error ? e.message : String(e) });
+  }
+  return null;
+}
+
+/** sameContent compares two config texts the way the store does for JSON: by meaning, not by layout. */
+function sameContent(a: string, b: string): boolean {
+  return prettyContent(a) === prettyContent(b);
+}
+
 function ArtifactDetail({
   artifact,
   label,
+  agent,
   agentName,
   agentNameById,
   onBack,
@@ -441,6 +573,7 @@ function ArtifactDetail({
 }: {
   artifact: ConfigArtifact;
   label: ArtifactLabel;
+  agent?: Agent;
   agentName: string;
   agentNameById: (id: string) => string;
   onBack: () => void;
@@ -451,17 +584,18 @@ function ArtifactDetail({
   const [versions, setVersions] = useState<ConfigArtifactVersion[]>([]);
   const [loadingVersions, setLoadingVersions] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [rollingBack, setRollingBack] = useState<number | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [pending, setPending] = useState<PendingChange | null>(null);
 
-  // §6 mask: toggle between the structured Form view and the Raw text. The mask
-  // is fetched lazily on first switch to Form; raw is always available and is the
-  // substrate / source of truth.
+  // §6 mask: toggle between the structured Form view and the Raw text. Only
+  // nginx has a structured view; the toggle is hidden for other backends.
+  const hasForm = artifact.backend === 'nginx';
   const [view, setView] = useState<'form' | 'raw'>('raw');
   const [mask, setMask] = useState<ArtifactMask | null>(null);
   const [maskLoading, setMaskLoading] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const loadVersions = useCallback(async () => {
     setLoadingVersions(true);
@@ -474,13 +608,16 @@ function ArtifactDetail({
     }
   }, [artifact.id, toast, t]);
 
-  useEffect(() => { loadVersions(); }, [loadVersions]);
+  // Reload the history when the live version moves (a poll picked up an apply).
+  useEffect(() => { loadVersions(); }, [loadVersions, artifact.live_version]);
 
   // Reset the view state whenever a different artifact is selected.
   useEffect(() => {
     setView('raw');
     setMask(null);
     setEditing(false);
+    setSaveError(null);
+    setPending(null);
   }, [artifact.id]);
 
   const loadMask = useCallback(async () => {
@@ -500,84 +637,135 @@ function ArtifactDetail({
   }
 
   function startEditing() {
-    setDraft(artifact.content);
+    // Open the editor on the same indented text the viewer shows. The store
+    // compares JSON by meaning, so the layout change alone is not a new version.
+    setDraft(prettyContent(artifact.content));
+    setSaveError(null);
     setEditing(true);
     setView('raw');
   }
 
+  const draftError = editing ? editorError(artifact.backend, draft, t) : null;
+  const draftUnchanged = editing && sameContent(draft, artifact.content);
+
   async function handleSaveRaw() {
+    if (draftError || draftUnchanged || busy) return;
     setBusy(true);
+    setSaveError(null);
     try {
-      await api.editArtifactContent(artifact.id, draft);
-      toast.success(t('config.saved'));
+      const ver = await api.editArtifactContent(artifact.id, draft);
+      toast.success(t('config.saved', { v: ver.version, agent: agentName }));
       setEditing(false);
       onChanged();
-      loadVersions();
       setMask(null);
     } catch (err) {
-      toast.error(errMessage(err, t('config.saveFailed')));
+      // A 400 is the server's syntax check: show it at the editor, where it
+      // can be fixed, not in a toast that disappears.
+      if (err instanceof ApiError && err.status === 400) setSaveError(errMessage(err, t('config.saveFailed')));
+      else toast.error(errMessage(err, t('config.saveFailed')));
     } finally {
       setBusy(false);
     }
   }
 
-  async function handleResetToModel() {
-    if (!window.confirm(t('config.resetToModelConfirm'))) return;
-    setBusy(true);
-    try {
-      await api.resetArtifactToModel(artifact.id);
-      toast.success(t('config.resetDone'));
-      onChanged();
-      loadVersions();
-      setMask(null);
-    } catch (err) {
-      toast.error(errMessage(err, t('config.resetFailed')));
-    } finally {
-      setBusy(false);
-    }
+  const pinNote = (a: ConfigArtifact) =>
+    a.domain_id != null && a.source === 'generated' ? t('config.pinWarning', { domain: label.title }) : null;
+
+  // The accepted (live) version's content, for the drift diff baseline.
+  const liveVersion = versions.find((v) => v.version === artifact.live_version);
+  const liveContent = liveVersion?.content ?? artifact.content;
+  // While drifted, the heartbeat ships the operator's on-disk bytes in drift_content
+  // (the accepted content stays in `content`). A file-less backend (admin-API Caddy)
+  // reports a checksum only, leaving drift_content empty: then there is nothing
+  // to keep, only the accepted version to put back.
+  const onDiskContent = artifact.drift_content ?? '';
+  const onDiskCaptured = onDiskContent !== '';
+  const curLabel = t('config.versionN', { n: artifact.live_version });
+
+  function askRestore(v: ConfigArtifactVersion) {
+    const notes: ReactNode[] = [t('config.restoreBody', { agent: agentName, n: v.version })];
+    const pin = artifact.domain_id != null ? t('config.pinWarning', { domain: label.title }) : null;
+    if (pin && !isPinned(artifact)) notes.push(<strong className="font-medium text-warning-fg">{pin}</strong>);
+    setPending({
+      title: t('config.restoreTitle', { n: v.version }),
+      confirmLabel: t('config.restoreVersion'),
+      notes,
+      diff: { before: artifact.content, after: v.content, beforeLabel: curLabel, afterLabel: t('config.versionN', { n: v.version }) },
+      run: async () => {
+        try {
+          const ver = await api.rollbackArtifact(artifact.id, v.version);
+          toast.success(t('config.restored', { n: v.version, v: ver.version, agent: agentName }));
+          setPending(null);
+          setHistoryOpen(false);
+          onChanged();
+        } catch (err) {
+          toast.error(errMessage(err, t('config.rollbackFailed')));
+        }
+      },
+    });
   }
 
-  async function handleAccept() {
-    setBusy(true);
-    try {
-      await api.acceptArtifact(artifact.id);
-      toast.success(t('config.accepted'));
-      onChanged();
-      loadVersions();
-    } catch (err) {
-      toast.error(errMessage(err, t('config.acceptFailed')));
-    } finally {
-      setBusy(false);
-    }
+  function askKeep() {
+    const notes: ReactNode[] = [t('config.keepBody', { agent: agentName })];
+    const pin = pinNote(artifact);
+    if (pin) notes.push(<strong className="font-medium text-warning-fg">{pin}</strong>);
+    setPending({
+      title: t('config.keepTitle'),
+      confirmLabel: t('config.keepHostChange'),
+      notes,
+      diff: { before: liveContent, after: onDiskContent, beforeLabel: curLabel, afterLabel: t('config.onHost') },
+      run: async () => {
+        try {
+          const ver = await api.acceptArtifact(artifact.id);
+          toast.success(t('config.kept', { v: ver.version }));
+          setPending(null);
+          onChanged();
+        } catch (err) {
+          toast.error(errMessage(err, t('config.acceptFailed')));
+        }
+      },
+    });
   }
 
-  async function handleReject() {
-    setBusy(true);
-    try {
-      await api.rejectArtifact(artifact.id);
-      toast.success(t('config.rejected'));
-      onChanged();
-      loadVersions();
-    } catch (err) {
-      toast.error(errMessage(err, t('config.rejectFailed')));
-    } finally {
-      setBusy(false);
-    }
+  function askOverwrite() {
+    setPending({
+      title: t('config.overwriteTitle'),
+      confirmLabel: t('config.overwriteHostChange'),
+      danger: true,
+      notes: [t('config.overwriteBody', { agent: agentName, n: artifact.live_version })],
+      diff: onDiskCaptured
+        ? { before: onDiskContent, after: liveContent, beforeLabel: t('config.onHost'), afterLabel: curLabel }
+        : undefined,
+      run: async () => {
+        try {
+          await api.rejectArtifact(artifact.id);
+          toast.success(t('config.overwritten', { agent: agentName }));
+          setPending(null);
+          onChanged();
+        } catch (err) {
+          toast.error(errMessage(err, t('config.rejectFailed')));
+        }
+      },
+    });
   }
 
-  async function handleRollback(version: number) {
-    setRollingBack(version);
-    try {
-      await api.rollbackArtifact(artifact.id, version);
-      toast.success(t('config.rolledBack', { version }));
-      setHistoryOpen(false);
-      onChanged();
-      loadVersions();
-    } catch (err) {
-      toast.error(errMessage(err, t('config.rollbackFailed')));
-    } finally {
-      setRollingBack(null);
-    }
+  function askReset() {
+    setPending({
+      title: t('config.resetTitle'),
+      confirmLabel: t('config.resetToModel'),
+      notes: [t('config.resetBody', { domain: label.title, n: artifact.live_version })],
+      run: async () => {
+        try {
+          await api.resetArtifactToModel(artifact.id);
+          toast.success(t('config.resetDone', { agent: agentName }));
+          setPending(null);
+          onChanged();
+          setMask(null);
+        } catch (err) {
+          toast.error(errMessage(err, t('config.resetFailed')));
+        }
+      },
+    });
   }
 
   async function handleCopyChecksum() {
@@ -585,15 +773,12 @@ function ArtifactDetail({
     else toast.error(t('config.copyFailed'));
   }
 
-  // The accepted (live) version's content, for the drift diff baseline.
-  const liveVersion = versions.find((v) => v.version === artifact.live_version);
-  const liveContent = liveVersion?.content ?? artifact.content;
-  // While drifted, the heartbeat ships the operator's on-disk bytes in drift_content
-  // (the accepted content stays in `content`). So we can show a real accepted-vs-on-disk
-  // diff and Accept persists drift_content. A file-less backend (admin-API Caddy) reports
-  // a checksum only, leaving drift_content empty.
-  const onDiskContent = artifact.drift_content ?? '';
-  const onDiskCaptured = onDiskContent !== '';
+  // After a failed apply the host still runs the version before; offer it.
+  const previous = artifact.apply_state === 'apply_failed'
+    ? versions.find((v) => v.version === artifact.live_version - 1)
+    : undefined;
+  const agentOffline = agent?.status === 'offline';
+
   const updated = new Date(artifact.updated_at);
   const segment = (on: boolean) =>
     cn(
@@ -618,8 +803,14 @@ function ArtifactDetail({
             <p className="mt-0.5 font-mono text-xs text-fg-muted [overflow-wrap:anywhere]" title={t('config.fullName')}>{artifact.target.path}</p>
           )}
           <p className="mt-1 text-sm text-fg-muted">
-            <span className="font-mono">{agentName}</span> · {artifact.backend} · {t(`config.source.${artifact.source}`)} · {t('config.versionN', { n: artifact.live_version })}
+            <span className="font-mono">{agentName}</span> · {artifact.backend} · {t(sourceLabelKey(artifact))} · {t('config.versionN', { n: artifact.live_version })}
           </p>
+          {artifact.apply_state === 'applying' && (
+            <p className="mt-1 flex items-center gap-1.5 text-sm text-info-fg" role="status">
+              {!agentOffline && <Spinner className="h-3.5 w-3.5" />}
+              {agentOffline ? t('config.applyingOffline', { agent: agentName }) : t('config.applyingOn', { agent: agentName })}
+            </p>
+          )}
         </div>
         <Button variant="secondary" size="sm" onClick={() => setHistoryOpen(true)}>
           <History className="h-4 w-4" />
@@ -627,67 +818,92 @@ function ArtifactDetail({
         </Button>
       </div>
 
-      {/* apply_failed → surface the last error prominently (§15 cross-cutting). */}
-      {artifact.apply_state === 'apply_failed' && artifact.last_error && (
-        <div className="mt-4">
-          <Callout tone="danger" title={t('config.applyFailed')}>{artifact.last_error}</Callout>
+      {/* Pinned: the domain's settings do not reach this route. */}
+      {isPinned(artifact) && !artifact.drifted && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-sm text-warning-fg">
+          <span className="flex min-w-0 items-center gap-2">
+            <Pin className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{t('config.pinnedBody', { domain: label.title })}</span>
+          </span>
+          <Button variant="secondary" size="sm" onClick={askReset} disabled={busy}>
+            <RotateCcw className="h-3.5 w-3.5" />
+            {t('config.resetToModel')}
+          </Button>
         </div>
       )}
 
-      {/* Drift-review flow: on-disk ≠ accepted ⇒ diff + Accept / Reject (§11). */}
+      {/* apply_failed → surface the last error prominently (§15 cross-cutting). */}
+      {artifact.apply_state === 'apply_failed' && (
+        <div className="mt-4">
+          <Callout tone="danger" title={t('config.applyFailed')}>
+            {artifact.last_error && <p className="[overflow-wrap:anywhere]">{artifact.last_error}</p>}
+            {previous && (
+              <div className="mt-2">
+                <Button size="sm" variant="secondary" onClick={() => askRestore(previous)}>
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  {t('config.restoreVersionN', { n: previous.version })}
+                </Button>
+              </div>
+            )}
+          </Callout>
+        </div>
+      )}
+
+      {/* Drift-review flow: host ≠ accepted ⇒ diff + Keep / Overwrite (§11). */}
       {artifact.drifted ? (
         <div className="mt-5 space-y-3">
-          <Callout tone="warning" title={t('config.driftedTitle')}>{t('config.driftedBody')}</Callout>
-          <div>
-            <h3 className={cn('mb-2', eyebrow)}>{t('config.driftDiff')}</h3>
-            {onDiskCaptured ? (
+          <Callout tone="warning" title={t('config.driftedTitle')}>{t('config.driftedBody', { agent: agentName })}</Callout>
+          {onDiskCaptured ? (
+            <div>
+              <h3 className={cn('mb-2', eyebrow)}>{t('config.driftDiff')}</h3>
               <DiffView
                 before={liveContent}
                 after={onDiskContent}
-                beforeLabel={t('config.accepted')}
-                afterLabel={t('config.onDisk')}
+                beforeLabel={curLabel}
+                afterLabel={t('config.onHost')}
               />
-            ) : (
-              <Callout tone="neutral">{t('config.driftChecksumOnly')}</Callout>
-            )}
-          </div>
+            </div>
+          ) : (
+            <Callout tone="neutral">{t('config.driftChecksumOnly', { agent: agentName, n: artifact.live_version })}</Callout>
+          )}
           <div className="flex flex-wrap justify-end gap-3">
-            <Button variant="danger-ghost" onClick={handleReject} loading={busy}>{t('config.reject')}</Button>
-            <Button onClick={handleAccept} loading={busy}>{t('config.accept')}</Button>
+            <Button variant="danger-ghost" onClick={askOverwrite}>{t('config.overwriteHostChange')}</Button>
+            <Button
+              onClick={askKeep}
+              disabled={!onDiskCaptured}
+              title={onDiskCaptured ? undefined : t('config.keepNeedsContent')}
+            >
+              {t('config.keepHostChange')}
+            </Button>
           </div>
         </div>
       ) : (
         <div className="mt-5">
-          {/* §6 mask: Form ⇄ Raw toggle. Raw is the substrate; the form is a view. */}
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div role="group" aria-label={t('config.content')} className="inline-flex h-8 rounded-lg border border-border bg-surface-2 p-0.5">
-              <button
-                onClick={() => { setEditing(false); switchToForm(); }}
-                aria-pressed={view === 'form'}
-                className={segment(view === 'form')}
-              >
-                <LayoutGrid className="h-3.5 w-3.5" />
-                {t('config.viewForm')}
-              </button>
-              <button onClick={() => setView('raw')} aria-pressed={view === 'raw'} className={segment(view === 'raw')}>
-                <Code className="h-3.5 w-3.5" />
-                {t('config.viewRaw')}
-              </button>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {artifact.source === 'manual' && artifact.domain_id != null && (
-                <Button variant="secondary" size="sm" onClick={handleResetToModel} loading={busy}>
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  {t('config.resetToModel')}
-                </Button>
-              )}
-              {!editing && view === 'raw' && (
-                <Button variant="secondary" size="sm" onClick={startEditing}>
-                  <Pencil className="h-3.5 w-3.5" />
-                  {t('config.editRaw')}
-                </Button>
-              )}
-            </div>
+            {hasForm ? (
+              <div role="group" aria-label={t('config.content')} className="inline-flex h-8 rounded-lg border border-border bg-surface-2 p-0.5">
+                <button
+                  onClick={() => { setEditing(false); switchToForm(); }}
+                  aria-pressed={view === 'form'}
+                  className={segment(view === 'form')}
+                >
+                  <LayoutGrid className="h-3.5 w-3.5" />
+                  {t('config.viewForm')}
+                </button>
+                <button onClick={() => setView('raw')} aria-pressed={view === 'raw'} className={segment(view === 'raw')}>
+                  <Code className="h-3.5 w-3.5" />
+                  {t('config.viewRaw')}
+                </button>
+              </div>
+            ) : (
+              <h3 className={eyebrow}>{t('config.content')}</h3>
+            )}
+            {!editing && view === 'raw' && (
+              <Button variant="secondary" size="sm" onClick={startEditing}>
+                <Pencil className="h-3.5 w-3.5" />
+                {t('config.editRaw')}
+              </Button>
+            )}
           </div>
 
           {view === 'form' ? (
@@ -695,21 +911,36 @@ function ArtifactDetail({
           ) : editing ? (
             <div className="space-y-2">
               {artifact.source === 'generated' && (
-                <Callout tone="warning">{t('config.editFlipsManual')}</Callout>
+                <Callout tone="warning">
+                  {artifact.domain_id != null ? t('config.editPinsDomain', { domain: label.title }) : t('config.editFlipsManual')}
+                </Callout>
               )}
               <textarea
                 value={draft}
-                onChange={(e) => setDraft(e.target.value)}
+                onChange={(e) => { setDraft(e.target.value); setSaveError(null); }}
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); handleSaveRaw(); }
+                  else if (e.key === 'Escape') { e.preventDefault(); setEditing(false); }
+                }}
                 spellCheck={false}
+                autoFocus
                 aria-label={t('config.editRaw')}
-                className="h-[28rem] w-full resize-y rounded-lg border border-border-input bg-bg p-3 font-mono text-xs leading-relaxed text-fg focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+                aria-invalid={!!(draftError || saveError)}
+                aria-describedby="config-editor-error"
+                className={cn(
+                  'h-[28rem] w-full resize-y rounded-lg border bg-bg p-3 font-mono text-xs leading-relaxed text-fg focus:outline-none focus:ring-2',
+                  draftError || saveError ? 'border-danger focus:ring-danger/30' : 'border-border-input focus:border-accent focus:ring-accent/30',
+                )}
               />
+              {(saveError || draftError) && (
+                <p id="config-editor-error" className="text-sm text-danger-fg [overflow-wrap:anywhere]" role="alert">{saveError ?? draftError}</p>
+              )}
               <div className="flex justify-end gap-2">
                 <Button variant="secondary" size="sm" onClick={() => setEditing(false)}>
                   <X className="h-3.5 w-3.5" />
                   {t('common.cancel')}
                 </Button>
-                <Button size="sm" onClick={handleSaveRaw} loading={busy}>
+                <Button size="sm" onClick={handleSaveRaw} loading={busy} disabled={!!draftError || draftUnchanged} title={t('config.saveShortcut')}>
                   <Save className="h-3.5 w-3.5" />
                   {t('config.saveRaw')}
                 </Button>
@@ -753,12 +984,153 @@ function ArtifactDetail({
           versions={versions}
           loading={loadingVersions}
           liveVersion={artifact.live_version}
-          rollingBack={rollingBack}
           agentNameById={agentNameById}
-          onRollback={handleRollback}
+          onRestore={askRestore}
         />
       </Modal>
+
+      <ConfirmChange change={pending} onClose={() => setPending(null)} />
     </div>
+  );
+}
+
+// BulkReview resolves several drifted artifacts at once. Each row shows its
+// diff (collapsed to +/- counts) and a checkbox; the operator keeps or
+// overwrites only what is ticked. Rows whose host content has not arrived can
+// only be overwritten.
+function BulkReview({
+  open,
+  onClose,
+  drifted,
+  labelFor,
+  agentName,
+  onDone,
+}: {
+  open: boolean;
+  onClose: () => void;
+  drifted: ConfigArtifact[];
+  labelFor: (a: ConfigArtifact) => ArtifactLabel;
+  agentName: (id: string) => string;
+  onDone: () => void;
+}) {
+  const { t } = useTranslation();
+  const toast = useToast();
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState<'accept' | 'reject' | null>(null);
+
+  // Everything is selected when the dialog opens.
+  useEffect(() => {
+    if (open) {
+      setPicked(new Set(drifted.map((a) => a.id)));
+      setExpanded(new Set());
+    }
+    // Only on open: a poll while the dialog is up must not reset the choice.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  const chosen = drifted.filter((a) => picked.has(a.id));
+  const keepable = chosen.filter((a) => (a.drift_content ?? '') !== '');
+  const pinsDomains = keepable.some((a) => a.source === 'generated' && a.domain_id != null);
+  const allPicked = drifted.length > 0 && chosen.length === drifted.length;
+
+  const toggle = (set: Set<string>, id: string) => {
+    const next = new Set(set);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  };
+
+  async function run(action: 'accept' | 'reject') {
+    const ids = (action === 'accept' ? keepable : chosen).map((a) => a.id);
+    if (ids.length === 0) return;
+    setBusy(action);
+    try {
+      const res = await api.bulkArtifactsSelected(action, ids);
+      toast.success(t('config.bulkDone', { resolved: res.resolved, total: res.total }));
+      onClose();
+      onDone();
+    } catch (err) {
+      toast.error(errMessage(err, t('config.bulkFailed')));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <Modal
+      open={open}
+      onClose={() => { if (!busy) onClose(); }}
+      title={t('config.bulkReview')}
+      description={t('config.bulkModalDesc', { count: drifted.length })}
+      wide
+      footer={
+        <>
+          <Button variant="danger-ghost" className="mr-auto" onClick={() => run('reject')} loading={busy === 'reject'} disabled={chosen.length === 0 || busy !== null}>
+            {t('config.bulkOverwrite', { count: chosen.length })}
+          </Button>
+          <Button variant="secondary" onClick={onClose} disabled={busy !== null}>{t('common.cancel')}</Button>
+          <Button onClick={() => run('accept')} loading={busy === 'accept'} disabled={keepable.length === 0 || busy !== null}>
+            {t('config.bulkKeep', { count: keepable.length })}
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        {pinsDomains && <Callout tone="warning">{t('config.bulkPinWarning')}</Callout>}
+        <Checkbox
+          checked={allPicked}
+          onChange={(e) => setPicked(e.target.checked ? new Set(drifted.map((a) => a.id)) : new Set())}
+          label={t('config.bulkSelectAll')}
+        />
+        <div className="space-y-2">
+          {drifted.map((a) => {
+            const l = labelFor(a);
+            const host = a.drift_content ?? '';
+            const open = expanded.has(a.id);
+            return (
+              <div key={a.id} className="rounded-lg border border-border">
+                <div className="flex items-center gap-2 px-3 py-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={picked.has(a.id)}
+                    onChange={() => setPicked((p) => toggle(p, a.id))}
+                    aria-label={l.title}
+                    className="h-4 w-4 shrink-0 accent-[var(--accent)]"
+                  />
+                  <button
+                    onClick={() => setExpanded((p) => toggle(p, a.id))}
+                    aria-expanded={open}
+                    disabled={host === ''}
+                    className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-default"
+                  >
+                    {host !== '' && (open ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-muted" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-muted" />)}
+                    <span className={cn('truncate text-fg', l.mono && 'font-mono')} title={a.target.path}>{l.title}</span>
+                    <span className="shrink-0 font-mono text-xs text-fg-muted">{agentName(a.agent_id)}</span>
+                    <span className="ml-auto shrink-0 text-xs">
+                      {host === '' ? <span className="text-fg-muted">{t('config.bulkNoContent')}</span> : <DiffCounts before={a.content} after={host} />}
+                    </span>
+                  </button>
+                </div>
+                {open && host !== '' && (
+                  <div className="border-t border-border p-2">
+                    <DiffView before={a.content} after={host} beforeLabel={t('config.versionN', { n: a.live_version })} afterLabel={t('config.onHost')} capHeight={false} />
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+function DiffCounts({ before, after }: { before: string; after: string }) {
+  const stats = useMemo(() => diffStats(diffLines(prettyContent(before), prettyContent(after))), [before, after]);
+  return (
+    <span className="font-mono">
+      <span className="text-success-fg">+{stats.added}</span> <span className="text-danger-fg">-{stats.removed}</span>
+    </span>
   );
 }
 
@@ -772,22 +1144,19 @@ function actorLabel(actor: string | undefined, agentNameById: (id: string) => st
 }
 
 // VersionHistory lists the append-only history newest-first, lets the operator
-// pick any two versions to diff, and rolls back to any prior version (§11).
+// pick any two versions to diff, and restores any prior version (§11).
 function VersionHistory({
   versions,
   loading,
   liveVersion,
-  rollingBack,
   agentNameById,
-  onRollback,
+  onRestore,
 }: {
   versions: ConfigArtifactVersion[];
   loading: boolean;
   liveVersion: number;
-  /** The version a rollback is running for, if any. */
-  rollingBack: number | null;
   agentNameById: (id: string) => string;
-  onRollback: (version: number) => void;
+  onRestore: (version: ConfigArtifactVersion) => void;
 }) {
   const { t } = useTranslation();
   // Default the diff to the two most recent versions.
@@ -801,7 +1170,7 @@ function VersionHistory({
     }
   }, [versions]);
 
-  if (loading) return <p className="py-8 text-center text-sm text-fg-muted">{t('common.loading')}</p>;
+  if (loading && versions.length === 0) return <p className="py-8 text-center text-sm text-fg-muted">{t('common.loading')}</p>;
   if (versions.length === 0) return <p className="py-8 text-center text-sm text-fg-muted">{t('config.noVersions')}</p>;
 
   // With a single version there is nothing to compare: no picker, no diff.
@@ -827,7 +1196,7 @@ function VersionHistory({
               <div className="min-w-0 flex-1">
                 <p className="flex items-center gap-2 text-sm font-medium text-fg">
                   {t('config.versionN', { n: v.version })}
-                  {isLive && <ArtifactStatusBadge state="live" />}
+                  {isLive && <span className="rounded-full bg-surface-2 px-2 py-0.5 text-xs font-medium text-fg-muted">{t('config.current')}</span>}
                   <time dateTime={v.created_at} title={new Date(v.created_at).toLocaleString()} className="ml-auto shrink-0 text-xs font-normal text-fg-muted sm:ml-0">
                     {formatRelativeTime(v.created_at)}
                   </time>
@@ -851,19 +1220,13 @@ function VersionHistory({
                     <span aria-hidden="true" className="invisible hidden sm:inline-flex">
                       <Button variant="secondary" size="sm" tabIndex={-1}>
                         <RotateCcw className="h-3.5 w-3.5" />
-                        {t('config.rollback')}
+                        {t('config.restore')}
                       </Button>
                     </span>
                   ) : (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => onRollback(v.version)}
-                      loading={rollingBack === v.version}
-                      disabled={rollingBack !== null && rollingBack !== v.version}
-                    >
-                      {rollingBack !== v.version && <RotateCcw className="h-3.5 w-3.5" />}
-                      {t('config.rollback')}
+                    <Button variant="secondary" size="sm" onClick={() => onRestore(v)} title={t('config.restoreVersion')}>
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      {t('config.restore')}
                     </Button>
                   )}
                 </div>

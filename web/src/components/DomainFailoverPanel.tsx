@@ -21,11 +21,13 @@ const MAX_BACKUPS = 3;
  * domain and which one its DNS record points at, and edits the ordered list
  * of backup servers on other agents.
  */
-export default function DomainFailoverPanel({ domain, servers, agents, onSaved }: {
+export default function DomainFailoverPanel({ domain, servers, agents, onSaved, onDirtyChange }: {
   domain: Domain;
   servers: ServerOption[];
   agents: Agent[];
   onSaved: () => void;
+  /** Reports unsaved backup edits, so the dialog can ask before closing. */
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const { t } = useTranslation();
   const toast = useToast();
@@ -51,6 +53,13 @@ export default function DomainFailoverPanel({ domain, servers, agents, onSaved }
     return () => window.clearInterval(timer);
   }, [load]);
 
+  const dirty = backups.join(',') !== (domain.backup_server_ids ?? []).join(',');
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+  // Leaving the tab unmounts the panel and drops its edits.
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
+
   if (domain.cert_only) {
     return <Callout tone="info">{t('failover.certOnly')}</Callout>;
   }
@@ -64,7 +73,6 @@ export default function DomainFailoverPanel({ domain, servers, agents, onSaved }
   };
   const choices = servers.filter((s) =>
     s.agent_id !== primaryAgent && !usedAgents.has(s.agent_id) && s.id !== domain.server_id);
-  const dirty = backups.join(',') !== (domain.backup_server_ids ?? []).join(',');
 
   function move(i: number) {
     if (i === 0) return;

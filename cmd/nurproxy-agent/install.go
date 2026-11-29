@@ -52,6 +52,8 @@ func cmdInstall(args []string) {
 		log.Fatalf("install requires --orchestrator and --fqdn")
 	}
 
+	checkReachable(*orchestrator)
+
 	cfg := agentconfig.Config{
 		OrchestratorURL: *orchestrator,
 		FQDN:            *fqdnFlag,
@@ -65,6 +67,7 @@ func cmdInstall(args []string) {
 	if err := install.Install(svc, os.Stdout); err != nil {
 		log.Fatalf("install failed: %v", err)
 	}
+	printApproveHint(os.Stdout)
 }
 
 // cmdUninstall handles `nurproxy-agent uninstall`.

@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -42,6 +43,16 @@ func (s *Server) handleCreateZone(w http.ResponseWriter, r *http.Request) {
 	// Validate provider exists
 	if _, err := s.db.GetProvider(req.ProviderID); err != nil {
 		writeError(w, http.StatusBadRequest, "provider not found")
+		return
+	}
+
+	existing, err := s.db.ListZones()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list zones")
+		return
+	}
+	if z := findExistingZone(existing, req.ProviderID, req.ExternalID, req.Name); z != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"id": z.ID, "name": z.Name, "existing": true})
 		return
 	}
 
@@ -90,13 +101,27 @@ func (s *Server) handleCreateZonesBatch(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	type zoneResp struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
+	existing, err := s.db.ListZones()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list zones")
+		return
 	}
-	var resp []zoneResp
+
+	type zoneResp struct {
+		ID       string `json:"id"`
+		Name     string `json:"name"`
+		Existing bool   `json:"existing,omitempty"`
+	}
+	resp := []zoneResp{}
 
 	for _, zr := range req.Zones {
+		// Connecting the same account twice (a reload in the setup wizard, a
+		// retried request) must not create the zone a second time: every
+		// dropdown would list it twice and domains could land on either copy.
+		if z := findExistingZone(existing, req.ProviderID, zr.ExternalID, zr.Name); z != nil {
+			resp = append(resp, zoneResp{ID: z.ID, Name: z.Name, Existing: true})
+			continue
+		}
 		z := &models.Zone{
 			ID:         uuid.New().String(),
 			ProviderID: req.ProviderID,
@@ -108,10 +133,32 @@ func (s *Server) handleCreateZonesBatch(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		s.audit(r, "zone", z.ID, "create", z.Name)
+		existing = append(existing, *z)
 		resp = append(resp, zoneResp{ID: z.ID, Name: z.Name})
 	}
 
 	writeJSON(w, http.StatusCreated, resp)
+}
+
+// findExistingZone returns the zone a create request would duplicate: one with
+// the same provider-side ID (a provider's zone IDs are unique, so the same ID
+// under a second provider row is the same zone connected twice), or, when the
+// request carries no external ID, one with the same name under the same
+// provider. It returns nil when the zone is new.
+func findExistingZone(zones []models.Zone, providerID, externalID, name string) *models.Zone {
+	for i := range zones {
+		z := &zones[i]
+		if externalID != "" {
+			if z.ExternalID == externalID {
+				return z
+			}
+			continue
+		}
+		if z.ProviderID == providerID && strings.EqualFold(z.Name, name) {
+			return z
+		}
+	}
+	return nil
 }
 
 // DELETE /api/v1/zones/{id}

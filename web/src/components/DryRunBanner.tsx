@@ -1,7 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { TriangleAlert } from 'lucide-react';
 import { api } from '../lib/api';
+import { usePolling } from '../lib/usePolling';
+
+// Re-checked about once a minute, so the CA banner appears and clears without a reload.
+const HEALTH_POLL_MS = 60_000;
 
 // DryRunBanner renders a persistent strip across the top of the dashboard while
 // the orchestrator runs in sandbox mode (#93), so an operator can never mistake a
@@ -16,11 +20,11 @@ export default function DryRunBanner() {
   const [health, setHealth] = useState<{ dns_dry_run?: boolean; acme_dry_run?: boolean; discovery_dry_run?: boolean; checks?: Record<string, string> } | null>(null);
   const ref = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    let active = true;
-    api.health().then((h) => { if (active) setHealth(h); }).catch(() => { /* health is best-effort */ });
-    return () => { active = false; };
+  const fetchHealth = useCallback(async () => {
+    try { setHealth(await api.health()); }
+    catch { /* best-effort: keep the last answer; outages show in the health summary */ }
   }, []);
+  usePolling(fetchHealth, HEALTH_POLL_MS);
 
   useLayoutEffect(() => {
     const root = document.documentElement;

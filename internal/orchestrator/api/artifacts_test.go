@@ -115,7 +115,7 @@ func TestArtifacts_Reject_clearsDriftKeepsAccepted(t *testing.T) {
 		t.Fatalf("reject: %d %s", w.Code, w.Body.String())
 	}
 	got, _ := srv.db.GetConfigArtifact("dom-1")
-	if got.Drifted || got.ApplyState != models.ArtifactStateLive {
+	if got.Drifted || got.ApplyState != models.ArtifactStateApplying {
 		t.Errorf("reject did not clear drift: %+v", got)
 	}
 	if got.Content != `{"handle":[]}` || got.LiveVersion != 1 {

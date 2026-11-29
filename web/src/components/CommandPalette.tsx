@@ -2,17 +2,22 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'rea
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { BookOpen, HelpCircle, Palette, Plus, SunMoon } from 'lucide-react';
+import { BookOpen, Globe, HelpCircle, Palette, Plus, Server as ServerIcon, ServerCog, SunMoon } from 'lucide-react';
 import { useTheme } from '../lib/theme-context';
 import { useUIVariant, UI_VARIANTS } from '../lib/ui-variant-context';
 import { NAV } from '../shells/nav';
 import { TOPICS } from '../lib/wiki';
 import { cn } from '../lib/cn';
+import { api } from '../lib/api';
+import { domainFqdn } from '../lib/utils';
 
-type Group = 'navigation' | 'actions' | 'appearance' | 'docs';
-interface Cmd { id: string; label: string; group: Group; icon: ReactNode; run: () => void }
+type Group = 'domains' | 'agents' | 'servers' | 'navigation' | 'actions' | 'appearance' | 'docs';
+interface Cmd { id: string; label: string; group: Group; icon: ReactNode; run: () => void; meta?: string; keys?: string[] }
 
 const GROUP_LABEL: Record<Group, string> = {
+  domains: 'palette.groupDomains',
+  agents: 'palette.groupAgents',
+  servers: 'palette.groupServers',
   navigation: 'palette.groupNavigation',
   actions: 'palette.groupActions',
   appearance: 'palette.groupAppearance',
@@ -20,6 +25,21 @@ const GROUP_LABEL: Record<Group, string> = {
 };
 
 const iconCls = 'h-4 w-4';
+
+// How many hits per object group the palette lists; more means "type more".
+const OBJECT_LIMIT = 6;
+
+/** What the palette can jump to, loaded each time it opens. */
+interface Objects { domains: Cmd[]; agents: Cmd[]; servers: Cmd[] }
+
+// rank orders a hit: a key that starts with the query beats one that only
+// contains it; -1 means no match.
+function rank(c: Cmd, needle: string): number {
+  const keys = [c.label, ...(c.keys ?? [])].map((k) => k.toLowerCase());
+  if (keys.some((k) => k.startsWith(needle))) return 0;
+  if (keys.some((k) => k.includes(needle))) return 1;
+  return -1;
+}
 
 function Kbd({ children }: { children: ReactNode }) {
   return <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded border border-border bg-surface-2 px-1 font-sans text-[11px] font-medium text-fg-muted">{children}</kbd>;
@@ -44,6 +64,7 @@ export default function CommandPalette() {
   const listRef = useRef<HTMLUListElement>(null);
   const baseId = useId();
   const listId = `${baseId}-list`;
+  const [objects, setObjects] = useState<Objects | null>(null);
   const optId = (i: number) => `${baseId}-opt-${i}`;
 
   const commands = useMemo<Cmd[]>(() => [
@@ -62,15 +83,67 @@ export default function CommandPalette() {
     })),
   ], [navigate, t, toggleTheme, setVariant, variant]);
 
-  // Wiki topics only join the list once the user types, so the default list stays short.
+  // Domains, agents and servers are fetched fresh on every open so a jump
+  // never lands on something that was deleted in the meantime. A failed load
+  // leaves the palette with its commands only.
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const [domains, agents, zones] = await Promise.all([api.listDomains(), api.listAgents(), api.listAllZones()]);
+        const managed = agents.filter((a) => a.status !== 'pending');
+        const servers = (await Promise.all(managed.map((a) => api.listServers(a.id).catch(() => [])))).flat();
+        if (cancelled) return;
+        const zoneName = (id: string) => zones.find((z) => z.id === id)?.name ?? '';
+        const agentName = (id: string) => agents.find((a) => a.id === id)?.name ?? '';
+        const serverById = new Map(servers.map((sv) => [sv.id, sv]));
+        setObjects({
+          domains: domains.filter((d) => d.status !== 'deleting').map((d): Cmd => {
+            const target = serverById.get(d.server_id);
+            return {
+              id: `domain:${d.id}`, label: domainFqdn(d.subdomain, zoneName(d.zone_id)), group: 'domains',
+              icon: <Globe className={iconCls} />, run: () => navigate(`/domains?edit=${d.id}`),
+              meta: target ? `${target.address}:${d.port}` : undefined,
+              keys: target ? [target.name, target.address] : [],
+            };
+          }),
+          agents: agents.map((a): Cmd => ({
+            id: `agent:${a.id}`, label: a.name || a.fqdn, group: 'agents',
+            icon: <ServerCog className={iconCls} />, run: () => navigate(`/agents?agent=${encodeURIComponent(a.id)}`),
+            meta: a.fqdn !== a.name ? a.fqdn : a.public_ip,
+            keys: [a.fqdn, a.public_ip ?? ''].filter(Boolean),
+          })),
+          servers: servers.map((sv): Cmd => ({
+            id: `server:${sv.id}`, label: sv.name, group: 'servers',
+            icon: <ServerIcon className={iconCls} />, run: () => navigate(`/servers?edit=${encodeURIComponent(sv.id)}`),
+            meta: `${sv.address} · ${agentName(sv.agent_id)}`,
+            keys: [sv.address],
+          })),
+        });
+      } catch { /* commands only */ }
+    })();
+    return () => { cancelled = true; };
+  }, [open, navigate]);
+
+  // Objects and wiki topics only join the list once the user types, so the
+  // default list stays short. Matching objects come first: typing "app1" is
+  // almost always "take me to app1".
   const filtered = useMemo(() => {
     if (!q.trim()) return commands;
     const needle = q.trim().toLowerCase();
     const docs = TOPICS.map((tp): Cmd => ({
       id: `doc:${tp.slug}`, label: tp.title, group: 'docs', icon: <BookOpen className={iconCls} />, run: () => navigate(`/help/${tp.slug}`),
     }));
-    return [...commands, ...docs].filter((c) => c.label.toLowerCase().includes(needle));
-  }, [q, commands, navigate]);
+    const hits = (list: Cmd[]) => list
+      .map((c) => ({ c, r: rank(c, needle) }))
+      .filter((h) => h.r >= 0)
+      .sort((a, b) => a.r - b.r || a.c.label.localeCompare(b.c.label))
+      .slice(0, OBJECT_LIMIT)
+      .map((h) => h.c);
+    const found = objects ? [...hits(objects.domains), ...hits(objects.agents), ...hits(objects.servers)] : [];
+    return [...found, ...[...commands, ...docs].filter((c) => c.label.toLowerCase().includes(needle))];
+  }, [q, commands, navigate, objects]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -129,6 +202,7 @@ export default function CommandPalette() {
       >
         <span className={cn('flex-shrink-0', isActive ? 'text-accent' : 'text-fg-muted')} aria-hidden="true">{c.icon}</span>
         <span className="min-w-0 truncate">{c.label}</span>
+        {c.meta && <span className="ml-auto min-w-0 flex-shrink truncate pl-2 font-mono text-xs text-fg-muted">{c.meta}</span>}
       </li>,
     );
   });

@@ -215,6 +215,8 @@ export interface Agent {
   recovery_capability?: RecoveryCapability;
   /** Per-agent opt-in: upgrade to the orchestrator's version automatically. Off by default. */
   auto_upgrade?: boolean;
+  /** Per-agent opt-in: overwrite config changed on the host instead of holding it as drift. */
+  auto_reconcile_config?: boolean;
   /** The agent's own report whether it can replace its binary on its host. Absent for older agents. */
   self_update?: AgentSelfUpdate;
   /** The latest upgrade attempt for this agent, if any. */
@@ -509,6 +511,8 @@ export interface Domain {
   port: number;
   proxy_config: ProxyConfig;
   manual_config: boolean;
+  /** Response-only: the domain's config artifact is pinned manual on the Config page. */
+  manual_artifact?: boolean;
   websocket: boolean;
   force_https: boolean;
   ssl_mode: 'auto' | 'manual' | 'off';
@@ -674,7 +678,7 @@ export interface AdminOpView {
 }
 
 export type ArtifactSource = 'generated' | 'manual';
-export type ArtifactApplyState = 'live' | 'drifted' | 'apply_failed';
+export type ArtifactApplyState = 'live' | 'applying' | 'drifted' | 'apply_failed';
 export type TargetKind = 'file' | 'caddy-route';
 
 export interface ArtifactTarget {

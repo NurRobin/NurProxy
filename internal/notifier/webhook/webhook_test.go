@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -85,5 +86,95 @@ func TestNotify_noSecretNoSignature(t *testing.T) {
 	}
 	if gotSig != "" {
 		t.Errorf("signature header should be absent without a secret, got %q", gotSig)
+	}
+}
+
+func TestBuildPayload_formats(t *testing.T) {
+	ev := notifier.Event{Action: "status_change", EntityType: "agent", EntityID: "edge1", Details: "marked offline: no heartbeat for > 1m30s"}
+	tests := []struct {
+		format      string
+		contentType string
+		wantKey     string // JSON key that must hold the message ("" = not JSON)
+		wantHeader  string
+	}{
+		{FormatGeneric, "application/json", "action", ""},
+		{"", "application/json", "action", ""},
+		{FormatDiscord, "application/json", "content", ""},
+		{FormatSlack, "application/json", "text", ""},
+		{FormatNtfy, "text/plain; charset=utf-8", "", "Title"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.format, func(t *testing.T) {
+			p, err := buildPayload(tt.format, ev)
+			if err != nil {
+				t.Fatalf("buildPayload: %v", err)
+			}
+			if p.contentType != tt.contentType {
+				t.Errorf("content type = %q, want %q", p.contentType, tt.contentType)
+			}
+			if tt.wantKey != "" {
+				var m map[string]any
+				if err := json.Unmarshal(p.body, &m); err != nil {
+					t.Fatalf("body not JSON: %v", err)
+				}
+				if _, ok := m[tt.wantKey]; !ok {
+					t.Errorf("body %s lacks key %q", p.body, tt.wantKey)
+				}
+			} else if string(p.body) == "" {
+				t.Error("empty plain-text body")
+			}
+			if tt.wantHeader != "" && p.headers[tt.wantHeader] == "" {
+				t.Errorf("missing header %s", tt.wantHeader)
+			}
+		})
+	}
+	if _, err := buildPayload("telegram", ev); err == nil {
+		t.Error("unknown format must fail")
+	}
+}
+
+func TestIsFailure(t *testing.T) {
+	tests := []struct {
+		ev   notifier.Event
+		want bool
+	}{
+		{notifier.Event{Action: "status_change", Details: "marked offline: no heartbeat"}, true},
+		{notifier.Event{Action: "status_change", Details: "agent came back online"}, false},
+		{notifier.Event{Action: "dns_update_failed"}, true},
+		{notifier.Event{Action: "renewed"}, false},
+	}
+	for _, tt := range tests {
+		if got := IsFailure(tt.ev); got != tt.want {
+			t.Errorf("IsFailure(%+v) = %v, want %v", tt.ev, got, tt.want)
+		}
+	}
+}
+
+func TestSend_reportsReceiverStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	err := Send(context.Background(), Config{URL: srv.URL, Format: FormatDiscord}, notifier.Event{Action: "test"})
+	if err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("Send error = %v, want the 404", err)
+	}
+	if err := Send(context.Background(), Config{}, notifier.Event{Action: "test"}); err == nil {
+		t.Fatal("Send without URL must fail")
+	}
+}
+
+func TestNotify_usesConfiguredFormat(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+	}))
+	defer srv.Close()
+	s := New(func() (string, string) { return srv.URL, "" }).WithFormat(func() string { return FormatSlack })
+	if err := s.Notify(context.Background(), notifier.Event{Action: "renewed"}); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	if _, ok := got["text"]; !ok {
+		t.Fatalf("slack body = %v, want a text field", got)
 	}
 }

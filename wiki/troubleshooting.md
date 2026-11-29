@@ -20,6 +20,19 @@ The agent tails a log only while the viewer is open, and dials out for every lin
 
 ## On-disk config changed and the dashboard flags drift
 
-NurProxy owns only its own `nurproxy-*` artifacts. If one is edited on the host, it surfaces as drift you can **Accept** (keep the on-disk edit) or revert. Hand-written vhosts are never touched without an explicit Accept.
+NurProxy owns only its own `nurproxy-*` artifacts. If one is edited on the host, the Config page flags it as drift and stops pushing that route until you decide. Both choices open a confirm dialog with the diff first:
+
+- **Keep host change** saves the host's version as the new version in NurProxy. It is available once the agent has sent the changed content. Built-in Caddy only reports a checksum, so there you can only overwrite.
+- **Overwrite host change** puts the last version back on the host.
+
+With more than three drifts, **Bulk review** shows each diff and lets you tick which ones to keep or overwrite (`POST /api/v1/artifacts/bulk` with `action` and `ids`; rows without host content are skipped on keep). Hand-written vhosts are never touched without an explicit decision.
+
+## A domain ignores its settings ("Pinned")
+
+A raw edit on the Config page, a kept host change on a generated route, or **Restore this version** pins the route: NurProxy pushes exactly that text and the domain's settings (port, HTTPS, headers) stop applying. A restore is pinned on purpose, otherwise the next reconcile would render the route from the settings again and undo it. The Config page shows "Pinned", the domain dialog shows the manual-config warning, and saving domain settings answers with a warning instead of a plain success (`PUT /api/v1/domains/{id}` returns `manual_override: true`). **Reset to model** (Config page) or **Reset to generated** (domain dialog) hands the route back to the domain.
+
+## A config change stays on "Applying…"
+
+A saved edit, restore, overwrite or reset stays "Applying…" until the agent confirms it. An offline agent applies it when it reconnects. A refused apply turns into "Apply failed" with the agent's error and a button to restore the version before it. The editor checks the syntax before saving (`PUT /api/v1/artifacts/{id}/content` answers 400 with line and column for broken JSON or unbalanced braces), so a typo never becomes the live version.
 
 See also: [Agents](agents), [Managing existing proxies](existing-proxies), [Security](security).

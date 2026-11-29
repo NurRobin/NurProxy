@@ -273,23 +273,42 @@ func (d *DB) ListConfigArtifacts(filter ConfigArtifactFilter) ([]models.ConfigAr
 // AppendConfigArtifactVersion writes a new version of an artifact into the
 // append-only history and promotes it to the live state, atomically. The new
 // version number is LiveVersion+1; content/checksum/source become the live
-// values and the drift flag is cleared (apply_state -> live).
+// values and the drift flag is cleared (apply_state -> live). It records content
+// that is already on the host: an agent's apply-ACK or an accepted drift.
 //
 // Version writes are gated on *semantic* change (§4, §11): the per-backend
 // configeq.Equal decides whether content differs meaningfully against the
 // currently-live content. If it is semantically equal — the common case when
 // Caddy re-serializes its route JSON on reload — NO new version is written (no
 // phantom versions) and the existing live version is returned unchanged, with
-// the drift flag cleared (the on-disk state is back in agreement). actor/note
-// are recorded for audit (apply/accept/rollback) only when a version is
-// actually appended.
+// the drift flag cleared (the on-disk state is back in agreement). The stored
+// bytes still take the incoming form, so the stored checksum matches the one the
+// agent reports on its heartbeat. actor/note are recorded for audit
+// (apply/accept/rollback) only when a version is actually appended.
 func (d *DB) AppendConfigArtifactVersion(artifactID, content string, source models.ArtifactSource, actor, note string) (*models.ConfigArtifactVersion, error) {
+	ver, _, err := d.appendConfigArtifactVersion(artifactID, content, source, actor, note, false)
+	return ver, err
+}
+
+// StageConfigArtifactVersion records an operator change that still has to reach
+// the host (raw edit, rollback, reset to model). Like AppendConfigArtifactVersion
+// it writes a version only on semantic change, but the artifact goes to
+// apply_state "applying" until the agent's next apply-ACK confirms it. A
+// semantically equal write changes nothing on the host, so it only updates the
+// source when that differs (a reset to model whose render matches the manual
+// bytes must still hand authority back to the domain). changed reports whether a
+// new version or a new source was written.
+func (d *DB) StageConfigArtifactVersion(artifactID, content string, source models.ArtifactSource, actor, note string) (ver *models.ConfigArtifactVersion, changed bool, err error) {
+	return d.appendConfigArtifactVersion(artifactID, content, source, actor, note, true)
+}
+
+func (d *DB) appendConfigArtifactVersion(artifactID, content string, source models.ArtifactSource, actor, note string, staged bool) (*models.ConfigArtifactVersion, bool, error) {
 	now := time.Now().UTC()
 	checksum := ChecksumContent(content)
 
 	tx, err := d.sql.Begin()
 	if err != nil {
-		return nil, fmt.Errorf("beginning append version: %w", err)
+		return nil, false, fmt.Errorf("beginning append version: %w", err)
 	}
 	defer tx.Rollback()
 
@@ -299,10 +318,10 @@ func (d *DB) AppendConfigArtifactVersion(artifactID, content string, source mode
 		"SELECT live_version, source, content, backend FROM config_artifacts WHERE id = ?", artifactID,
 	).Scan(&liveVersion, &curSource, &curContent, &backend)
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("config artifact not found: %s", artifactID)
+		return nil, false, fmt.Errorf("%w: %s", ErrArtifactNotFound, artifactID)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("reading artifact version: %w", err)
+		return nil, false, fmt.Errorf("reading artifact version: %w", err)
 	}
 
 	if source == "" {
@@ -310,24 +329,42 @@ func (d *DB) AppendConfigArtifactVersion(artifactID, content string, source mode
 	}
 
 	// Gate: no phantom versions. If the incoming content is semantically equal
-	// to the live content for this backend, do not append — just clear any drift
-	// (the host is back in agreement) and return the existing live version.
+	// to the live content for this backend, do not append.
 	if configeq.Equal(backend, curContent, content) {
-		if _, err := tx.Exec(`
-			UPDATE config_artifacts
-			SET drifted = 0, apply_state = ?, last_error = '', drift_content = '', updated_at = ?
-			WHERE id = ?`,
-			models.ArtifactStateLive, now.Format(time.RFC3339), artifactID,
-		); err != nil {
-			return nil, fmt.Errorf("clearing drift on unchanged artifact: %w", err)
+		changed := false
+		if staged {
+			// Nothing changes on the host; only a different source is news.
+			if source != curSource {
+				if _, err := tx.Exec(`UPDATE config_artifacts SET source = ?, updated_at = ? WHERE id = ?`,
+					source, now.Format(time.RFC3339), artifactID); err != nil {
+					return nil, false, fmt.Errorf("updating artifact source: %w", err)
+				}
+				changed = true
+			}
+		} else {
+			// The host reported these bytes: clear any drift (the host is back in
+			// agreement) and keep its byte form so heartbeat checksums match.
+			if _, err := tx.Exec(`
+				UPDATE config_artifacts
+				SET content = ?, checksum = ?, drifted = 0, apply_state = ?, last_error = '', drift_content = '', updated_at = ?
+				WHERE id = ?`,
+				content, checksum, models.ArtifactStateLive, now.Format(time.RFC3339), artifactID,
+			); err != nil {
+				return nil, false, fmt.Errorf("clearing drift on unchanged artifact: %w", err)
+			}
 		}
 		if err := tx.Commit(); err != nil {
-			return nil, fmt.Errorf("committing unchanged artifact: %w", err)
+			return nil, false, fmt.Errorf("committing unchanged artifact: %w", err)
 		}
-		return d.GetConfigArtifactVersion(artifactID, liveVersion)
+		ver, err := d.GetConfigArtifactVersion(artifactID, liveVersion)
+		return ver, changed, err
 	}
 
 	next := liveVersion + 1
+	state := models.ArtifactStateLive
+	if staged {
+		state = models.ArtifactStateApplying
+	}
 
 	if _, err := tx.Exec(`
 		INSERT INTO config_artifact_versions (artifact_id, version, content, checksum,
@@ -336,7 +373,7 @@ func (d *DB) AppendConfigArtifactVersion(artifactID, content string, source mode
 		artifactID, next, content, checksum, source, actor, note,
 		now.Format(time.RFC3339),
 	); err != nil {
-		return nil, fmt.Errorf("inserting artifact version: %w", err)
+		return nil, false, fmt.Errorf("inserting artifact version: %w", err)
 	}
 
 	if _, err := tx.Exec(`
@@ -344,14 +381,14 @@ func (d *DB) AppendConfigArtifactVersion(artifactID, content string, source mode
 		SET content = ?, checksum = ?, live_version = ?, source = ?,
 			drifted = 0, apply_state = ?, last_error = '', drift_content = '', updated_at = ?
 		WHERE id = ?`,
-		content, checksum, next, source, models.ArtifactStateLive,
+		content, checksum, next, source, state,
 		now.Format(time.RFC3339), artifactID,
 	); err != nil {
-		return nil, fmt.Errorf("promoting artifact version: %w", err)
+		return nil, false, fmt.Errorf("promoting artifact version: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("committing append version: %w", err)
+		return nil, false, fmt.Errorf("committing append version: %w", err)
 	}
 
 	return &models.ConfigArtifactVersion{
@@ -363,7 +400,7 @@ func (d *DB) AppendConfigArtifactVersion(artifactID, content string, source mode
 		Actor:      actor,
 		Note:       note,
 		CreatedAt:  now,
-	}, nil
+	}, true, nil
 }
 
 // ListConfigArtifactVersions returns the full version history of an artifact,
@@ -477,8 +514,10 @@ func (d *DB) ReconcileArtifactChecksum(id, agentID, onDiskChecksum, onDiskConten
 	}
 
 	// A failed apply owns the state until it is resolved by a fresh apply-ACK; a
-	// heartbeat checksum doesn't override that story.
-	if applyState == models.ArtifactStateApplyFailed {
+	// heartbeat checksum doesn't override that story. The same holds while an
+	// operator change is on its way: the host still reports the previous bytes
+	// until it applies the new ones, which is not drift.
+	if applyState == models.ArtifactStateApplyFailed || applyState == models.ArtifactStateApplying {
 		return wasDrifted != 0, false, tx.Commit()
 	}
 
@@ -526,16 +565,17 @@ func (d *DB) ReconcileArtifactChecksum(id, agentID, onDiskChecksum, onDiskConten
 
 // RejectConfigArtifactDrift resolves a drift by reverting to the accepted state:
 // it clears the drift flag without writing a new version (the stored content IS
-// the accepted state to re-apply to disk). The caller is responsible for pushing
-// the stored content back to the agent (re-apply). Returns the artifact so the
-// caller can re-render/re-push it.
+// the accepted state to re-apply to disk) and marks the artifact applying until
+// the agent confirms the re-apply. The caller is responsible for pushing the
+// stored content back to the agent. Returns the artifact so the caller can
+// re-render/re-push it.
 func (d *DB) RejectConfigArtifactDrift(id string) (*models.ConfigArtifact, error) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	res, err := d.sql.Exec(`
 		UPDATE config_artifacts
 		SET drifted = 0, apply_state = ?, last_error = '', drift_content = '', updated_at = ?
 		WHERE id = ?`,
-		models.ArtifactStateLive, now, id,
+		models.ArtifactStateApplying, now, id,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("rejecting artifact drift: %w", err)
@@ -547,13 +587,16 @@ func (d *DB) RejectConfigArtifactDrift(id string) (*models.ConfigArtifact, error
 	return d.GetConfigArtifact(id)
 }
 
+// ResetConfigArtifactToDomainModel hands an artifact back to its domain: source
+// generated, drift cleared, applying until the agent ACKs the re-rendered route.
+// No version is written here; the agent's ACK records the rendered bytes.
 func (d *DB) ResetConfigArtifactToDomainModel(id string) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	res, err := d.sql.Exec(`
 		UPDATE config_artifacts
 		SET source = ?, drifted = 0, apply_state = ?, last_error = '', drift_content = '', updated_at = ?
 		WHERE id = ?`,
-		models.ArtifactSourceGenerated, models.ArtifactStateLive, now, id,
+		models.ArtifactSourceGenerated, models.ArtifactStateApplying, now, id,
 	)
 	if err != nil {
 		return fmt.Errorf("resetting artifact authority to domain model: %w", err)
@@ -567,15 +610,20 @@ func (d *DB) ResetConfigArtifactToDomainModel(id string) error {
 // RollbackConfigArtifact promotes a prior version's content to a new live version
 // (§11). It re-uses the version-append path so a rollback is itself recorded as a
 // new version with actor/note for audit — history is append-only, never rewound.
-// The semantic-equality gate still applies: rolling back to content semantically
-// equal to the current live state writes no phantom version (and clears drift).
-// The caller re-applies the resulting live content to the agent.
+//
+// A rollback is an operator decision about exact bytes, so the result is always
+// pinned as manual: a generated source would be re-rendered from the current
+// domain settings on the next reconcile and silently undo the rollback. "Reset
+// to model" hands the artifact back to the domain. The semantic-equality gate
+// still applies: rolling back to content equal to the live state writes no
+// phantom version. The artifact is applying until the agent confirms.
 func (d *DB) RollbackConfigArtifact(id string, toVersion int, actor, note string) (*models.ConfigArtifactVersion, error) {
 	target, err := d.GetConfigArtifactVersion(id, toVersion)
 	if err != nil {
 		return nil, err
 	}
-	return d.AppendConfigArtifactVersion(id, target.Content, target.Source, actor, note)
+	ver, _, err := d.StageConfigArtifactVersion(id, target.Content, models.ArtifactSourceManual, actor, note)
+	return ver, err
 }
 
 // SetConfigArtifactApplyState updates the lifecycle status and last error of an

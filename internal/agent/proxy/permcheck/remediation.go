@@ -174,10 +174,13 @@ func BuildRemediation(opts RemediationOptions) Remediation {
 		rem.SudoersLine = line
 
 		title := "Allow the agent to test + reload the proxy (scoped sudoers, NOPASSWD for exactly these commands)"
+		// The line goes to a temp file and is installed only after visudo
+		// accepts it: a broken file in /etc/sudoers.d can lock sudo up entirely.
 		install := []string{
-			fmt.Sprintf("echo '%s' | sudo tee %s", line, sudoersPath),
-			fmt.Sprintf("sudo chmod 0440 %s", sudoersPath),
-			"sudo visudo -c",
+			"f=$(mktemp)",
+			fmt.Sprintf("echo '%s' > \"$f\"", line),
+			fmt.Sprintf("sudo visudo -cf \"$f\" && sudo install -m 0440 -o root -g root \"$f\" %s", sudoersPath),
+			"rm -f \"$f\"",
 		}
 		// Warn (as a single comment line operators see) if any command path is not
 		// absolute: sudoers should name absolute paths so the grant is unambiguous.

@@ -68,7 +68,9 @@ nurproxy provider list
 nurproxy provider add --type cloudflare --name "CF" --config '{"api_token":"..."}'
 nurproxy provider add --type cloudflare --name "CF" --config-file ./cf.json   # or - for stdin
 nurproxy provider zones <provider-id>       # zones the provider can manage
-nurproxy provider delete <provider-id>
+nurproxy provider update <provider-id> --name "Home CF"                       # rename
+nurproxy provider update <provider-id> --config '{"api_token":"..."}'         # rotate the token (tested before it is saved)
+nurproxy provider delete <provider-id>      # refused while the provider still has zones; remove them first
 ```
 
 ### zone
@@ -83,7 +85,7 @@ nurproxy zone delete <zone-id>
 
 ```bash
 nurproxy agent list
-nurproxy agent status <agent-id>
+nurproxy agent status <agent-id|name|fqdn>  # status, last seen, version, last error
 nurproxy agent adopt  <agent-id> [--name n] [--fqdn f] [--zones id,id] [--dns-mode m] [--ddns-interval s]
 nurproxy agent update <agent-id> [--name n] [--fqdn f] [--zones id,id] [--dns-mode m] [--ddns-interval s]
 nurproxy agent reject <agent-id>            # only while pending

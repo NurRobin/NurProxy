@@ -90,6 +90,21 @@ export interface TestProviderZone {
   name: string;
 }
 
+/** A zone a provider's token can see; added = the provider already has it. */
+export interface ProviderZoneCandidate extends TestProviderZone {
+  added: boolean;
+}
+
+/** GET /notifications/webhook — the secret itself is never returned. */
+export interface WebhookConfig {
+  url: string;
+  format: 'generic' | 'ntfy' | 'discord' | 'slack';
+  secret_set: boolean;
+  events: string[];
+  custom: boolean;
+  default_events: string[];
+}
+
 export interface DomainConfig {
   manual: boolean;
   // backend the config is rendered for ("caddy" | "nginx" | "apache"). For caddy,
@@ -99,6 +114,12 @@ export interface DomainConfig {
   // true when the served bytes are the agent's applied artifact rather than a
   // fresh render (optional — older orchestrators don't send it).
   applied?: boolean;
+  // Set when manual: "domain" (the domain's own override) or "artifact" (raw
+  // edit, kept host change or pinned rollback on the Config page).
+  manual_source?: 'domain' | 'artifact';
+  // With manual_source "artifact": the artifact and its live version.
+  artifact_id?: string;
+  version?: number;
 }
 
 export const api = {
@@ -153,6 +174,8 @@ export const api = {
   listAgentUpgrades: (id: string) => request<AgentUpgrade[]>(`/agents/${id}/upgrades`),
   setAgentAutoUpgrade: (id: string, enabled: boolean) =>
     request<{ auto_upgrade: boolean }>(`/agents/${id}/auto-upgrade`, { method: 'PUT', body: JSON.stringify({ enabled }) }),
+  setAgentAutoReconcile: (id: string, enabled: boolean) =>
+    request<{ enabled: boolean }>(`/agents/${id}/auto-reconcile`, { method: 'PUT', body: JSON.stringify({ enabled }) }),
   upgradeOutdatedAgents: (version?: string, allowPrerelease = false) =>
     request<UpgradeRollout>('/agents/upgrade-outdated', {
       method: 'POST',
@@ -250,6 +273,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ action, agent_id: agentId ?? '' }),
     }),
+  // Bulk review over the artifacts the operator selected. Accept skips the
+  // ones whose host content has not arrived yet (counted in `skipped`).
+  bulkArtifactsSelected: (action: 'accept' | 'reject', ids: string[]) =>
+    request<{ action: string; resolved: number; skipped: number; total: number }>('/artifacts/bulk', {
+      method: 'POST',
+      body: JSON.stringify({ action, ids }),
+    }),
   // Config UX: structured "mask" + raw edit + reset-to-model (§6, Phase 6)
   artifactMask: (id: string) => request<ArtifactMask>(`/artifacts/${id}/mask`),
   editArtifactContent: (id: string, content: string) =>
@@ -296,4 +326,22 @@ export const api = {
   getAPIKey: () => request<{ exists: boolean; masked?: string }>('/api-key'),
   generateAPIKey: () => request<{ api_key: string }>('/api-key', { method: 'POST' }),
   revokeAPIKey: () => request<{ message: string }>('/api-key', { method: 'DELETE' }),
+
+  // Sessions: logout (above) ends this browser only; this ends every device.
+  logoutAll: () => request<{ message: string }>('/auth/logout-all', { method: 'POST' }),
+
+  // Provider maintenance: test the stored token (no config) or a candidate
+  // token (config) and list the zones it sees, marked when already added.
+  testExistingProvider: (id: string, config?: unknown) =>
+    request<{ valid: boolean; message: string; zones?: ProviderZoneCandidate[] }>(`/providers/${id}/test`, {
+      method: 'POST',
+      body: JSON.stringify(config === undefined ? {} : { config }),
+    }),
+  renameOrRotateProvider: (id: string, data: { name?: string; config?: unknown }) =>
+    request<{ message: string }>(`/providers/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+
+  // Webhook notifications
+  getWebhook: () => request<WebhookConfig>('/notifications/webhook'),
+  testWebhook: (data: { url?: string; secret?: string; format?: string }) =>
+    request<{ delivered: boolean; error?: string }>('/notifications/webhook/test', { method: 'POST', body: JSON.stringify(data) }),
 };

@@ -32,3 +32,100 @@ export function agentInstallPlaceholders(orchestratorUrl: string, fqdn: string):
   if (!fqdn.trim()) missing.push(AGENT_FQDN_PLACEHOLDER);
   return missing;
 }
+
+// localHostname returns the hostname when the URL points at the local machine,
+// which an agent on a separate edge server cannot reach.
+export function localHostname(url: string): string | null {
+  try {
+    const host = new URL(url.trim()).hostname;
+    if (host === 'localhost' || host.endsWith('.localhost') || host === '[::1]' || host.startsWith('127.')) return host;
+  } catch { /* not a URL yet */ }
+  return null;
+}
+
+// The agent's service user when the host did not report one: the default of
+// `nurproxy-agent install --user`.
+export const DEFAULT_AGENT_USER = 'nurproxy';
+
+const SUDOERS_FILE = '/etc/sudoers.d/nurproxy-agent';
+
+// existingManagedDirs lists the directories the agent writes when it manages an
+// existing proxy, mirroring ResolveLayout in internal/agent/proxy/{nginx,apache}:
+// the sites-available/sites-enabled pair on Debian, conf.d alone on RHEL. Only
+// these get group write access, never the whole proxy config tree.
+export function existingManagedDirs(kind: string, configDir: string): string[] {
+  const clean = configDir.trim().replace(/\/+$/, '') || (kind === 'apache' ? '/etc/apache2' : '/etc/nginx');
+  if (kind !== 'nginx' && kind !== 'apache') return [clean];
+  const slash = clean.lastIndexOf('/');
+  const parent = slash > 0 ? clean.slice(0, slash) : '';
+  const base = clean.slice(slash + 1);
+  switch (base) {
+    case 'sites-available': return [clean, `${parent}/sites-enabled`];
+    case 'sites-enabled': return [`${parent}/sites-available`, clean];
+    case 'conf.d': return [clean];
+    case 'httpd': return kind === 'apache' ? [`${clean}/conf.d`] : [`${clean}/sites-available`, `${clean}/sites-enabled`];
+    default: return [`${clean}/sites-available`, `${clean}/sites-enabled`];
+  }
+}
+
+// sudoersCommand renders one test/reload command for the sudoers line. sudoers
+// only matches absolute paths, and the agent runs a bare binary name resolved
+// through PATH, so a bare name is resolved on the host when the block runs. A
+// leading "sudo" is dropped: the agent adds `sudo -n` itself when it is not root.
+function sudoersCommand(cmd: string): string {
+  const fields = cmd.trim().split(/\s+/).filter(Boolean);
+  if (fields[0] === 'sudo') fields.shift();
+  if (fields.length === 0) return '';
+  const [bin, ...args] = fields;
+  const path = bin.startsWith('/') ? bin : `$(command -v ${bin})`;
+  return [path, ...args].join(' ');
+}
+
+// existingPermBlock builds the shell commands that let an unprivileged agent
+// write its proxy config and run exactly the test + reload commands as root.
+// The sudoers line goes to a temp file first and is only installed when
+// `visudo -cf` accepts it, so a bad line can never break sudo on the host.
+export function existingPermBlock(opts: { kind: string; configDir: string; testCmd: string; reloadCmd: string; user?: string }): string {
+  const user = opts.user?.trim() || DEFAULT_AGENT_USER;
+  const dirs = existingManagedDirs(opts.kind, opts.configDir).join(' ');
+  const cmds = [opts.testCmd, opts.reloadCmd].map(sudoersCommand).filter(Boolean);
+  const lines = [
+    'sudo groupadd -f nurproxy',
+    `sudo usermod -aG nurproxy ${user}`,
+    `sudo mkdir -p ${dirs}`,
+    `sudo chgrp nurproxy ${dirs}`,
+    `sudo chmod g+ws ${dirs}`,
+  ];
+  if (cmds.length > 0) {
+    const line = `${user} ALL=(root) NOPASSWD: ${cmds.join(', ')}`;
+    // Double quotes only when a path is resolved on the host; the line holds
+    // no other shell syntax.
+    const quoted = line.includes('$(') ? `"${line}"` : `'${line}'`;
+    lines.push(
+      'f=$(mktemp)',
+      `echo ${quoted} > "$f"`,
+      `sudo visudo -cf "$f" && sudo install -m 0440 -o root -g root "$f" ${SUDOERS_FILE}`,
+      'rm -f "$f"',
+    );
+  }
+  return lines.join('\n');
+}
+
+// Default absolute binaries on Debian/Ubuntu, used when detection did not
+// report one. The sudoers entry has to name the same absolute path the agent runs.
+const DEFAULT_PROXY_BINARY: Record<string, string> = {
+  nginx: '/usr/sbin/nginx',
+  apache: '/usr/sbin/apachectl',
+  caddy: '/usr/bin/caddy',
+};
+
+// proxyBinary picks the absolute binary for a proxy kind: the detected one when
+// it is the binary the default commands call, else the distribution default.
+export function proxyBinary(kind: string, detectedBinary?: string): string {
+  const fallback = DEFAULT_PROXY_BINARY[kind] ?? kind;
+  const detected = detectedBinary?.trim();
+  if (!detected || !detected.startsWith('/')) return fallback;
+  const name = detected.slice(detected.lastIndexOf('/') + 1);
+  const wanted = fallback.slice(fallback.lastIndexOf('/') + 1);
+  return name === wanted ? detected : fallback;
+}

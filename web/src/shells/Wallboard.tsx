@@ -8,6 +8,9 @@ import CommandPalette from '../components/CommandPalette';
 import Wallboard from '../pages/Wallboard';
 import { AppRoutes } from './appRoutes';
 import { NAV } from './nav';
+import NavBadge from './NavBadge';
+import { useNavBadges } from './navBadges';
+import { useAttentionTitle } from '../lib/attention';
 
 const BOARD_NAV = [
   { to: '/', label: 'nav.board', icon: <LayoutDashboard className="h-5 w-5" /> },
@@ -39,6 +42,8 @@ function WallboardLayout({ onLogout }: { onLogout: () => void }) {
   const { t } = useTranslation();
   const { pathname } = useLocation();
   const onBoard = pathname === '/';
+  const badges = useNavBadges();
+  useAttentionTitle();
   return (
     <div className="min-h-[calc(100dvh-var(--banner-h))] bg-bg text-fg">
       <header className="sticky top-0 z-30 border-b border-border bg-bg/90 backdrop-blur">
@@ -46,7 +51,7 @@ function WallboardLayout({ onLogout }: { onLogout: () => void }) {
           <nav aria-label={t('nav.main')} className="flex min-w-0 flex-1 items-center overflow-x-auto sm:-ml-2.5 sm:gap-1">
             {BOARD_NAV.map(({ to, label, icon }) => (
               <NavLink key={to} to={to} end={to === '/'} className={navClass} title={t(label)}>
-                {icon}
+                <span className="relative flex">{icon}<NavBadge badge={badges[to]} variant="corner" /></span>
                 {/* Icons alone below xl; the label still names the link for assistive tech. */}
                 <span className="sr-only xl:not-sr-only">{t(label)}</span>
               </NavLink>

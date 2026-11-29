@@ -15,6 +15,8 @@ import {
   repairAvailability,
   hardPlanAvailability,
   newestHardPlan,
+  parseHelperHello,
+  helperBootstrapCommand,
 } from '../src/lib/recovery-ui.ts';
 import { pollingActive } from '../src/lib/usePolling.ts';
 import type { Agent, HardRecoveryPlan, RecoveryDiagnostic, RecoveryOperation } from '../src/lib/types.ts';
@@ -176,4 +178,23 @@ test('hidden polling continues only while a recovery operation is active', () =>
   assert.equal(pollingActive('hidden', true), true);
   assert.equal(pollingActive('hidden', false), false);
   assert.equal(pollingActive('visible', false), true);
+});
+
+test('parseHelperHello accepts one JSON object and says what is wrong otherwise', () => {
+  assert.deepEqual(parseHelperHello('  {"envelope":{}} '), { ok: true, value: { envelope: {} } });
+  assert.equal((parseHelperHello('   ') as { reason: string }).reason, 'empty');
+  const broken = parseHelperHello('{"envelope":');
+  assert.equal(broken.ok, false);
+  assert.equal((broken as { reason: string }).reason, 'invalid_json');
+  assert.notEqual((broken as { detail: string }).detail, '');
+  assert.equal((parseHelperHello('[1,2]') as { reason: string }).reason, 'not_object');
+  assert.equal((parseHelperHello('"text"') as { reason: string }).reason, 'not_object');
+});
+
+test('helperBootstrapCommand pins the detected proxy or leaves a placeholder', () => {
+  assert.equal(
+    helperBootstrapCommand('https://np.example.com ', 'nginx'),
+    'sudo nurproxy-agent helper-bootstrap --orchestrator https://np.example.com --proxy-kind nginx',
+  );
+  assert.match(helperBootstrapCommand('https://np.example.com', 'caddy'), /--proxy-kind <nginx\|apache>$/);
 });

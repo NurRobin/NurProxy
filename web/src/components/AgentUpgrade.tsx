@@ -51,13 +51,20 @@ export function AgentUpgradePanel({ agent, orchestratorVersion, onAgentChanged }
   const [autoSaving, setAutoSaving] = useState<boolean | null>(null);
   const [history, setHistory] = useState<AgentUpgrade[] | null>(null);
 
+  // An offline agent cannot receive the upgrade command; the request would only
+  // queue up and fail later.
+  const offline = agent.status === 'offline';
   const availability = upgradeAvailability(agent);
+  const canUpgrade = availability.allowed && !offline;
   const outdated = agent.version_status === 'outdated';
-  const disabledHint = availability.allowed
-    ? undefined
-    : availability.reason === 'unsupported'
-      ? availability.detail || t('agents.upgrade.unsupported')
-      : t(`agents.upgrade.disabled.${availability.reason}`);
+  const selfUpdateUnsupported = !!agent.self_update && !agent.self_update.supported;
+  const disabledHint = offline
+    ? t('agents.upgrade.disabled.offline')
+    : availability.allowed
+      ? undefined
+      : availability.reason === 'unsupported'
+        ? availability.detail || t('agents.upgrade.unsupported')
+        : t(`agents.upgrade.disabled.${availability.reason}`);
 
   function openDialog() {
     setVersion('');
@@ -113,8 +120,8 @@ export function AgentUpgradePanel({ agent, orchestratorVersion, onAgentChanged }
         </div>
         <Button
           size="sm"
-          variant={outdated ? 'primary' : 'secondary'}
-          disabled={!availability.allowed}
+          variant={outdated && canUpgrade ? 'primary' : 'secondary'}
+          disabled={!canUpgrade}
           title={disabledHint}
           onClick={openDialog}
         >
@@ -123,7 +130,7 @@ export function AgentUpgradePanel({ agent, orchestratorVersion, onAgentChanged }
       </div>
 
       {/* While an upgrade runs the status line below says why the button is off. */}
-      {!availability.allowed && availability.reason !== 'in_progress' && (
+      {!canUpgrade && (offline || (!availability.allowed && availability.reason !== 'in_progress')) && (
         <p className="mt-2 text-xs text-fg-muted">{disabledHint}</p>
       )}
 
@@ -137,7 +144,7 @@ export function AgentUpgradePanel({ agent, orchestratorVersion, onAgentChanged }
         <Checkbox
           label={t('agents.upgrade.auto')}
           checked={autoChecked}
-          disabled={autoSaving !== null}
+          disabled={autoSaving !== null || (selfUpdateUnsupported && !autoChecked)}
           onChange={(e) => toggleAuto(e.target.checked)}
         />
         <p className="mt-0.5 pl-[26px] text-xs text-fg-muted">{t('agents.upgrade.autoHint')}</p>
@@ -214,6 +221,10 @@ export function AgentUpgradePanel({ agent, orchestratorVersion, onAgentChanged }
 function VersionLine({ agent, orchestratorVersion }: { agent: Agent; orchestratorVersion?: string }) {
   const { t } = useTranslation();
   if (!agent.version) return <p className="mt-0.5 text-sm text-fg-muted">{t('agents.upgrade.subtitle')}</p>;
+  // Offline: the version is what the agent said last, not a live fact.
+  if (agent.status === 'offline') {
+    return <p className="mt-0.5 break-all text-sm text-fg-muted">{t('agents.upgrade.statusLastReported', { version: agent.version })}</p>;
+  }
   if (agent.version_status === 'outdated') {
     return (
       <p className="mt-0.5 text-sm text-warning-fg">

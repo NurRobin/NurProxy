@@ -122,6 +122,31 @@ func cmdProvider(args []string) {
 		}
 		c.emit(raw, "provider created: "+gjson(raw, "id"))
 
+	case "update":
+		var name, config, configFile string
+		c, fs, id := parseClient("provider update", rest, "provider id", func(fs *flag.FlagSet) {
+			fs.StringVar(&name, "name", "", "New display name")
+			fs.StringVar(&config, "config", "", "New provider config as JSON (e.g. a rotated token); checked before it is saved")
+			fs.StringVar(&configFile, "config-file", "", "Path to a JSON config file (or - for stdin)")
+		})
+		body := map[string]interface{}{}
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "name" {
+				body["name"] = name
+			}
+		})
+		if config != "" || configFile != "" {
+			body["config"] = json.RawMessage(readConfigArg(config, configFile))
+		}
+		if len(body) == 0 {
+			fatalf("provider update: nothing to change (use --name and/or --config)")
+		}
+		raw, err := c.do(http.MethodPut, "/api/v1/providers/"+id, body)
+		if err != nil {
+			fatalf("%v", err)
+		}
+		c.emit(raw, "provider updated: "+id)
+
 	case "delete":
 		c, _, id := parseClient("provider delete", rest, "provider id", nil)
 		raw, err := c.del("/api/v1/providers/" + id)
@@ -139,8 +164,56 @@ func cmdProvider(args []string) {
 		printZones(c, zones)
 
 	default:
-		usage("provider", "list", "add", "delete <id>", "zones <id>")
+		usage("provider", "list", "add", "update <id> [--name] [--config]", "delete <id>", "zones <id>")
 	}
+}
+
+// findAgent picks one agent by exact ID, then by name or FQDN
+// (case-insensitive). An ambiguous name is an error rather than a guess.
+func findAgent(agents []models.Agent, ref string) (models.Agent, error) {
+	for _, a := range agents {
+		if a.ID == ref {
+			return a, nil
+		}
+	}
+	var matches []models.Agent
+	for _, a := range agents {
+		if strings.EqualFold(a.Name, ref) || strings.EqualFold(a.FQDN, ref) {
+			matches = append(matches, a)
+		}
+	}
+	switch len(matches) {
+	case 1:
+		return matches[0], nil
+	case 0:
+		return models.Agent{}, fmt.Errorf("no agent with id, name or FQDN %q", ref)
+	}
+	return models.Agent{}, fmt.Errorf("%d agents are called %q; use the agent id", len(matches), ref)
+}
+
+// formatAgentStatus renders the fields an operator checks first.
+func formatAgentStatus(a models.Agent) string {
+	lastSeen := "-"
+	if a.LastSeen != nil && !a.LastSeen.IsZero() {
+		lastSeen = a.LastSeen.Local().Format(time.RFC3339)
+	}
+	rows := [][2]string{
+		{"ID", a.ID},
+		{"Name", dash(a.Name)},
+		{"FQDN", dash(a.FQDN)},
+		{"Status", string(a.Status)},
+		{"Last seen", lastSeen},
+		{"Public IP", dash(a.PublicIP)},
+		{"Version", dash(a.Version)},
+		{"Proxy mode", dash(string(a.ProxyMode))},
+		{"Proxy running", boolStr(a.CaddyRunning)},
+		{"Last error", dash(a.LastError)},
+	}
+	var b strings.Builder
+	for _, r := range rows {
+		fmt.Fprintf(&b, "%-14s %s\n", r[0]+":", r[1])
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // --- zone ----------------------------------------------------------------
@@ -216,12 +289,19 @@ func cmdAgent(args []string) {
 		printTable([]string{"ID", "NAME", "FQDN", "STATUS", "VERSION", "PROXY"}, rows)
 
 	case "status":
-		c, _, id := parseClient("agent status", rest, "agent id", nil)
-		raw, err := c.get("/api/v1/agents/" + id + "/status")
+		// GET /agents/{id}/status is the agent's own endpoint (agent token
+		// only), so the admin CLI reads the agent list and picks one out. That
+		// also lets the operator name the agent instead of pasting its UUID.
+		c, _, ref := parseClient("agent status", rest, "agent id, name or FQDN", nil)
+		var agents []models.Agent
+		if err := c.getInto("/api/v1/agents", &agents); err != nil {
+			fatalf("%v", err)
+		}
+		a, err := findAgent(agents, ref)
 		if err != nil {
 			fatalf("%v", err)
 		}
-		c.emit(raw, prettyJSON(raw))
+		c.emit(mustJSON(a), formatAgentStatus(a))
 
 	case "adopt":
 		var name, fqdn, zones, dnsMode string

@@ -1,10 +1,12 @@
 package api
 
 import (
+	"encoding/json"
 	"log"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/shared/auth"
@@ -12,7 +14,7 @@ import (
 )
 
 // sessionVersionSetting holds a monotonically increasing server-side session
-// version. Bumping it (logout / password change) invalidates every outstanding
+// version. Bumping it ("sign out everywhere" / password change) invalidates every outstanding
 // session cookie, because each signed token carries the version it was minted
 // under and Verify rejects anything older. Stored in the settings table.
 const sessionVersionSetting = "session_version"
@@ -217,20 +219,43 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Invalidate every outstanding session so a changed password forces re-login
-	// everywhere (e.g. after a suspected credential compromise).
+	// End every other session (e.g. after a suspected credential compromise),
+	// then hand the caller a fresh cookie minted under the new version so the
+	// browser that changed the password stays signed in. An API-key caller has
+	// no cookie to replace and gets none.
 	s.bumpSessionVersion()
+	if _, err := r.Cookie("nurproxy_session"); err == nil {
+		s.setSessionCookie(w, r)
+	}
 
-	s.audit(r, "system", "admin", "change_password", "admin password changed")
-	writeJSON(w, http.StatusOK, map[string]string{"message": "password changed"})
+	s.audit(r, "system", "admin", "change_password", "admin password changed; other sessions signed out")
+	writeJSON(w, http.StatusOK, map[string]any{"message": "password changed", "other_sessions_ended": true})
 }
 
-// POST /api/v1/auth/logout — clears the session cookie and invalidates every
-// outstanding session server-side. Clearing the cookie alone only logs out the
-// calling browser; bumping the session version makes any copy of the token
-// (including ones already exfiltrated) fail Verify immediately.
+// POST /api/v1/auth/logout — ends the calling browser's session only: the
+// cookie is cleared and its token revoked server-side, so a copy of it stops
+// working too. Other devices (a wallboard, a phone) stay signed in; use
+// /auth/logout-all to end those.
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if cookie, err := r.Cookie("nurproxy_session"); err == nil {
+		if token, err := s.sessions.Verify(cookie.Value); err == nil {
+			s.revocations.revoke(token, cookie.Value)
+		}
+	}
+	s.clearSessionCookie(w, r)
+	writeJSON(w, http.StatusOK, map[string]string{"message": "logged out"})
+}
+
+// POST /api/v1/auth/logout-all — ends every session on every device by bumping
+// the session version, including the caller's.
+func (s *Server) handleLogoutAll(w http.ResponseWriter, r *http.Request) {
 	s.bumpSessionVersion()
+	s.audit(r, "system", "admin", "logout_all", "all sessions signed out")
+	s.clearSessionCookie(w, r)
+	writeJSON(w, http.StatusOK, map[string]string{"message": "all sessions signed out"})
+}
+
+func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     "nurproxy_session",
 		Value:    "",
@@ -240,7 +265,75 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		Secure:   s.useSecureCookies(r),
 		SameSite: http.SameSiteLaxMode,
 	})
-	writeJSON(w, http.StatusOK, map[string]string{"message": "logged out"})
+}
+
+// revokedSessionsKey stores individually revoked session tokens (single-device
+// logout) as a JSON object of token hash → expiry (unix seconds), so a revoked
+// cookie stays dead across an orchestrator restart. Entries are dropped once
+// the token would have expired anyway.
+const revokedSessionsKey = "revoked_sessions"
+
+// sessionRevocations caches revokedSessionsKey in memory; Verify consults it
+// on every authenticated request.
+type sessionRevocations struct {
+	load  func() string
+	store func(string) error
+	now   func() time.Time
+
+	mu     sync.Mutex
+	loaded bool
+	m      map[string]int64
+}
+
+func newSessionRevocations(load func() string, store func(string) error) *sessionRevocations {
+	return &sessionRevocations{load: load, store: store, now: time.Now, m: map[string]int64{}}
+}
+
+// ensureLoaded reads the persisted list once. Callers hold mu.
+func (sr *sessionRevocations) ensureLoaded() {
+	if sr.loaded {
+		return
+	}
+	sr.loaded = true
+	if raw := sr.load(); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &sr.m); err != nil {
+			log.Printf("revoked sessions: ignoring unreadable list: %v", err)
+			sr.m = map[string]int64{}
+		}
+	}
+}
+
+func (sr *sessionRevocations) isRevoked(token string) bool {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	sr.ensureLoaded()
+	exp, ok := sr.m[auth.HashToken(token)]
+	return ok && sr.now().Unix() < exp
+}
+
+// revoke records token (the unsigned part of signed) until signed expires.
+func (sr *sessionRevocations) revoke(token, signed string) {
+	exp, err := auth.Expiry(signed)
+	if err != nil {
+		return
+	}
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	sr.ensureLoaded()
+	now := sr.now().Unix()
+	for k, e := range sr.m {
+		if e <= now {
+			delete(sr.m, k)
+		}
+	}
+	sr.m[auth.HashToken(token)] = exp.Unix()
+	raw, err := json.Marshal(sr.m)
+	if err != nil {
+		return
+	}
+	if err := sr.store(string(raw)); err != nil {
+		log.Printf("revoked sessions: failed to persist: %v", err)
+	}
 }
 
 func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request) {

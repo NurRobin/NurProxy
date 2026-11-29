@@ -16,14 +16,14 @@ export function isUsableAddress(kind: DiscoveredAddressKind): boolean {
 }
 
 /**
- * Initial rows for a discovery result: every machine that is not imported yet
- * and has a detected address starts selected; machines without an address
- * start unselected until the operator types one.
+ * Initial rows for a discovery result. Nothing starts selected: a source can
+ * report dozens of guests, and an "Import" click should only bring in the ones
+ * the operator picked ("Select all" is one click away).
  */
 export function initialRows(candidates: DiscoveryCandidate[]): ImportRow[] {
   return candidates.map((c) => ({
     external_id: c.external_id,
-    selected: !c.server_id && !!c.suggested_address,
+    selected: false,
     name: c.name,
     address: c.suggested_address ?? '',
   }));

@@ -126,3 +126,39 @@ export function recoveryErrorCode(error: unknown): string {
   }
   return 'unknown';
 }
+
+/** The recovery action whose failure is shown in the panel's error callout. */
+export type RecoveryErrorKind = 'repair' | 'hard';
+
+export type HelperHelloParse =
+  | { ok: true; value: unknown }
+  | { ok: false; reason: 'empty' | 'invalid_json' | 'not_object'; detail: string };
+
+/**
+ * Checks the pasted helper Hello before it is sent: it must be one JSON object.
+ * The error detail is the parser's message, so the field can say what is wrong.
+ */
+export function parseHelperHello(text: string): HelperHelloParse {
+  const trimmed = text.trim();
+  if (trimmed === '') return { ok: false, reason: 'empty', detail: '' };
+  let value: unknown;
+  try {
+    value = JSON.parse(trimmed);
+  } catch (error) {
+    return { ok: false, reason: 'invalid_json', detail: error instanceof Error ? error.message : String(error) };
+  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return { ok: false, reason: 'not_object', detail: 'expected a JSON object' };
+  }
+  return { ok: true, value };
+}
+
+/**
+ * The root-only command that creates the helper on the agent host and prints
+ * the signed Hello to paste back. The helper pins one existing proxy, nginx or
+ * apache; anything else leaves a placeholder the operator has to fill in.
+ */
+export function helperBootstrapCommand(orchestratorUrl: string, proxyKind?: string): string {
+  const kind = proxyKind === 'nginx' || proxyKind === 'apache' ? proxyKind : '<nginx|apache>';
+  return `sudo nurproxy-agent helper-bootstrap --orchestrator ${orchestratorUrl.trim()} --proxy-kind ${kind}`;
+}

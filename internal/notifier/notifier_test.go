@@ -91,3 +91,29 @@ func TestDispatcher_publishNeverBlocksOnFullQueue(t *testing.T) {
 		t.Fatal("Publish blocked on a full queue")
 	}
 }
+
+func TestActionAllowed(t *testing.T) {
+	tests := []struct {
+		name   string
+		filter []string
+		action string
+		want   bool
+	}{
+		{"default includes agent offline", nil, "status_change", true},
+		{"default includes failover", nil, "failover_all_down", true},
+		{"default includes dns failures", nil, "dns_create_failed", true},
+		{"default includes artifact drift", nil, "drifted", true},
+		{"default includes upgrade failure", nil, "upgrade_failed", true},
+		{"default skips routine apply", nil, "apply", false},
+		{"none marker delivers nothing", []string{NoEvents}, "status_change", false},
+		{"custom list", []string{"renewed"}, "renewed", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := New(&captureSink{}, func() []string { return tt.filter }, nil)
+			if got := d.actionAllowed(tt.action); got != tt.want {
+				t.Errorf("actionAllowed(%q) = %v, want %v", tt.action, got, tt.want)
+			}
+		})
+	}
+}

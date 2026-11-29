@@ -40,7 +40,28 @@ func (s *Server) handleListDomains(w http.ResponseWriter, r *http.Request) {
 		domains = []models.Domain{}
 	}
 	s.fillFailover(domains)
+	s.fillManualArtifacts(domains)
 	writeJSON(w, http.StatusOK, domains)
+}
+
+// fillManualArtifacts marks domains whose config artifact is pinned manual, so
+// the list shows the same "manual" answer as GET /domains/{id}/config.
+func (s *Server) fillManualArtifacts(doms []models.Domain) {
+	if len(doms) == 0 {
+		return
+	}
+	arts, err := s.db.ListConfigArtifacts(db.ConfigArtifactFilter{Source: models.ArtifactSourceManual})
+	if err != nil {
+		log.Printf("domains: cannot read manual artifacts: %v", err)
+		return
+	}
+	pinned := make(map[string]bool, len(arts))
+	for _, a := range arts {
+		pinned[a.ID] = true
+	}
+	for i := range doms {
+		doms[i].ManualArtifact = pinned[artifactIDForDomainID(doms[i].ID)]
+	}
 }
 
 // validateProxyOptions checks the proxy settings that renderers interpolate
@@ -296,6 +317,11 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Everything except the DNS proxied flag ends up in the rendered route.
+	proxyTouched := req.Subdomain != nil || req.ZoneID != nil || req.ServerID != nil ||
+		req.Port != nil || req.WebSocket != nil || req.ForceHTTPS != nil || req.SSLMode != nil ||
+		(len(req.ProxyConfig) > 0 && !isJSONNull(req.ProxyConfig)) ||
+		req.AccessLog != nil || req.ErrorLogLevel != nil || req.TLSWildcard != nil
 
 	if req.Subdomain != nil {
 		if err := dnsname.ValidateSubdomainOrApex(*req.Subdomain); err != nil {
@@ -323,6 +349,10 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 		dom.ServerID = *req.ServerID
 	}
 	if req.Port != nil {
+		if !dom.CertOnly && (*req.Port <= 0 || *req.Port > 65535) {
+			writeError(w, http.StatusBadRequest, "port must be between 1 and 65535")
+			return
+		}
 		dom.Port = *req.Port
 	}
 	if req.WebSocket != nil {
@@ -451,7 +481,38 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 		s.triggerDNSReconcile(dom.ID)
 	}
 
+	// A hand-configured domain is served from its manual config, so the proxy
+	// settings just saved are stored but do not reach the host. Say so instead
+	// of a plain success; the dashboard shows the warning and offers the reset.
+	if proxyTouched && s.domainServedManually(dom) {
+		writeJSON(w, http.StatusOK, domainUpdateResponse{
+			Domain:         dom,
+			ManualOverride: true,
+			Warning:        "saved, but this domain is served from a manual config, so these settings have no effect until it is reset to generated",
+		})
+		return
+	}
+
 	writeJSON(w, http.StatusOK, dom)
+}
+
+// domainUpdateResponse is the domain PUT reply when the change does not reach
+// the host: the domain's fields plus the flag and warning.
+type domainUpdateResponse struct {
+	*models.Domain
+	ManualOverride bool   `json:"manual_override"`
+	Warning        string `json:"warning"`
+}
+
+// domainServedManually reports whether the reconciler pushes a manual config
+// for this domain instead of rendering its settings: the row's own raw override
+// or a manual "dom-<id>" artifact.
+func (s *Server) domainServedManually(dom *models.Domain) bool {
+	if dom.ManualConfig && !dom.ProxyConfig.RawConfig.IsZero() {
+		return true
+	}
+	art, err := s.db.GetConfigArtifact(artifactIDForDomainID(dom.ID))
+	return err == nil && art.Source == models.ArtifactSourceManual
 }
 
 // mergeProxyConfig applies a PUT request's proxy_config onto the stored one,
@@ -650,7 +711,7 @@ func (s *Server) handleGetDomainConfig(w http.ResponseWriter, r *http.Request) {
 		if backend == "" {
 			backend = "caddy"
 		}
-		out := map[string]interface{}{"manual": true, "backend": backend}
+		out := map[string]interface{}{"manual": true, "backend": backend, "manual_source": "domain"}
 		if backend == "caddy" {
 			var raw json.RawMessage
 			if err := json.Unmarshal([]byte(rc.Content), &raw); err == nil {
@@ -665,13 +726,35 @@ func (s *Server) handleGetDomainConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	art, aErr := s.db.GetConfigArtifact(artifactIDForDomainID(id))
+
+	// A manual artifact (raw edit on the Config page, kept host change, pinned
+	// rollback) is pushed verbatim by the reconciler, so the domain's settings no
+	// longer apply. Report it as manual here too: one answer to "is this domain
+	// hand-configured?", whichever mechanism made it so. POST .../config/reset
+	// clears both.
+	if aErr == nil && art.Source == models.ArtifactSourceManual {
+		out := map[string]interface{}{
+			"manual": true, "backend": art.Backend, "applied": true,
+			"manual_source": "artifact", "artifact_id": art.ID, "version": art.LiveVersion,
+		}
+		var raw json.RawMessage
+		if art.Backend == "caddy" && json.Unmarshal([]byte(art.Content), &raw) == nil {
+			out["config"] = raw
+		} else {
+			out["config"] = art.Content
+		}
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+
 	// Prefer the applied artifact: the agent round-trips the config it actually
 	// rendered and applied (real cert-store paths, real listener set) into the
 	// store via its apply-ACK (§3/B1). Showing those bytes means an operator who
 	// edits "the generated config" starts from what is genuinely on disk — a
 	// fresh re-render here would have to guess agent-local paths and has already
 	// produced manual configs pointing at cert files that do not exist.
-	if art, aErr := s.db.GetConfigArtifact(artifactIDForDomainID(id)); aErr == nil && art.Content != "" {
+	if aErr == nil && art.Content != "" {
 		out := map[string]interface{}{"manual": false, "backend": art.Backend, "applied": true}
 		var raw json.RawMessage
 		if art.Backend == "caddy" && json.Unmarshal([]byte(art.Content), &raw) == nil {

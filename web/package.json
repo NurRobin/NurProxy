@@ -7,12 +7,14 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "test": "npm run test:recovery && npm run test:proxy-config && npm run test:discovery && npm run test:upgrade && npm run test:diff",
+    "test": "npm run test:recovery && npm run test:proxy-config && npm run test:discovery && npm run test:upgrade && npm run test:diff && npm run test:install && npm run test:attention",
+    "test:attention": "node --experimental-strip-types --test test/attention.test.ts",
     "test:recovery": "node --experimental-strip-types --test test/recovery-ui.test.ts",
     "test:proxy-config": "node --experimental-strip-types --test test/proxy-config.test.ts",
     "test:upgrade": "node --experimental-strip-types --test test/upgrade.test.ts",
     "test:discovery": "node --experimental-strip-types --test test/discovery.test.ts",
     "test:diff": "node --experimental-strip-types --test test/diff.test.ts",
+    "test:install": "node --experimental-strip-types --test test/install.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {

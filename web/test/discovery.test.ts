@@ -9,15 +9,16 @@ const candidates: DiscoveryCandidate[] = [
   { external_id: 'pve/pve1/qemu/103', name: 'win-desktop', addresses: [] },
 ];
 
-test('new machines with an address start selected; imported and address-less ones do not', () => {
+test('nothing starts selected; detected addresses are prefilled', () => {
   const rows = initialRows(candidates);
-  assert.deepEqual(rows.map((r) => r.selected), [true, false, false]);
+  assert.deepEqual(rows.map((r) => r.selected), [false, false, false]);
   assert.equal(rows[0].address, '192.168.10.21');
   assert.equal(rows[2].address, '');
 });
 
 test('only edited fields are sent and imported machines are never sent', () => {
   const rows = initialRows(candidates);
+  rows[0].selected = true;
   rows[1].selected = true;
   rows[2].selected = true;
   rows[2].address = ' 10.0.0.9 ';

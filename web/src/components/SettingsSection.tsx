@@ -1,5 +1,8 @@
 import type { ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import HelpTip from './HelpTip';
+import Button from './Button';
+import { cn } from '../lib/cn';
 
 interface SettingsSectionProps {
   title: string;
@@ -37,4 +40,27 @@ export default function SettingsSection({ title, help, description, action, foot
       )}
     </section>
   );
+}
+
+/**
+ * Footer of a section that holds server settings: says whether there are
+ * unsaved changes (which also explains a disabled Save) next to the button.
+ */
+export function SaveFooter({ dirty, saving, onSave, disabled }: { dirty: boolean; saving: boolean; onSave: () => void; disabled?: boolean }) {
+  const { t } = useTranslation();
+  return (
+    <>
+      <span className={cn('inline-flex items-center gap-1.5 text-xs', dirty ? 'text-warning-fg' : 'text-fg-muted')} aria-live="polite">
+        {dirty && <span className="h-1.5 w-1.5 rounded-full bg-warning" aria-hidden="true" />}
+        {dirty ? t('settings.unsaved') : t('settings.noChanges')}
+      </span>
+      <Button onClick={onSave} loading={saving} disabled={!dirty || disabled} className="max-sm:h-10">{t('common.save')}</Button>
+    </>
+  );
+}
+
+/** A validation message under a settings field, announced to screen readers. */
+export function FieldError({ id, children }: { id?: string; children?: ReactNode }) {
+  if (!children) return null;
+  return <p id={id} role="alert" className="mt-1.5 text-xs text-danger-fg">{children}</p>;
 }
