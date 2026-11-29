@@ -1,4 +1,5 @@
 import { useState, type InputHTMLAttributes, type SelectHTMLAttributes, type TextareaHTMLAttributes, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import { Eye, EyeOff } from 'lucide-react';
 import HelpTip from './HelpTip';
 import { cn } from '../lib/cn';
@@ -28,16 +29,19 @@ export function Input({ className, controlSize = 'md', ...rest }: InputHTMLAttri
 
 /** Password/secret input with a built-in show/hide toggle (consistent SVG eye). */
 export function PasswordInput({ className, ...rest }: Omit<InputHTMLAttributes<HTMLInputElement>, 'type'> & SizeProp) {
+  const { t } = useTranslation();
   const [show, setShow] = useState(false);
+  const label = show ? t('common.hidePassword') : t('common.showPassword');
   return (
     <div className="relative">
-      <Input type={show ? 'text' : 'password'} className={cn('pr-10', className)} {...rest} />
+      <Input type={show ? 'text' : 'password'} className={cn('pr-11', className)} {...rest} />
       <button
         type="button"
         onClick={() => setShow((v) => !v)}
-        aria-label={show ? 'Hide' : 'Show'}
-        title={show ? 'Hide' : 'Show'}
-        className="absolute right-1 top-1/2 -translate-y-1/2 rounded-md p-2 text-fg-muted transition-colors hover:text-fg"
+        aria-label={label}
+        aria-pressed={show}
+        title={label}
+        className="absolute inset-y-0 right-0 flex w-10 items-center justify-center rounded-r-lg text-fg-muted transition-colors hover:text-fg"
       >
         {show ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
       </button>
@@ -93,7 +97,7 @@ export function Field({ label, htmlFor, hint, help, children, className }: Field
  * first text line, and a disabled checkbox dims its label instead of fading the
  * whole row.
  */
-export function Checkbox({ className, label, disabled, ...rest }: InputHTMLAttributes<HTMLInputElement> & { label: ReactNode }) {
+export function Checkbox({ className, label, hint, disabled, ...rest }: InputHTMLAttributes<HTMLInputElement> & { label: ReactNode; hint?: ReactNode }) {
   return (
     <label
       className={cn(
@@ -107,7 +111,10 @@ export function Checkbox({ className, label, disabled, ...rest }: InputHTMLAttri
         className={cn('mt-0.5 h-4 w-4 flex-shrink-0 rounded', disabled && 'cursor-not-allowed', className)}
         {...rest}
       />
-      <span className="min-w-0">{label}</span>
+      <span className="min-w-0">
+        {label}
+        {hint && <span className="mt-0.5 block text-xs text-fg-muted">{hint}</span>}
+      </span>
     </label>
   );
 }

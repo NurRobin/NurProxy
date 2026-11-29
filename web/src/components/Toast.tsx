@@ -62,7 +62,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     <ToastContext.Provider value={actions}>
       <ToastHistoryContext.Provider value={historyValue}>
       {children}
-      <div className="pointer-events-none fixed bottom-4 right-4 z-[100] flex w-full max-w-sm flex-col gap-2">
+      {/* Lifted above the mobile bottom nav, which publishes its height as --mobile-nav-h. */}
+      <div className="pointer-events-none fixed bottom-[calc(1rem+var(--mobile-nav-h,0px))] right-4 left-4 z-[100] ml-auto flex max-w-sm flex-col gap-2 sm:left-auto sm:w-full">
         {toasts.map((t) => (
           <ToastItem key={t.id} toast={t} onClose={() => remove(t.id)} />
         ))}

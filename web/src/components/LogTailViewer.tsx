@@ -107,17 +107,18 @@ export default function LogTailViewer({ agentId, path, open, onClose }: Props) {
           {error}
         </Callout>
       )}
-      {starting && !error && <p className="text-sm text-fg-faint">{t('logtail.starting')}</p>}
+      {starting && !error && <p className="text-sm text-fg-muted">{t('logtail.starting')}</p>}
       <div
         ref={scrollRef}
         onScroll={(e) => {
           const el = e.currentTarget;
           atBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
         }}
-        className="mt-2 h-[55vh] overflow-y-auto rounded-lg border border-border bg-[oklch(0.18_0.01_60)] p-3 font-mono text-xs leading-relaxed text-fg"
+        // A terminal surface stays dark in both themes, so its text colours are fixed too.
+        className="mt-2 h-[55vh] overflow-y-auto rounded-lg border border-border bg-[oklch(0.18_0.01_60)] p-3 font-mono text-xs leading-relaxed text-[oklch(0.92_0.01_70)]"
       >
         {lines.length === 0 && !starting ? (
-          <p className="text-fg-faint">{t('logtail.empty')}</p>
+          <p className="text-[oklch(0.72_0.01_70)]">{t('logtail.empty')}</p>
         ) : (
           lines.map((l) => (
             <div
@@ -129,7 +130,7 @@ export default function LogTailViewer({ agentId, path, open, onClose }: Props) {
           ))
         )}
       </div>
-      <p className="mt-2 text-xs text-fg-faint">
+      <p className="mt-2 text-xs text-fg-muted">
         {done ? t('logtail.ended') : t('logtail.live')}
       </p>
     </Modal>

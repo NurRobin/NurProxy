@@ -4,7 +4,7 @@ import { Check, ChevronDown, ChevronRight, Loader2 } from 'lucide-react';
 import Modal from '../components/Modal';
 import Button from '../components/Button';
 import Callout from '../components/Callout';
-import { Field, Input, Select } from '../components/Field';
+import { Field, Input, Select, Textarea } from '../components/Field';
 import { CommandBlock } from '../components/CommandBlock';
 import { api } from '../lib/api';
 import { usePolling } from '../lib/usePolling';
@@ -234,7 +234,25 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
   }
 
   return (
-    <Modal open={open} onClose={onClose} title={t('existing.title')} description={agent.fqdn} wide>
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={t('existing.title')}
+      description={agent.fqdn}
+      wide
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>
+            {t('common.close')}
+          </Button>
+          {!prepared && (
+            <Button onClick={prepare} loading={preparing}>
+              {t('existing.prepare')}
+            </Button>
+          )}
+        </>
+      }
+    >
       <div className="space-y-5">
         <Callout tone="info">{t('existing.intro')}</Callout>
 
@@ -298,12 +316,12 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
         </div>
 
         <Field label={t('existing.logPaths')} hint={t('existing.logPathsHint')}>
-          <textarea
+          <Textarea
             value={logPaths}
             onChange={(e) => setLogPaths(e.target.value)}
             rows={Math.max(2, logList.length)}
             disabled={!!prepared}
-            className="block w-full rounded-lg border border-border bg-surface px-3 py-2 font-mono text-xs text-fg placeholder:text-fg-faint transition-colors focus:border-accent focus:ring-2 focus:ring-accent/30 focus-visible:outline-none disabled:opacity-60"
+            className="font-mono sm:text-xs"
           />
           {det && detKindMatches && (det.log_paths?.length ?? 0) > 0 && (
             <p className="mt-1.5 flex items-center gap-1 text-xs text-success-fg">
@@ -345,19 +363,8 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
           {advancedOpen && (
             <div className="border-t border-border px-3.5 py-3">
               <p className="mb-2 text-xs text-fg-faint">{t('existing.advancedHint')}</p>
-              <CommandBlock text={yaml} label={t('existing.applyTitle')} />
+              <CommandBlock text={yaml} label={t('existing.applyTitle')} wrap={false} />
             </div>
-          )}
-        </div>
-
-        <div className="flex justify-end gap-3 pt-1">
-          <Button variant="secondary" onClick={onClose}>
-            {t('common.close')}
-          </Button>
-          {!prepared && (
-            <Button onClick={prepare} loading={preparing}>
-              {t('existing.prepare')}
-            </Button>
           )}
         </div>
       </div>
@@ -466,7 +473,7 @@ function ConfirmField({
         value={value}
         onChange={(e) => onChange(e.target.value)}
         disabled={disabled}
-        className={mono ? 'font-mono text-xs' : ''}
+        className={mono ? 'font-mono sm:text-xs' : ''}
       />
       {confirmed && (
         <p className="mt-1.5 flex items-center gap-1 text-xs text-success-fg">

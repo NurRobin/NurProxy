@@ -1,8 +1,10 @@
 import { useState, useEffect, useCallback } from 'react';
+import { useTranslation } from 'react-i18next';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import { api, onUnauthorized } from './lib/api';
 import { useUIVariant } from './lib/ui-variant-context';
 import { Spinner } from './components/Button';
+import { buttonClass } from './components/button-styles';
 import Login from './pages/Login';
 import SetupWizard from './pages/SetupWizard';
 import ClassicShell from './shells/Classic';
@@ -23,6 +25,7 @@ type AuthState = 'loading' | 'error' | 'setup_required' | 'unauthenticated' | 'n
 function App() {
   const [authState, setAuthState] = useState<AuthState>('loading');
   const { variant } = useUIVariant();
+  const { t } = useTranslation();
 
   const checkSetupWizard = useCallback(async () => {
     try {
@@ -72,13 +75,13 @@ function App() {
     return (
       <div className="flex min-h-screen items-center justify-center bg-bg px-4">
         <div className="w-full max-w-sm rounded-xl border border-border bg-surface p-6 text-center shadow-card">
-          <h1 className="font-display text-lg font-semibold text-fg">Can’t reach the orchestrator</h1>
-          <p className="mt-1 text-sm text-fg-muted">We couldn’t verify the dashboard state. Check that the orchestrator is running, then try again.</p>
+          <h1 className="font-display text-lg font-semibold text-fg">{t('auth.cantReachTitle')}</h1>
+          <p className="mt-1 text-sm text-fg-muted">{t('auth.cantReachBody')}</p>
           <button
             onClick={() => { setAuthState('loading'); checkAuth(); }}
-            className="mt-5 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-accent-fg hover:bg-accent-hover"
+            className={buttonClass('primary', 'md', 'mt-5')}
           >
-            Retry
+            {t('common.retry')}
           </button>
         </div>
       </div>
@@ -102,6 +105,8 @@ function App() {
   }
 
   const Shell = SHELLS[variant] ?? ClassicShell;
+  // The banner sits in normal flow above the shell and publishes its height as
+  // --banner-h; shells size their full-height layouts to 100dvh minus that.
   return (
     <>
       <DryRunBanner />

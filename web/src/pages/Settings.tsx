@@ -1,46 +1,57 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation, Trans } from 'react-i18next';
+import { Check, Moon, Sun, Trash2, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { LANGUAGES } from '../lib/i18n';
+import { cn } from '../lib/cn';
 import type { Provider, Zone, Setting } from '../lib/types';
 import type { HealthResponse, TestProviderZone } from '../lib/api';
 import Modal from '../components/Modal';
 import ConfirmDialog from '../components/ConfirmDialog';
 import Button from '../components/Button';
 import Callout from '../components/Callout';
-import HelpTip from '../components/HelpTip';
 import { Checkbox, Field, Input, PasswordInput, Select } from '../components/Field';
 import MultiSelect from '../components/MultiSelect';
 import DiscoverySources from '../components/DiscoverySources';
+import SettingsSection from '../components/SettingsSection';
 import { useToast, errMessage } from '../components/toast-context';
 import { useUIVariant, UI_VARIANTS } from '../lib/ui-variant-context';
+import { useTheme, type Theme } from '../lib/theme-context';
 
 const CF_TOKEN_URL = 'https://dash.cloudflare.com/?to=/:account/api-tokens';
-
-function Section({ title, help, action, children }: { title: string; help?: string; action?: React.ReactNode; children: React.ReactNode }) {
-  return (
-    <section className="rounded-xl border border-border bg-surface p-6 shadow-card">
-      <div className="flex items-center justify-between gap-4">
-        <h2 className="flex items-center gap-1.5 text-lg font-semibold text-fg">{title}{help && <HelpTip term={help} />}</h2>
-        {action}
-      </div>
-      <div className="mt-4">{children}</div>
-    </section>
-  );
-}
 
 // Let's Encrypt staging directory — issued certs are untrusted, but issuance
 // does not count against production rate limits (#76).
 const LE_STAGING_URL = 'https://acme-staging-v02.api.letsencrypt.org/directory';
 
+// Row actions are 32px on desktop and grow to 40px touch targets on phones.
+const rowAction = 'max-sm:h-10';
+
+/**
+ * Footer of a section that holds server settings: says whether there are
+ * unsaved changes (which also explains a disabled Save) next to the button.
+ */
+function SaveFooter({ dirty, saving, onSave }: { dirty: boolean; saving: boolean; onSave: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <>
+      <span className={cn('inline-flex items-center gap-1.5 text-xs', dirty ? 'text-warning-fg' : 'text-fg-muted')} aria-live="polite">
+        {dirty && <span className="h-1.5 w-1.5 rounded-full bg-warning" aria-hidden="true" />}
+        {dirty ? t('settings.unsaved') : t('settings.noChanges')}
+      </span>
+      <Button onClick={onSave} loading={saving} disabled={!dirty} className="max-sm:h-10">{t('common.save')}</Button>
+    </>
+  );
+}
+
 export default function Settings() {
   const toast = useToast();
   const { t, i18n } = useTranslation();
   const { variant, setVariant } = useUIVariant();
+  const { theme, setTheme } = useTheme();
   const [providers, setProviders] = useState<Provider[]>([]);
   const [zones, setZones] = useState<Zone[]>([]);
-  const [, setSettings] = useState<Setting[]>([]);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -59,13 +70,18 @@ export default function Settings() {
   const [deleteZoneId, setDeleteZoneId] = useState<string | null>(null);
   const [zoneCascadeDomains, setZoneCascadeDomains] = useState<string[] | null>(null);
 
+  // Server settings: the edited value next to the last saved one, so each
+  // section knows whether its Save has anything to do.
   const [reconcilerInterval, setReconcilerInterval] = useState('');
+  const [savedInterval, setSavedInterval] = useState('');
   const [reconcilerSaving, setReconcilerSaving] = useState(false);
   const [safeAutoRepair, setSafeAutoRepair] = useState(true);
+  const [savedSafeAutoRepair, setSavedSafeAutoRepair] = useState(true);
   const [safeAutoRepairSaving, setSafeAutoRepairSaving] = useState(false);
 
   const [acmeEmail, setAcmeEmail] = useState('');
   const [acmeStaging, setAcmeStaging] = useState(false);
+  const [savedAcme, setSavedAcme] = useState({ email: '', staging: false });
   const [acmeSaving, setAcmeSaving] = useState(false);
 
   const [currentPassword, setCurrentPassword] = useState('');
@@ -76,21 +92,23 @@ export default function Settings() {
 
   const [apiKeyInfo, setApiKeyInfo] = useState<{ exists: boolean; masked?: string }>({ exists: false });
   const [apiKeyPlaintext, setApiKeyPlaintext] = useState('');
+  const [confirmKeyAction, setConfirmKeyAction] = useState<'regenerate' | 'revoke' | null>(null);
+  const [keyBusy, setKeyBusy] = useState(false);
 
   const fetchData = useCallback(async () => {
     try {
       const [p, z, s, h, k] = await Promise.all([
         api.listProviders(), api.listAllZones(), api.getSettings(), api.health(), api.getAPIKey(),
       ]);
-      setProviders(p); setZones(z); setSettings(s); setHealth(h); setApiKeyInfo(k);
-      const rec = s.find((st) => st.key === 'reconciler_interval');
-      if (rec) setReconcilerInterval(rec.value);
-      const recovery = s.find((st) => st.key === 'safe_auto_repair');
-      setSafeAutoRepair(recovery?.value !== 'false');
-      const email = s.find((st) => st.key === 'acme_email');
-      if (email) setAcmeEmail(email.value);
-      const dir = s.find((st) => st.key === 'acme_directory');
-      setAcmeStaging(!!dir && dir.value === LE_STAGING_URL);
+      setProviders(p); setZones(z); setHealth(h); setApiKeyInfo(k);
+      const value = (key: string) => s.find((st: Setting) => st.key === key)?.value;
+      const rec = value('reconciler_interval') ?? '';
+      setReconcilerInterval(rec); setSavedInterval(rec);
+      const repair = value('safe_auto_repair') !== 'false';
+      setSafeAutoRepair(repair); setSavedSafeAutoRepair(repair);
+      const email = value('acme_email') ?? '';
+      const staging = value('acme_directory') === LE_STAGING_URL;
+      setAcmeEmail(email); setAcmeStaging(staging); setSavedAcme({ email, staging });
     } catch (err) {
       toast.error(errMessage(err, t('settings.loadFailed')));
     } finally {
@@ -173,16 +191,20 @@ export default function Settings() {
 
   async function handleSaveReconciler() {
     setReconcilerSaving(true);
-    try { await api.updateSetting('reconciler_interval', reconcilerInterval); toast.success(t('settings.intervalSaved')); }
+    try {
+      await api.updateSetting('reconciler_interval', reconcilerInterval);
+      setSavedInterval(reconcilerInterval);
+      toast.success(t('settings.intervalSaved'));
+    }
     catch (err) { toast.error(errMessage(err, t('settings.saveFailedGeneric'))); }
     finally { setReconcilerSaving(false); }
   }
 
-  async function handleSafeAutoRepair(enabled: boolean) {
+  async function handleSaveSafeAutoRepair() {
     setSafeAutoRepairSaving(true);
     try {
-      await api.updateSetting('safe_auto_repair', enabled ? 'true' : 'false');
-      setSafeAutoRepair(enabled);
+      await api.updateSetting('safe_auto_repair', safeAutoRepair ? 'true' : 'false');
+      setSavedSafeAutoRepair(safeAutoRepair);
       toast.success(t('settings.safeAutoRepairSaved'));
     } catch (err) {
       toast.error(errMessage(err, t('settings.saveFailedGeneric')));
@@ -191,20 +213,17 @@ export default function Settings() {
     }
   }
 
-  async function handleSaveAcmeEmail() {
+  async function handleSaveAcme() {
     setAcmeSaving(true);
+    const email = acmeEmail.trim();
     try {
-      await api.updateSetting('acme_email', acmeEmail.trim());
+      await api.updateSetting('acme_email', email);
       // Empty directory = Let's Encrypt production (the default); the staging
       // toggle writes the LE staging URL so operators can test issuance
       // without burning production rate limits.
       await api.updateSetting('acme_directory', acmeStaging ? LE_STAGING_URL : '');
-      setSettings((prev) => {
-        const next = prev.filter((s) => s.key !== 'acme_email' && s.key !== 'acme_directory');
-        next.push({ key: 'acme_email', value: acmeEmail.trim(), updated_at: new Date().toISOString() });
-        next.push({ key: 'acme_directory', value: acmeStaging ? LE_STAGING_URL : '', updated_at: new Date().toISOString() });
-        return next;
-      });
+      setAcmeEmail(email);
+      setSavedAcme({ email, staging: acmeStaging });
       toast.success(t('settings.acmeSaved'));
     } catch (err) { toast.error(errMessage(err, t('settings.saveFailedGeneric'))); }
     finally { setAcmeSaving(false); }
@@ -212,6 +231,7 @@ export default function Settings() {
 
   async function handleChangePassword() {
     setPasswordError('');
+    if (!currentPassword) { setPasswordError(t('settings.pwCurrentRequired')); return; }
     if (newPassword.length < 8) { setPasswordError(t('settings.pwTooShort')); return; }
     if (newPassword !== confirmPassword) { setPasswordError(t('settings.pwMismatch')); return; }
     setPasswordLoading(true);
@@ -228,191 +248,295 @@ export default function Settings() {
 
   async function handleGenerateAPIKey() {
     setApiKeyPlaintext('');
+    setKeyBusy(true);
     try {
       const res = await api.generateAPIKey();
       setApiKeyPlaintext(res.api_key);
       setApiKeyInfo(await api.getAPIKey());
+      setConfirmKeyAction(null);
     } catch (err) {
       toast.error(errMessage(err, t('settings.keyGenFailed')));
+    } finally {
+      setKeyBusy(false);
     }
   }
   async function handleRevokeAPIKey() {
     setApiKeyPlaintext('');
-    try { await api.revokeAPIKey(); toast.success(t('settings.keyRevoked')); setApiKeyInfo({ exists: false }); }
+    setKeyBusy(true);
+    try {
+      await api.revokeAPIKey();
+      toast.success(t('settings.keyRevoked'));
+      setApiKeyInfo({ exists: false });
+      setConfirmKeyAction(null);
+    }
     catch (err) { toast.error(errMessage(err, t('settings.keyRevokeFailed'))); }
+    finally { setKeyBusy(false); }
   }
 
   if (loading) return <div className="py-12 text-center text-sm text-fg-muted">{t('common.loading')}</div>;
 
-  return (
-    <div className="space-y-6">
-      <h1 className="font-display text-3xl font-bold tracking-tight text-fg">{t('settings.title')}</h1>
+  const intervalDirty = reconcilerInterval !== savedInterval;
+  const repairDirty = safeAutoRepair !== savedSafeAutoRepair;
+  const acmeDirty = acmeEmail.trim() !== savedAcme.email || acmeStaging !== savedAcme.staging;
+  const themes: { id: Theme; icon: typeof Sun }[] = [{ id: 'light', icon: Sun }, { id: 'dark', icon: Moon }];
 
-      <Section title={t('settings.appearance')}>
-        <p className="-mt-1 text-sm text-fg-muted">{t('settings.appearanceSub')}</p>
-        <div className="mt-4 grid gap-3 sm:grid-cols-2">
+  return (
+    // Settings is a form page: cap its width so fields, hints and label/value
+    // pairs stay close together in every shell, also the full-width ones.
+    <div className="max-w-4xl space-y-6">
+      <div>
+        <h1 className="font-display text-3xl font-bold tracking-tight text-fg">{t('settings.title')}</h1>
+        <p className="mt-1 text-sm text-fg-muted">{t('settings.subtitle')}</p>
+      </div>
+
+      <SettingsSection title={t('settings.appearance')} description={t('settings.appearanceSub')}>
+        <div className="grid gap-3 sm:grid-cols-2">
           {UI_VARIANTS.map((v) => {
             const active = v.id === variant;
             return (
               <button
                 key={v.id}
+                type="button"
+                aria-pressed={active}
                 onClick={() => setVariant(v.id)}
-                className={`rounded-xl border p-4 text-left transition-colors ${active ? 'border-accent bg-accent-soft' : 'border-border bg-surface-2 hover:border-border-strong'}`}
+                className={cn(
+                  'flex flex-col items-stretch justify-start rounded-xl border p-4 text-left transition-colors',
+                  active ? 'border-accent bg-accent-soft' : 'border-border bg-surface-2 hover:border-border-strong',
+                )}
               >
-                <div className="flex items-center justify-between">
+                <span className="flex items-center justify-between gap-2">
                   <span className="font-medium text-fg">{t(`appearanceVariants.${v.id}.name`)}</span>
                   {active && <span className="rounded-full bg-accent px-2 py-0.5 text-xs font-semibold text-accent-fg">{t('settings.active')}</span>}
-                </div>
-                <p className="mt-1 text-sm text-fg-muted">{t(`appearanceVariants.${v.id}.description`)}</p>
+                </span>
+                {/* On phones only the active layout keeps its description, so the four cards stay short. */}
+                <span className={cn('mt-1 text-pretty text-sm text-fg-muted', !active && 'max-sm:hidden')}>{t(`appearanceVariants.${v.id}.description`)}</span>
               </button>
             );
           })}
         </div>
-        <div className="mt-4 max-w-xs">
-          <Field label={t('settings.language')}>
+        <div className="flex flex-wrap items-start gap-x-6 gap-y-4">
+          <Field label={t('settings.language')} className="w-full max-w-sm">
             <Select value={i18n.resolvedLanguage} onChange={(e) => i18n.changeLanguage(e.target.value)}>
               {LANGUAGES.map((l) => <option key={l.code} value={l.code}>{l.label}</option>)}
             </Select>
           </Field>
+          <div>
+            <span className="mb-1.5 block text-sm font-medium text-fg" id="settings-theme-label">{t('settings.theme')}</span>
+            <div role="radiogroup" aria-labelledby="settings-theme-label" className="inline-flex rounded-lg border border-border-input bg-bg p-0.5">
+              {themes.map(({ id, icon: Icon }) => {
+                const active = theme === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => setTheme(id)}
+                    className={cn(
+                      'inline-flex h-[34px] items-center gap-2 rounded-md px-3 text-sm transition-colors max-sm:h-10',
+                      active ? 'bg-surface font-medium text-fg shadow-card' : 'text-fg-muted hover:text-fg',
+                    )}
+                  >
+                    <Icon className="h-4 w-4" aria-hidden="true" />
+                    {id === 'light' ? t('settings.themeLight') : t('settings.themeDark')}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
-      </Section>
+      </SettingsSection>
 
-      <Section title={t('settings.dnsProviders')} action={<Button size="sm" onClick={() => { resetProviderModal(); setShowAddProvider(true); }}>{t('settings.addProvider')}</Button>}>
+      <SettingsSection
+        title={t('settings.dnsProviders')}
+        action={<Button variant="secondary" size="sm" className={rowAction} onClick={() => { resetProviderModal(); setShowAddProvider(true); }}>{t('settings.addProvider')}</Button>}
+      >
         {providers.length === 0 ? (
-          <p className="text-sm text-fg-faint">{t('settings.noProviders')}</p>
+          <p className="text-sm text-fg-muted">{t('settings.noProviders')}</p>
         ) : (
-          <div className="space-y-3">
+          <ul className="divide-y divide-border rounded-lg border border-border">
             {providers.map((p) => {
               const providerZones = zones.filter((z) => z.provider_id === p.id);
               return (
-                <div key={p.id} className="rounded-lg border border-border bg-surface-2 px-4 py-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="font-medium text-fg">{p.name}</span>
-                      <span className="rounded bg-surface-3 px-1.5 py-0.5 text-xs text-fg-faint">{p.type}</span>
-                      {p.is_default && <span className="rounded bg-accent-soft px-1.5 py-0.5 text-xs text-accent">default</span>}
+                <li key={p.id} className="px-4 py-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <span className="truncate font-medium text-fg">{p.name}</span>
+                      <span className="whitespace-nowrap rounded border border-border px-1.5 py-0.5 text-xs text-fg-muted">{p.type}</span>
+                      {p.is_default && <span className="whitespace-nowrap rounded bg-accent-soft px-1.5 py-0.5 text-xs text-accent">{t('settings.default')}</span>}
                     </div>
-                    <button onClick={() => setDeleteProviderId(p.id)} className="text-xs font-medium text-danger-fg hover:underline">{t('common.delete')}</button>
+                    <Button variant="danger-ghost" size="sm" className={cn('flex-shrink-0', rowAction)} onClick={() => setDeleteProviderId(p.id)}>
+                      <Trash2 className="h-4 w-4" aria-hidden="true" />
+                      {t('common.delete')}
+                    </Button>
                   </div>
                   {providerZones.length > 0 ? (
-                    <div className="mt-2 space-y-1">
+                    <ul className="mt-2 border-l-2 border-border pl-3">
                       {providerZones.map((z) => (
-                        <div key={z.id} className="flex items-center justify-between rounded-md bg-surface px-3 py-1.5">
-                          <span className="text-sm text-fg-muted">{z.name}</span>
-                          <button onClick={() => setDeleteZoneId(z.id)} className="text-xs font-medium text-danger-fg hover:underline">{t('common.remove')}</button>
-                        </div>
+                        <li key={z.id} className="flex items-center justify-between gap-3">
+                          <span className="min-w-0 truncate text-sm text-fg-muted">{z.name}</span>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className={cn('w-8 flex-shrink-0 px-0 hover:text-danger-fg max-sm:w-10', rowAction)}
+                            onClick={() => setDeleteZoneId(z.id)}
+                            aria-label={t('settings.removeZoneLabel', { zone: z.name })}
+                            title={t('settings.removeZoneLabel', { zone: z.name })}
+                          >
+                            <X className="h-4 w-4" aria-hidden="true" />
+                          </Button>
+                        </li>
                       ))}
-                    </div>
+                    </ul>
                   ) : (
-                    <p className="mt-1 text-xs text-fg-faint">{t('settings.noZones')}</p>
+                    <p className="mt-1 text-xs text-fg-muted">{t('settings.noZones')}</p>
                   )}
-                </div>
+                </li>
               );
             })}
-          </div>
+          </ul>
         )}
-      </Section>
+      </SettingsSection>
 
       <DiscoverySources />
 
-      <Section title={t('settings.reconciler')} help="reconciler">
-        <p className="-mt-1 text-sm text-fg-muted">{t('settings.reconcilerSub')}</p>
-        <div className="mt-4 flex items-end gap-3">
-          <Field label={t('settings.intervalSeconds')} className="w-40">
-            <Input type="number" value={reconcilerInterval} onChange={(e) => setReconcilerInterval(e.target.value)} min={5} />
-          </Field>
-          <Button onClick={handleSaveReconciler} loading={reconcilerSaving} className="mb-0.5">{t('common.save')}</Button>
-        </div>
-      </Section>
+      <SettingsSection
+        title={t('settings.reconciler')}
+        help="reconciler"
+        description={t('settings.reconcilerSub')}
+        footer={<SaveFooter dirty={intervalDirty} saving={reconcilerSaving} onSave={handleSaveReconciler} />}
+      >
+        <Field label={t('settings.intervalSeconds')} className="w-40">
+          <Input type="number" value={reconcilerInterval} onChange={(e) => setReconcilerInterval(e.target.value)} min={5} />
+        </Field>
+      </SettingsSection>
 
-      <Section title={t('settings.safeAutoRepair')}>
-        <p className="-mt-1 text-sm text-fg-muted">{t('settings.safeAutoRepairSub')}</p>
-        <div className="mt-4">
-          <Checkbox
-            label={t('settings.safeAutoRepairEnabled')}
-            checked={safeAutoRepair}
-            disabled={safeAutoRepairSaving}
-            onChange={(event) => handleSafeAutoRepair(event.target.checked)}
-          />
-          <p className="mt-2 text-xs text-fg-faint">{t('settings.safeAutoRepairHint')}</p>
-        </div>
-      </Section>
+      <SettingsSection
+        title={t('settings.safeAutoRepair')}
+        description={t('settings.safeAutoRepairSub')}
+        footer={<SaveFooter dirty={repairDirty} saving={safeAutoRepairSaving} onSave={handleSaveSafeAutoRepair} />}
+      >
+        <Checkbox
+          label={t('settings.safeAutoRepairEnabled')}
+          checked={safeAutoRepair}
+          disabled={safeAutoRepairSaving}
+          onChange={(event) => setSafeAutoRepair(event.target.checked)}
+          hint={<span className="max-w-prose">{t('settings.safeAutoRepairHint')}</span>}
+        />
+      </SettingsSection>
 
-      <Section title={t('settings.tls')}>
-        <p className="-mt-1 text-sm text-fg-muted">{t('settings.tlsSub')}</p>
-        <Callout tone="info" title={t('settings.tlsPrivacyTitle')}>{t('settings.tlsPrivacyBody')}</Callout>
-        <div className="mt-4 flex items-end gap-3">
-          <Field label={t('settings.acmeEmail')} className="w-80">
-            <Input type="email" value={acmeEmail} onChange={(e) => setAcmeEmail(e.target.value)} placeholder="you@example.com" autoComplete="email" />
-          </Field>
-          <Button onClick={handleSaveAcmeEmail} loading={acmeSaving} className="mb-0.5">{t('common.save')}</Button>
+      <SettingsSection
+        title={t('settings.tls')}
+        description={t('settings.tlsSub')}
+        footer={<SaveFooter dirty={acmeDirty} saving={acmeSaving} onSave={handleSaveAcme} />}
+      >
+        {!savedAcme.email && <Callout tone="warning">{t('settings.acmeEmailMissing')}</Callout>}
+        <Field label={t('settings.acmeEmail')} hint={t('settings.acmeEmailHint')} className="max-w-sm">
+          <Input type="email" value={acmeEmail} onChange={(e) => setAcmeEmail(e.target.value)} placeholder="you@example.com" autoComplete="email" />
+        </Field>
+        <Checkbox label={t('settings.acmeStaging')} checked={acmeStaging} onChange={(e) => setAcmeStaging(e.target.checked)} hint={t('settings.acmeStagingHelp')} />
+        <div className="max-w-2xl">
+          <Callout tone="neutral" title={t('settings.tlsPrivacyTitle')}>{t('settings.tlsPrivacyBody')}</Callout>
         </div>
-        <p className="mt-2 text-xs text-fg-faint">{t('settings.acmeEmailHelp')}</p>
-        <div className="mt-3">
-          <Checkbox label={t('settings.acmeStaging')} checked={acmeStaging} onChange={(e) => setAcmeStaging(e.target.checked)} />
-          <p className="mt-1 text-xs text-fg-faint">{t('settings.acmeStagingHelp')}</p>
-        </div>
-      </Section>
+      </SettingsSection>
 
-      <Section title={t('settings.authentication')}>
-        {passwordError && <Callout tone="danger">{passwordError}</Callout>}
-        <div className="mt-3 max-w-sm space-y-3">
-          <Field label={t('settings.currentPassword')}><PasswordInput value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} /></Field>
-          <Field label={t('settings.newPassword')}><PasswordInput value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder={t('login.phMin')} /></Field>
-          <Field label={t('settings.confirmNewPassword')}><PasswordInput value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} /></Field>
-          <Button onClick={handleChangePassword} loading={passwordLoading} disabled={!currentPassword || !newPassword}>{t('settings.changePassword')}</Button>
+      <SettingsSection
+        title={t('settings.authentication')}
+        footer={<Button onClick={handleChangePassword} loading={passwordLoading} className="max-sm:h-10">{t('settings.changePassword')}</Button>}
+      >
+        <div className="max-w-sm space-y-3">
+          <Field label={t('settings.currentPassword')}><PasswordInput value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} autoComplete="current-password" /></Field>
+          <Field label={t('settings.newPassword')}><PasswordInput value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder={t('login.phMin')} autoComplete="new-password" /></Field>
+          <Field label={t('settings.confirmNewPassword')}><PasswordInput value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} autoComplete="new-password" /></Field>
         </div>
-      </Section>
+        {passwordError && <div className="max-w-sm"><Callout tone="danger">{passwordError}</Callout></div>}
+      </SettingsSection>
 
-      <Section title={t('settings.adminApiKey')} help="admin-api-key">
-        <p className="-mt-1 text-sm text-fg-muted"><Trans i18nKey="settings.adminApiKeySub" components={[<code className="rounded bg-surface-2 px-1 text-fg" />]} /></p>
+      <SettingsSection
+        title={t('settings.adminApiKey')}
+        help="admin-api-key"
+        description={<Trans i18nKey="settings.adminApiKeySub" components={[<code className="rounded bg-surface-2 px-1 text-fg" />]} />}
+      >
         {apiKeyPlaintext && (
           <Callout tone="success" title={t('settings.copyNow')}>
             <code className="mt-1 block break-all font-mono text-xs">{apiKeyPlaintext}</code>
           </Callout>
         )}
-        <div className="mt-4 flex flex-wrap items-center gap-3">
-          {apiKeyInfo.exists ? (
-            <>
-              <span className="text-sm text-fg-muted">{t('settings.activeKey')} <code className="font-mono text-fg">{apiKeyInfo.masked ?? '••••'}</code></span>
-              <Button size="sm" onClick={handleGenerateAPIKey}>{t('settings.regenerate')}</Button>
-              <Button variant="danger-ghost" size="sm" onClick={handleRevokeAPIKey}>{t('settings.revoke')}</Button>
-            </>
-          ) : (
-            <Button onClick={handleGenerateAPIKey}>{t('settings.generateKey')}</Button>
-          )}
-        </div>
-      </Section>
+        {apiKeyInfo.exists ? (
+          <div className="flex flex-col gap-3 rounded-lg border border-border px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0 text-sm">
+              <span className="text-fg-muted">{t('settings.activeKey')}</span>{' '}
+              <code className="break-all font-mono text-fg">{apiKeyInfo.masked ?? '••••'}</code>
+            </div>
+            <div className="flex flex-shrink-0 gap-2">
+              <Button variant="secondary" size="sm" className={cn('max-sm:flex-1', rowAction)} onClick={() => setConfirmKeyAction('regenerate')}>{t('settings.regenerate')}</Button>
+              <Button variant="danger-ghost" size="sm" className={cn('max-sm:flex-1', rowAction)} onClick={() => setConfirmKeyAction('revoke')}>{t('settings.revoke')}</Button>
+            </div>
+          </div>
+        ) : (
+          <div>
+            <Button onClick={handleGenerateAPIKey} loading={keyBusy} className="max-sm:h-10">{t('settings.generateKey')}</Button>
+          </div>
+        )}
+      </SettingsSection>
 
-      <Section title={t('settings.system')}>
-        <dl className="-mt-1 space-y-2 text-sm">
-          <div className="flex justify-between"><dt className="text-fg-faint">{t('settings.versionLabel')}</dt><dd className="text-fg">{health?.version ?? 'unknown'}</dd></div>
-          <div className="flex justify-between"><dt className="text-fg-faint">{t('settings.statusLabel')}</dt><dd className="capitalize text-success-fg">{health?.status ?? 'unknown'}</dd></div>
+      <SettingsSection title={t('settings.system')}>
+        <dl className="grid grid-cols-[8rem_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm">
+          <dt className="text-fg-muted">{t('settings.versionLabel')}</dt>
+          <dd className="break-all font-mono text-fg">{health?.version || t('settings.unknown')}</dd>
+          <dt className="text-fg-muted">{t('settings.statusLabel')}</dt>
+          <dd>
+            {health ? (
+              <span className={cn('inline-flex items-center gap-1.5', health.status === 'ok' ? 'text-success-fg' : 'text-warning-fg')}>
+                <span className={cn('h-2 w-2 rounded-full', health.status === 'ok' ? 'bg-success' : 'bg-warning')} aria-hidden="true" />
+                {health.status === 'ok' ? t('settings.statusOk') : health.status}
+              </span>
+            ) : (
+              <span className="text-fg-muted">{t('settings.unknown')}</span>
+            )}
+          </dd>
         </dl>
-      </Section>
+      </SettingsSection>
 
-      {/* Add provider modal */}
-      <Modal open={showAddProvider} onClose={() => setShowAddProvider(false)} title={t('settings.addProviderTitle')} wide>
+      <Modal
+        open={showAddProvider}
+        onClose={() => setShowAddProvider(false)}
+        title={t('settings.addProviderTitle')}
+        wide
+        footer={provModalStep === 'token' ? (
+          <>
+            {!provApiToken && <span className="mr-auto text-xs text-fg-muted">{t('settings.tokenNeeded')}</span>}
+            <Button variant="secondary" onClick={() => setShowAddProvider(false)}>{t('common.cancel')}</Button>
+            <Button onClick={handleTestToken} loading={provTestLoading} disabled={!provApiToken}>{t('common.connect')}</Button>
+          </>
+        ) : (
+          <>
+            {selectedZones.size === 0 && <span className="mr-auto text-xs text-fg-muted">{t('settings.zonesNeeded')}</span>}
+            <Button variant="secondary" onClick={() => { setProvModalStep('token'); setProvZones([]); }}>{t('common.back')}</Button>
+            <Button onClick={handleSaveZones} loading={provSaveLoading} disabled={selectedZones.size === 0}>{t('setup.addZones', { count: selectedZones.size })}</Button>
+          </>
+        )}
+      >
         <div className="space-y-4">
           {provModalStep === 'token' && (
             <>
-              <Field label={t('setup.provider')}>
-                <div className="flex items-center gap-2 rounded-lg border border-border bg-surface-2 px-3 py-2 text-sm text-fg">
-                  <span className="font-medium">Cloudflare</span>
-                  <span className="rounded bg-surface-3 px-1.5 py-0.5 text-xs text-fg-faint">{t('setup.moreSoon')}</span>
+              <div>
+                <span className="mb-1.5 block text-sm font-medium text-fg">{t('setup.provider')}</span>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                  <span className="inline-flex items-center gap-2 rounded-lg border border-accent bg-accent-soft px-3 py-1.5 text-sm font-medium text-fg">
+                    <Check className="h-4 w-4 text-accent" aria-hidden="true" />
+                    Cloudflare
+                  </span>
+                  <span className="rounded-full border border-dashed border-border-strong px-2.5 py-0.5 text-xs text-fg-muted">{t('setup.moreSoon')}</span>
                 </div>
-              </Field>
+              </div>
               <Field label={t('setup.apiToken')} help="api-token" hint={<Trans i18nKey="settings.tokenHint" components={[<strong />, <strong />]} />}>
-                <PasswordInput value={provApiToken} onChange={(e) => { setProvApiToken(e.target.value); setProvTestError(''); }} onKeyDown={(e) => { if (e.key === 'Enter' && provApiToken) handleTestToken(); }} className="font-mono" placeholder={t('settings.tokenPlaceholder')} />
+                <PasswordInput value={provApiToken} onChange={(e) => { setProvApiToken(e.target.value); setProvTestError(''); }} onKeyDown={(e) => { if (e.key === 'Enter' && provApiToken) handleTestToken(); }} className="font-mono placeholder:font-sans" placeholder={t('settings.tokenPlaceholder')} />
               </Field>
-              <Callout tone="info">
-                <Trans i18nKey="settings.providerCallout" components={[<a href={CF_TOKEN_URL} target="_blank" rel="noreferrer" className="font-medium underline" />, <Link to="/help/cloudflare-token" className="font-medium underline" />]} />
+              <Callout tone="neutral">
+                <Trans i18nKey="settings.providerCallout" components={[<a href={CF_TOKEN_URL} target="_blank" rel="noreferrer" className="font-medium text-fg underline" />, <Link to="/help/cloudflare-token" className="font-medium text-fg underline" />]} />
               </Callout>
               {provTestError && <Callout tone="danger">{provTestError}</Callout>}
-              <div className="flex justify-between pt-1">
-                <Button variant="secondary" onClick={() => setShowAddProvider(false)}>{t('common.cancel')}</Button>
-                <Button onClick={handleTestToken} loading={provTestLoading} disabled={!provApiToken}>{t('common.connect')}</Button>
-              </div>
             </>
           )}
           {provModalStep === 'zones' && (
@@ -427,10 +551,6 @@ export default function Settings() {
                   onChange={setSelectedZones}
                 />
               </div>
-              <div className="flex justify-between pt-1">
-                <Button variant="secondary" onClick={() => { setProvModalStep('token'); setProvZones([]); }}>{t('common.back')}</Button>
-                <Button onClick={handleSaveZones} loading={provSaveLoading} disabled={selectedZones.size === 0}>{t('setup.addZones', { count: selectedZones.size })}</Button>
-              </div>
             </>
           )}
         </div>
@@ -439,6 +559,26 @@ export default function Settings() {
       <ConfirmDialog open={deleteProviderId !== null} onClose={() => setDeleteProviderId(null)} onConfirm={handleDeleteProvider} title={t('settings.deleteProviderTitle')} message={t('settings.deleteProviderMsg')} confirmLabel={t('common.delete')} danger confirmText={providers.find((p) => p.id === deleteProviderId)?.name} />
       <ConfirmDialog open={deleteZoneId !== null && zoneCascadeDomains === null} onClose={() => setDeleteZoneId(null)} onConfirm={handleDeleteZone} title={t('settings.removeZoneTitle')} message={t('settings.removeZoneMsg')} confirmLabel={t('common.remove')} danger />
       <ConfirmDialog open={zoneCascadeDomains !== null} onClose={() => { setZoneCascadeDomains(null); setDeleteZoneId(null); }} onConfirm={handleCascadeDeleteZone} title={t('common.cascadeTitle')} message={`${t('common.cascadeMessage')} ${(zoneCascadeDomains ?? []).join(', ')}`} confirmLabel={t('common.cascadeConfirm')} danger />
+      <ConfirmDialog
+        open={confirmKeyAction === 'regenerate'}
+        onClose={() => setConfirmKeyAction(null)}
+        onConfirm={handleGenerateAPIKey}
+        title={t('settings.regenerateTitle')}
+        message={t('settings.regenerateMsg')}
+        confirmLabel={t('settings.regenerate')}
+        loading={keyBusy}
+        danger
+      />
+      <ConfirmDialog
+        open={confirmKeyAction === 'revoke'}
+        onClose={() => setConfirmKeyAction(null)}
+        onConfirm={handleRevokeAPIKey}
+        title={t('settings.revokeTitle')}
+        message={t('settings.revokeMsg')}
+        confirmLabel={t('settings.revoke')}
+        loading={keyBusy}
+        danger
+      />
     </div>
   );
 }

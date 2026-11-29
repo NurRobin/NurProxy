@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { ChevronRight, CircleCheck, TriangleAlert } from 'lucide-react';
 import type { Agent, HardRecoveryPlan, RecoveryDiagnostic, RecoveryHelperStatus, RecoveryOperation } from '../lib/types';
 import { api } from '../lib/api';
 import { formatRelativeTime } from '../lib/utils';
@@ -69,6 +70,8 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
   const [hardConfirming, setHardConfirming] = useState(false);
   const [helperHello, setHelperHello] = useState('');
   const [helperEnrolling, setHelperEnrolling] = useState(false);
+  const [enrollOpen, setEnrollOpen] = useState(false);
+  const [helloMissing, setHelloMissing] = useState(false);
 
   const fetchRecovery = useCallback(async () => {
     try {
@@ -156,6 +159,10 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
   }
 
   async function enrollHelper() {
+    if (helperHello.trim() === '') {
+      setHelloMissing(true);
+      return;
+    }
     setHelperEnrolling(true);
     setOperationError(null);
     try {
@@ -177,53 +184,84 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
 
   return (
     <section className="mt-6 border-t border-border pt-6" aria-live={nonTerminal ? 'polite' : undefined}>
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h3 className="font-semibold text-fg">{t('recovery.title')}</h3>
-          <p className="mt-0.5 text-sm text-fg-muted">{t('recovery.subtitle')}</p>
-        </div>
-        <div className="min-w-52">
-          <label className="text-xs font-medium text-fg-muted" htmlFor={`recovery-policy-${agent.id}`}>{t('recovery.agentPolicy')}</label>
-          <Select
-            id={`recovery-policy-${agent.id}`}
-            className="mt-1"
-            value={overrideMode}
-            disabled={policySaving}
-            onChange={(event) => updatePolicy(event.target.value as 'inherit' | 'enabled' | 'disabled')}
-          >
-            <option value="inherit">{t('recovery.policyInherit')}</option>
-            <option value="enabled">{t('recovery.policyEnabled')}</option>
-            <option value="disabled">{t('recovery.policyDisabled')}</option>
-          </Select>
-          <p className={`mt-1 text-xs ${agent.safe_auto_repair_effective ? 'text-success-fg' : 'text-fg-faint'}`}>
+      <h3 className="text-base font-semibold text-fg">{t('recovery.title')}</h3>
+      <p className="mt-0.5 text-sm text-fg-muted">{t('recovery.subtitle')}</p>
+
+      <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+        <label className="text-sm text-fg" htmlFor={`recovery-policy-${agent.id}`}>{t('recovery.agentPolicy')}</label>
+        <Select
+          id={`recovery-policy-${agent.id}`}
+          controlSize="sm"
+          className="w-auto min-w-48"
+          value={overrideMode}
+          disabled={policySaving}
+          onChange={(event) => updatePolicy(event.target.value as 'inherit' | 'enabled' | 'disabled')}
+        >
+          {/* With "inherit" the effective value is the global one, so it can be named in the option. */}
+          <option value="inherit">
+            {overrideMode === 'inherit'
+              ? t(agent.safe_auto_repair_effective ? 'recovery.policyInheritOn' : 'recovery.policyInheritOff')
+              : t('recovery.policyInherit')}
+          </option>
+          <option value="enabled">{t('recovery.policyEnabled')}</option>
+          <option value="disabled">{t('recovery.policyDisabled')}</option>
+        </Select>
+        {overrideMode !== 'inherit' && (overrideMode === 'enabled') !== !!agent.safe_auto_repair_effective && (
+          <p className="w-full text-xs text-fg-muted">
             {t(agent.safe_auto_repair_effective ? 'recovery.effectiveEnabled' : 'recovery.effectiveDisabled')}
           </p>
-        </div>
+        )}
       </div>
 
       {!agent.recovery_capability && (
         <div className="mt-4"><Callout tone="warning" title={t('recovery.upgradeRequired')}>{t('recovery.upgradeRequiredBody')}</Callout></div>
       )}
       {helperStatus?.enrolled ? (
-        <div className="mt-4 rounded-lg border border-success-border bg-success-soft p-3 text-xs text-success-fg">
-          <p className="font-medium">{t('recovery.helperEnrolled')}</p>
-          <p className="mt-1 font-mono">{helperStatus.helper.helper_instance_id} · {helperStatus.helper.helper_build_id} · {helperStatus.helper.attestation_key_id}</p>
+        <div className="mt-4 flex gap-2.5 rounded-lg border border-border bg-surface-2 px-3.5 py-3 text-sm">
+          <CircleCheck className="mt-0.5 h-4 w-4 flex-shrink-0 text-success-fg" aria-hidden="true" />
+          <div className="min-w-0">
+            <p className="font-medium text-fg">{t('recovery.helperEnrolled')}</p>
+            <p className="mt-1 break-all font-mono text-xs text-fg-muted">{helperStatus.helper.helper_instance_id} · {helperStatus.helper.helper_build_id} · {helperStatus.helper.attestation_key_id}</p>
+          </div>
         </div>
       ) : helperStatus ? (
-        <div className="mt-4 rounded-lg border border-warning-border bg-warning-soft p-4">
-          <h4 className="font-medium text-warning-fg">{t('recovery.helperEnrollmentTitle')}</h4>
-          <p className="mt-1 text-sm text-fg-muted">{t('recovery.helperEnrollmentBody')}</p>
-          <Textarea
-            value={helperHello}
-            onChange={(event) => setHelperHello(event.target.value)}
-            rows={5}
-            className="mt-3 font-mono text-xs"
-            spellCheck={false}
-            placeholder={t('recovery.helperEnrollmentPlaceholder')}
-          />
-          <Button className="mt-3" size="sm" disabled={helperHello.trim() === ''} loading={helperEnrolling} onClick={enrollHelper}>
-            {t('recovery.helperEnrollAction')}
-          </Button>
+        // Enrolling the helper is an optional setup step, so it is a quiet card
+        // that only unfolds the paste field on request.
+        <div className="mt-4 rounded-lg border border-border bg-surface-2 px-3.5 py-3 text-sm">
+          <div className="flex gap-2.5">
+            <TriangleAlert className="mt-0.5 h-4 w-4 flex-shrink-0 text-warning-fg" aria-hidden="true" />
+            <div className="min-w-0 flex-1">
+              <p className="font-medium text-fg">{t('recovery.helperEnrollmentTitle')}</p>
+              <p className="mt-0.5 text-fg-muted">{t('recovery.helperEnrollmentBody')}</p>
+              {!enrollOpen ? (
+                <Button className="mt-3" variant="secondary" size="sm" onClick={() => setEnrollOpen(true)}>
+                  {t('recovery.helperEnrollOpen')}
+                </Button>
+              ) : (
+                <div className="mt-3">
+                  <Textarea
+                    value={helperHello}
+                    onChange={(event) => { setHelperHello(event.target.value); setHelloMissing(false); }}
+                    rows={5}
+                    className="font-mono sm:text-xs"
+                    spellCheck={false}
+                    aria-label={t('recovery.helperEnrollmentPlaceholder')}
+                    aria-invalid={helloMissing || undefined}
+                    placeholder={t('recovery.helperEnrollmentPlaceholder')}
+                  />
+                  {helloMissing && <p className="mt-1.5 text-xs text-danger-fg">{t('recovery.helperHelloRequired')}</p>}
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <Button size="sm" loading={helperEnrolling} onClick={enrollHelper}>
+                      {t('recovery.helperEnrollAction')}
+                    </Button>
+                    <Button variant="ghost" size="sm" onClick={() => { setEnrollOpen(false); setHelloMissing(false); }}>
+                      {t('common.cancel')}
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       ) : null}
       {managedBreaker?.open && (
@@ -256,9 +294,12 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
       {loadError && <div className="mt-4"><Callout tone="danger">{loadError}</Callout></div>}
 
       {loading ? (
-        <p className="mt-4 text-sm text-fg-faint">{t('common.loading')}</p>
+        <p className="mt-4 text-sm text-fg-muted">{t('common.loading')}</p>
       ) : diagnostics.length === 0 && (managedBreaker?.open || managedLeftovers) ? null : diagnostics.length === 0 ? (
-        <div className="mt-4"><Callout tone="success" title={t('recovery.healthy')}>{t('recovery.healthyBody')}</Callout></div>
+        <div className="mt-4 flex gap-2.5 text-sm">
+          <CircleCheck className="mt-0.5 h-4 w-4 flex-shrink-0 text-success-fg" aria-hidden="true" />
+          <p className="min-w-0 text-fg-muted"><span className="font-medium text-fg">{t('recovery.healthy')}.</span> {t('recovery.healthyBody')}</p>
+        </div>
       ) : (
         <div className="mt-4 space-y-3">
           {diagnostics.map((diagnostic) => {
@@ -323,10 +364,10 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
                 </div>
 
                 {isActive && diagnostic.hard_change && !hardAvailability.enabled && hardAvailability.reason && (
-                  <p className="mt-3 text-xs text-fg-faint">{t(`recovery.reasons.${hardAvailability.reason}`, { defaultValue: diagnostic.repair_refusal_code || hardAvailability.reason })}</p>
+                  <p className="mt-3 text-xs text-fg-muted">{t(`recovery.reasons.${hardAvailability.reason}`, { defaultValue: diagnostic.repair_refusal_code || hardAvailability.reason })}</p>
                 )}
                 {isActive && !diagnostic.hard_change && !availability.enabled && availability.reason && (
-                  <p className="mt-3 text-xs text-fg-faint">{t(`recovery.reasons.${availability.reason}`)}</p>
+                  <p className="mt-3 text-xs text-fg-muted">{t(`recovery.reasons.${availability.reason}`)}</p>
                 )}
 
                 {diagnostic.hard_change && hardPlan && (
@@ -349,8 +390,11 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
                   </Callout></div>
                 )}
 
-                <details className="mt-4 border-t border-border pt-3">
-                  <summary className="cursor-pointer text-sm font-medium text-fg-muted">{t('recovery.viewDetails')}</summary>
+                <details className="group mt-4 border-t border-border pt-3">
+                  <summary className="flex cursor-pointer list-none items-center gap-1 text-sm font-medium text-fg-muted hover:text-fg [&::-webkit-details-marker]:hidden">
+                    <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
+                    {t('recovery.viewDetails')}
+                  </summary>
                   <div className="mt-3 space-y-3">
                     <dl className="grid gap-2 text-xs sm:grid-cols-2">
                       <div><dt className="text-fg-faint">{t('recovery.firstSeen')}</dt><dd className="text-fg-muted">{new Date(diagnostic.first_seen_at).toLocaleString()}</dd></div>

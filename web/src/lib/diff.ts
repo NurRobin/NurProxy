@@ -75,3 +75,20 @@ export function diffStats(lines: DiffLine[]): { added: number; removed: number }
   }
   return { added, removed };
 }
+
+/**
+ * prettyContent formats config text for reading and diffing. Caddy routes are
+ * stored as compact single-line JSON; that is indented here so a viewer or a
+ * line diff has real lines to work with. Anything that is not a JSON object or
+ * array (nginx, Apache, broken JSON) is returned unchanged. Display only: the
+ * stored content and its checksum are never derived from this.
+ */
+export function prettyContent(s: string): string {
+  const trimmed = s.trim();
+  if (!(trimmed.startsWith('{') || trimmed.startsWith('['))) return s;
+  try {
+    return JSON.stringify(JSON.parse(trimmed), null, 2);
+  } catch {
+    return s;
+  }
+}

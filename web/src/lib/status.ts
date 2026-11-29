@@ -45,3 +45,39 @@ export function isDegraded(agent: {
   const p = agent.proxy_permissions;
   return !!(p?.checked && !p.ok);
 }
+
+/**
+ * Operational health of an agent, as an operator reads it: is it serving right
+ * now? Lifecycle states like "adopted" say nothing about that, so boards and
+ * graph dots show this instead of the raw status.
+ */
+export type AgentHealth = 'online' | 'degraded' | 'offline' | 'error' | 'pending';
+
+export function agentHealth(agent: Parameters<typeof isDegraded>[0]): AgentHealth {
+  switch (agent.status) {
+    case 'error': return 'error';
+    case 'offline': return 'offline';
+    case 'pending': return 'pending';
+  }
+  return isDegraded(agent) ? 'degraded' : 'online';
+}
+
+export interface HealthMeta {
+  /** solid dot background class */
+  dot: string;
+  pulse: boolean;
+  /** text color class for a headline showing this state */
+  text: string;
+}
+
+const HEALTH_META: Record<AgentHealth, HealthMeta> = {
+  online:   { dot: 'bg-success',  pulse: false, text: 'text-success-fg' },
+  degraded: { dot: 'bg-warning',  pulse: false, text: 'text-warning-fg' },
+  pending:  { dot: 'bg-warning',  pulse: true,  text: 'text-warning-fg' },
+  error:    { dot: 'bg-danger',   pulse: false, text: 'text-danger-fg' },
+  offline:  { dot: 'bg-fg-faint', pulse: false, text: 'text-fg-muted' },
+};
+
+export function healthMeta(health: AgentHealth): HealthMeta {
+  return HEALTH_META[health];
+}

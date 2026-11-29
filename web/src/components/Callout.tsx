@@ -4,10 +4,10 @@ import { Info, TriangleAlert, CircleCheck, CircleX, AlignLeft, type LucideIcon }
 type Tone = 'info' | 'warning' | 'success' | 'danger' | 'neutral';
 
 const tones: Record<Tone, string> = {
-  info: 'border-info/35 bg-info-soft text-info-fg',
-  warning: 'border-warning/40 bg-warning-soft text-warning-fg',
-  success: 'border-success/35 bg-success-soft text-success-fg',
-  danger: 'border-danger/40 bg-danger-soft text-danger-fg',
+  info: 'border-info-border bg-info-soft text-info-fg',
+  warning: 'border-warning-border bg-warning-soft text-warning-fg',
+  success: 'border-success-border bg-success-soft text-success-fg',
+  danger: 'border-danger-border bg-danger-soft text-danger-fg',
   neutral: 'border-border bg-surface-2 text-fg-muted',
 };
 
@@ -20,13 +20,23 @@ const icons: Record<Tone, LucideIcon> = {
   neutral: AlignLeft,
 };
 
+// Links inside a callout take the callout's own text color (which has enough
+// contrast on the soft background) and are told apart by an underline and
+// weight, not by the accent color, which fails contrast on warning-soft.
+const linkStyles =
+  '[&_a]:font-semibold [&_a]:text-current [&_a]:underline [&_a]:decoration-current/60 [&_a]:underline-offset-2 ' +
+  '[&_a:hover]:decoration-current [&_a:hover]:decoration-2';
+
 export default function Callout({ tone = 'info', title, children }: { tone?: Tone; title?: ReactNode; children?: ReactNode }) {
   const Icon = icons[tone];
   return (
-    <div className={`flex gap-3 rounded-lg border px-3.5 py-3 text-sm ${tones[tone]}`}>
-      <Icon className="mt-0.5 h-4 w-4 flex-shrink-0" aria-hidden="true" />
-      <div className="min-w-0 leading-relaxed">
-        {title && <p className="font-medium">{title}</p>}
+    <div className={`flex gap-3 rounded-xl border px-4 py-3 text-sm leading-5 ${tones[tone]} ${linkStyles}`}>
+      {/* The icon box is one text line tall, so the icon centres on the first line. */}
+      <span className="flex h-5 flex-shrink-0 items-center">
+        <Icon className="h-4 w-4" aria-hidden="true" />
+      </span>
+      <div className="min-w-0 max-w-[75ch] text-pretty">
+        {title && <p className="font-semibold">{title}</p>}
         {children && <div className={title ? 'mt-0.5' : ''}>{children}</div>}
       </div>
     </div>

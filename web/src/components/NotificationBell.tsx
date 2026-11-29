@@ -1,24 +1,53 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { Bell } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Bell, BellOff } from 'lucide-react';
 import { useToastHistory } from './toast-context';
 import { formatRelativeTime } from '../lib/utils';
+import { cn } from '../lib/cn';
 
 const dotColor = { error: 'bg-danger', success: 'bg-success', info: 'bg-info' } as const;
+
+const PANEL_W = 320;
+const GAP = 8;
 
 export default function NotificationBell() {
   const { t } = useTranslation();
   const { history, unseen, markSeen, clearHistory } = useToastHistory();
   const [open, setOpen] = useState(false);
-  const [pos, setPos] = useState({ top: 0, right: 0 });
+  const [pos, setPos] = useState<{ top?: number; bottom?: number; left: number; width: number; maxHeight: number }>({ top: 0, left: 0, width: PANEL_W, maxHeight: 400 });
   const btnRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const panelId = useId();
 
   function toggle() {
     if (open) { setOpen(false); return; }
-    const r = btnRef.current?.getBoundingClientRect();
-    if (r) setPos({ top: r.bottom + 8, right: Math.max(8, window.innerWidth - r.right) });
+    const btn = btnRef.current;
+    const r = btn?.getBoundingClientRect();
+    if (btn && r) {
+      // Hang below the header's bottom edge (not the bell's), so the panel never
+      // cuts the header divider; outside a header (sidebar shells) use the bell.
+      // In a header, the right edge follows the header's content box (the page
+      // edge) instead of ending a pixel short of buttons on the page below.
+      const header = btn.closest('header');
+      const anchorBottom = header ? header.getBoundingClientRect().bottom : r.bottom;
+      let anchorRight = r.right;
+      const inner = header?.firstElementChild;
+      if (inner) {
+        const ir = inner.getBoundingClientRect();
+        anchorRight = Math.max(r.right, ir.right - parseFloat(getComputedStyle(inner).paddingRight || '0'));
+      }
+      const width = Math.min(PANEL_W, window.innerWidth - 2 * GAP);
+      const clampLeft = (x: number) => Math.min(Math.max(GAP, x), window.innerWidth - width - GAP);
+      if (!header && window.innerHeight - r.bottom < 320) {
+        // A bell low in a sidebar: open upwards, starting at the bell's left edge.
+        setPos({ bottom: window.innerHeight - r.top + GAP, left: clampLeft(r.left), width, maxHeight: r.top - 2 * GAP });
+      } else {
+        const top = anchorBottom + GAP;
+        setPos({ top, left: clampLeft(header ? anchorRight - width : r.left), width, maxHeight: Math.max(200, window.innerHeight - top - GAP) });
+      }
+    }
     markSeen();
     setOpen(true);
   }
@@ -30,7 +59,7 @@ export default function NotificationBell() {
       if (panelRef.current?.contains(t) || btnRef.current?.contains(t)) return;
       setOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { setOpen(false); btnRef.current?.focus(); } };
     const close = () => setOpen(false);
     window.addEventListener('pointerdown', onDown);
     window.addEventListener('keydown', onKey);
@@ -45,9 +74,15 @@ export default function NotificationBell() {
         type="button"
         onClick={toggle}
         aria-label={unseen > 0 ? t('notifications.ariaUnseen', { count: unseen }) : t('notifications.aria')}
-        className="relative inline-flex h-9 w-9 items-center justify-center rounded-lg text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
+        className={cn(
+          'relative inline-flex h-10 w-10 items-center justify-center rounded-lg transition-colors lg:h-9 lg:w-9',
+          open ? 'bg-surface-2 text-fg ring-1 ring-border-strong' : 'text-fg-muted hover:bg-surface-2 hover:text-fg',
+        )}
       >
-        <Bell className="h-5 w-5" />
+        <Bell className="h-5 w-5" aria-hidden="true" />
         {unseen > 0 && (
           <span className="absolute right-1 top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-danger px-1 text-[10px] font-bold leading-none text-white">
             {unseen > 9 ? '9+' : unseen}
@@ -57,19 +92,41 @@ export default function NotificationBell() {
       {open && createPortal(
         <div
           ref={panelRef}
-          style={{ top: pos.top, right: pos.right }}
-          className="animate-pop-in fixed z-[90] w-80 max-w-[calc(100vw-1rem)] overflow-hidden rounded-xl border border-border bg-surface shadow-pop"
+          id={panelId}
+          role="dialog"
+          aria-label={t('notifications.title')}
+          style={pos}
+          className="animate-pop-in fixed z-[90] flex flex-col overflow-hidden rounded-xl border border-border bg-surface shadow-[0_8px_24px_oklch(0_0_0/0.18)] dark:shadow-[0_8px_24px_oklch(0_0_0/0.4)]"
         >
-          <div className="flex items-center justify-between border-b border-border px-4 py-2.5">
-            <span className="text-sm font-semibold text-fg">{t('notifications.title')}</span>
-            {history.length > 0 && (
-              <button onClick={clearHistory} className="text-xs font-medium text-fg-faint hover:text-fg">{t('common.clear')}</button>
-            )}
+          <div className="flex min-h-12 flex-shrink-0 items-center justify-between gap-3 border-b border-border py-1.5 pl-4 pr-1.5">
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-fg">{t('notifications.title')}</p>
+              <p className="text-xs text-fg-muted">{t('notifications.sessionHint')}</p>
+            </div>
+            {/* The slot is always there so the header doesn't jump when the list fills. */}
+            <button
+              type="button"
+              onClick={clearHistory}
+              disabled={history.length === 0}
+              className="min-h-10 flex-shrink-0 rounded-md px-3 text-xs font-medium text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg disabled:invisible"
+            >
+              {t('common.clear')}
+            </button>
           </div>
           {history.length === 0 ? (
-            <p className="px-4 py-6 text-center text-sm text-fg-faint">{t('notifications.none')}</p>
+            <div className="flex flex-col items-center gap-2 px-4 py-5 text-center">
+              <BellOff className="h-5 w-5 text-fg-faint" aria-hidden="true" />
+              <p className="text-sm text-fg-muted">{t('notifications.none')}</p>
+              <Link
+                to="/"
+                onClick={() => setOpen(false)}
+                className="inline-flex min-h-10 items-center text-sm font-medium text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent"
+              >
+                {t('notifications.openActivity')}
+              </Link>
+            </div>
           ) : (
-            <ul className="max-h-80 divide-y divide-border overflow-y-auto">
+            <ul className="min-h-0 flex-1 divide-y divide-border overflow-y-auto">
               {history.map((r) => (
                 <li key={r.id} className="flex items-start gap-3 px-4 py-2.5">
                   <span className={`mt-1.5 h-2 w-2 flex-shrink-0 rounded-full ${dotColor[r.variant]}`} />

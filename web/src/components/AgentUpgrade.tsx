@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, Circle, CircleCheck, CircleX, Minus, X } from 'lucide-react';
+import { Check, ChevronRight, Circle, CircleCheck, CircleX, Minus, X } from 'lucide-react';
 import { api } from '../lib/api';
 import type { Agent, AgentUpgrade, UpgradeRollout, UpgradeRolloutAgent } from '../lib/types';
 import { upgradeActive, upgradeAvailability, upgradeTone } from '../lib/upgrade';
@@ -26,7 +26,7 @@ export function UpgradeStatusLine({ upgrade }: { upgrade: AgentUpgrade }) {
         </span>
       </p>
       {upgrade.error && <p className="mt-1 break-words pl-6 text-xs">{upgrade.error}</p>}
-      <p className="mt-0.5 pl-6 text-xs text-fg-faint">
+      <p className="mt-0.5 pl-6 text-xs text-fg-muted">
         {t(`agents.upgrade.trigger.${upgrade.trigger}`)} · {formatRelativeTime(upgrade.updated_at)}
       </p>
     </div>
@@ -108,28 +108,23 @@ export function AgentUpgradePanel({ agent, orchestratorVersion, onAgentChanged }
     <section className="mt-6 border-t border-border pt-6" aria-live={upgradeActive(agent.upgrade) ? 'polite' : undefined}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <h3 className="font-semibold text-fg">{t('agents.upgrade.title')}</h3>
-          <p className="mt-0.5 text-sm text-fg-muted">
-            {outdated
-              ? t('agents.upgrade.subtitleOutdated', { version: agent.version, target: orchestratorVersion || '?' })
-              : t('agents.upgrade.subtitle')}
-          </p>
+          <h3 className="text-base font-semibold text-fg">{t('agents.upgrade.title')}</h3>
+          <VersionLine agent={agent} orchestratorVersion={orchestratorVersion} />
         </div>
-        {/* A disabled button swallows hover in some browsers, so the tooltip sits on a wrapper. */}
-        <span title={disabledHint}>
-          <Button
-            size="sm"
-            variant={outdated ? 'primary' : 'secondary'}
-            disabled={!availability.allowed}
-            onClick={openDialog}
-          >
-            {t('agents.upgrade.button')}
-          </Button>
-        </span>
+        <Button
+          size="sm"
+          variant={outdated ? 'primary' : 'secondary'}
+          disabled={!availability.allowed}
+          title={disabledHint}
+          onClick={openDialog}
+        >
+          {t('agents.upgrade.button')}
+        </Button>
       </div>
 
-      {!availability.allowed && availability.reason === 'unsupported' && (
-        <p className="mt-2 text-xs text-fg-faint">{disabledHint}</p>
+      {/* While an upgrade runs the status line below says why the button is off. */}
+      {!availability.allowed && availability.reason !== 'in_progress' && (
+        <p className="mt-2 text-xs text-fg-muted">{disabledHint}</p>
       )}
 
       {agent.upgrade && (
@@ -145,18 +140,21 @@ export function AgentUpgradePanel({ agent, orchestratorVersion, onAgentChanged }
           disabled={autoSaving !== null}
           onChange={(e) => toggleAuto(e.target.checked)}
         />
-        <p className="mt-1 pl-6 text-xs text-fg-faint">{t('agents.upgrade.autoHint')}</p>
+        <p className="mt-0.5 pl-[26px] text-xs text-fg-muted">{t('agents.upgrade.autoHint')}</p>
       </div>
 
       <details
-        className="mt-4 text-sm"
+        className="group mt-3 text-sm"
         onToggle={(e) => { if ((e.currentTarget as HTMLDetailsElement).open) loadHistory(); }}
       >
-        <summary className="cursor-pointer text-xs font-medium text-fg-muted hover:text-fg">{t('agents.upgrade.history')}</summary>
+        <summary className="flex min-h-8 cursor-pointer list-none items-center gap-1 text-xs font-medium text-fg-muted hover:text-fg [&::-webkit-details-marker]:hidden">
+          <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
+          {t('agents.upgrade.history')}
+        </summary>
         {history === null ? (
-          <p className="mt-2 text-xs text-fg-faint">{t('common.loading')}</p>
+          <p className="mt-2 text-xs text-fg-muted">{t('common.loading')}</p>
         ) : history.length === 0 ? (
-          <p className="mt-2 text-xs text-fg-faint">{t('agents.upgrade.historyEmpty')}</p>
+          <p className="mt-2 text-xs text-fg-muted">{t('agents.upgrade.historyEmpty')}</p>
         ) : (
           <div className="mt-2 space-y-2">
             {history.map((u) => (
@@ -173,6 +171,12 @@ export function AgentUpgradePanel({ agent, orchestratorVersion, onAgentChanged }
         onClose={() => setDialogOpen(false)}
         title={t('agents.upgrade.dialogTitle', { name: agent.name })}
         description={agent.fqdn}
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setDialogOpen(false)}>{t('common.cancel')}</Button>
+            <Button onClick={submit} loading={submitting}>{t('agents.upgrade.confirm')}</Button>
+          </>
+        }
       >
         <div className="space-y-4">
           <p className="text-sm leading-relaxed text-fg-muted">
@@ -198,15 +202,39 @@ export function AgentUpgradePanel({ agent, orchestratorVersion, onAgentChanged }
               checked={allowPrerelease}
               onChange={(e) => setAllowPrerelease(e.target.checked)}
             />
-            <p className="mt-1 pl-6 text-xs text-fg-faint">{t('agents.upgrade.allowPrereleaseHint')}</p>
-          </div>
-          <div className="flex justify-end gap-3">
-            <Button variant="secondary" onClick={() => setDialogOpen(false)}>{t('common.cancel')}</Button>
-            <Button onClick={submit} loading={submitting}>{t('agents.upgrade.confirm')}</Button>
+            <p className="mt-0.5 pl-[26px] text-xs text-fg-muted">{t('agents.upgrade.allowPrereleaseHint')}</p>
           </div>
         </div>
       </Modal>
     </section>
+  );
+}
+
+/** Which version the agent runs and how it compares to the orchestrator's. */
+function VersionLine({ agent, orchestratorVersion }: { agent: Agent; orchestratorVersion?: string }) {
+  const { t } = useTranslation();
+  if (!agent.version) return <p className="mt-0.5 text-sm text-fg-muted">{t('agents.upgrade.subtitle')}</p>;
+  if (agent.version_status === 'outdated') {
+    return (
+      <p className="mt-0.5 text-sm text-warning-fg">
+        {t('agents.upgrade.subtitleOutdated', { version: agent.version, target: orchestratorVersion || '?' })}
+      </p>
+    );
+  }
+  if (agent.version_status === 'current') {
+    return (
+      <p className="mt-0.5 flex items-center gap-1.5 text-sm text-fg-muted">
+        <CircleCheck className="h-4 w-4 flex-shrink-0 text-success-fg" aria-hidden="true" />
+        <span className="min-w-0 break-all">{t('agents.upgrade.statusCurrent', { version: agent.version })}</span>
+      </p>
+    );
+  }
+  return (
+    <p className="mt-0.5 break-all text-sm text-fg-muted">
+      {agent.version_status === 'ahead'
+        ? t('agents.upgrade.statusAhead', { version: agent.version, target: orchestratorVersion || '?' })
+        : t('agents.upgrade.statusVersion', { version: agent.version })}
+    </p>
   );
 }
 

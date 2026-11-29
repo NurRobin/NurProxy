@@ -1,4 +1,5 @@
 import { useCallback } from 'react';
+import { useTranslation } from 'react-i18next';
 import { useToast, errMessage } from '../components/toast-context';
 
 interface UndoableOpts {
@@ -20,8 +21,9 @@ interface UndoableOpts {
  */
 export function useUndoableDelete() {
   const toast = useToast();
+  const { t } = useTranslation();
   return useCallback((opts: UndoableOpts) => {
-    const { message, doDelete, onUndo, failMessage = 'Delete failed', windowMs = 6000 } = opts;
+    const { message, doDelete, onUndo, failMessage = t('common.deleteFailed'), windowMs = 6000 } = opts;
     let undone = false;
     const timer = setTimeout(async () => {
       if (undone) return;
@@ -29,7 +31,7 @@ export function useUndoableDelete() {
     }, windowMs);
     toast.push(message, 'info', {
       duration: windowMs,
-      action: { label: 'Undo', onClick: () => { undone = true; clearTimeout(timer); onUndo(); } },
+      action: { label: t('common.undo'), onClick: () => { undone = true; clearTimeout(timer); onUndo(); } },
     });
-  }, [toast]);
+  }, [toast, t]);
 }

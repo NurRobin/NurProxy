@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Sun, Moon } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { cn } from './cn';
 import { ThemeContext, useTheme, type Theme } from './theme-context';
 
 const STORAGE_KEY = 'nurproxy-theme';
@@ -32,16 +34,18 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   );
 }
 
-export function ThemeToggle({ className = '' }: { className?: string }) {
+export function ThemeToggle({ className }: { className?: string }) {
+  const { t } = useTranslation();
   const { theme, toggle } = useTheme();
   const isDark = theme === 'dark';
+  const label = isDark ? t('nav.themeLight') : t('nav.themeDark');
   return (
     <button
       type="button"
       onClick={toggle}
-      aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
-      title={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
-      className={`inline-flex h-9 w-9 items-center justify-center rounded-lg text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${className}`}
+      aria-label={label}
+      title={label}
+      className={cn('inline-flex h-9 w-9 items-center justify-center rounded-lg text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg', className)}
     >
       {isDark ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
     </button>

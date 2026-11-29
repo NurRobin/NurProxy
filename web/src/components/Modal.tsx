@@ -1,11 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
 
 interface ModalProps {
   open: boolean;
   onClose: () => void;
   title: string;
-  description?: string;
+  description?: ReactNode;
   children: ReactNode;
   wide?: boolean;
   /**
@@ -16,9 +18,15 @@ interface ModalProps {
   footer?: ReactNode;
 }
 
+// Open dialogs, innermost last. Keyboard handling (Escape, focus trap) only
+// applies to the top one, so Escape in a confirmation opened from another
+// dialog closes just the confirmation.
+const openStack: symbol[] = [];
+
 const FOCUSABLE = 'a[href], button:not([disabled]), textarea, input, select, [tabindex]:not([tabindex="-1"])';
 
 export default function Modal({ open, onClose, title, description, children, wide, footer }: ModalProps) {
+  const { t } = useTranslation();
   const overlayRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   // Keep the latest onClose without making it an effect dependency — otherwise
@@ -30,8 +38,11 @@ export default function Modal({ open, onClose, title, description, children, wid
   useLayoutEffect(() => {
     if (!open) return;
     const previouslyFocused = document.activeElement as HTMLElement | null;
+    const id = Symbol('modal');
+    openStack.push(id);
 
     const handler = (e: KeyboardEvent) => {
+      if (openStack[openStack.length - 1] !== id) return;
       if (e.key === 'Escape') {
         onCloseRef.current();
         return;
@@ -54,13 +65,20 @@ export default function Modal({ open, onClose, title, description, children, wid
     };
 
     document.addEventListener('keydown', handler);
-    // Focus the first form field on open (fall back to any focusable element).
+    // Focus the field marked data-autofocus, else the first form field. Dialogs without fields focus the panel
+    // itself: focusing the first button would be the close button, and Enter
+    // would then dismiss the dialog by accident.
     const panel = panelRef.current;
-    const target = panel?.querySelector<HTMLElement>('input, select, textarea') ?? panel?.querySelector<HTMLElement>(FOCUSABLE);
+    const target =
+      panel?.querySelector<HTMLElement>('[data-autofocus]') ??
+      panel?.querySelector<HTMLElement>('input:not([type=hidden]), select, textarea') ??
+      panel;
     target?.focus();
 
     return () => {
       document.removeEventListener('keydown', handler);
+      const i = openStack.lastIndexOf(id);
+      if (i !== -1) openStack.splice(i, 1);
       previouslyFocused?.focus?.();
     };
   }, [open]);
@@ -70,7 +88,9 @@ export default function Modal({ open, onClose, title, description, children, wid
   // The dialog is anchored near the top instead of vertically centred: centred
   // dialogs jump up and down whenever their height changes (tab switches,
   // wizard steps, validation messages).
-  return (
+  // Portalled to <body> so a dialog opened inside a sticky or transformed
+  // container is not trapped under the app header.
+  return createPortal(
     <div
       ref={overlayRef}
       className="animate-fade-in fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-[oklch(0.15_0.01_60_/_0.55)] px-4 pb-4 pt-[8vh] backdrop-blur-[2px]"
@@ -81,17 +101,18 @@ export default function Modal({ open, onClose, title, description, children, wid
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className={`animate-pop-in flex w-full ${wide ? 'max-w-2xl' : 'max-w-md'} max-h-[84vh] flex-col rounded-xl border border-border bg-surface shadow-pop`}
+        tabIndex={-1}
+        className={`animate-pop-in flex w-full outline-none ${wide ? 'max-w-2xl' : 'max-w-md'} max-h-[84vh] flex-col rounded-xl border border-border bg-surface shadow-pop`}
       >
-        <div className="flex flex-shrink-0 items-start justify-between gap-4 border-b border-border px-6 py-4">
+        <div className="relative flex-shrink-0 border-b border-border py-4 pl-6 pr-14">
           <div className="min-w-0">
-            <h2 className="text-lg font-semibold text-fg">{title}</h2>
-            {description && <p className="mt-0.5 break-words text-sm text-fg-muted">{description}</p>}
+            <h2 className="font-sans text-lg font-semibold tracking-normal text-fg">{title}</h2>
+            {description && <div className="mt-0.5 break-words text-sm text-fg-muted">{description}</div>}
           </div>
           <button
             onClick={onClose}
-            aria-label="Close"
-            className="-mr-2 flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+            aria-label={t('common.close')}
+            className="absolute right-3 top-3 flex h-9 w-9 items-center justify-center rounded-lg text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
           >
             <X className="h-5 w-5" />
           </button>
@@ -103,6 +124,7 @@ export default function Modal({ open, onClose, title, description, children, wid
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

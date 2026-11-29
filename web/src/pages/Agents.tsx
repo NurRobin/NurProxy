@@ -1,15 +1,16 @@
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { Fragment, useState, useCallback, useEffect, useRef } from 'react';
 import i18n from '../lib/i18n';
 import { usePolling } from '../lib/usePolling';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ChevronLeft, Check, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Check, CircleCheck, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import type { Agent, Zone, Server, Domain, ProxyPermissions, RuntimeEnv, RemediationStep, UpgradeRollout } from '../lib/types';
 import { CommandBlock } from '../components/CommandBlock';
-import { formatRelativeTime } from '../lib/utils';
-import { isDegraded } from '../lib/status';
-import StatusBadge from '../components/StatusBadge';
+import { domainFqdn, formatRelativeTime } from '../lib/utils';
+import { cn } from '../lib/cn';
+import { isDegraded, statusMeta } from '../lib/status';
+import StatusBadge, { AgentHealthBadge } from '../components/StatusBadge';
 import Modal from '../components/Modal';
 import ConfirmDialog from '../components/ConfirmDialog';
 import EmptyState from '../components/EmptyState';
@@ -18,7 +19,7 @@ import Callout from '../components/Callout';
 import HelpTip from '../components/HelpTip';
 import { useHelp } from '../components/help-context';
 import MultiSelect from '../components/MultiSelect';
-import { Field, Input } from '../components/Field';
+import { Checkbox, Field, Input } from '../components/Field';
 import { useToast, errMessage } from '../components/toast-context';
 import ExistingSetup from './ExistingSetup';
 import LogTailViewer from '../components/LogTailViewer';
@@ -28,6 +29,13 @@ import { isPrerelease, outdatedAgents, rolloutRunning } from '../lib/upgrade';
 
 const seen = (d?: string) => (d ? formatRelativeTime(d) : i18n.t('time.never'));
 
+// Label of a field group inside a detail section (Details, Servers, Domains).
+// The sections below them (Detected proxy, Upgrade, Recovery) share one title style.
+const EYEBROW = 'font-sans text-xs font-semibold uppercase tracking-wide text-fg-muted';
+
+// The list gets a filter field once it no longer fits on a screen or two.
+const SEARCH_THRESHOLD = 8;
+
 export default function Agents() {
   const { t } = useTranslation();
   const toast = useToast();
@@ -36,6 +44,7 @@ export default function Agents() {
   const [domains, setDomains] = useState<Domain[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
   const [servers, setServers] = useState<Record<string, Server[]>>({});
 
   const [adoptAgent, setAdoptAgent] = useState<Agent | null>(null);
@@ -120,13 +129,22 @@ export default function Agents() {
   const wantAgent = searchParams.get('agent');
   const appliedParamRef = useRef(false);
   useEffect(() => {
-    if (appliedParamRef.current || !wantAgent) return;
-    const a = agents.find((x) => x.id === wantAgent);
+    if (agents.length === 0) return;
+    let a: Agent | undefined;
+    if (!appliedParamRef.current && wantAgent) {
+      a = agents.find((x) => x.id === wantAgent);
+      if (a) appliedParamRef.current = true;
+    }
+    // On desktop list and detail sit side by side, so an empty detail pane is
+    // wasted space: open the first agent (pending ones are listed first). On
+    // mobile no selection means "show the list", so nothing is preselected.
+    if (!a && !agents.some((x) => x.id === selectedId) && window.matchMedia('(min-width: 768px)').matches) {
+      a = agents.find((x) => x.status === 'pending') ?? agents[0];
+    }
     if (!a) return;
-    appliedParamRef.current = true;
     setSelectedId(a.id);
     if ((a.status === 'adopted' || a.status === 'offline') && !servers[a.id]) loadServers(a.id);
-  }, [agents, wantAgent, servers, loadServers]);
+  }, [agents, wantAgent, selectedId, servers, loadServers]);
 
   function startAdopt(agent: Agent) {
     setAdoptAgent(agent); setAdoptName(agent.fqdn); setAdoptFqdn(agent.fqdn); setAdoptZoneIds(new Set());
@@ -240,11 +258,13 @@ export default function Agents() {
     }
   }
 
-  const pendingAgents = agents.filter((a) => a.status === 'pending');
+  const q = query.trim().toLowerCase();
+  const matches = (a: Agent) => !q || [a.name, a.fqdn, a.public_ip ?? ''].some((v) => v.toLowerCase().includes(q));
+  const pendingAgents = agents.filter((a) => a.status === 'pending' && matches(a));
   const outdated = outdatedAgents(agents);
   const running = rolloutRunning(rollout);
   const showRollout = rollout !== null && (running || rollout.id !== dismissedRolloutId);
-  const otherAgents = agents.filter((a) => a.status !== 'pending');
+  const otherAgents = agents.filter((a) => a.status !== 'pending' && matches(a));
   const selected = agents.find((a) => a.id === selectedId) ?? null;
 
   if (loading) return <div className="py-12 text-center text-sm text-fg-muted">{t('common.loading')}</div>;
@@ -253,27 +273,28 @@ export default function Agents() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="flex items-center gap-2 font-display text-3xl font-bold tracking-tight text-fg">
             {t('agents.title')} <HelpTip term="agent" />
           </h1>
           <p className="mt-1 text-sm text-fg-muted">{t('agents.subtitle')}</p>
         </div>
-        {!empty && (
-          <span title={running ? t('agents.upgrade.rollout.busy') : outdated.length === 0 ? t('agents.upgrade.rollout.noneOutdated') : undefined}>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={running || outdated.length === 0}
-              onClick={() => setConfirmRollout(true)}
-            >
-              {outdated.length > 0
-                ? t('agents.upgrade.rollout.buttonCount', { count: outdated.length })
-                : t('agents.upgrade.rollout.button')}
+        {/* The bulk upgrade is only offered when there is something to do; the
+            rest of the time the header states that the fleet is current. */}
+        {!empty && (outdated.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            {running && <span className="text-xs text-fg-muted">{t('agents.upgrade.rollout.busy')}</span>}
+            <Button variant="secondary" disabled={running} onClick={() => setConfirmRollout(true)}>
+              {t('agents.upgrade.rollout.buttonCount', { count: outdated.length })}
             </Button>
-          </span>
-        )}
+          </div>
+        ) : (
+          <p className="flex items-center gap-1.5 text-sm text-fg-muted">
+            <CircleCheck className="h-4 w-4 text-success-fg" aria-hidden="true" />
+            {t('agents.upgrade.rollout.noneOutdated')}
+          </p>
+        ))}
       </div>
 
       {showRollout && rollout && (
@@ -286,13 +307,22 @@ export default function Agents() {
           description={t('agents.noneBody')}
         />
       ) : (
-        <div className="grid gap-6 md:grid-cols-[20rem_1fr]">
+        <div className="grid gap-6 md:grid-cols-[20rem_1fr] md:items-start">
           {/* Master list */}
-          <div className={`min-w-0 ${selected ? 'hidden md:block' : 'block'}`}>
+          <div className={cn('min-w-0', selected ? 'hidden md:block' : 'block')}>
             <div className="space-y-4">
+              {agents.length > SEARCH_THRESHOLD && (
+                <Input
+                  type="search"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder={t('agents.search')}
+                  aria-label={t('agents.search')}
+                />
+              )}
               {pendingAgents.length > 0 && (
                 <div>
-                  <h2 className="mb-2 px-1 text-xs font-semibold uppercase tracking-wide text-warning-fg">{t('agents.pendingApproval')}</h2>
+                  <h2 className="mb-2 font-sans text-xs font-semibold uppercase tracking-wide text-warning-fg">{t('agents.pendingApproval')}</h2>
                   <div className="space-y-2">
                     {pendingAgents.map((a) => (
                       <ListRow key={a.id} active={selectedId === a.id} tone="warning" onClick={() => select(a)} agent={a} />
@@ -300,35 +330,50 @@ export default function Agents() {
                   </div>
                 </div>
               )}
-              <div>
-                {otherAgents.length > 0 && <h2 className="mb-2 px-1 text-xs font-semibold uppercase tracking-wide text-fg-faint">{t('agents.title')}</h2>}
-                <div className="space-y-2">
-                  {otherAgents.map((a) => (
-                    <ListRow key={a.id} active={selectedId === a.id} onClick={() => select(a)} agent={a} />
-                  ))}
+              {otherAgents.length > 0 && (
+                <div>
+                  {/* Only needed to tell the groups apart; alone it would just repeat the page title. */}
+                  {pendingAgents.length > 0 && (
+                    <h2 className="mb-2 font-sans text-xs font-semibold uppercase tracking-wide text-fg-muted">{t('agents.approvedGroup')}</h2>
+                  )}
+                  <div className="space-y-2">
+                    {otherAgents.map((a) => (
+                      <ListRow key={a.id} active={selectedId === a.id} onClick={() => select(a)} agent={a} />
+                    ))}
+                  </div>
                 </div>
-              </div>
+              )}
+              {q && pendingAgents.length === 0 && otherAgents.length === 0 && (
+                <p className="text-sm text-fg-muted">{t('agents.noMatch', { query: query.trim() })}</p>
+              )}
             </div>
           </div>
 
-          {/* Detail */}
-          <div className={`min-w-0 ${selected ? 'block' : 'hidden md:block'}`}>
+          {/* Detail. On desktop it stays in view while a long list scrolls and
+              scrolls on its own when it is taller than the viewport. */}
+          <div
+            className={cn(
+              'min-w-0 md:sticky md:top-[4.5rem] md:max-h-[calc(100dvh-5.5rem)] md:overflow-y-auto md:rounded-xl',
+              selected ? 'block' : 'hidden md:block',
+            )}
+          >
             {!selected ? (
-              <div className="flex h-full min-h-48 items-center justify-center rounded-xl border border-dashed border-border text-sm text-fg-faint">
+              <p className="rounded-xl border border-border bg-surface px-6 py-10 text-center text-sm text-fg-muted">
                 {t('agents.select')}
-              </div>
+              </p>
             ) : (
-              <div className="rounded-xl border border-border bg-surface p-6 shadow-card">
-                <button onClick={() => setSelectedId(null)} className="mb-4 inline-flex items-center gap-1 text-sm text-fg-muted hover:text-fg md:hidden">
+              <div className="rounded-xl border border-border bg-surface p-4 shadow-card sm:p-6">
+                <button onClick={() => setSelectedId(null)} className="-ml-1 mb-3 inline-flex min-h-10 items-center gap-1 rounded-lg px-1 text-sm text-fg-muted hover:text-fg md:hidden">
                   <ChevronLeft className="h-4 w-4" />
                   {t('common.back')}
                 </button>
 
-                <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <h2 className="truncate font-display text-xl font-semibold text-fg">{selected.name}</h2>
-                      <StatusBadge status={selected.status} degraded={isDegraded(selected)} />
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                      {/* Hostnames are set in the sans face: the display face's "1" reads like an "l". */}
+                      <h2 className="truncate font-sans text-xl font-semibold text-fg">{selected.name}</h2>
+                      <AgentHealthBadge agent={selected} />
                     </div>
                     <p className="truncate text-sm text-fg-muted">{selected.fqdn}</p>
                   </div>
@@ -338,10 +383,8 @@ export default function Agents() {
                       <Button variant="secondary" size="sm" onClick={() => handleReject(selected.id)}>{t('agents.reject')}</Button>
                     </div>
                   ) : (
-                    <div className="flex gap-2">
-                      <Button variant="secondary" size="sm" onClick={() => startEdit(selected)}>{t('agents.edit')}</Button>
-                      <Button variant="danger-ghost" size="sm" onClick={() => setDeleteAgent(selected)}>{t('agents.deleteAgent')}</Button>
-                    </div>
+                    // Delete lives in the edit dialog's footer, away from the everyday actions.
+                    <Button variant="secondary" size="sm" onClick={() => startEdit(selected)}>{t('agents.edit')}</Button>
                   )}
                 </div>
 
@@ -351,38 +394,39 @@ export default function Agents() {
                     targeted fix) by the detected-proxy block below, so we suppress
                     the redundant raw-error blob here. */}
                 {selected.status !== 'pending' && selected.last_error && selected.proxy_mode !== 'existing' && (
-                  <Callout tone="danger" title={t('agents.agentError')}>{selected.last_error}</Callout>
+                  <div className="mt-4"><Callout tone="danger" title={t('agents.agentError')}>{selected.last_error}</Callout></div>
                 )}
                 {selected.status !== 'pending' && selected.dns_error && (
-                  <Callout tone="warning" title={t('agents.dnsProblem')}>{selected.dns_error}</Callout>
+                  <div className="mt-4"><Callout tone="warning" title={t('agents.dnsProblem')}>{selected.dns_error}</Callout></div>
                 )}
 
                 {selected.status === 'pending' ? (
-                  <Callout tone="warning" title={t('agents.awaitingApproval')}>
-                    {t('agents.awaitingBody')}
-                  </Callout>
+                  <div className="mt-4">
+                    <Callout tone="warning" title={t('agents.awaitingApproval')}>
+                      {t('agents.awaitingBody')}
+                    </Callout>
+                  </div>
                 ) : (
-                  <div className="mt-5 grid gap-6 sm:grid-cols-2">
-                    <div className="space-y-3">
-                      <h3 className="text-xs font-semibold uppercase tracking-wide text-fg-faint">{t('agents.details')}</h3>
-                      <dl className="space-y-2 text-sm">
-                        <Row label={<span className="flex items-center gap-1">{t('agents.dnsMode')} <HelpTip term="dns-mode" /></span>} value={selected.dns_mode || 'static'} />
+                  <div className="mt-6 grid gap-6 sm:grid-cols-2">
+                    <div>
+                      <h3 className={EYEBROW}>{t('agents.details')}</h3>
+                      <dl className="mt-3 space-y-2 text-sm">
+                        <Row label={<span className="flex items-center gap-1">{t('agents.dnsMode')} <HelpTip term="dns-mode" /></span>} value={selected.dns_mode === 'ddns' ? t('setup.ddns') : t('setup.static')} />
                         {selected.dns_mode === 'ddns' && <Row label={t('agents.ddnsInterval')} value={`${selected.ddns_interval}s`} />}
                         {selected.zones && selected.zones.length > 0 && <Row label={t('agents.zones')} value={selected.zones.map((z) => z.name).join(', ')} />}
-                        {selected.public_ip && <Row label={t('agents.ip')} value={selected.public_ip} />}
+                        {selected.public_ip && <Row label={t('agents.ip')} value={<span className="font-mono text-xs">{selected.public_ip}</span>} />}
                         {selected.version && (
                           <Row
                             label={t('agents.version')}
                             value={
-                              <span className="flex items-center gap-2">
-                                {selected.version}
+                              <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                <span className="font-mono text-xs">{selected.version}</span>
                                 {(selected.version_status === 'outdated' || selected.version_status === 'ahead') && (
                                   <span
-                                    className={`rounded px-1.5 py-0.5 text-xs font-medium ${
-                                      selected.version_status === 'outdated'
-                                        ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
-                                        : 'bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-300'
-                                    }`}
+                                    className={cn(
+                                      'rounded px-1.5 py-0.5 text-xs font-medium',
+                                      selected.version_status === 'outdated' ? 'bg-warning-soft text-warning-fg' : 'bg-info-soft text-info-fg',
+                                    )}
                                     title={t(`agents.versionStatus.${selected.version_status}Hint`)}
                                   >
                                     {t(`agents.versionStatus.${selected.version_status}`)}
@@ -405,41 +449,39 @@ export default function Agents() {
                             bundled Caddy is intentionally stopped, so "not running" would be
                             a false alarm — show that the agent manages the existing proxy. */}
                         {selected.proxy_mode === 'existing' ? (
-                          <Row
-                            label={t('agents.proxyStatus')}
-                            value={<span className="text-success-fg">{t('agents.managingExisting')}</span>}
-                          />
+                          <Row label={t('agents.proxyStatus')} value={<StateDot ok label={t('agents.managingExisting')} />} />
                         ) : (
                           <Row
                             label={t('agents.caddyStatus')}
                             value={
-                              <span className={selected.caddy_running === false ? 'text-danger-fg' : 'text-success-fg'}>
-                                {selected.caddy_running === false ? t('agents.notRunning') : t('agents.running')}
-                              </span>
+                              <StateDot
+                                ok={selected.caddy_running !== false}
+                                label={selected.caddy_running === false ? t('agents.notRunning') : t('agents.running')}
+                              />
                             }
                           />
                         )}
                         <Row label={t('agents.lastSeen')} value={seen(selected.last_seen)} />
-                        <Row label={t('agents.id')} value={<span className="font-mono text-xs">{selected.id}</span>} />
+                        <Row label={t('agents.id')} value={<span className="font-mono text-xs" title={selected.id}>{selected.id}</span>} />
                       </dl>
                     </div>
 
                     <div>
-                      <div className="flex items-center justify-between">
-                        <h3 className="flex items-center gap-1 text-xs font-semibold uppercase tracking-wide text-fg-faint">{t('nav.servers')} <HelpTip term="server" /></h3>
+                      <div className="flex items-center justify-between gap-3">
+                        <h3 className={cn(EYEBROW, 'flex items-center gap-1')}>{t('nav.servers')} <HelpTip term="server" /></h3>
                         <Link to="/servers" className="text-xs font-medium text-accent hover:underline">{t('agents.manageInServers')}</Link>
                       </div>
                       {(servers[selected.id] ?? []).length === 0 ? (
-                        <p className="mt-2 text-sm text-fg-faint">{t('agents.noServers')}</p>
+                        <p className="mt-3 text-sm text-fg-muted">{t('agents.noServers')}</p>
                       ) : (
-                        <div className="mt-2 space-y-2">
+                        <ul className="mt-3 divide-y divide-border rounded-lg border border-border">
                           {(servers[selected.id] ?? []).map((srv) => (
-                            <div key={srv.id} className="rounded-lg bg-surface-2 px-3 py-2">
+                            <li key={srv.id} className="px-3 py-2">
                               <p className="truncate text-sm font-medium text-fg">{srv.name}</p>
-                              <p className="truncate font-mono text-xs text-fg-faint">{srv.address}</p>
-                            </div>
+                              <p className="truncate font-mono text-xs text-fg-muted">{srv.address}</p>
+                            </li>
                           ))}
-                        </div>
+                        </ul>
                       )}
 
                       {(() => {
@@ -447,16 +489,21 @@ export default function Agents() {
                         const agentDomains = domains.filter((d) => agentServers.some((s) => s.id === d.server_id) && d.status !== 'deleting');
                         if (agentDomains.length === 0) return null;
                         return (
-                          <div className="mt-4">
-                            <h4 className="text-xs font-semibold uppercase tracking-wide text-fg-faint">{t('nav.domains')}</h4>
-                            <div className="mt-2 space-y-1">
-                              {agentDomains.map((d) => (
-                                <div key={d.id} className="flex items-center justify-between text-sm">
-                                  <span className="text-fg-muted">{d.subdomain}</span>
-                                  <StatusBadge status={d.status} />
-                                </div>
-                              ))}
+                          <div className="mt-5">
+                            <div className="flex items-center justify-between gap-3">
+                              <h3 className={EYEBROW}>{t('nav.domains')}</h3>
+                              <Link to="/domains" className="text-xs font-medium text-accent hover:underline">{t('agents.manageInDomains')}</Link>
                             </div>
+                            <ul className="mt-3 divide-y divide-border rounded-lg border border-border">
+                              {agentDomains.map((d) => (
+                                <li key={d.id} className="flex items-center justify-between gap-3 px-3 py-2 text-sm">
+                                  <Link to={`/domains?edit=${encodeURIComponent(d.id)}`} className="min-w-0 truncate text-fg hover:text-accent hover:underline">
+                                    {domainFqdn(d.subdomain, zones.find((z) => z.id === d.zone_id)?.name ?? '')}
+                                  </Link>
+                                  <StatusBadge status={d.status} />
+                                </li>
+                              ))}
+                            </ul>
                           </div>
                         );
                       })()}
@@ -464,11 +511,15 @@ export default function Agents() {
                   </div>
                 )}
 
-                {selected.status !== 'pending' && <DetectedProxy agent={selected} />}
+                {/* One keyed fragment: giving the sections the same key as siblings
+                    makes React keep stale copies around on every re-render. */}
                 {selected.status !== 'pending' && (
-                  <AgentUpgradePanel key={selected.id} agent={selected} orchestratorVersion={orchestratorVersion} onAgentChanged={fetchData} />
+                  <Fragment key={selected.id}>
+                    <DetectedProxy agent={selected} />
+                    <AgentUpgradePanel agent={selected} orchestratorVersion={orchestratorVersion} onAgentChanged={fetchData} />
+                    <RecoveryPanel agent={selected} onAgentChanged={fetchData} />
+                  </Fragment>
                 )}
-                {selected.status !== 'pending' && <RecoveryPanel key={selected.id} agent={selected} onAgentChanged={fetchData} />}
               </div>
             )}
           </div>
@@ -476,95 +527,83 @@ export default function Agents() {
       )}
 
       {/* Adopt modal */}
-      <Modal open={adoptAgent !== null} onClose={() => setAdoptAgent(null)} title={t('setup.approveAgent')} description={adoptAgent?.fqdn}>
+      <Modal
+        open={adoptAgent !== null}
+        onClose={() => setAdoptAgent(null)}
+        title={t('setup.approveAgent')}
+        description={adoptAgent?.fqdn}
+        footer={adoptAgent && (
+          <>
+            <Button variant="secondary" onClick={() => setAdoptAgent(null)}>{t('common.cancel')}</Button>
+            <Button onClick={handleAdopt} loading={adoptLoading}>{t('setup.approveAgent')}</Button>
+          </>
+        )}
+      >
         {adoptAgent && (
           <div className="space-y-4">
             {adoptError && <Callout tone="danger">{adoptError}</Callout>}
-            <Field label={t('setup.displayName')}>
-              <Input value={adoptName} onChange={(e) => setAdoptName(e.target.value)} placeholder={t('setup.displayNamePh')} />
+            <Field label={t('setup.displayName')} htmlFor="adopt-name">
+              <Input id="adopt-name" value={adoptName} onChange={(e) => setAdoptName(e.target.value)} placeholder={t('setup.displayNamePh')} />
             </Field>
             <Field label={t('setup.dnsZones')} help="zone">
-              <MultiSelect
-                items={zones.map((z) => ({ id: z.id, label: z.name }))}
-                selected={adoptZoneIds}
-                onChange={setAdoptZoneIds}
-                maxHeightClass="max-h-40"
-                emptyHint={t('setup.noZonesYet')}
-              />
+              <ZonePicker zones={zones} selected={adoptZoneIds} onChange={setAdoptZoneIds} />
             </Field>
-            <Field label={t('agents.anchorFqdn')} hint={t('agents.anchorFqdnHelp')}>
-              <Input value={adoptFqdn} onChange={(e) => setAdoptFqdn(e.target.value)} placeholder="edge1.example.com" />
+            <Field label={t('agents.anchorFqdn')} htmlFor="adopt-fqdn" hint={t('agents.anchorFqdnHelp')}>
+              <Input id="adopt-fqdn" value={adoptFqdn} onChange={(e) => setAdoptFqdn(e.target.value)} placeholder="edge1.example.com" />
             </Field>
             {adoptFqdn && adoptZoneIds.size > 0 && !fqdnInZones(adoptFqdn, adoptZoneIds) && (
               <Callout tone="warning">{t('agents.anchorFqdnWarn')}</Callout>
             )}
             <Field label={t('setup.dnsMode')} help="dns-mode">
-              <div className="flex gap-4">
-                <label className="flex cursor-pointer items-center gap-2 text-sm text-fg">
-                  <input type="radio" name="adopt-dns-mode" checked={adoptDnsMode === 'static'} onChange={() => setAdoptDnsMode('static')} className="accent-[var(--accent)]" /> {t('setup.static')}
-                </label>
-                <label className="flex cursor-pointer items-center gap-2 text-sm text-fg">
-                  <input type="radio" name="adopt-dns-mode" checked={adoptDnsMode === 'ddns'} onChange={() => setAdoptDnsMode('ddns')} className="accent-[var(--accent)]" /> {t('setup.ddns')}
-                </label>
-              </div>
+              <DnsModeToggle name="adopt-dns-mode" value={adoptDnsMode} onChange={setAdoptDnsMode} />
             </Field>
             {adoptDnsMode === 'ddns' && (
-              <Field label={t('agents.ddnsIntervalLabel', { seconds: adoptDdnsInterval })}>
-                <input type="range" min={30} max={600} step={10} value={adoptDdnsInterval} onChange={(e) => setAdoptDdnsInterval(Number(e.target.value))} className="w-full accent-[var(--accent)]" />
-                <div className="flex justify-between text-xs text-fg-faint"><span>30s</span><span>600s</span></div>
-              </Field>
+              <DdnsIntervalField value={adoptDdnsInterval} onChange={setAdoptDdnsInterval} />
             )}
-            <div className="flex justify-end gap-3 pt-1">
-              <Button variant="secondary" onClick={() => setAdoptAgent(null)}>{t('common.cancel')}</Button>
-              <Button onClick={handleAdopt} loading={adoptLoading}>{t('setup.approveAgent')}</Button>
-            </div>
           </div>
         )}
       </Modal>
 
       {/* Edit modal — per-agent settings, incl. correcting the anchor FQDN. */}
-      <Modal open={editAgent !== null} onClose={() => setEditAgent(null)} title={t('agents.editAgent')} description={editAgent?.fqdn}>
+      <Modal
+        open={editAgent !== null}
+        onClose={() => setEditAgent(null)}
+        title={editAgent ? t('agents.editAgentN', { name: editAgent.name }) : t('agents.editAgent')}
+        footer={editAgent && (
+          <>
+            <Button
+              variant="danger-ghost"
+              className="mr-auto"
+              onClick={() => { const a = editAgent; setEditAgent(null); setDeleteAgent(a); }}
+            >
+              {t('agents.deleteAgent')}
+            </Button>
+            <Button variant="secondary" onClick={() => setEditAgent(null)}>{t('common.cancel')}</Button>
+            <Button onClick={handleEdit} loading={editLoading}>{t('agents.save')}</Button>
+          </>
+        )}
+      >
         {editAgent && (
           <div className="space-y-4">
             {editError && <Callout tone="danger">{editError}</Callout>}
-            <Field label={t('setup.displayName')}>
-              <Input value={editName} onChange={(e) => setEditName(e.target.value)} placeholder={t('setup.displayNamePh')} />
+            <Field label={t('setup.displayName')} htmlFor="edit-name">
+              <Input id="edit-name" value={editName} onChange={(e) => setEditName(e.target.value)} placeholder={t('setup.displayNamePh')} />
             </Field>
             <Field label={t('setup.dnsZones')} help="zone">
-              <MultiSelect
-                items={zones.map((z) => ({ id: z.id, label: z.name }))}
-                selected={editZoneIds}
-                onChange={setEditZoneIds}
-                maxHeightClass="max-h-40"
-                emptyHint={t('setup.noZonesYet')}
-              />
+              <ZonePicker zones={zones} selected={editZoneIds} onChange={setEditZoneIds} />
             </Field>
-            <Field label={t('agents.anchorFqdn')} hint={t('agents.anchorFqdnHelp')}>
-              <Input value={editFqdn} onChange={(e) => setEditFqdn(e.target.value)} placeholder="edge1.example.com" />
+            <Field label={t('agents.anchorFqdn')} htmlFor="edit-fqdn" hint={t('agents.anchorFqdnHelp')}>
+              <Input id="edit-fqdn" value={editFqdn} onChange={(e) => setEditFqdn(e.target.value)} placeholder="edge1.example.com" />
             </Field>
             {editFqdn && editZoneIds.size > 0 && !fqdnInZones(editFqdn, editZoneIds) && (
               <Callout tone="warning">{t('agents.anchorFqdnWarn')}</Callout>
             )}
             <Field label={t('setup.dnsMode')} help="dns-mode">
-              <div className="flex gap-4">
-                <label className="flex cursor-pointer items-center gap-2 text-sm text-fg">
-                  <input type="radio" name="edit-dns-mode" checked={editDnsMode === 'static'} onChange={() => setEditDnsMode('static')} className="accent-[var(--accent)]" /> {t('setup.static')}
-                </label>
-                <label className="flex cursor-pointer items-center gap-2 text-sm text-fg">
-                  <input type="radio" name="edit-dns-mode" checked={editDnsMode === 'ddns'} onChange={() => setEditDnsMode('ddns')} className="accent-[var(--accent)]" /> {t('setup.ddns')}
-                </label>
-              </div>
+              <DnsModeToggle name="edit-dns-mode" value={editDnsMode} onChange={setEditDnsMode} />
             </Field>
             {editDnsMode === 'ddns' && (
-              <Field label={t('agents.ddnsIntervalLabel', { seconds: editDdnsInterval })}>
-                <input type="range" min={30} max={600} step={10} value={editDdnsInterval} onChange={(e) => setEditDdnsInterval(Number(e.target.value))} className="w-full accent-[var(--accent)]" />
-                <div className="flex justify-between text-xs text-fg-faint"><span>30s</span><span>600s</span></div>
-              </Field>
+              <DdnsIntervalField value={editDdnsInterval} onChange={setEditDdnsInterval} />
             )}
-            <div className="flex justify-end gap-3 pt-1">
-              <Button variant="secondary" onClick={() => setEditAgent(null)}>{t('common.cancel')}</Button>
-              <Button onClick={handleEdit} loading={editLoading}>{t('agents.save')}</Button>
-            </div>
           </div>
         )}
       </Modal>
@@ -610,24 +649,129 @@ export default function Agents() {
 }
 
 function ListRow({ agent, active, tone, onClick }: { agent: Agent; active: boolean; tone?: 'warning'; onClick: () => void }) {
+  const { t } = useTranslation();
   // A degraded agent (connected but constrained, e.g. can't reload nginx) gets the
   // same dezent warning treatment as a pending one, so problems are visible in the
   // master list without opening the detail view.
   const degraded = isDegraded(agent);
   const warn = tone === 'warning' || degraded;
+  const meta = statusMeta(agent.status);
+  // "Adopted" is the normal state of almost every row, so it is only a dot; a
+  // badge appears for anything that needs a look (pending, offline, error ...).
+  const normalStatus = agent.status === 'adopted';
+    // The FQDN usually just repeats the name ("edge1" / "edge1.example.com").
+  const showFqdn = !!agent.fqdn && agent.fqdn !== agent.name && !agent.fqdn.startsWith(agent.name + '.');
+  const details = [
+    showFqdn ? agent.fqdn : null,
+    agent.last_seen ? t('agents.seenAgo', { when: formatRelativeTime(agent.last_seen) }) : t('agents.neverSeen'),
+    agent.version ?? null,
+  ].filter(Boolean);
   return (
     <button
       onClick={onClick}
-      className={`flex w-full items-center justify-between gap-3 rounded-lg border px-4 py-3 text-left transition-colors ${
-        active ? 'border-accent bg-accent-soft' : warn ? 'border-warning/40 bg-warning-soft/50 hover:border-warning/60' : 'border-border bg-surface hover:border-border-strong'
-      }`}
+      aria-current={active ? 'true' : undefined}
+      className={cn(
+        'flex w-full items-center gap-3 rounded-lg border px-3.5 py-2.5 text-left transition-colors',
+        active ? 'border-accent bg-accent-soft' : warn ? 'border-warning-border bg-warning-soft/50 hover:border-warning' : 'border-border bg-surface hover:border-border-strong',
+      )}
     >
-      <div className="min-w-0">
-        <p className="truncate font-medium text-fg">{agent.name}</p>
-        <p className="truncate text-xs text-fg-faint">{agent.fqdn}</p>
-      </div>
-      <StatusBadge status={agent.status} degraded={degraded} />
+      <span className={cn('h-2 w-2 flex-shrink-0 rounded-full', meta.dot, meta.pulse && 'animate-pulse')} aria-hidden="true" />
+      <span className="min-w-0 flex-1">
+        <span className="block truncate font-medium text-fg">
+          {agent.name}
+          {normalStatus && <span className="sr-only"> ({t('status.adopted')})</span>}
+        </span>
+        <span className="block truncate text-xs text-fg-muted">{details.join(' · ')}</span>
+      </span>
+      <span className="flex flex-shrink-0 flex-col items-end gap-1">
+        {!normalStatus && <StatusBadge status={agent.status} />}
+        {degraded && <Chip>{t('status.degraded')}</Chip>}
+        {agent.version_status === 'outdated' && <Chip>{t('agents.versionStatus.outdated')}</Chip>}
+      </span>
     </button>
+  );
+}
+
+function Chip({ children }: { children: React.ReactNode }) {
+  return <span className="rounded-full bg-warning-soft px-2 py-0.5 text-xs font-medium text-warning-fg">{children}</span>;
+}
+
+// StateDot is a running/not-running value: a coloured dot plus the word, so the
+// state does not depend on colour alone.
+function StateDot({ ok, label }: { ok: boolean; label: string }) {
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <span className={cn('h-1.5 w-1.5 rounded-full', ok ? 'bg-success' : 'bg-danger')} aria-hidden="true" />
+      <span className={ok ? 'text-fg' : 'text-danger-fg'}>{label}</span>
+    </span>
+  );
+}
+
+// ZonePicker lists the zones an agent may manage. A handful of zones is a plain
+// checkbox list; only a long list gets the boxed, scrolling multi-select.
+function ZonePicker({ zones, selected, onChange }: { zones: Zone[]; selected: Set<string>; onChange: (ids: Set<string>) => void }) {
+  const { t } = useTranslation();
+  if (zones.length > 4) {
+    return (
+      <MultiSelect
+        items={zones.map((z) => ({ id: z.id, label: z.name }))}
+        selected={selected}
+        onChange={onChange}
+        maxHeightClass="max-h-40"
+        emptyHint={t('setup.noZonesYet')}
+      />
+    );
+  }
+  if (zones.length === 0) return <p className="text-sm text-fg-muted">{t('setup.noZonesYet')}</p>;
+  return (
+    <div>
+      {zones.map((z) => (
+        <Checkbox
+          key={z.id}
+          label={z.name}
+          checked={selected.has(z.id)}
+          onChange={(e) => {
+            const next = new Set(selected);
+            if (e.target.checked) next.add(z.id); else next.delete(z.id);
+            onChange(next);
+          }}
+        />
+      ))}
+    </div>
+  );
+}
+
+// DnsModeToggle is a two-way segmented control built on native radios, so the
+// arrow keys and screen readers treat it as one radio group.
+function DnsModeToggle({ name, value, onChange }: { name: string; value: 'static' | 'ddns'; onChange: (v: 'static' | 'ddns') => void }) {
+  const { t } = useTranslation();
+  const options: ['static' | 'ddns', string][] = [['static', t('setup.static')], ['ddns', t('setup.ddns')]];
+  return (
+    <div className="inline-flex rounded-lg border border-border-input bg-bg p-0.5">
+      {options.map(([v, label]) => (
+        <label
+          key={v}
+          className={cn(
+            'flex h-8 min-w-24 cursor-pointer items-center justify-center rounded-md px-4 text-sm font-medium transition-colors',
+            'has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-accent/40',
+            value === v ? 'bg-accent text-accent-fg' : 'text-fg-muted hover:text-fg',
+          )}
+        >
+          <input type="radio" name={name} value={v} checked={value === v} onChange={() => onChange(v)} className="sr-only" />
+          {label}
+        </label>
+      ))}
+    </div>
+  );
+}
+
+function DdnsIntervalField({ value, onChange }: { value: number; onChange: (v: number) => void }) {
+  const { t } = useTranslation();
+  return (
+    <Field label={t('agents.ddnsIntervalLabel', { seconds: value })} htmlFor="ddns-interval">
+      <input id="ddns-interval" type="range" min={30} max={600} step={10} value={value} onChange={(e) => onChange(Number(e.target.value))} className="w-full" />
+      <div className="flex justify-between text-xs text-fg-muted"><span>30s</span><span>600s</span></div>
+    </Field>
   );
 }
 
@@ -657,18 +801,18 @@ function DetectedProxy({ agent }: { agent: Agent }) {
   const isExisting = agent.proxy_mode === 'existing';
 
   return (
-    <div className="mt-6 border-t border-border pt-5">
-      <div className="flex items-center justify-between">
-        <h3 className="flex items-center gap-1 text-xs font-semibold uppercase tracking-wide text-fg-faint">
+    <section className="mt-6 border-t border-border pt-6">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <h3 className="flex items-center gap-1.5 text-base font-semibold text-fg">
           {t('agents.detectedProxy')} <HelpTip term="proxy-detection" />
         </h3>
         {agent.proxy_detected_at && (
-          <span className="text-xs text-fg-faint">{t('agents.detectedAt', { when: seen(agent.proxy_detected_at) })}</span>
+          <span className="text-xs text-fg-muted">{t('agents.detectedAt', { when: seen(agent.proxy_detected_at) })}</span>
         )}
       </div>
 
       {!d ? (
-        <p className="mt-2 text-sm text-fg-faint">{t('agents.detectPending')}</p>
+        <p className="mt-2 text-sm text-fg-muted">{t('agents.detectPending')}</p>
       ) : !d.installed || !d.kind ? (
         <p className="mt-2 text-sm text-fg-muted">{t('agents.noProxyDetected')}</p>
       ) : (
@@ -685,7 +829,7 @@ function DetectedProxy({ agent }: { agent: Agent }) {
                 value={
                   <span className="font-mono text-xs">
                     {d.log_paths.map((p) => (
-                      <span key={p} className="flex items-center justify-end gap-2">
+                      <span key={p} className="flex items-center gap-2">
                         <span className="truncate">{p}</span>
                         <button
                           type="button"
@@ -767,7 +911,7 @@ function DetectedProxy({ agent }: { agent: Agent }) {
       {tailPath && (
         <LogTailViewer agentId={agent.id} path={tailPath} open={!!tailPath} onClose={() => setTailPath(null)} />
       )}
-    </div>
+    </section>
   );
 }
 
@@ -824,11 +968,11 @@ function PermissionSelfTest({
           {/* Why these commands — least-privilege rationale, so an operator
               understands what they paste as root rather than running it on trust. */}
           <details className="group rounded-md bg-surface-2/60 p-2">
-            <summary className="cursor-pointer list-none text-xs font-medium text-fg-muted hover:text-fg">
-              <span className="mr-1 inline-block select-none transition-transform group-open:rotate-90">▸</span>
+            <summary className="flex cursor-pointer list-none items-center gap-1 text-xs font-medium text-fg-muted hover:text-fg [&::-webkit-details-marker]:hidden">
+              <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
               {t('agents.permWhyTitle')}
             </summary>
-            <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-fg-faint">{t('agents.permWhyBody')}</p>
+            <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-fg-muted">{t('agents.permWhyBody')}</p>
             <button
               type="button"
               onClick={() => openHelp('existing-proxy-permissions')}
@@ -900,7 +1044,7 @@ function EnvLine({ env }: { env: RuntimeEnv }) {
   parts.push(env.is_root ? t('agents.permEnvRoot') : t('agents.permEnvUser', { user: env.user || '?' }));
   if (env.sandboxed) parts.push(t('agents.permEnvSandboxed'));
   return (
-    <p className="mt-2 text-xs text-fg-faint">
+    <p className="mt-2 text-xs opacity-90">
       <span className="font-medium">{t('agents.permEnvLabel')}:</span> {parts.join(' · ')}
       {env.unit ? ` (${env.unit})` : ''}
     </p>
@@ -909,9 +1053,9 @@ function EnvLine({ env }: { env: RuntimeEnv }) {
 
 function Row({ label, value }: { label: React.ReactNode; value: React.ReactNode }) {
   return (
-    <div className="flex justify-between gap-4">
-      <dt className="text-fg-faint">{label}</dt>
-      <dd className="min-w-0 truncate text-right text-fg">{value}</dd>
+    <div className="grid grid-cols-[minmax(0,8rem)_minmax(0,1fr)] gap-3">
+      <dt className="text-fg-muted">{label}</dt>
+      <dd className="min-w-0 truncate text-fg">{value}</dd>
     </div>
   );
 }

@@ -15,34 +15,87 @@ import serverDiscovery from '../../../wiki/server-discovery.md?raw';
 import troubleshooting from '../../../wiki/troubleshooting.md?raw';
 import cli from '../../../wiki/cli.md?raw';
 
+/** Sidebar sections; labels live in locales under help.groups.<id>. */
+export type TopicGroup = 'start' | 'concepts' | 'operations' | 'reference' | 'troubleshooting';
+
+export const TOPIC_GROUPS: TopicGroup[] = ['start', 'concepts', 'operations', 'reference', 'troubleshooting'];
+
 export interface Topic {
   slug: string;
   title: string;
   blurb: string;
+  group: TopicGroup;
   content: string;
 }
 
+// Ordered by group, so TOPICS doubles as the reading order for previous/next links.
 export const TOPICS: Topic[] = [
-  { slug: 'getting-started', title: 'Getting started', blurb: 'The two-step setup, end to end.', content: gettingStarted },
-  { slug: 'cloudflare-token', title: 'Cloudflare API token', blurb: 'Exactly which permissions, and where to click.', content: cloudflareToken },
-  { slug: 'agent-reachability', title: 'Agent can’t connect', blurb: 'Fix the #1 setup snag: the orchestrator URL.', content: agentReachability },
-  { slug: 'agents', title: 'Agents', blurb: 'Register, approve, and manage edge servers.', content: agentsDoc },
-  { slug: 'agent-upgrades', title: 'Agent upgrades', blurb: 'Upgrade agents from the dashboard, safely and one at a time.', content: agentUpgrades },
-  { slug: 'servers', title: 'Servers', blurb: 'Backends an agent forwards to, and config suggestions.', content: serversDoc },
-  { slug: 'server-discovery', title: 'Server discovery (Proxmox)', blurb: 'Import VMs and containers from Proxmox VE as servers.', content: serverDiscovery },
-  { slug: 'domains', title: 'Domains', blurb: 'Proxy a subdomain to a server, plus advanced config.', content: domainsDoc },
-  { slug: 'failover', title: 'Failover', blurb: 'Move a domain to a backup agent when its agent goes down.', content: failoverDoc },
-  { slug: 'existing-proxies', title: 'Managing existing proxies', blurb: 'Built-in vs Existing, and the apply-code flow.', content: existingProxies },
-  { slug: 'existing-proxy-permissions', title: 'Existing-mode permissions', blurb: 'Least-privilege grants for nginx/Apache, no blanket sudo.', content: existingProxyPermissions },
-  { slug: 'dns-modes', title: 'DNS modes', blurb: 'Static vs DDNS — which to choose.', content: dnsModes },
-  { slug: 'security', title: 'Security', blurb: 'Passwords, tokens, API keys, agent trust.', content: security },
-  { slug: 'cli', title: 'CLI', blurb: 'Headless setup and the apply-code flow from a shell.', content: cli },
-  { slug: 'troubleshooting', title: 'Troubleshooting', blurb: 'The problems people actually hit, and where to look.', content: troubleshooting },
-  { slug: 'glossary', title: 'Glossary', blurb: 'Every term in one place.', content: glossary },
+  { slug: 'getting-started', title: 'Getting started', group: 'start', blurb: 'The two-step setup, end to end.', content: gettingStarted },
+  { slug: 'cloudflare-token', title: 'Cloudflare API token', group: 'start', blurb: 'Exactly which permissions, and where to click.', content: cloudflareToken },
+  { slug: 'agents', title: 'Agents', group: 'concepts', blurb: 'Register, approve, and manage edge servers.', content: agentsDoc },
+  { slug: 'servers', title: 'Servers', group: 'concepts', blurb: 'Backends an agent forwards to, and config suggestions.', content: serversDoc },
+  { slug: 'domains', title: 'Domains', group: 'concepts', blurb: 'Proxy a subdomain to a server, plus advanced config.', content: domainsDoc },
+  { slug: 'dns-modes', title: 'DNS modes', group: 'concepts', blurb: 'Static vs DDNS — which to choose.', content: dnsModes },
+  { slug: 'failover', title: 'Failover', group: 'concepts', blurb: 'Move a domain to a backup agent when its agent goes down.', content: failoverDoc },
+  { slug: 'agent-upgrades', title: 'Agent upgrades', group: 'operations', blurb: 'Upgrade agents from the dashboard, safely and one at a time.', content: agentUpgrades },
+  { slug: 'server-discovery', title: 'Server discovery (Proxmox)', group: 'operations', blurb: 'Import VMs and containers from Proxmox VE as servers.', content: serverDiscovery },
+  { slug: 'existing-proxies', title: 'Managing existing proxies', group: 'operations', blurb: 'Built-in vs Existing, and the apply-code flow.', content: existingProxies },
+  { slug: 'existing-proxy-permissions', title: 'Existing-mode permissions', group: 'operations', blurb: 'Least-privilege grants for nginx/Apache, no blanket sudo.', content: existingProxyPermissions },
+  { slug: 'security', title: 'Security', group: 'operations', blurb: 'Passwords, tokens, API keys, agent trust.', content: security },
+  { slug: 'cli', title: 'CLI', group: 'reference', blurb: 'Headless setup and the apply-code flow from a shell.', content: cli },
+  { slug: 'glossary', title: 'Glossary', group: 'reference', blurb: 'Every term in one place.', content: glossary },
+  { slug: 'agent-reachability', title: "Agent can't connect", group: 'troubleshooting', blurb: 'Fix the #1 setup snag: the orchestrator URL.', content: agentReachability },
+  { slug: 'troubleshooting', title: 'Troubleshooting', group: 'troubleshooting', blurb: 'The problems people actually hit, and where to look.', content: troubleshooting },
 ];
 
 export const DEFAULT_SLUG = 'getting-started';
 
 export function getTopic(slug?: string): Topic {
   return TOPICS.find((t) => t.slug === slug) ?? TOPICS.find((t) => t.slug === DEFAULT_SLUG)!;
+}
+
+/* ---------- heading ids, shared by the Markdown renderer and the table of contents ---------- */
+
+export const HEADING = /^(#{1,4})\s+(.*)$/;
+export const isFence = (s: string) => s.trim().startsWith('```');
+
+function slugify(s: string) {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+}
+
+/** Returns a function that turns heading text into a unique id within one document. */
+export function makeSlugger() {
+  const seen = new Map<string, number>();
+  return (text: string) => {
+    const base = slugify(text) || 'section';
+    const n = seen.get(base) ?? 0;
+    seen.set(base, n + 1);
+    return n === 0 ? base : `${base}-${n}`;
+  };
+}
+
+/** Drops inline Markdown markers (code, bold, italics) for plain-text use. */
+export function stripInline(s: string) {
+  return s.replace(/`([^`]+)`/g, '$1').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/\*([^*]+)\*/g, '$1');
+}
+
+export interface Heading { id: string; text: string; level: number }
+
+/**
+ * Lists the h2/h3 headings of a document with the same ids the Markdown
+ * renderer gives them (headings inside code fences are skipped there too).
+ */
+export function getHeadings(source: string): Heading[] {
+  const slug = makeSlugger();
+  const out: Heading[] = [];
+  let inFence = false;
+  for (const line of source.replace(/\r\n/g, '\n').split('\n')) {
+    if (isFence(line)) { inFence = !inFence; continue; }
+    if (inFence) continue;
+    const h = line.match(HEADING);
+    if (!h) continue;
+    const id = slug(h[2]);
+    if (h[1].length === 2 || h[1].length === 3) out.push({ id, text: stripInline(h[2]), level: h[1].length });
+  }
+  return out;
 }

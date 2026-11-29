@@ -1,17 +1,20 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronLeft, ChevronDown, ChevronRight, FileCode, RotateCcw, History, LayoutGrid, Code, Save, X, Search } from 'lucide-react';
+import { ChevronLeft, ChevronDown, ChevronRight, FileCode, RotateCcw, History, LayoutGrid, Code, Save, X, Search, Pencil, Copy, MousePointerClick } from 'lucide-react';
 import { api } from '../lib/api';
-import type { Agent, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, Domain, Server } from '../lib/types';
-import { formatRelativeTime } from '../lib/utils';
+import type { Agent, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, Domain, Server, Zone } from '../lib/types';
+import { formatRelativeTime, domainFqdn } from '../lib/utils';
 import { usePolling } from '../lib/usePolling';
+import { copyText } from '../lib/clipboard';
+import { cn } from '../lib/cn';
 import ArtifactStatusBadge from '../components/ArtifactStatusBadge';
-import DiffView from '../components/DiffView';
+import DiffView, { CodeView } from '../components/DiffView';
 import Modal from '../components/Modal';
 import EmptyState from '../components/EmptyState';
 import Button from '../components/Button';
 import Callout from '../components/Callout';
 import HelpTip from '../components/HelpTip';
+import { Input, Checkbox } from '../components/Field';
 import { useToast, errMessage } from '../components/toast-context';
 
 // Config (Phase 3): the central versioned config store surfaced for operators.
@@ -23,17 +26,39 @@ import { useToast, errMessage } from '../components/toast-context';
 
 const BULK_THRESHOLD = 3;
 
+// The detail pane and the list sit side by side from this width on; below it
+// the page shows either the list or one artifact.
+const SPLIT_QUERY = '(min-width: 768px)';
+
+const eyebrow = 'font-sans text-xs font-semibold uppercase tracking-wide text-fg-muted';
+
+/** How an artifact is named in the list, the detail header and dialogs. */
+interface ArtifactLabel {
+  /** The part that tells artifacts apart: the domain for a Caddy route, the file name otherwise. */
+  title: string;
+  /** Whether the title is a file name (set in mono) rather than a host name. */
+  mono: boolean;
+  /** Where the route sends traffic, when it can be read from the content. */
+  upstream?: string;
+  /** The directory of a file target, shortened. */
+  dir?: string;
+}
+
 export default function Config() {
   const { t } = useTranslation();
   const toast = useToast();
   const [artifacts, setArtifacts] = useState<ConfigArtifact[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [domains, setDomains] = useState<Domain[]>([]);
+  const [zones, setZones] = useState<Zone[]>([]);
   const [serversById, setServersById] = useState<Record<string, Server>>({});
   const [loading, setLoading] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
+  // The first load preselects an artifact on wide screens, so the detail pane
+  // shows content instead of an empty placeholder. Later polls never do.
+  const preselected = useRef(false);
 
   // Scale controls (§53): a free-text filter and a drifted-only toggle keep the
   // list usable at 100+ artifacts, and agent/server groups collapse.
@@ -47,6 +72,19 @@ export default function Config() {
       setArtifacts(arts);
       setAgents(ags);
       setDomains(doms);
+      if (!preselected.current) {
+        preselected.current = true;
+        if (arts.length > 0 && window.matchMedia(SPLIT_QUERY).matches) {
+          // Drift is what needs attention, so a drifted artifact wins; otherwise
+          // the first one in list order (agents sorted by name).
+          const name = (id: string) => ags.find((a) => a.id === id)?.name ?? id;
+          const ordered = [...arts].sort((x, y) => name(x.agent_id).localeCompare(name(y.agent_id)));
+          const pick = ordered.find((a) => a.drifted) ?? ordered[0];
+          setSelectedId((prev) => prev ?? pick.id);
+        }
+      }
+      // Zones only serve to spell a linked domain's full name; best-effort.
+      api.listAllZones().then(setZones).catch(() => {});
       // Servers are per-agent; load them so an artifact can be grouped under the
       // server it ultimately proxies to (artifact → domain → server). Best-effort:
       // an agent whose servers fail to load just yields no server grouping.
@@ -81,6 +119,12 @@ export default function Config() {
     return m;
   }, [domains]);
 
+  const labelFor = useCallback((a: ConfigArtifact): ArtifactLabel => {
+    const dom = a.domain_id != null ? domainById.get(a.domain_id) : undefined;
+    const zone = dom ? zones.find((z) => z.id === dom.zone_id)?.name ?? '' : '';
+    return artifactLabel(a, dom && zone ? domainFqdn(dom.subdomain, zone) : undefined);
+  }, [domainById, zones]);
+
   // serverGroupFor resolves the server an artifact ultimately proxies to, via its
   // domain link. Hand-written / adopted artifacts have no domain, so they fall
   // into one "other" bucket — the common case for an externally-managed nginx.
@@ -97,7 +141,8 @@ export default function Config() {
     const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
     const haystack = (a: ConfigArtifact) => {
       const dom = a.domain_id != null ? domainById.get(a.domain_id) : undefined;
-      return [a.target.path, a.backend, a.source, dom?.subdomain ?? '', agentName(a.agent_id), serverGroupFor(a).label]
+      const l = labelFor(a);
+      return [a.target.path, l.title, l.upstream ?? '', a.backend, a.source, dom?.subdomain ?? '', agentName(a.agent_id), serverGroupFor(a).label]
         .join(' ').toLowerCase();
     };
     const filtered = artifacts.filter((a) => {
@@ -130,7 +175,7 @@ export default function Config() {
         return { agentId, name: agentName(agentId), items: list, servers, driftCount: list.filter((a) => a.drifted).length };
       });
     return { agentGroups: groups, shown: filtered.length };
-  }, [artifacts, query, driftedOnly, domainById, serverGroupFor, agentName]);
+  }, [artifacts, query, driftedOnly, domainById, serverGroupFor, agentName, labelFor]);
 
   const toggleCollapse = (key: string) =>
     setCollapsed((prev) => {
@@ -161,7 +206,7 @@ export default function Config() {
         <h1 className="flex items-center gap-2 font-display text-3xl font-bold tracking-tight text-fg">
           {t('config.title')} <HelpTip term="config-artifact" />
         </h1>
-        <p className="mt-1 text-sm text-fg-muted">{t('config.subtitle')}</p>
+        <p className="mt-1.5 max-w-prose text-sm text-fg-muted">{t('config.subtitle')}</p>
       </div>
 
       {/* Bulk-review banner: >3 drift at once (e.g. after an OS package update). */}
@@ -183,93 +228,114 @@ export default function Config() {
           description={t('config.noneBody')}
         />
       ) : (
-        <div className="grid gap-6 md:grid-cols-[22rem_1fr]">
+        <div className="grid gap-6 md:grid-cols-[20rem_1fr] lg:grid-cols-[24rem_1fr]">
           {/* Master list, grouped by agent → server, searchable */}
           <div className={`min-w-0 ${selected ? 'hidden md:block' : 'block'}`}>
             {/* Filter bar: free-text + drifted-only, for 100+ artifacts (§53). */}
-            <div className="mb-3 space-y-2">
+            <div className="mb-4 space-y-1.5">
               <div className="relative">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-faint" />
-                <input
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-faint" />
+                <Input
+                  type="search"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder={t('config.searchPlaceholder')}
-                  className="w-full rounded-lg border border-border bg-surface py-2 pl-8 pr-8 text-sm text-fg placeholder:text-fg-faint focus:border-accent focus:outline-none"
+                  aria-label={t('config.searchPlaceholder')}
+                  className="h-10 pl-9 pr-10 sm:h-[38px] [&::-webkit-search-cancel-button]:hidden"
                 />
                 {query && (
-                  <button onClick={() => setQuery('')} className="absolute right-2 top-1/2 -translate-y-1/2 text-fg-faint hover:text-fg" aria-label={t('common.clear')}>
+                  <button
+                    onClick={() => setQuery('')}
+                    className="absolute right-1 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-md text-fg-muted hover:bg-surface-2 hover:text-fg"
+                    aria-label={t('common.clear')}
+                  >
                     <X className="h-4 w-4" />
                   </button>
                 )}
               </div>
-              <div className="flex items-center justify-between px-0.5 text-xs text-fg-faint">
-                <label className="inline-flex cursor-pointer items-center gap-1.5 hover:text-fg">
-                  <input type="checkbox" checked={driftedOnly} onChange={(e) => setDriftedOnly(e.target.checked)} className="accent-accent" />
-                  {t('config.driftedOnly')}{drifted.length > 0 && ` (${drifted.length})`}
-                </label>
-                <span>{t('config.shownOfTotal', { shown, total: artifacts.length })}</span>
+              <div className="flex items-center justify-between gap-3">
+                <Checkbox
+                  checked={driftedOnly}
+                  onChange={(e) => setDriftedOnly(e.target.checked)}
+                  label={<span className="text-fg-muted">{t('config.driftedOnly')}{drifted.length > 0 && ` (${drifted.length})`}</span>}
+                />
+                <span className="shrink-0 text-xs tabular-nums text-fg-muted">{t('config.shownOfTotal', { shown, total: artifacts.length })}</span>
               </div>
             </div>
 
             {shown === 0 ? (
-              <p className="rounded-lg border border-dashed border-border px-4 py-8 text-center text-sm text-fg-faint">{t('config.noMatches')}</p>
+              <p className="rounded-lg border border-border bg-surface px-4 py-8 text-center text-sm text-fg-muted">{t('config.noMatches')}</p>
             ) : (
               <div className="space-y-4">
                 {agentGroups.map((ag) => {
                   const agentCollapsed = collapsed.has(ag.agentId);
+                  // A server sub-header only earns its row when it separates
+                  // something: with one server the name moves into each row's
+                  // subline instead.
+                  const splitByServer = ag.servers.length > 1;
                   return (
-                    <div key={ag.agentId}>
+                    <section key={ag.agentId}>
                       <button
                         onClick={() => toggleCollapse(ag.agentId)}
-                        className="flex w-full items-center gap-1.5 px-1 py-1 text-left text-xs font-semibold uppercase tracking-wide text-fg-faint hover:text-fg"
+                        aria-expanded={!agentCollapsed}
+                        className="flex min-h-9 w-full items-center gap-1.5 rounded-md text-left text-sm font-medium text-fg-muted hover:text-fg"
                       >
-                        {agentCollapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                        <span className="truncate">{ag.name}</span>
-                        <span className="font-sans normal-case text-fg-faint">· {ag.items.length}</span>
+                        {agentCollapsed ? <ChevronRight className="h-3.5 w-3.5 shrink-0" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0" />}
+                        <span className="truncate font-mono">{ag.name}</span>
                         {ag.driftCount > 0 && (
-                          <span className="rounded-full bg-warning-soft px-1.5 py-0.5 font-sans text-[10px] font-medium normal-case text-warning-fg">
+                          <span className="shrink-0 rounded-full bg-warning-soft px-2 py-0.5 text-xs font-medium text-warning-fg">
                             {t('config.driftCount', { count: ag.driftCount })}
                           </span>
                         )}
+                        <span className="ml-auto shrink-0 rounded-full bg-surface-2 px-2 py-0.5 text-xs tabular-nums text-fg-muted">{ag.items.length}</span>
                       </button>
                       {!agentCollapsed && (
-                        <div className="mt-2 space-y-3">
-                          {ag.servers.map((sg) => {
-                            // Only show a server sub-header when the agent has more than the
-                            // single "other" bucket — no point labelling one ungrouped pile.
-                            const showSub = ag.servers.length > 1 || sg.key !== '__other__';
-                            return (
-                              <div key={sg.key}>
-                                {showSub && (
-                                  <p className="mb-1.5 px-1 text-[11px] font-medium text-fg-faint">{sg.label} · {sg.items.length}</p>
-                                )}
-                                <div className="space-y-2">
-                                  {sg.items.map((a) => (
-                                    <ArtifactRow key={a.id} active={selectedId === a.id} artifact={a} onClick={() => setSelectedId(a.id)} />
-                                  ))}
-                                </div>
+                        <div className="mt-1.5 space-y-3">
+                          {ag.servers.map((sg) => (
+                            <div key={sg.key}>
+                              {splitByServer && (
+                                <p className="mb-1.5 flex items-center gap-1.5 pl-5 text-xs font-medium text-fg-muted">
+                                  <span className="truncate">{sg.label}</span>
+                                  <span className="tabular-nums">· {sg.items.length}</span>
+                                </p>
+                              )}
+                              <div className="space-y-2">
+                                {sg.items.map((a) => (
+                                  <ArtifactRow
+                                    key={a.id}
+                                    active={selectedId === a.id}
+                                    artifact={a}
+                                    label={labelFor(a)}
+                                    server={!splitByServer && sg.key !== '__other__' ? sg.label : undefined}
+                                    onClick={() => setSelectedId(a.id)}
+                                  />
+                                ))}
                               </div>
-                            );
-                          })}
+                            </div>
+                          ))}
                         </div>
                       )}
-                    </div>
+                    </section>
                   );
                 })}
               </div>
             )}
           </div>
 
-          {/* Detail */}
-          <div className={`min-w-0 ${selected ? 'block' : 'hidden md:block'}`}>
+          {/* Detail. Sticky on wide screens, so the selected artifact stays in
+              view while the list scrolls; long content scrolls inside it. */}
+          <div className={`min-w-0 md:sticky md:top-20 md:max-h-[calc(100dvh-6rem)] md:self-start md:overflow-y-auto md:rounded-xl ${selected ? 'block' : 'hidden md:block'}`}>
             {!selected ? (
-              <div className="flex h-full min-h-48 items-center justify-center rounded-xl border border-dashed border-border text-sm text-fg-faint">
+              <div className="flex h-56 flex-col items-center justify-center gap-3 rounded-xl border border-border bg-surface px-6 text-center text-sm text-fg-muted">
+                <MousePointerClick className="h-6 w-6 text-fg-faint" aria-hidden="true" />
                 {t('config.select')}
               </div>
             ) : (
               <ArtifactDetail
                 artifact={selected}
+                label={labelFor(selected)}
                 agentName={agentName(selected.agent_id)}
+                agentNameById={agentName}
                 onBack={() => setSelectedId(null)}
                 onChanged={fetchData}
               />
@@ -279,29 +345,38 @@ export default function Config() {
       )}
 
       {/* Bulk review modal: combined accept-all / reject-all over all drifted. */}
-      <Modal open={bulkOpen} onClose={() => setBulkOpen(false)} title={t('config.bulkReview')} description={t('config.bulkModalDesc', { count: drifted.length })} wide>
+      <Modal
+        open={bulkOpen}
+        onClose={() => setBulkOpen(false)}
+        title={t('config.bulkReview')}
+        description={t('config.bulkModalDesc', { count: drifted.length })}
+        wide
+        footer={
+          <>
+            <Button variant="danger-ghost" className="mr-auto" onClick={() => handleBulk('reject')} loading={bulkBusy}>{t('config.rejectAll')}</Button>
+            <Button variant="secondary" onClick={() => setBulkOpen(false)}>{t('common.cancel')}</Button>
+            <Button onClick={() => handleBulk('accept')} loading={bulkBusy}>{t('config.acceptAll')}</Button>
+          </>
+        }
+      >
         <div className="space-y-4">
           <Callout tone="warning">{t('config.bulkModalWarn')}</Callout>
-          <div className="max-h-[24rem] space-y-3 overflow-auto">
-            {drifted.map((a) => (
-              <div key={a.id} className="rounded-lg border border-border">
-                <div className="flex items-center justify-between gap-2 border-b border-border bg-surface-2 px-3 py-1.5 text-xs">
-                  <span className="truncate font-mono text-fg-muted">{a.target.path}</span>
-                  <span className="shrink-0 text-fg-faint">{agentName(a.agent_id)}</span>
+          <div className="space-y-3">
+            {drifted.map((a) => {
+              const l = labelFor(a);
+              return (
+                <div key={a.id} className="rounded-lg border border-border">
+                  <div className="flex items-center justify-between gap-2 border-b border-border bg-surface-2 px-3 py-1.5 text-xs">
+                    <span className={cn('truncate text-fg', l.mono && 'font-mono')} title={a.target.path}>{l.title}</span>
+                    <span className="shrink-0 font-mono text-fg-muted">{agentName(a.agent_id)}</span>
+                  </div>
+                  <div className="p-2">
+                    <CodeView content={a.content} empty={t('config.empty')} className="max-h-40" />
+                    <p className="mt-1 px-1 text-xs text-fg-muted">{t('config.bulkRowNote')}</p>
+                  </div>
                 </div>
-                <div className="p-2">
-                  <pre className="max-h-40 overflow-auto rounded bg-surface-2 p-2 font-mono text-xs leading-relaxed text-fg-muted">
-                    {a.content || t('config.empty')}
-                  </pre>
-                  <p className="mt-1 px-1 text-xs text-fg-faint">{t('config.bulkRowNote')}</p>
-                </div>
-              </div>
-            ))}
-          </div>
-          <div className="flex flex-wrap justify-end gap-3 pt-1">
-            <Button variant="secondary" onClick={() => setBulkOpen(false)}>{t('common.cancel')}</Button>
-            <Button variant="danger-ghost" onClick={() => handleBulk('reject')} loading={bulkBusy}>{t('config.rejectAll')}</Button>
-            <Button onClick={() => handleBulk('accept')} loading={bulkBusy}>{t('config.acceptAll')}</Button>
+              );
+            })}
           </div>
         </div>
       </Modal>
@@ -309,63 +384,65 @@ export default function Config() {
   );
 }
 
-function ArtifactRow({ artifact, active, onClick }: { artifact: ConfigArtifact; active: boolean; onClick: () => void }) {
+function ArtifactRow({
+  artifact,
+  label,
+  server,
+  active,
+  onClick,
+}: {
+  artifact: ConfigArtifact;
+  label: ArtifactLabel;
+  /** Server name, shown in the subline when there is no server sub-header. */
+  server?: string;
+  active: boolean;
+  onClick: () => void;
+}) {
   const { t } = useTranslation();
+  // Only states that need attention get a badge; a healthy, enabled artifact is
+  // the normal case and stays quiet so drift stands out in a long list.
+  const flagged = artifact.apply_state !== 'live' || !artifact.enabled;
+  const meta = [
+    label.upstream ? `→ ${label.upstream}` : undefined,
+    label.dir,
+    server,
+    t(`config.source.${artifact.source}`),
+  ].filter(Boolean).join(' · ');
   return (
     <button
       onClick={onClick}
-      className={`flex w-full items-center justify-between gap-3 rounded-lg border px-4 py-3 text-left transition-colors ${
+      aria-current={active ? 'true' : undefined}
+      title={artifact.target.path}
+      className={cn(
+        'flex w-full items-center justify-between gap-3 rounded-lg border px-4 py-3 text-left transition-colors',
         active
-          ? 'border-accent bg-accent-soft'
+          ? 'border-accent bg-surface-2 shadow-[inset_3px_0_0_var(--accent)]'
           : artifact.drifted
-            ? 'border-warning/40 bg-warning-soft/40 hover:border-warning/60'
-            : 'border-border bg-surface hover:border-border-strong'
-      }`}
+            ? 'border-warning-border bg-warning-soft/40 hover:border-warning'
+            : 'border-border-strong bg-surface hover:bg-surface-2',
+      )}
     >
       <div className="min-w-0">
-        <p className="truncate font-mono text-sm font-medium text-fg">{fileName(artifact.target.path)}</p>
-        <p className="truncate text-xs text-fg-faint">
-          {parentDir(artifact.target.path) && <span className="font-mono">{parentDir(artifact.target.path)} · </span>}
-          {artifact.backend} · {t(`config.source.${artifact.source}`)}
-        </p>
+        <p className={cn('truncate text-sm font-medium text-fg', label.mono && 'font-mono')}>{label.title}</p>
+        <p className="truncate text-xs text-fg-muted">{meta}</p>
       </div>
-      <ArtifactRowBadge artifact={artifact} />
+      {flagged && <ArtifactStatusBadge state={artifact.apply_state} enabled={artifact.enabled} />}
     </button>
-  );
-}
-
-// ArtifactRowBadge picks the most important state for the compact list row. A
-// lifecycle problem (drift / apply-failed) takes precedence as a warning; with no
-// problem, the badge reflects whether the artifact is actually ENABLED on the host
-// (e.g. nginx sites-enabled symlink present) rather than always reading "live".
-// This keeps a disabled vhost or a .bak file from showing a misleading green
-// "active".
-function ArtifactRowBadge({ artifact }: { artifact: ConfigArtifact }) {
-  const { t } = useTranslation();
-  if (artifact.apply_state !== 'live') {
-    return <ArtifactStatusBadge state={artifact.apply_state} />;
-  }
-  const on = artifact.enabled;
-  return (
-    <span
-      className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium ${
-        on ? 'bg-success-soft text-success-fg' : 'bg-surface-2 text-fg-muted'
-      }`}
-    >
-      <span className={`h-1.5 w-1.5 rounded-full ${on ? 'bg-success' : 'bg-fg-faint'}`} />
-      {on ? t('config.enabledState.on') : t('config.enabledState.off')}
-    </span>
   );
 }
 
 function ArtifactDetail({
   artifact,
+  label,
   agentName,
+  agentNameById,
   onBack,
   onChanged,
 }: {
   artifact: ConfigArtifact;
+  label: ArtifactLabel;
   agentName: string;
+  agentNameById: (id: string) => string;
   onBack: () => void;
   onChanged: () => void;
 }) {
@@ -374,6 +451,7 @@ function ArtifactDetail({
   const [versions, setVersions] = useState<ConfigArtifactVersion[]>([]);
   const [loadingVersions, setLoadingVersions] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [rollingBack, setRollingBack] = useState<number | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
 
   // §6 mask: toggle between the structured Form view and the Raw text. The mask
@@ -488,7 +566,7 @@ function ArtifactDetail({
   }
 
   async function handleRollback(version: number) {
-    setBusy(true);
+    setRollingBack(version);
     try {
       await api.rollbackArtifact(artifact.id, version);
       toast.success(t('config.rolledBack', { version }));
@@ -498,8 +576,13 @@ function ArtifactDetail({
     } catch (err) {
       toast.error(errMessage(err, t('config.rollbackFailed')));
     } finally {
-      setBusy(false);
+      setRollingBack(null);
     }
+  }
+
+  async function handleCopyChecksum() {
+    if (await copyText(artifact.checksum)) toast.success(t('config.checksumCopied'));
+    else toast.error(t('config.copyFailed'));
   }
 
   // The accepted (live) version's content, for the drift diff baseline.
@@ -511,22 +594,31 @@ function ArtifactDetail({
   // a checksum only, leaving drift_content empty.
   const onDiskContent = artifact.drift_content ?? '';
   const onDiskCaptured = onDiskContent !== '';
+  const updated = new Date(artifact.updated_at);
+  const segment = (on: boolean) =>
+    cn(
+      'inline-flex h-full items-center gap-1.5 rounded-md px-3 text-sm font-medium transition-colors',
+      on ? 'bg-surface text-fg shadow-sm' : 'text-fg-muted hover:text-fg',
+    );
 
   return (
-    <div className="rounded-xl border border-border bg-surface p-6 shadow-card">
-      <button onClick={onBack} className="mb-4 inline-flex items-center gap-1 text-sm text-fg-muted hover:text-fg md:hidden">
+    <div className="rounded-xl border border-border bg-surface p-4 shadow-card sm:p-6">
+      <button onClick={onBack} className="-ml-2 mb-3 inline-flex h-10 items-center gap-1 rounded-md px-2 text-sm text-fg-muted hover:text-fg md:hidden">
         <ChevronLeft className="h-4 w-4" />
         {t('common.back')}
       </button>
 
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <h2 className="truncate font-mono text-lg font-semibold text-fg">{artifact.target.path}</h2>
-            <ArtifactStatusBadge state={artifact.apply_state} />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <h2 className={cn('min-w-0 text-lg font-semibold tracking-normal text-fg [overflow-wrap:anywhere]', label.mono && 'font-mono')}>{label.title}</h2>
+            <ArtifactStatusBadge state={artifact.apply_state} enabled={artifact.enabled} />
           </div>
-          <p className="text-sm text-fg-muted">
-            {agentName} · {artifact.backend} · {t(`config.source.${artifact.source}`)} · {t('config.versionN', { n: artifact.live_version })}
+          {label.title !== artifact.target.path && (
+            <p className="mt-0.5 font-mono text-xs text-fg-muted [overflow-wrap:anywhere]" title={t('config.fullName')}>{artifact.target.path}</p>
+          )}
+          <p className="mt-1 text-sm text-fg-muted">
+            <span className="font-mono">{agentName}</span> · {artifact.backend} · {t(`config.source.${artifact.source}`)} · {t('config.versionN', { n: artifact.live_version })}
           </p>
         </div>
         <Button variant="secondary" size="sm" onClick={() => setHistoryOpen(true)}>
@@ -547,7 +639,7 @@ function ArtifactDetail({
         <div className="mt-5 space-y-3">
           <Callout tone="warning" title={t('config.driftedTitle')}>{t('config.driftedBody')}</Callout>
           <div>
-            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-fg-faint">{t('config.driftDiff')}</h3>
+            <h3 className={cn('mb-2', eyebrow)}>{t('config.driftDiff')}</h3>
             {onDiskCaptured ? (
               <DiffView
                 before={liveContent}
@@ -567,24 +659,22 @@ function ArtifactDetail({
       ) : (
         <div className="mt-5">
           {/* §6 mask: Form ⇄ Raw toggle. Raw is the substrate; the form is a view. */}
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex rounded-lg border border-border bg-surface-2 p-0.5">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div role="group" aria-label={t('config.content')} className="inline-flex h-8 rounded-lg border border-border bg-surface-2 p-0.5">
               <button
                 onClick={() => { setEditing(false); switchToForm(); }}
-                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-colors ${view === 'form' ? 'bg-surface text-fg shadow-sm' : 'text-fg-muted hover:text-fg'}`}
+                aria-pressed={view === 'form'}
+                className={segment(view === 'form')}
               >
                 <LayoutGrid className="h-3.5 w-3.5" />
                 {t('config.viewForm')}
               </button>
-              <button
-                onClick={() => setView('raw')}
-                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-colors ${view === 'raw' ? 'bg-surface text-fg shadow-sm' : 'text-fg-muted hover:text-fg'}`}
-              >
+              <button onClick={() => setView('raw')} aria-pressed={view === 'raw'} className={segment(view === 'raw')}>
                 <Code className="h-3.5 w-3.5" />
                 {t('config.viewRaw')}
               </button>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {artifact.source === 'manual' && artifact.domain_id != null && (
                 <Button variant="secondary" size="sm" onClick={handleResetToModel} loading={busy}>
                   <RotateCcw className="h-3.5 w-3.5" />
@@ -593,7 +683,7 @@ function ArtifactDetail({
               )}
               {!editing && view === 'raw' && (
                 <Button variant="secondary" size="sm" onClick={startEditing}>
-                  <Code className="h-3.5 w-3.5" />
+                  <Pencil className="h-3.5 w-3.5" />
                   {t('config.editRaw')}
                 </Button>
               )}
@@ -611,7 +701,8 @@ function ArtifactDetail({
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 spellCheck={false}
-                className="h-[28rem] w-full resize-y rounded-lg border border-border bg-surface-2 p-3 font-mono text-xs leading-relaxed text-fg focus:border-accent focus:outline-none"
+                aria-label={t('config.editRaw')}
+                className="h-[28rem] w-full resize-y rounded-lg border border-border-input bg-bg p-3 font-mono text-xs leading-relaxed text-fg focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
               />
               <div className="flex justify-end gap-2">
                 <Button variant="secondary" size="sm" onClick={() => setEditing(false)}>
@@ -625,31 +716,59 @@ function ArtifactDetail({
               </div>
             </div>
           ) : (
-            <pre className="max-h-[28rem] overflow-auto rounded-lg border border-border bg-surface-2 p-3 font-mono text-xs leading-relaxed text-fg-muted">
-              {artifact.content || t('config.empty')}
-            </pre>
+            <CodeView content={artifact.content} empty={t('config.empty')} className="max-h-[28rem]" />
           )}
         </div>
       )}
 
-      <dl className="mt-5 space-y-2 border-t border-border pt-4 text-sm">
-        <Row label={t('config.target')} value={<span className="font-mono text-xs">{artifact.target.kind}</span>} />
-        <Row label={t('config.enabled')} value={artifact.enabled ? t('config.yes') : t('config.no')} />
-        <Row label={t('config.checksum')} value={<span className="font-mono text-xs">{artifact.checksum.slice(0, 16)}</span>} />
-        <Row label={t('config.updated')} value={formatRelativeTime(artifact.updated_at)} />
+      <dl className="mt-5 grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-6 gap-y-2 border-t border-border pt-4 text-sm">
+        <dt className="text-fg-muted">{t('config.target')}</dt>
+        <dd className="text-fg">{t(`config.kind.${artifact.target.kind}`, { defaultValue: artifact.target.kind })}</dd>
+        <dt className="text-fg-muted">{t('config.checksum')}</dt>
+        <dd className="flex min-w-0 items-center gap-1">
+          <span className="truncate font-mono text-xs text-fg" title={artifact.checksum}>{artifact.checksum.slice(0, 16)}</span>
+          <button
+            onClick={handleCopyChecksum}
+            title={t('config.copyChecksum')}
+            aria-label={t('config.copyChecksum')}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-surface-2 hover:text-fg"
+          >
+            <Copy className="h-3.5 w-3.5" />
+          </button>
+        </dd>
+        <dt className="text-fg-muted">{t('config.updated')}</dt>
+        <dd className="text-fg">
+          <time dateTime={artifact.updated_at} title={updated.toLocaleString()}>{formatRelativeTime(artifact.updated_at)}</time>
+        </dd>
       </dl>
 
-      <Modal open={historyOpen} onClose={() => setHistoryOpen(false)} title={t('config.history')} description={artifact.target.path} wide>
+      <Modal
+        open={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        title={t('config.history')}
+        description={`${label.title} · ${agentName}`}
+        wide={versions.length > 1}
+      >
         <VersionHistory
           versions={versions}
           loading={loadingVersions}
           liveVersion={artifact.live_version}
-          busy={busy}
+          rollingBack={rollingBack}
+          agentNameById={agentNameById}
           onRollback={handleRollback}
         />
       </Modal>
     </div>
   );
+}
+
+// actorLabel turns a recorded actor into something a person recognises: an
+// "agent:<id>" actor becomes the agent's name. The raw value stays available
+// as a tooltip.
+function actorLabel(actor: string | undefined, agentNameById: (id: string) => string, fallback: string): string {
+  if (!actor) return fallback;
+  if (actor.startsWith('agent:')) return agentNameById(actor.slice('agent:'.length));
+  return actor;
 }
 
 // VersionHistory lists the append-only history newest-first, lets the operator
@@ -658,13 +777,16 @@ function VersionHistory({
   versions,
   loading,
   liveVersion,
-  busy,
+  rollingBack,
+  agentNameById,
   onRollback,
 }: {
   versions: ConfigArtifactVersion[];
   loading: boolean;
   liveVersion: number;
-  busy: boolean;
+  /** The version a rollback is running for, if any. */
+  rollingBack: number | null;
+  agentNameById: (id: string) => string;
   onRollback: (version: number) => void;
 }) {
   const { t } = useTranslation();
@@ -676,78 +798,95 @@ function VersionHistory({
     if (versions.length >= 2) {
       setCompare(versions[0].version);
       setBase(versions[1].version);
-    } else if (versions.length === 1) {
-      setCompare(versions[0].version);
-      setBase(versions[0].version);
     }
   }, [versions]);
 
   if (loading) return <p className="py-8 text-center text-sm text-fg-muted">{t('common.loading')}</p>;
-  if (versions.length === 0) return <p className="py-8 text-center text-sm text-fg-faint">{t('config.noVersions')}</p>;
+  if (versions.length === 0) return <p className="py-8 text-center text-sm text-fg-muted">{t('config.noVersions')}</p>;
 
+  // With a single version there is nothing to compare: no picker, no diff.
+  const comparable = versions.length > 1;
   const baseVer = versions.find((v) => v.version === base);
   const compareVer = versions.find((v) => v.version === compare);
+  const pick = (on: boolean) =>
+    cn(
+      'inline-flex h-full items-center rounded-md px-2.5 text-xs font-medium transition-colors',
+      on ? 'bg-surface text-fg shadow-sm' : 'text-fg-muted hover:text-fg',
+    );
 
   return (
     <div className="space-y-4">
-      <div className="max-h-56 space-y-2 overflow-auto">
-        {versions.map((v) => (
-          <div key={v.id} className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2">
-            <div className="min-w-0">
-              <p className="flex items-center gap-2 text-sm font-medium text-fg">
-                {t('config.versionN', { n: v.version })}
-                {v.version === liveVersion && (
-                  <span className="rounded-full bg-success-soft px-2 py-0.5 text-xs font-medium text-success-fg">{t('config.live')}</span>
-                )}
-              </p>
-              <p className="truncate text-xs text-fg-faint">
-                {v.actor ?? t('config.unknownActor')} · {v.note || t(`config.source.${v.source}`)} · {formatRelativeTime(v.created_at)}
-              </p>
-            </div>
-            <div className="flex shrink-0 items-center gap-1">
-              <button
-                onClick={() => setBase(v.version)}
-                className={`rounded px-2 py-0.5 text-xs ${base === v.version ? 'bg-danger-soft text-danger-fg' : 'text-fg-faint hover:text-fg'}`}
-              >
-                {t('config.diffBase')}
-              </button>
-              <button
-                onClick={() => setCompare(v.version)}
-                className={`rounded px-2 py-0.5 text-xs ${compare === v.version ? 'bg-success-soft text-success-fg' : 'text-fg-faint hover:text-fg'}`}
-              >
-                {t('config.diffCompare')}
-              </button>
-              {v.version !== liveVersion && (
-                <Button variant="secondary" size="sm" onClick={() => onRollback(v.version)} loading={busy}>
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  {t('config.rollback')}
-                </Button>
+      {comparable && <p className="text-sm text-fg-muted">{t('config.compareHint')}</p>}
+      <ul className={cn('space-y-2', comparable && 'max-h-64 overflow-y-auto')}>
+        {versions.map((v) => {
+          const who = actorLabel(v.actor, agentNameById, t('config.unknownActor'));
+          const what = v.note || t(`config.source.${v.source}`);
+          const isLive = v.version === liveVersion;
+          return (
+            <li key={v.id} className="flex flex-col gap-2 rounded-lg border border-border px-3 py-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+              <div className="min-w-0 flex-1">
+                <p className="flex items-center gap-2 text-sm font-medium text-fg">
+                  {t('config.versionN', { n: v.version })}
+                  {isLive && <ArtifactStatusBadge state="live" />}
+                  <time dateTime={v.created_at} title={new Date(v.created_at).toLocaleString()} className="ml-auto shrink-0 text-xs font-normal text-fg-muted sm:ml-0">
+                    {formatRelativeTime(v.created_at)}
+                  </time>
+                </p>
+                <p className="truncate text-xs text-fg-muted" title={`${v.actor ?? who} · ${what}`}>
+                  <span className="font-mono">{who}</span> · {what}
+                </p>
+              </div>
+              {comparable && (
+                <div className="flex shrink-0 items-center gap-2">
+                  <div role="group" aria-label={t('config.versionN', { n: v.version })} className="inline-flex h-8 rounded-lg border border-border bg-surface-2 p-0.5">
+                    <button onClick={() => setBase(v.version)} aria-pressed={base === v.version} className={pick(base === v.version)}>
+                      {t('config.diffBase')}
+                    </button>
+                    <button onClick={() => setCompare(v.version)} aria-pressed={compare === v.version} className={pick(compare === v.version)}>
+                      {t('config.diffCompare')}
+                    </button>
+                  </div>
+                  {isLive ? (
+                    // Holds the column so the pickers line up across rows.
+                    <span aria-hidden="true" className="invisible hidden sm:inline-flex">
+                      <Button variant="secondary" size="sm" tabIndex={-1}>
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        {t('config.rollback')}
+                      </Button>
+                    </span>
+                  ) : (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => onRollback(v.version)}
+                      loading={rollingBack === v.version}
+                      disabled={rollingBack !== null && rollingBack !== v.version}
+                    >
+                      {rollingBack !== v.version && <RotateCcw className="h-3.5 w-3.5" />}
+                      {t('config.rollback')}
+                    </Button>
+                  )}
+                </div>
               )}
-            </div>
-          </div>
-        ))}
-      </div>
+            </li>
+          );
+        })}
+      </ul>
 
-      {baseVer && compareVer && (
+      {!comparable ? (
+        <p className="rounded-lg border border-border bg-surface-2 px-3 py-3 text-sm text-fg-muted">{t('config.firstVersionOnly')}</p>
+      ) : baseVer && compareVer && (
         <div>
-          <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-fg-faint">{t('config.versionDiff')}</h3>
+          <h3 className={cn('mb-2', eyebrow)}>{t('config.versionDiff')}</h3>
           <DiffView
             before={baseVer.content}
             after={compareVer.content}
             beforeLabel={t('config.versionN', { n: baseVer.version })}
             afterLabel={t('config.versionN', { n: compareVer.version })}
+            capHeight={false}
           />
         </div>
       )}
-    </div>
-  );
-}
-
-function Row({ label, value }: { label: React.ReactNode; value: React.ReactNode }) {
-  return (
-    <div className="flex justify-between gap-4">
-      <dt className="text-fg-faint">{label}</dt>
-      <dd className="min-w-0 truncate text-right text-fg">{value}</dd>
     </div>
   );
 }
@@ -759,7 +898,7 @@ function Row({ label, value }: { label: React.ReactNode; value: React.ReactNode 
 function MaskForm({ mask, loading }: { mask: ArtifactMask | null; loading: boolean }) {
   const { t } = useTranslation();
   if (loading) return <p className="py-8 text-center text-sm text-fg-muted">{t('common.loading')}</p>;
-  if (!mask) return <p className="py-8 text-center text-sm text-fg-faint">{t('config.maskFailed')}</p>;
+  if (!mask) return <p className="py-8 text-center text-sm text-fg-muted">{t('config.maskFailed')}</p>;
 
   // No structured view for this backend yet (e.g. caddy): point to raw.
   if (mask.backend !== 'nginx' && !mask.ok && (!mask.route || !mask.route.Host)) {
@@ -828,14 +967,14 @@ function MaskForm({ mask, loading }: { mask: ArtifactMask | null; loading: boole
       <dl className="divide-y divide-border rounded-lg border border-border">
         {rows.map(([label, value]) => (
           <div key={String(label)} className="flex justify-between gap-4 px-3 py-2 text-sm">
-            <dt className="text-fg-faint">{label}</dt>
+            <dt className="text-fg-muted">{label}</dt>
             <dd className="min-w-0 whitespace-pre-line break-words text-right font-mono text-xs text-fg">{value}</dd>
           </div>
         ))}
       </dl>
       {mask.unparsed && mask.unparsed.length > 0 && (
         <div>
-          <h4 className="mb-1 text-xs font-semibold uppercase tracking-wide text-fg-faint">{t('config.maskUnparsed')}</h4>
+          <h4 className={cn('mb-1', eyebrow)}>{t('config.maskUnparsed')}</h4>
           <pre className="max-h-48 overflow-auto rounded-lg border border-warning/40 bg-warning-soft/30 p-3 font-mono text-xs leading-relaxed text-fg-muted">
             {mask.unparsed.join('\n\n')}
           </pre>
@@ -845,6 +984,46 @@ function MaskForm({ mask, loading }: { mask: ArtifactMask | null; loading: boole
   );
 }
 
+// artifactLabel names an artifact by what tells it apart. Caddy route handles
+// ("caddy:route:domain-app1-example-com") all share a long prefix, so a route
+// is titled by its host: the linked domain's full name when known, else the
+// host matched in the route JSON, else the handle without "caddy:route:".
+// File targets keep their file name, with the directory as context.
+function artifactLabel(a: ConfigArtifact, fqdn?: string): ArtifactLabel {
+  if (a.target.kind === 'caddy-route') {
+    const summary = caddyRouteSummary(a.content);
+    const handle = a.target.path.replace(/^caddy:route:/, '');
+    return { title: fqdn || summary.host || handle, mono: !fqdn && !summary.host, upstream: summary.upstream };
+  }
+  const dir = parentDir(a.target.path);
+  return { title: fileName(a.target.path), mono: true, dir: dir || undefined };
+}
+
+// caddyRouteSummary reads the matched host and the first upstream dial address
+// out of a Caddy route's JSON. Anything it cannot find stays undefined.
+function caddyRouteSummary(content: string): { host?: string; upstream?: string } {
+  let route: unknown;
+  try {
+    route = JSON.parse(content);
+  } catch {
+    return {};
+  }
+  let host: string | undefined;
+  const match = (route as { match?: Array<{ host?: string[] }> })?.match;
+  if (Array.isArray(match)) host = match.find((m) => Array.isArray(m?.host) && m.host.length > 0)?.host?.[0];
+
+  let upstream: string | undefined;
+  const walk = (node: unknown, depth: number) => {
+    if (upstream || depth > 12 || node === null || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const n of node) walk(n, depth + 1); return; }
+    const dial = (node as { dial?: unknown }).dial;
+    if (typeof dial === 'string') { upstream = dial; return; }
+    for (const v of Object.values(node)) walk(v, depth + 1);
+  };
+  walk(route, 0);
+  return { host, upstream };
+}
+
 // shortPath trims a long path to its tail for the compact list row.
 function shortPath(p: string): string {
   if (p.length <= 32) return p;
@@ -852,9 +1031,7 @@ function shortPath(p: string): string {
   return '…/' + parts.slice(-2).join('/');
 }
 
-// fileName returns just the basename of a host path, for the compact list row —
-// the full path is shown as a dimmed subtitle so context is not lost. A caddy
-// virtual route handle ("caddy:route:<id>") has no slash, so it returns as-is.
+// fileName returns just the basename of a host path.
 function fileName(p: string): string {
   const i = p.lastIndexOf('/');
   return i >= 0 ? p.slice(i + 1) : p;
