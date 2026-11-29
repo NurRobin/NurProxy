@@ -368,6 +368,16 @@ func (s *Server) handleImportServers(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.loadDiscoverySource(w, req.SourceID); !ok {
 		return
 	}
+	for i := range req.Items {
+		req.Items[i].Address = strings.TrimSpace(req.Items[i].Address)
+		if req.Items[i].Address == "" {
+			continue
+		}
+		if err := validateServerAddress(req.Items[i].Address); err != nil {
+			writeError(w, http.StatusBadRequest, req.Items[i].ExternalID+": "+err.Error())
+			return
+		}
+	}
 	res, err := s.discovery.Import(agentID, req.SourceID, req.Items, s.auditor(r))
 	var invalid *discoverysvc.InvalidImportError
 	if errors.As(err, &invalid) {

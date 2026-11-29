@@ -169,7 +169,7 @@ func TestDiscoveryRunImportAndResync(t *testing.T) {
 			webID = s.ID
 		}
 	}
-	w = call("PUT", "/api/v1/servers/"+webID, map[string]string{"address": "192.168.1.21:8080", "name": "web-renamed"})
+	w = call("PUT", "/api/v1/servers/"+webID, map[string]string{"address": "192.168.1.121", "name": "web-renamed"})
 	if w.code != http.StatusOK {
 		t.Fatalf("edit imported server: %d %s", w.code, w.body)
 	}
@@ -224,7 +224,7 @@ func TestDiscoveryRunImportAndResync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if web.ExternalID != "pve/n2/qemu/101" || web.DiscoveryMissingSince != nil || web.Name != "web-renamed" || web.Address != "192.168.1.21:8080" {
+	if web.ExternalID != "pve/n2/qemu/101" || web.DiscoveryMissingSince != nil || web.Name != "web-renamed" || web.Address != "192.168.1.121" {
 		t.Fatalf("moved server = %+v; want the new node, not missing, operator edits kept", web)
 	}
 

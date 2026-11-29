@@ -32,6 +32,7 @@
 #   PASSWORD  admin password (min 8 chars)      (default sandbox123)
 #   KEEP      1 = keep running, 0 = exit + tear down after seeding (default 1)
 #   PROFILE   dry (proxy simulated in memory) | live (real Caddy)   (default dry)
+#   WIZARD    1 = leave first-run setup open so the dashboard shows the setup wizard (default 0)
 # Live profile only (agent n adds 10*(n-1) to each Caddy port):
 #   CADDY_BIN      caddy binary                 (default: caddy on PATH)
 #   UPSTREAM_BIN   fake upstream binary         (default ./nurproxy-sandbox-upstream)
@@ -50,6 +51,7 @@ KEEP="${KEEP:-1}"
 BASE="http://localhost:${PORT}"
 ZONE="${ZONE:-sandbox.test}"
 PROFILE="${PROFILE:-dry}"
+WIZARD="${WIZARD:-0}"
 
 ORCH_BIN="${ORCH_BIN:-}"
 AGENT_BIN="${AGENT_BIN:-./nurproxy-agent}"
@@ -186,7 +188,7 @@ SOURCE_ID=$(api POST /api/v1/discovery/sources '{"type":"proxmox","name":"pve-dr
 api POST "/api/v1/discovery/sources/${SOURCE_ID}/run" >/dev/null
 echo "    discovery source=$SOURCE_ID (Servers → Discover from Proxmox VE)"
 # --- live profile: fake upstream + caddy on the agents' PATH -----------------
-server_body='{"name":"app","address":"10.0.0.5:8080"}'
+server_body='{"name":"app","address":"10.0.0.5"}'
 domain_port=8080
 domain_extra=''
 if [[ "$PROFILE" == "live" ]]; then
@@ -244,6 +246,13 @@ for n in $(seq 1 "$AGENTS"); do
     "{\"subdomain\":\"$sub\",\"zone_id\":\"$ZONE_ID\",\"server_id\":\"$server_id\",\"port\":${domain_port},\"ssl_mode\":\"central\"${domain_extra}}" >/dev/null
   echo "    domain ${sub}.${ZONE} → server ${server_id} (central TLS)"
 done
+
+# The seed covers everything the setup wizard would configure, so mark setup
+# complete; otherwise every dashboard route renders the wizard.
+if [[ "$WIZARD" != "1" ]]; then
+  api PUT /api/v1/settings/setup_complete '{"value":"true"}' >/dev/null
+  echo "    setup marked complete (WIZARD=1 keeps the setup wizard)"
+fi
 
 # --- wait for convergence ---------------------------------------------------
 echo "--> waiting for domains to converge..."

@@ -2,7 +2,10 @@ package api
 
 import (
 	"fmt"
+	"net"
 	"net/http"
+	"regexp"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -51,8 +54,13 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	req.Address = strings.TrimSpace(req.Address)
 	if req.Name == "" || req.Address == "" {
 		writeError(w, http.StatusBadRequest, "name and address are required")
+		return
+	}
+	if err := validateServerAddress(req.Address); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -98,7 +106,16 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 		srv.Name = *req.Name
 	}
 	if req.Address != nil {
-		srv.Address = *req.Address
+		addr := strings.TrimSpace(*req.Address)
+		if addr == "" {
+			writeError(w, http.StatusBadRequest, "address must not be empty")
+			return
+		}
+		if err := validateServerAddress(addr); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		srv.Address = addr
 	}
 	if req.Notes != nil {
 		srv.Notes = *req.Notes
@@ -112,6 +129,37 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, "server", id, "update", srv.Name)
 
 	writeJSON(w, http.StatusOK, srv)
+}
+
+// serverHostLabelRe matches one DNS label of a server hostname. It mirrors the
+// label rule the route model applies to upstream addresses, so an address the
+// API accepts also renders.
+var serverHostLabelRe = regexp.MustCompile(`^[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$`)
+
+// validateServerAddress accepts what a route can use as its upstream host: an
+// IP address (IPv6 with or without brackets) or a DNS name. The port belongs to
+// the domain, so "10.0.0.5:8080" is refused with a message that says so;
+// accepting it would render as "10.0.0.5:8080:8080".
+func validateServerAddress(addr string) error {
+	if strings.Contains(addr, "://") || strings.ContainsAny(addr, "/?# \t") {
+		return fmt.Errorf("address must be a bare IP address or hostname, without scheme, path or spaces (got %q)", addr)
+	}
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return fmt.Errorf("address must not include a port: use %q here and set the port on the domain", host)
+	}
+	if net.ParseIP(strings.TrimSuffix(strings.TrimPrefix(addr, "["), "]")) != nil {
+		return nil
+	}
+	host := strings.TrimSuffix(addr, ".")
+	if host == "" || len(host) > 253 {
+		return fmt.Errorf("address %q is not a valid IP address or hostname", addr)
+	}
+	for _, label := range strings.Split(host, ".") {
+		if !serverHostLabelRe.MatchString(label) {
+			return fmt.Errorf("address %q is not a valid IP address or hostname", addr)
+		}
+	}
+	return nil
 }
 
 // guardRouteServer refuses to delete a server that other domains still use as

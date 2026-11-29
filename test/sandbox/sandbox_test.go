@@ -117,7 +117,7 @@ func TestSandboxEndToEnd(t *testing.T) {
 		ID string `json:"id"`
 	}
 	api.post("/api/v1/agents/"+agentID+"/servers", map[string]string{
-		"name": "app", "address": "10.0.0.5:8080",
+		"name": "app", "address": "10.0.0.5",
 	}, &server)
 	assertDiscoveryImport(t, api, agentID)
 

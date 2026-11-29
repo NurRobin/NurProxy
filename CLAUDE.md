@@ -37,6 +37,7 @@ make dev-sandbox                 # orchestrator + 1 agent, seeded topology, dash
 make dev-sandbox AGENTS=3        # multiple agents on one box (no port conflicts)
 PORT=9000 make dev-sandbox       # orchestrator on :9000
 KEEP=0 make dev-sandbox          # seed then tear down (smoke check)
+WIZARD=1 make dev-sandbox        # leave first-run setup open (dashboard shows the setup wizard)
 PROFILE=live make dev-sandbox    # agents run a REAL Caddy on 127.0.0.1:18080/18443 (needs caddy)
 ```
 This builds both binaries, starts a dry orchestrator + N dry agents, and seeds a
