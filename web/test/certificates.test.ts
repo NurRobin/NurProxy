@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { sortCertificates, daysLeft, matchesCertFilter, canRenew, renewDue, renewEarlyDays, isImported, type CertificateView } from '../src/lib/certificates.ts';
+import { sortCertificates, daysLeft, matchesCertFilter, canRenew, renewDue, renewEarlyDays, renewProminent, isImported, uploadToast, type CertificateView } from '../src/lib/certificates.ts';
 import { reasonKey, cleanReason, describeReason } from '../src/lib/reasons.ts';
-import type { CertificateInfo } from '../src/lib/types.ts';
 
 const now = Date.UTC(2026, 10, 29, 12, 0, 0);
 const inDays = (d: number) => new Date(now + d * 86400000 + 3600000).toISOString();
@@ -106,4 +105,24 @@ test('renew is labelled only when due, and asks first when early', () => {
 
 test('a key that does not match its certificate is explained', () => {
   assert.equal(reasonKey('Private key does not match the certificate: tls: private key does not match public key'), 'keyMismatch');
+});
+
+test('a kept upload never names a replacement', () => {
+  const expires = inDays(60);
+  assert.deepEqual(uploadToast({ message: '', expires_at: expires, keep: true, renewal_after: inDays(30) }, now),
+    { key: 'certs.uploadDoneKept', expires });
+  assert.deepEqual(uploadToast({ message: '', expires_at: expires, renewal_after: inDays(30) }, now),
+    { key: 'certs.uploadDoneReplaced', expires, replace: inDays(30) });
+  // Already inside the renewal window: the plain toast, the warning explains the rest.
+  assert.equal(uploadToast({ message: '', expires_at: inDays(20), renewal_after: inDays(-10) }, now).key, 'certs.uploadDone');
+});
+
+test('the tab labels Renew only when it is due or something failed', () => {
+  const ok = cert('ok', { expires_at: inDays(80), renew_after: inDays(50) });
+  assert.equal(renewProminent(ok, now), false);
+  assert.equal(renewProminent({ ...ok, last_error: 'rate limited' }, now), true);
+  assert.equal(renewProminent({ ...ok, renew_after: inDays(-1) }, now), true);
+  assert.equal(renewProminent({ ...ok, staging: true }, now), true);
+  assert.equal(renewProminent({ ...ok, source: 'imported', self_signed: true }, now), true);
+  assert.equal(renewProminent({ ...ok, source: 'imported', keep_imported: true, renew_after: undefined }, now), false);
 });

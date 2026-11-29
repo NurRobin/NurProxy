@@ -4,8 +4,8 @@ import { CheckCircle2, ChevronRight, XCircle } from 'lucide-react';
 import { api, ApiError, type WebhookConfig } from '../lib/api';
 import { cn } from '../lib/cn';
 import Button from './Button';
-import Callout from './Callout';
 import { Checkbox, Field, Input, PasswordInput, Select } from './Field';
+import LoadError from './LoadError';
 import SettingsSection, { FieldError, SaveFooter } from './SettingsSection';
 import { useToast, errMessage } from './toast-context';
 
@@ -54,7 +54,7 @@ export default function NotificationSettings({ id, onDirtyChange }: { id?: strin
   const { t } = useTranslation();
   const toast = useToast();
   const [config, setConfig] = useState<WebhookConfig | null>(null);
-  const [loadError, setLoadError] = useState('');
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [saved, setSaved] = useState<Saved>({ url: '', format: 'generic', events: new Set(), secretSet: false, dashboardUrl: '' });
   const [dashboardUrl, setDashboardUrl] = useState('');
   const [url, setUrl] = useState('');
@@ -76,11 +76,18 @@ export default function NotificationSettings({ id, onDirtyChange }: { id?: strin
   }, []);
 
   const load = useCallback(async () => {
-    try { apply(await api.getWebhook()); setLoadError(''); }
-    catch (err) { setLoadError(errMessage(err, t('settings.notifLoadFailed'))); }
-  }, [apply, t]);
+    try { apply(await api.getWebhook()); setLoadError(null); }
+    catch (err) { setLoadError(err); }
+  }, [apply]);
 
   useEffect(() => { load(); }, [load]);
+
+  // Recover by itself after an outage, like the rest of the Settings page.
+  useEffect(() => {
+    if (!loadError) return;
+    const timer = window.setInterval(() => { void load(); }, 5000);
+    return () => window.clearInterval(timer);
+  }, [loadError, load]);
 
   // Actions stored via the API that have no checkbox here; kept on save.
   const extras = useMemo(() => [...saved.events].filter((e) => !CATALOG.includes(e)), [saved.events]);
@@ -201,12 +208,7 @@ export default function NotificationSettings({ id, onDirtyChange }: { id?: strin
         </>
       ) : undefined}
     >
-      {loadError && (
-        <Callout tone="danger">
-          {loadError}{' '}
-          <button type="button" className="font-medium underline" onClick={load}>{t('common.retry')}</button>
-        </Callout>
-      )}
+      {!!loadError && <LoadError error={loadError} onRetry={load} what={t('settings.notifTitle')} />}
       {!config && !loadError && <p className="text-sm text-fg-muted">{t('common.loading')}</p>}
       {config && (
         <>

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { groupActivity, overviewGroups, sinceFor, severityOf } from '../src/lib/activity.ts';
+import { effectiveAction, groupActivity, overviewGroups, pinProblems, sinceFor, severityOf } from '../src/lib/activity.ts';
 import type { AuditLogEntry } from '../src/lib/types.ts';
 
 let nextId = 1000;
@@ -20,7 +20,8 @@ test('deleting a domain is one line: name, user action, the parts it took along'
   assert.equal(g.length, 1);
   assert.equal(g[0].primary.action, 'delete');
   assert.equal(g[0].name, host);
-  assert.deepEqual([...g[0].parts].sort(), ['certificate', 'config', 'dns']);
+  assert.deepEqual(g[0].parts, ['certificate', 'config', 'dns']);
+  assert.equal(g[0].extra, 0, 'the teardown\'s "removed" completes the delete, it is no extra event');
   assert.equal(g[0].link, undefined, 'a deleted domain has nothing to open');
   assert.equal(g[0].severity, 'info');
 });
@@ -58,7 +59,7 @@ test('events of one object far apart stay separate; different objects never merg
   assert.equal(g[0].link, '/servers?edit=s1');
 });
 
-test('overview puts recent problems first and caps the list', () => {
+test('overview always includes recent problems and caps the list', () => {
   const groups = groupActivity([
     e(9, 'server', 's1', 'update'),
     e(8, 'server', 's2', 'update'),
@@ -68,7 +69,7 @@ test('overview puts recent problems first and caps the list', () => {
   const now = new Date(at(60)).getTime();
   const top = overviewGroups(groups, 2, now);
   assert.equal(top.length, 2);
-  assert.equal(top[0].primary.action, 'renew_failed');
+  assert.deepEqual(top.map((g) => g.primary.action), ['update', 'renew_failed'], 'kept although older, shown in time order');
 });
 
 test('severity falls back to the action name for older servers', () => {
@@ -102,9 +103,8 @@ test('overview does not pull up a problem that its object already got past', () 
     e(100, 'agent', 'a1', 'status_change', { details: 'marked offline: no heartbeat', severity: 'warn' }),
     e(50, 'agent', 'a2', 'status_change', { details: 'marked offline: no heartbeat', severity: 'warn' }),
   ]);
-  const top = overviewGroups(groups, 4, new Date(at(400)).getTime());
-  assert.equal(top[0].primary.entity_id, 'a2');
-  assert.deepEqual(top.slice(1).map((g) => g.primary.entity_id), ['s9', 'a1', 'a1']);
+  const top = overviewGroups(groups, 3, new Date(at(400)).getTime());
+  assert.deepEqual(top.map((g) => g.primary.entity_id), ['s9', 'a1', 'a2'], 'a2 is still offline and stays in; a1 came back and drops out');
 });
 
 test('a teardown seen without its delete does not swallow the creation', () => {
@@ -151,8 +151,8 @@ test('an offline agent stays pulled up after unrelated later events of the same 
     e(200, 'agent', 'a2', 'caddy_state', { details: 'caddy_running=true' }),
     e(100, 'agent', 'a2', 'status_change', { details: 'marked offline: no heartbeat', severity: 'warn' }),
   ]);
-  const top = overviewGroups(groups, 5, new Date(at(500)).getTime());
-  assert.equal(top[0].primary.action, 'status_change');
+  const top = overviewGroups(groups, 2, new Date(at(500)).getTime());
+  assert.deepEqual(top.map((g) => g.primary.action), ['create', 'status_change']);
   assert.ok(!top.some((g) => g.primary.action.startsWith('log_tail')), 'log open/close is not in the preview');
 });
 
@@ -184,7 +184,8 @@ test('a manual renewal gets its own line, even right after the creation', () => 
   ]);
   assert.deepEqual(g.map((x) => x.primary.action), ['cert_renew_requested', 'create']);
   assert.equal(g[0].entries.length, 2);
-  assert.equal(g[1].more, 1);
+  assert.deepEqual(g[1].parts, ['certificate']);
+  assert.equal(g[1].extra, 0);
 });
 
 test('the setup_complete flag never makes a line; repeats are counted', () => {
@@ -195,5 +196,73 @@ test('the setup_complete flag never makes a line; repeats are counted', () => {
   ]);
   assert.equal(g.length, 1);
   assert.equal(g[0].repeats, true);
-  assert.equal(g[0].more, 0);
+  assert.equal(g[0].extra, 0);
+});
+
+test('a domain created and its private key downloaded: the create names its steps, the download is its own warning line', () => {
+  const host = 'k.test';
+  const g = groupActivity([
+    e(40, 'certificate', host, 'cert_downloaded', { entity_name: host, source: 'ui', details: `private key downloaded via domain ${host}` }),
+    e(35, 'certificate', host, 'cert_downloaded', { entity_name: host, source: 'ui', details: `full chain downloaded via domain ${host}` }),
+    e(2, 'certificate', host, 'cert_issued', { entity_name: host }),
+    e(1, 'config_artifact', 'dom-4', 'apply', { entity_name: host, source: 'agent' }),
+    e(1, 'domain', '4', 'dns_created', { entity_name: host }),
+    e(0, 'domain', '4', 'create', { entity_name: host, source: 'ui' }),
+  ]);
+  assert.deepEqual(g.map((x) => effectiveAction(x.primary)), ['cert_key_downloaded', 'cert_downloaded', 'create']);
+  assert.equal(g[0].tone, 'warn');
+  assert.equal(g[0].severity, 'info', 'a key download is not a problem');
+  assert.equal(g[1].tone, 'info');
+  assert.deepEqual(g[2].parts, ['certificate', 'config', 'dns']);
+  assert.equal(g[2].extra, 0);
+});
+
+test('an upload and keeping it are own lines, never folded into the creation', () => {
+  const host = 'u.test';
+  const g = groupActivity([
+    e(30, 'certificate', host, 'cert_keep', { entity_name: host, source: 'ui' }),
+    e(20, 'certificate', host, 'cert_imported', { entity_name: host, source: 'ui' }),
+    e(0, 'domain', '5', 'create', { entity_name: host, source: 'ui' }),
+  ]);
+  assert.deepEqual(g.map((x) => x.primary.action), ['cert_keep', 'cert_imported', 'create']);
+});
+
+test('a failure and its rate limit for one host are one line headed by the rate limit', () => {
+  const host = 'rl.test';
+  const g = groupActivity([
+    e(11, 'certificate', host, 'cert_rate_limited', { entity_name: host, severity: 'error' }),
+    e(10, 'certificate', host, 'issue_failed', { entity_name: host, severity: 'error' }),
+  ]);
+  assert.equal(g.length, 1);
+  assert.equal(g[0].primary.action, 'cert_rate_limited');
+  assert.equal(g[0].extra, 0);
+});
+
+test('setting changes in a row stay one line with all their values', () => {
+  const g = groupActivity([
+    e(4, 'setting', 'reconciler_interval', 'update', { source: 'ui', details: '120 → 60' }),
+    e(3, 'setting', 'reconciler_interval', 'update', { source: 'ui', details: '60 → 120' }),
+  ]);
+  assert.equal(g.length, 1);
+  assert.equal(g[0].entries.length, 2);
+});
+
+test('pinned problems are shown in time order', () => {
+  const groups = groupActivity([
+    e(300, 'server', 's1', 'update', { source: 'ui' }),
+    e(200, 'server', 's2', 'update', { source: 'ui' }),
+    e(10, 'agent', 'a2', 'status_change', { details: 'marked offline: no heartbeat', severity: 'warn' }),
+  ]);
+  const top = pinProblems(groups, (x) => x.primary.entity_id === 'a2', 2);
+  assert.deepEqual(top.map((x) => x.primary.entity_id), ['s1', 'a2']);
+});
+
+test('the same upload again is one line with a count', () => {
+  const host = 'u2.test';
+  const g = groupActivity([
+    e(30, 'certificate', host, 'cert_imported', { entity_name: host, source: 'ui', details: 'domain 5, expires 2027-01-09' }),
+    e(20, 'certificate', host, 'cert_imported', { entity_name: host, source: 'ui', details: 'domain 5, expires 2027-01-08' }),
+  ]);
+  assert.equal(g.length, 1);
+  assert.equal(g[0].repeats, true);
 });

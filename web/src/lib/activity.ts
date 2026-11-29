@@ -3,8 +3,11 @@ import type { AuditLogEntry } from './types.ts';
 
 export type Severity = 'info' | 'warn' | 'error';
 
-/** What a follow-up event touched, listed after the headline: "app4 deleted (DNS, certificate, config)". */
+/** What a follow-up event touched, listed after the headline: "app4 deleted · certificate, config, DNS". */
 export type ActivityPart = 'dns' | 'certificate' | 'config';
+
+// Parts are always named in this order, whatever order the events came in.
+const PART_ORDER: ActivityPart[] = ['certificate', 'config', 'dns'];
 
 export interface ActivityGroup {
   key: string;
@@ -15,13 +18,23 @@ export interface ActivityGroup {
   /** The entry the headline is about. */
   primary: AuditLogEntry;
   severity: Severity;
+  /**
+   * How the line is drawn: the severity, or "warn" for a user action that
+   * deserves a second look without being a problem (a private key download).
+   * It never counts as a problem.
+   */
+  tone: Severity;
   /** Newest entry's time. */
   at: string;
   /** Readable subject, when the server could resolve one. */
   name?: string;
+  /** The parts the follow-up events touched, in PART_ORDER. */
   parts: ActivityPart[];
-  /** How many entries besides the headline the group holds; 0 for a run of identical repeats. */
-  more: number;
+  /**
+   * Follow-up events that are neither a named part nor the completion of the
+   * headline (a teardown's "removed" after "delete"); 0 for identical repeats.
+   */
+  extra: number;
   /** All entries are the same event repeated ("· 3×"). */
   repeats: boolean;
   /** Where the object lives in the dashboard; absent when it is gone. */
@@ -88,6 +101,7 @@ const RESOLVED_BY: Record<string, string[]> = {
  * "proxy_stopped" or "proxy_running".
  */
 export function effectiveAction(e: Pick<AuditLogEntry, 'action' | 'details'>): string {
+  if (e.action === 'cert_downloaded' && /private key/i.test(e.details ?? '')) return 'cert_key_downloaded';
   if (e.action === 'status_change') return /offline/i.test(e.details ?? '') ? 'went_offline' : 'back_online';
   if (e.action === 'caddy_state') return /=false/.test(e.details ?? '') ? 'proxy_stopped' : 'proxy_running';
   return e.action;
@@ -121,9 +135,26 @@ export function partOf(e: AuditLogEntry): ActivityPart | undefined {
   return undefined;
 }
 
+// Certificate failures that a CA rate limit explains: written next to
+// cert_rate_limited by older orchestrators, one problem with it.
+const RATE_LIMIT_PAIR = new Set(['cert_rate_limited', 'renew_failed', 'issue_failed']);
+// How close a failure and its rate-limit event are to count as one.
+const RATE_LIMIT_PAIR_MS = 10_000;
+
+// A user action on a certificate that is its own line and takes nothing in:
+// a download (above all of the private key), an upload, keeping an upload.
+const SEALED = new Set(['cert_downloaded', 'cert_imported', 'cert_keep', 'cert_keep_released']);
+
+// Entries that only complete the headline action and say nothing new: the
+// teardown's "removed" after a "delete", an agent's registration before its approval.
+const COMPLETES: Record<string, string[]> = { delete: ['deleted'], delete_cascade_requested: ['delete', 'deleted'], adopt: ['register'] };
+
 function pickPrimary(entries: AuditLogEntry[]): AuditLogEntry {
   const worst = entries.reduce((w, e) => (RANK[severityOf(e)] > RANK[severityOf(w)] ? e : w), entries[0]);
-  if (severityOf(worst) !== 'info') return worst;
+  if (severityOf(worst) !== 'info') {
+    // A rate limit explains the failure next to it, so it heads the line.
+    return entries.find((e) => e.action === 'cert_rate_limited' && severityOf(e) === severityOf(worst)) ?? worst;
+  }
   const byUser = entries.find((e) => LIFECYCLE.has(e.action) && USER_SOURCES.has(e.source ?? ''));
   if (byUser) return byUser;
   // The object itself (the domain) speaks before its parts (certificate, config).
@@ -166,7 +197,7 @@ export function linkFor(e: AuditLogEntry, entries: AuditLogEntry[] = [e]): strin
  * group, headed by the most severe entry, else by what a person did.
  */
 export function groupActivity(all: AuditLogEntry[]): ActivityGroup[] {
-  type Open = { key: string; object: string; entries: AuditLogEntry[]; newest: number; byUser: boolean };
+  type Open = { key: string; object: string; entries: AuditLogEntry[]; newest: number; byUser: boolean; sealed: boolean };
   const entries = all.filter((e) => !hidden(e));
   const groups: Open[] = [];
   const open = new Map<string, Open>();
@@ -188,16 +219,23 @@ export function groupActivity(all: AuditLogEntry[]): ActivityGroup[] {
     // Two different problems are two lines: a drift never hides inside an
     // earlier DNS failure. The same problem again folds.
     const problem = severityOf(e) !== 'info';
-    const otherProblem = problem && !!g?.entries.some((x) => severityOf(x) !== 'info' && effectiveAction(x) !== effectiveAction(e));
-    // A manual renewal is its own line, so it can be found after the fact.
-    const ownLine = e.action === 'cert_renew_requested';
-    if (g && t - g.newest <= WINDOW_MS && !(byUser && g.byUser && key !== 'setting') && !clash && !otherProblem && !ownLine) {
+    const rateLimitPair = (x: AuditLogEntry) => RATE_LIMIT_PAIR.has(x.action) && RATE_LIMIT_PAIR.has(e.action)
+      && (x.action === 'cert_rate_limited') !== (e.action === 'cert_rate_limited')
+      && Math.abs(new Date(x.created_at).getTime() - t) <= RATE_LIMIT_PAIR_MS;
+    const otherProblem = problem && !!g?.entries.some((x) => severityOf(x) !== 'info' && effectiveAction(x) !== effectiveAction(e) && !rateLimitPair(x));
+    // A manual renewal, a certificate download, upload or keep is its own
+    // line, so it can be found after the fact.
+    const ownLine = e.action === 'cert_renew_requested' || SEALED.has(e.action);
+    // The same certificate action again (three uploads in a row) is one line with a count.
+    const sealedRepeat = !!g?.sealed && g.entries.every((x) => effectiveAction(x) === effectiveAction(e));
+    const joins = sealedRepeat || (!(byUser && g?.byUser && key !== 'setting') && !clash && !otherProblem && !ownLine && !g?.sealed);
+    if (g && t - g.newest <= WINDOW_MS && joins) {
       g.entries.unshift(e);
       g.newest = t;
       g.byUser ||= byUser;
       continue;
     }
-    const ng: Open = { key: `${key}@${e.id}`, object: objectKey(e), entries: [e], newest: t, byUser };
+    const ng: Open = { key: `${key}@${e.id}`, object: objectKey(e), entries: [e], newest: t, byUser, sealed: SEALED.has(e.action) };
     groups.push(ng);
     open.set(key, ng);
   }
@@ -206,22 +244,60 @@ export function groupActivity(all: AuditLogEntry[]): ActivityGroup[] {
     const primary = pickPrimary(es);
     const severity = es.reduce<Severity>((s, e) => (RANK[severityOf(e)] > RANK[s] ? severityOf(e) : s), 'info');
     const own = partOf(primary);
-    const parts = [...new Set(es.filter((e) => e !== primary).map(partOf).filter((p): p is ActivityPart => !!p && p !== own))];
-    const name = es.find((e) => e.entity_type === 'domain' && e.entity_name)?.entity_name
-      ?? primary.entity_name ?? es.find((e) => e.entity_name)?.entity_name;
-    const repeats = es.length > 1 && es.every((e) => e.action === primary.action && e.details === primary.details);
+    const others = es.filter((e) => e !== primary);
+    const touched = new Set(others.map(partOf).filter((p): p is ActivityPart => !!p && p !== own));
+    const parts = PART_ORDER.filter((p) => touched.has(p));
+    const sealed = SEALED.has(primary.action);
+    const repeats = es.length > 1 && es.every((e) => effectiveAction(e) === effectiveAction(primary) && (sealed || e.details === primary.details));
+    const completes = COMPLETES[primary.action] ?? [];
+    const sameProblem = (e: AuditLogEntry) => severityOf(primary) !== 'info' && RATE_LIMIT_PAIR.has(e.action) && RATE_LIMIT_PAIR.has(primary.action);
+    const extra = repeats ? 0 : others.filter((e) => !partOf(e) && !completes.includes(e.action) && !sameProblem(e)
+      && !(e.action === primary.action && e.details === primary.details)).length;
+    const tone = severity === 'info' && effectiveAction(primary) === 'cert_key_downloaded' ? 'warn' : severity;
     return {
-      key, object, entries: es, primary, severity, at: es[0].created_at, name: name || undefined, parts,
-      more: repeats ? 0 : es.length - 1, repeats, link: linkFor(primary, es),
+      key, object, entries: es, primary, severity, tone, at: es[0].created_at, name: groupName(es, primary), parts,
+      extra, repeats, link: linkFor(primary, es),
     };
   });
 }
 
 /**
- * Problems of the last day first, then the rest by time; for the Overview
- * preview. Read-only events (a log opened) are left out. A problem stays
- * pulled up until its own counter-event follows (the agent came back, the
- * certificate was issued after all), not just any later event of the object.
+ * The name a group is shown with: the domain's, else the headline's. A domain
+ * whose own history only kept its subdomain ("app") takes the full host name
+ * from its certificate or config entries ("app.example.com").
+ */
+function groupName(es: AuditLogEntry[], primary: AuditLogEntry): string | undefined {
+  const name = es.find((e) => e.entity_type === 'domain' && e.entity_name)?.entity_name
+    ?? primary.entity_name ?? es.find((e) => e.entity_name)?.entity_name;
+  if (!name) return undefined;
+  if (!name.includes('.')) {
+    const full = es.find((e) => e.entity_name?.startsWith(`${name}.`))?.entity_name;
+    if (full) return full;
+  }
+  return name;
+}
+
+/**
+ * Puts open problems first (an agent that is still offline) and fills up with
+ * the newest of the rest; the chosen rows are then shown in time order, so the
+ * list reads like a log. Problems only need to be included, their icon marks them.
+ */
+export function pinProblems(groups: ActivityGroup[], isOpen: (g: ActivityGroup) => boolean, max: number): ActivityGroup[] {
+  const pinnedObjects = new Set<string>();
+  const pinned: ActivityGroup[] = [];
+  for (const g of groups) {
+    if (isOpen(g) && !pinnedObjects.has(g.object)) { pinned.push(g); pinnedObjects.add(g.object); }
+  }
+  const chosen = [...pinned, ...groups.filter((g) => !pinned.includes(g))].slice(0, max);
+  return chosen.sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime());
+}
+
+/**
+ * The Overview preview: problems of the last day are always included, the rest
+ * fills up by time, and the rows are shown in time order. Read-only events (a
+ * log opened) are left out. A problem stays included until its own
+ * counter-event follows (the agent came back, the certificate was issued after
+ * all), not just any later event of the object.
  */
 export function overviewGroups(groups: ActivityGroup[], max: number, now = Date.now()): ActivityGroup[] {
   const recent = (g: ActivityGroup) => now - new Date(g.at).getTime() < 24 * 3600_000;
@@ -233,9 +309,8 @@ export function overviewGroups(groups: ActivityGroup[], max: number, now = Date.
     return shown.slice(0, i).some((n) => n.object === g.object
       && n.entries.some((e) => ends.includes(effectiveAction(e)) || e.action === 'delete' || e.action === 'deleted'));
   };
-  const problems = shown.filter((g, i) => g.severity !== 'info' && recent(g) && !resolved(g, i));
-  const rest = shown.filter((g) => !problems.includes(g));
-  return [...problems, ...rest].slice(0, max);
+  const problems = new Set(shown.filter((g, i) => g.severity !== 'info' && recent(g) && !resolved(g, i)));
+  return pinProblems(shown, (g) => problems.has(g), max);
 }
 
 /** Lower bound for a time-range filter value ("1h", "24h", "7d", "30d"); undefined for all time. */

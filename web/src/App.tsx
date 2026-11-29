@@ -77,12 +77,22 @@ function App() {
       if (status.setup_required) setAuthState('setup_required');
       else if (status.authenticated) await checkSetupWizard();
       else setAuthState('unauthenticated');
-    } catch {
-      setAuthState('unauthenticated');
+    } catch (err) {
+      // Unreachable is not signed out: a reload during an outage must come
+      // back to the dashboard once the orchestrator answers again.
+      setLoadError(err);
+      setAuthState('error');
     }
   }, [checkSetupWizard]);
 
   useEffect(() => { checkAuth(); }, [checkAuth]);
+
+  // The error card says "retrying": keep asking quietly until it answers.
+  useEffect(() => {
+    if (authState !== 'error') return;
+    const id = window.setInterval(() => { void checkAuth(); }, 5000);
+    return () => window.clearInterval(id);
+  }, [authState, checkAuth]);
 
   // A 401 from any non-auth API call means the session expired — drop back to
   // the login screen instead of letting every poll error out forever.

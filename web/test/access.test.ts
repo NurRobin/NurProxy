@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  accessDirty, accessDraftFromConfig, accessErrorFromApi, accessErrors, accessPatch, invalidIpEntries, validIpOrCidr, HSTS_DEFAULT,
+  accessDirty, accessDirtyTabs, accessDraftFromConfig, accessErrorFromApi, accessErrors, accessErrorTab, accessPasswordFrom, accessPatch,
+  copyAccessFrom, hasAccessSettings, invalidIpEntries, isProtected, validIpOrCidr, HSTS_DEFAULT,
 } from '../src/lib/access.ts';
 import type { ProxyConfig } from '../src/lib/types.ts';
 
@@ -88,4 +89,39 @@ test('API field errors map to panel fields', () => {
   assert.deepEqual(accessErrorFromApi({ data: { field: 'basic_auth.password', error: 'x' } }), { authPassword: 'x' });
   assert.equal(accessErrorFromApi({ data: { error: 'other' } }), undefined);
   assert.equal(accessErrorFromApi(new Error('x')), undefined);
+});
+
+test('dirty tabs: response headers count for Headers, the rest for Access', () => {
+  const o = accessDraftFromConfig(stored);
+  assert.deepEqual(accessDirtyTabs({ ...o, hsts: false }, o), { headers: true, access: false });
+  assert.deepEqual(accessDirtyTabs({ ...o, allowlist: '' }, o), { headers: false, access: true });
+  assert.equal(accessErrorTab('header.2'), 'headers');
+  assert.equal(accessErrorTab('headers'), 'headers');
+  assert.equal(accessErrorTab('allowlist'), 'access');
+});
+
+test('copy from another domain keeps the response headers and refers to its password', () => {
+  const current = accessDraftFromConfig({ custom_response_headers: { 'X-A': '1' }, ip_blocklist: ['1.2.3.4'] });
+  const copied = copyAccessFrom(current, stored, { id: 7, fqdn: 'a.example.com' });
+  assert.equal(copied.authEnabled, true);
+  assert.equal(copied.authUser, 'ops');
+  assert.deepEqual(copied.passwordFrom, { id: 7, fqdn: 'a.example.com' });
+  assert.equal(copied.allowlist, '192.168.1.0/24\n10.0.0.5');
+  assert.equal(copied.blocklist, '');
+  assert.equal(copied.rateLimit, '20');
+  assert.deepEqual(copied.headers, [{ key: 'X-A', value: '1' }]);
+  assert.deepEqual(accessErrors(copied), {});
+  assert.equal(accessPasswordFrom(copied), 7);
+  assert.deepEqual(accessPatch(copied, current).basic_auth, { username: 'ops' });
+  // A typed password wins over the copied one.
+  assert.equal(accessPasswordFrom({ ...copied, authPassword: 'x' }), undefined);
+});
+
+test('protected means a password or an allow list', () => {
+  assert.equal(isProtected(stored), true);
+  assert.equal(isProtected({ ip_blocklist: ['1.2.3.4'] }), false);
+  assert.equal(isProtected({ ip_allowlist: ['10.0.0.0/8'] }), true);
+  assert.equal(isProtected(undefined), false);
+  assert.equal(hasAccessSettings({ ip_blocklist: ['1.2.3.4'] }), true);
+  assert.equal(hasAccessSettings({ custom_response_headers: { A: 'b' } }), false);
 });

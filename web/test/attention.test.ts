@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { computeAttention, attentionTitle, caCause, dnsCleanupFailures, openProblemRefs } from '../src/lib/attention.ts';
+import { ackKey, attentionParts, clockTime, computeAttention, attentionTitle, caCause, dnsCleanupFailures, openProblemRefs } from '../src/lib/attention.ts';
 import type { Agent, ConfigArtifact, Domain } from '../src/lib/types.ts';
 
 const agent = (id: string, status: Agent['status'], extra: Partial<Agent> = {}) =>
@@ -83,9 +83,10 @@ test('certificate, CA and ACME email problems count, and only where they block i
   const cases: [string, Parameters<typeof computeAttention>[0], keyof ReturnType<typeof computeAttention>, boolean][] = [
     ['CA unreachable', { ...healthy, health: { ...live, checks: { acme_ca: 'dial tcp: i/o timeout' } } }, 'caUnreachable', true],
     ['no ACME email with an auto-TLS domain', { ...healthy, health: live, acmeEmailSet: false }, 'noAcmeEmail', false],
-    ['failed cert', { ...healthy, certificates: [cert('failed')] }, 'certsFailing', true],
-    ['backoff cert', { ...healthy, certificates: [cert('backoff')] }, 'certsFailing', true],
-    ['expired cert', { ...healthy, certificates: [cert('expired')] }, 'certsFailing', true],
+    ['failed cert', { ...healthy, certificates: [cert('failed')] }, 'certProblems', true],
+    ['backoff cert', { ...healthy, certificates: [cert('backoff')] }, 'certProblems', true],
+    ['expired cert', { ...healthy, certificates: [cert('expired')] }, 'certProblems', true],
+    ['missing cert', { ...healthy, certificates: [cert('missing')] }, 'certProblems', false],
     ['expiring cert', { ...healthy, certificates: [cert('expiring')] }, 'certsExpiring', false],
   ];
   for (const [name, input, key, severe] of cases) {
@@ -150,7 +151,8 @@ test('failing DNS cleanups count as problems, queued ones do not', () => {
   })), 3);
   const a = computeAttention({ ...healthy, health: health({ agent_dns_cleanup: '3 old agent DNS record(s) queued for deletion, 2 failing (see orchestrator log)' }) });
   assert.equal(a.dnsCleanupFailing, 2);
-  assert.equal(a.total, 2);
+  // Two records the orchestrator cannot delete are one problem to fix.
+  assert.equal(a.total, 1);
   assert.equal(a.severe, false);
 });
 
@@ -175,4 +177,59 @@ test('open problem refs name the objects the way the audit log does', () => {
     certificates: [{ host: 'app1.test', state: 'expiring' } as never, { host: 'ok.test', state: 'valid' } as never],
   });
   assert.deepEqual([...refs].sort(), ['agent:a1', 'certificate:app1.test', 'config_artifact:dom-3', 'domain:1', 'domain:2']);
+});
+
+test('certificate problems use the Certificates page rule: missing and self-signed count', () => {
+  const cert = (state: string, extra: Record<string, unknown> = {}) => ({ host: `h-${state}`, state, ...extra }) as unknown as import('../src/lib/types.ts').CertificateInfo;
+  const a = computeAttention({ ...healthy, certificates: [cert('valid', { self_signed: true }), cert('missing'), cert('valid'), cert('expiring')] });
+  assert.equal(a.certProblems, 2);
+  assert.equal(a.certsBroken, 0);
+  assert.equal(a.certsExpiring, 1);
+  assert.equal(a.total, 3);
+  assert.equal(a.severe, false, 'untrusted or missing alone is amber');
+  const refs = openProblemRefs({ ...healthy, certificates: [cert('valid', { self_signed: true })] });
+  assert.ok(refs.has('certificate:h-valid'));
+});
+
+test('an existing agent without reload right: its domains are counted, the agent once', () => {
+  const noReload = agent('a1', 'adopted', { proxy_mode: 'existing', proxy_permissions: { checked: true, ok: false, can_write: true, can_reload: false } });
+  const a = computeAttention({ agents: [noReload], domains: [domain(1, 'active', 's1'), domain(2, 'active', 's1')], artifacts: [], serverAgent: { s1: 'a1' } });
+  assert.equal(a.agentsCantApply, 1);
+  assert.equal(a.cantApplyAgentId, 'a1');
+  assert.equal(a.agentsDegraded, 0, 'not counted again as limited');
+  assert.equal(a.notAppliedDomains, 2);
+  assert.equal(a.total, 1);
+  assert.equal(a.severe, false);
+});
+
+test('unreachable backends count per server port', () => {
+  const now = new Date().toISOString();
+  const servers = [
+    { id: 's1', agent_id: 'a1', name: 'x', address: '10.0.0.5', created_at: now, probes: [{ port: 9000, ok: false, checked_at: now }, { port: 80, ok: true, checked_at: now }] },
+  ];
+  const a = computeAttention({ ...healthy, servers });
+  assert.equal(a.backendsDown, 1);
+  assert.equal(a.backendDownServerId, 's1');
+  assert.equal(a.total, 1);
+});
+
+test('an acknowledged problem leaves total and severe, and comes back when its count changes', () => {
+  const offline = { ...healthy, agents: [agent('a1', 'offline'), agent('a2', 'adopted')] };
+  const parts = attentionParts(computeAttention(offline));
+  assert.deepEqual(parts.map((p) => p.key), ['agents-offline']);
+  const acked = new Set([ackKey(parts[0])]);
+  const a = computeAttention({ ...offline, acked });
+  assert.equal(a.total, 0);
+  assert.equal(a.acknowledged, 1);
+  assert.equal(a.severe, false);
+  const worse = computeAttention({ ...offline, agents: [agent('a1', 'offline'), agent('a2', 'offline')], acked });
+  assert.equal(worse.total, 2);
+  assert.equal(worse.severe, true);
+});
+
+test('clock time follows the given locale, not the browser', () => {
+  const iso = '2026-11-30T22:42:00';
+  const now = new Date('2026-11-30T23:00:00');
+  assert.equal(clockTime(iso, now, 'de'), '22:42');
+  assert.match(clockTime(iso, now, 'en'), /10:42\s?PM/);
 });

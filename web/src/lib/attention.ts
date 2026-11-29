@@ -1,7 +1,8 @@
 import { useEffect, useSyncExternalStore } from 'react';
 // Explicit .ts extensions keep this module loadable by the node test runner (test/attention.test.ts).
 import { api, ApiError, type HealthResponse } from './api.ts';
-import { agentHealth, domainServing, proxyDown } from './status.ts';
+import { agentHealth, cannotApply, domainServing, proxyDown } from './status.ts';
+import { matchesCertFilter, type CertificateView } from './certificates.ts';
 import type { TFunction } from 'i18next';
 import type { Agent, CertificateInfo, ConfigArtifact, Domain, Server } from './types';
 
@@ -26,8 +27,17 @@ export interface Attention {
   /** Domains on those agents (not part of `total`, like affectedDomains). */
   proxyDownDomains: number;
   agentErrors: number;
-  /** Connected agents with an operational error or a failed permission self-test. */
+  /** Connected agents with an operational error or a failed permission self-test (except can't-apply, counted below). */
   agentsDegraded: number;
+  /** Existing-mode agents that may not reload their host proxy: they serve, but no change arrives. */
+  agentsCantApply: number;
+  cantApplyAgentId?: string;
+  /** Active domains on those agents (not part of `total`, it explains agentsCantApply). */
+  notAppliedDomains: number;
+  /** Backend ports (server:port) the serving agent cannot reach right now. */
+  backendsDown: number;
+  /** The single unreachable backend's server, so a chip can open it. */
+  backendDownServerId?: string;
   /** Agents with open error/critical recovery diagnostics, and how many diagnostics. */
   agentsWithIssues: number;
   issues: number;
@@ -36,17 +46,23 @@ export interface Attention {
   applyFailed: number;
   /** The single apply_failed artifact, so a chip can deep-link to it. */
   applyFailedId?: string;
-  /** Certificates that failed, wait in backoff or have expired. */
-  certsFailing: number;
-  /** Of certsFailing, the ones already expired (the chip then says "problems", not "failed"). */
-  certsExpired: number;
+  /**
+   * Certificates the Certificates page lists under "Problems" (failed, backoff,
+   * expired, missing, untrusted): the same rule, so both say the same number.
+   */
+  certProblems: number;
+  /** Of certProblems, the ones that break HTTPS now (failed, backoff, expired): these make it red. */
+  certsBroken: number;
   /** Certificates valid for less than 14 days. */
   certsExpiring: number;
   /** The orchestrator cannot reach the ACME CA: no issuance or renewal works. */
   caUnreachable: boolean;
   /** No ACME email while domains need certificates from NurProxy: none are issued. */
   noAcmeEmail: boolean;
-  /** Old DNS records the orchestrator keeps failing to delete (agent anchors and released domain records). */
+  /**
+   * Old DNS records the orchestrator keeps failing to delete (agent anchors and
+   * released domain records). The chip names the records; they count as one problem.
+   */
   dnsCleanupFailing: number;
   /** Agents waiting for approval: an action, not a fault, so not part of `total`. */
   pendingAgents: number;
@@ -56,6 +72,8 @@ export interface Attention {
   notSetUp: boolean;
   /** Number of problems (everything above except the domain counts that explain an agent, pending and notSetUp). */
   total: number;
+  /** Problems the viewer acknowledged for now: listed, but not in `total`. */
+  acknowledged: number;
   /** At least one problem means something is down or failing (red), not only limited (amber). */
   severe: boolean;
   /** The last poll failed: the counts are from an older snapshot and may be wrong. */
@@ -74,6 +92,10 @@ export interface AttentionInput {
   acmeEmailSet?: boolean;
   /** GET /certificates; undefined when this orchestrator has no such endpoint. */
   certificates?: CertificateInfo[];
+  /** Servers with their latest backend probes (all approved agents). */
+  servers?: Server[];
+  /** Problem keys (see attentionKeys) the viewer acknowledged; they leave `total` and `severe`. */
+  acked?: ReadonlySet<string>;
   /** agent id → number of open error/critical recovery diagnostics. */
   diagnostics?: Record<string, number>;
   failing?: boolean;
@@ -109,12 +131,21 @@ export function caCause(raw: string): CaCause {
   return 'other';
 }
 
+// The dashboard language, not the browser's: a German UI says "22:42", never "10:42 PM".
+// utils.ts keeps it in step with i18n; tests pass a locale.
+let clockLocale: string | undefined;
+
+/** Sets the locale clockTime uses by default (the dashboard language). */
+export function setClockLocale(locale: string | undefined) {
+  clockLocale = locale;
+}
+
 /** "14:20" today, otherwise "28.11., 14:20": a point in time, not "12m ago" that goes stale on screen. */
-export function clockTime(iso: string, now = new Date()): string {
+export function clockTime(iso: string, now = new Date(), locale = clockLocale): string {
   const d = new Date(iso);
   return d.toDateString() === now.toDateString()
-    ? d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
-    : d.toLocaleString(undefined, { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+    ? d.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleString(locale, { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
 }
 
 /**
@@ -146,8 +177,24 @@ export function dnsCleanupFailures(health?: HealthResponse | null): number {
   return failing;
 }
 
+/** The certificate counts the Certificates page shows under "Problems". */
+export function certProblemCounts(certificates: CertificateInfo[]): { problems: number; broken: number } {
+  const problems = certificates.filter((c) => matchesCertFilter(c as CertificateView, 'problems'));
+  return {
+    problems: problems.length,
+    broken: problems.filter((c) => c.state === 'failed' || c.state === 'backoff' || c.state === 'expired').length,
+  };
+}
+
+/** Unreachable backend ports per server, from the agents' probes. */
+export function downBackends(servers: Pick<Server, 'id' | 'probes'>[]): { serverId: string; port: number }[] {
+  const out: { serverId: string; port: number }[] = [];
+  for (const s of servers) for (const p of s.probes ?? []) if (!p.ok) out.push({ serverId: s.id, port: p.port });
+  return out;
+}
+
 export function computeAttention({
-  agents, domains, artifacts, serverAgent = {}, health, acmeEmailSet, certificates = [], diagnostics = {}, failing = false,
+  agents, domains, artifacts, serverAgent = {}, health, acmeEmailSet, certificates = [], servers = [], diagnostics = {}, acked, failing = false,
 }: AttentionInput): Attention {
   const live = domains.filter((d) => d.status !== 'deleting');
   const health_ = agents.map(agentHealth);
@@ -159,6 +206,9 @@ export function computeAttention({
   const agentOfServer = (sid: string) => byId.get(serverAgent[sid] ?? '');
   const serving = live.map((d) => domainServing(d, agentOfServer));
   const withIssues = agents.filter((ag) => ag.status !== 'offline' && (diagnostics[ag.id] ?? 0) > 0);
+  const cantApply = agents.filter(cannotApply);
+  const certs = certProblemCounts(certificates);
+  const backends = downBackends(servers);
 
   const a: Attention = {
     domainErrors: live.filter((d) => d.status === 'error').length,
@@ -170,15 +220,20 @@ export function computeAttention({
     proxyDownAgentId: down.length === 1 ? down[0].id : undefined,
     proxyDownDomains: serving.filter((s) => s === 'proxy_down').length,
     agentErrors: agents.filter((ag, i) => health_[i] === 'error' && !proxyDown(ag)).length,
-    agentsDegraded: health_.filter((h) => h === 'degraded').length,
+    agentsDegraded: agents.filter((ag, i) => health_[i] === 'degraded' && !cannotApply(ag)).length,
+    agentsCantApply: cantApply.length,
+    cantApplyAgentId: cantApply.length === 1 ? cantApply[0].id : undefined,
+    notAppliedDomains: live.filter((d, i) => serving[i] === 'not_applied' && d.status === 'active').length,
+    backendsDown: backends.length,
+    backendDownServerId: backends.length === 1 ? backends[0].serverId : undefined,
     agentsWithIssues: withIssues.length,
     issues: withIssues.reduce((n, ag) => n + (diagnostics[ag.id] ?? 0), 0),
     issueAgentId: withIssues.length === 1 ? withIssues[0].id : undefined,
     drifted: enabled.filter((x) => x.drifted || x.apply_state === 'drifted').length,
     applyFailed: failed.length,
     applyFailedId: failed.length === 1 ? failed[0].id : undefined,
-    certsFailing: certificates.filter((c) => c.state === 'failed' || c.state === 'backoff' || c.state === 'expired').length,
-    certsExpired: certificates.filter((c) => c.state === 'expired').length,
+    certProblems: certs.problems,
+    certsBroken: certs.broken,
     certsExpiring: certificates.filter((c) => c.state === 'expiring').length,
     caUnreachable: !!caFailure(health),
     // Simulated ACME issues without an email, so only a real CA makes this a problem.
@@ -188,16 +243,63 @@ export function computeAttention({
     pendingAgentId: undefined,
     notSetUp: !agents.some((ag) => ag.status !== 'pending'),
     total: 0,
+    acknowledged: 0,
     severe: false,
     unknown: failing,
   };
-  const severe = a.domainErrors + a.agentsOffline + a.agentsProxyDown + a.agentErrors + a.agentsWithIssues
-    + a.applyFailed + a.certsFailing + (a.caUnreachable ? 1 : 0);
   const pending = agents.filter((ag) => ag.status === 'pending');
   if (pending.length === 1) a.pendingAgentId = pending[0].id;
-  a.total = severe + a.domainDegraded + a.agentsDegraded + a.drifted + a.certsExpiring + (a.noAcmeEmail ? 1 : 0) + a.dnsCleanupFailing;
-  a.severe = severe > 0;
+  // Each kind of problem with how many it counts and whether it is severe; an
+  // acknowledged kind drops out of the headline, the badges and the title.
+  for (const p of attentionParts(a)) {
+    if (acked?.has(ackKey(p))) { a.acknowledged += p.count; continue; }
+    a.total += p.count;
+    if (p.severe) a.severe = true;
+  }
   return a;
+}
+
+/**
+ * What an acknowledgement is bound to: the kind and its count. When the count
+ * changes (another agent goes offline, one more certificate fails) the
+ * problem is new and shows again.
+ */
+export function ackKey(p: Pick<AttentionPart, 'key' | 'count'>): string {
+  return `${p.key}:${p.count}`;
+}
+
+export interface AttentionPart {
+  /** Stable key per kind of problem, also the acknowledge key. */
+  key: string;
+  count: number;
+  severe: boolean;
+}
+
+/**
+ * The problems behind `total`, one entry per kind, worst first. Certificates
+ * are red once one is failed, in backoff or expired; untrusted or missing
+ * alone is amber. Failing DNS cleanups are one problem, whatever the record count.
+ */
+export function attentionParts(a: Attention): AttentionPart[] {
+  const parts: AttentionPart[] = [
+    { key: 'ca', count: a.caUnreachable ? 1 : 0, severe: true },
+    { key: 'agents-offline', count: a.agentsOffline, severe: true },
+    { key: 'proxy-down', count: a.agentsProxyDown, severe: true },
+    { key: 'domain-errors', count: a.domainErrors, severe: true },
+    { key: 'agent-errors', count: a.agentErrors, severe: true },
+    { key: 'agent-problems', count: a.agentsWithIssues, severe: true },
+    { key: 'certs', count: a.certProblems, severe: a.certsBroken > 0 },
+    { key: 'apply-failed', count: a.applyFailed, severe: true },
+    { key: 'backends-down', count: a.backendsDown, severe: false },
+    { key: 'cant-apply', count: a.agentsCantApply, severe: false },
+    { key: 'acme-email', count: a.noAcmeEmail ? 1 : 0, severe: false },
+    { key: 'certs-expiring', count: a.certsExpiring, severe: false },
+    { key: 'domains-limited', count: a.domainDegraded, severe: false },
+    { key: 'agents-limited', count: a.agentsDegraded, severe: false },
+    { key: 'drifted', count: a.drifted, severe: false },
+    { key: 'dns-cleanup', count: a.dnsCleanupFailing > 0 ? 1 : 0, severe: false },
+  ];
+  return parts.filter((p) => p.count > 0);
 }
 
 /**
@@ -223,7 +325,7 @@ export function openProblemRefs({
     if (x.enabled && (x.apply_state === 'apply_failed' || x.apply_state === 'drifted' || x.drifted)) refs.add(`config_artifact:${x.id}`);
   }
   for (const c of certificates) {
-    if (c.state === 'failed' || c.state === 'backoff' || c.state === 'expired' || c.state === 'expiring') refs.add(`certificate:${c.host}`);
+    if (matchesCertFilter(c as CertificateView, 'problems') || c.state === 'expiring') refs.add(`certificate:${c.host}`);
   }
   return refs;
 }
@@ -245,7 +347,11 @@ export interface AttentionSnapshot {
   health: HealthResponse | null;
   acmeEmailSet?: boolean;
   certificates?: CertificateInfo[];
+  /** Servers of every approved agent, with their backend probes. */
+  servers: Server[];
   diagnostics: Record<string, number>;
+  /** Problem kinds this viewer acknowledged (see acknowledge()). */
+  acked: ReadonlySet<string>;
   attention: Attention;
   /** At least one poll has finished (successfully or not). */
   loaded: boolean;
@@ -261,7 +367,7 @@ const VISIBLE_MS = 30_000;
 const HIDDEN_MS = 60_000;
 
 let snapshot: AttentionSnapshot = {
-  agents: [], domains: [], artifacts: [], serverAgent: {}, health: null, diagnostics: {},
+  agents: [], domains: [], artifacts: [], serverAgent: {}, servers: [], health: null, diagnostics: {}, acked: new Set(),
   attention: computeAttention({ agents: [], domains: [], artifacts: [] }),
   loaded: false, lastOk: null, failing: false, error: null,
 };
@@ -276,16 +382,20 @@ function publish(next: Partial<AttentionSnapshot>) {
   listeners.forEach((l) => l());
 }
 
-async function loadServerAgents(agents: Agent[]): Promise<Record<string, string>> {
-  // Only agents that cannot serve matter ("N domains down"); healthy ones cost no request.
-  const down = agents.filter((a) => a.status === 'offline' || proxyDown(a));
-  const lists = await Promise.all(down.map(async (a) => {
-    try { return { agent: a.id, servers: await api.listServers(a.id) }; }
-    catch { return { agent: a.id, servers: [] as Server[] }; }
+/**
+ * Servers of every approved agent: which agent serves a domain (down, can't
+ * apply) and the backend probes. A list that fails keeps its last copy.
+ */
+async function loadServers(agents: Agent[]): Promise<{ serverAgent: Record<string, string>; servers: Server[] }> {
+  const approved = agents.filter((a) => a.status !== 'pending');
+  const lists = await Promise.all(approved.map(async (a) => {
+    try { return await api.listServers(a.id); }
+    catch { return snapshot.servers.filter((s) => s.agent_id === a.id); }
   }));
-  const map: Record<string, string> = {};
-  for (const { agent, servers } of lists) for (const s of servers) map[s.id] = agent;
-  return map;
+  const servers = lists.flat();
+  const serverAgent: Record<string, string> = {};
+  for (const s of servers) serverAgent[s.id] = s.agent_id;
+  return { serverAgent, servers };
 }
 
 async function loadDiagnostics(agents: Agent[]): Promise<Record<string, number>> {
@@ -322,8 +432,8 @@ function poll(): Promise<void> {
   inflight = (async () => {
     try {
       const [agents, domains, artifacts] = await Promise.all([api.listAgents(), api.listDomains(), api.listArtifacts()]);
-      const [serverAgent, more] = await Promise.all([loadServerAgents(agents), extras(agents)]);
-      publish({ agents, domains, artifacts, serverAgent, ...more, loaded: true, lastOk: new Date().toISOString(), failing: false, error: null });
+      const [srv, more] = await Promise.all([loadServers(agents), extras(agents)]);
+      publish({ agents, domains, artifacts, ...srv, ...more, acked: currentAcks(), loaded: true, lastOk: new Date().toISOString(), failing: false, error: null });
     } catch (error) {
       // Keep the last data but mark it: consumers show "status unknown", never stale green.
       publish({ loaded: true, failing: true, error });
@@ -362,6 +472,49 @@ function subscribe(listener: () => void) {
   };
 }
 
+// ---- per-viewer acknowledgements ----
+
+const ACK_STORAGE = 'nurproxy-acked';
+/** How long an acknowledgement holds. */
+export const ACK_MS = 24 * 60 * 60 * 1000;
+
+function readAcks(): Record<string, number> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(ACK_STORAGE) || '{}') as Record<string, number>;
+    const now = Date.now();
+    return Object.fromEntries(Object.entries(raw).filter(([, until]) => typeof until === 'number' && until > now));
+  } catch { return {}; }
+}
+
+function writeAcks(acks: Record<string, number>) {
+  try { localStorage.setItem(ACK_STORAGE, JSON.stringify(acks)); } catch { /* storage blocked: the ack lasts until reload */ }
+}
+
+let memoryAcks: Record<string, number> = {};
+
+function currentAcks(): ReadonlySet<string> {
+  const stored = readAcks();
+  const now = Date.now();
+  const all = { ...Object.fromEntries(Object.entries(memoryAcks).filter(([, u]) => u > now)), ...stored };
+  return new Set(Object.keys(all));
+}
+
+/** Acknowledges a problem kind for this viewer for 24 h (or until its count changes). */
+export function acknowledge(part: Pick<AttentionPart, 'key' | 'count'>) {
+  const until = Date.now() + ACK_MS;
+  memoryAcks = { ...memoryAcks, [ackKey(part)]: until };
+  writeAcks({ ...readAcks(), [ackKey(part)]: until });
+  publish({ acked: currentAcks() });
+}
+
+/** Takes an acknowledgement back. */
+export function unacknowledge(part: Pick<AttentionPart, 'key' | 'count'>) {
+  const key = ackKey(part);
+  memoryAcks = Object.fromEntries(Object.entries(memoryAcks).filter(([k]) => k !== key));
+  writeAcks(Object.fromEntries(Object.entries(readAcks()).filter(([k]) => k !== key)));
+  publish({ acked: currentAcks() });
+}
+
 /** Polls now (e.g. after a change on a page) instead of waiting for the next tick. */
 export function refreshAttention(): Promise<void> {
   return poll();
@@ -372,14 +525,30 @@ export function useAttention(): AttentionSnapshot {
   return useSyncExternalStore(subscribe, () => snapshot);
 }
 
-/** Mirrors the attention count into the browser tab title. */
+/** The normal icon with a red dot in the corner, for a tab that needs a look. */
+function alertFavicon(base: string): string {
+  return base.replace(/<\/svg>\s*$/, '<circle cx="25" cy="7" r="6.5" fill="#e5484d" stroke="#fff" stroke-width="1.5"/></svg>');
+}
+
+/** Mirrors the attention count into the browser tab title, and turns the icon red while something severe is open. */
 export function useAttentionTitle() {
   const { attention, loaded } = useAttention();
-  const { total, unknown } = attention;
+  const { total, unknown, severe } = attention;
   useEffect(() => {
     if (!loaded) return;
     const previous = document.title;
     document.title = attentionTitle({ total, unknown });
     return () => { document.title = previous; };
   }, [total, unknown, loaded]);
+  useEffect(() => {
+    if (!loaded || !severe || unknown) return;
+    const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (!link) return;
+    const previous = link.href;
+    let cancelled = false;
+    fetch(previous).then((r) => r.text()).then((svg) => {
+      if (!cancelled && svg.includes('</svg>')) link.href = `data:image/svg+xml,${encodeURIComponent(alertFavicon(svg))}`;
+    }).catch(() => { /* keep the normal icon */ });
+    return () => { cancelled = true; link.href = previous; };
+  }, [severe, unknown, loaded]);
 }

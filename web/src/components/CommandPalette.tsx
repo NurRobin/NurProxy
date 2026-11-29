@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'rea
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { Bell, BookOpen, Globe, HelpCircle, KeyRound, LockKeyhole, LogOut, Palette, Plus, Server as ServerIcon, ServerCog, ShieldCheck, SunMoon } from 'lucide-react';
+import { Bell, BookOpen, Globe, HelpCircle, KeyRound, LockKeyhole, LogOut, Palette, Plus, RefreshCw, Server as ServerIcon, ServerCog, ShieldCheck, SunMoon, Wrench } from 'lucide-react';
 import { useTheme } from '../lib/theme-context';
 import { useUIVariant, UI_VARIANTS } from '../lib/ui-variant-context';
 import { NAV } from '../shells/nav';
@@ -97,13 +97,18 @@ export default function CommandPalette() {
     { id: 'go:/help', label: t('common.docs'), group: 'navigation', icon: <HelpCircle className={iconCls} />, run: () => navigate('/help') },
     // Domains opens its create dialog for ?new=1.
     { id: 'new-domain', label: t('palette.newDomain'), group: 'actions', icon: <Plus className={iconCls} />, run: () => navigate('/domains?new=1') },
-    // Settings sections, reached by their anchors.
-    { id: 'set:password', label: t('palette.changePassword'), group: 'settings', icon: <LockKeyhole className={iconCls} />, run: () => navigate('/settings#password'), keys: ['password', 'passwort'] },
-    { id: 'set:api-key', label: t('palette.apiKey'), group: 'settings', icon: <KeyRound className={iconCls} />, run: () => navigate('/settings#api-key'), keys: ['api key', 'token', 'mcp'] },
-    { id: 'set:providers', label: t('palette.addProvider'), group: 'settings', icon: <Globe className={iconCls} />, run: () => navigate('/settings#providers'), keys: ['provider', 'cloudflare', 'dns', 'zone'] },
-    { id: 'set:tls', label: t('palette.tlsEmail'), group: 'settings', icon: <ShieldCheck className={iconCls} />, run: () => navigate('/settings#tls'), keys: ['email', "let's encrypt", 'acme', 'staging'] },
-    { id: 'set:notifications', label: t('palette.notifications'), group: 'settings', icon: <Bell className={iconCls} />, run: () => navigate('/settings#notifications'), keys: ['webhook', 'ntfy', 'discord', 'slack', 'alerts'] },
-    { id: 'set:backup', label: t('palette.backup'), group: 'settings', icon: <ServerCog className={iconCls} />, run: () => navigate('/settings#system'), keys: ['backup', 'version', 'health'] },
+    // Settings sections, reached by their anchors; keys hold en + de words.
+    { id: 'set:appearance', label: t('palette.appearanceSettings'), group: 'settings', icon: <Palette className={iconCls} />, run: () => navigate('/settings#appearance'), keys: ['appearance', 'darstellung', 'layout', 'language', 'sprache', 'theme', 'dark', 'dunkel'] },
+    { id: 'set:providers', label: t('palette.addProvider'), group: 'settings', icon: <Globe className={iconCls} />, run: () => navigate('/settings#providers'), keys: ['provider', 'anbieter', 'cloudflare', 'dns', 'zone', 'token'] },
+    { id: 'set:discovery', label: t('discovery.sectionTitle'), group: 'settings', icon: <ServerIcon className={iconCls} />, run: () => navigate('/settings#discovery'), keys: ['discovery', 'erkennung', 'proxmox', 'import'] },
+    { id: 'set:tls', label: t('palette.tlsEmail'), group: 'settings', icon: <ShieldCheck className={iconCls} />, run: () => navigate('/settings#tls'), keys: ['email', 'e-mail', "let's encrypt", 'acme', 'staging', 'zertifikat'] },
+    { id: 'set:notifications', label: t('palette.notifications'), group: 'settings', icon: <Bell className={iconCls} />, run: () => navigate('/settings#notifications'), keys: ['notifications', 'benachrichtigungen', 'meldungen', 'webhook', 'ntfy', 'discord', 'slack', 'alerts'] },
+    { id: 'set:password', label: t('palette.changePassword'), group: 'settings', icon: <LockKeyhole className={iconCls} />, run: () => navigate('/settings#password'), keys: ['password', 'passwort', 'kennwort'] },
+    { id: 'set:sessions', label: t('palette.sessions'), group: 'settings', icon: <LogOut className={iconCls} />, run: () => navigate('/settings#sessions'), keys: ['sessions', 'sitzungen', 'sign out everywhere', 'überall abmelden', 'logout all', 'devices', 'geräte'] },
+    { id: 'set:api-key', label: t('palette.apiKey'), group: 'settings', icon: <KeyRound className={iconCls} />, run: () => navigate('/settings#api-key'), keys: ['api key', 'api keys', 'api-schlüssel', 'schlüssel', 'token', 'bearer', 'mcp', 'cli'] },
+    { id: 'set:sync', label: t('palette.syncInterval'), group: 'settings', icon: <RefreshCw className={iconCls} />, run: () => navigate('/settings#sync'), keys: ['sync', 'reconcile', 'reconciler', 'abgleich', 'interval', 'intervall'] },
+    { id: 'set:repair', label: t('settings.safeAutoRepair'), group: 'settings', icon: <Wrench className={iconCls} />, run: () => navigate('/settings#repair'), keys: ['repair', 'reparatur', 'auto repair', 'automatisch', 'self-heal'] },
+    { id: 'set:backup', label: t('palette.backup'), group: 'settings', icon: <ServerCog className={iconCls} />, run: () => navigate('/settings#system'), keys: ['backup', 'sicherung', 'datensicherung', 'version', 'system', 'health', 'status'] },
     { id: 'sign-out', label: t('palette.signOut'), group: 'settings', icon: <LogOut className={iconCls} />, run: () => { api.logout().catch(() => undefined).finally(() => window.location.assign('/')); }, keys: ['logout', 'sign out', 'abmelden'] },
     { id: 'theme', label: t('palette.toggleTheme'), group: 'appearance', icon: <SunMoon className={iconCls} />, run: toggleTheme },
     ...UI_VARIANTS.filter((v) => v.id !== variant).map((v): Cmd => ({
@@ -172,16 +177,18 @@ export default function CommandPalette() {
       .slice(0, OBJECT_LIMIT)
       .map((h) => h.c);
     const found = objects ? [...hits(objects.domains), ...hits(objects.agents), ...hits(objects.servers)] : [];
-    const rest = [...commands, ...docs]
+    const rest = commands
       .map((c) => ({ c, r: rank(c, needle) }))
       .filter((h) => h.r >= 0)
       .map((h) => h.c);
+    // Wiki pages are reading, not jumping: their own group, always last.
+    const docHits = hits(docs);
     // Signing out is never the accidental first hit ("log" means the activity
     // log): it leads only when the query clearly asks for it.
     const signOutFirst = t('palette.signOut').toLowerCase().startsWith(needle)
       || SIGN_OUT_PREFIXES.some((p) => needle.startsWith(p) || (needle.length >= 4 && p.startsWith(needle)));
     const ordered = signOutFirst ? rest : [...rest.filter((c) => c.id !== 'sign-out'), ...rest.filter((c) => c.id === 'sign-out')];
-    return [...found, ...ordered];
+    return [...found, ...ordered, ...docHits];
   }, [q, commands, navigate, objects, t]);
 
   useEffect(() => {
@@ -220,7 +227,7 @@ export default function CommandPalette() {
   filtered.forEach((c, i) => {
     if (i === 0 || filtered[i - 1].group !== c.group) {
       rows.push(
-        <li key={`g:${c.group}:${i}`} role="presentation" className="px-3 pb-1 pt-2.5 text-xs font-semibold text-fg-muted first:pt-1.5">
+        <li key={`g:${c.group}:${i}`} role="presentation" className={cn('px-3 pb-1 pt-2.5 text-xs font-semibold text-fg-muted first:pt-1.5', c.group === 'docs' && i > 0 && 'mt-1.5 border-t border-border pt-3')}>
           {t(GROUP_LABEL[c.group])}
         </li>,
       );

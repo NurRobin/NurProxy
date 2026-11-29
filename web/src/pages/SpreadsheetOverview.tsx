@@ -89,7 +89,7 @@ export default function SpreadsheetOverview() {
   const zoneName = (id: string) => zones.find((z) => z.id === id)?.name ?? '';
   const srvOf = (id: string) => allServers.find((s) => s.id === id);
   const fqdn = (d: Domain) => domainFqdn(d.subdomain, zoneName(d.zone_id));
-  const target = (d: Domain) => formatTarget(srvOf(d.server_id)?.address, d.port);
+  const target = (d: Domain) => (d.cert_only ? t('domains.modeCertOnly') : formatTarget(srvOf(d.server_id)?.address, d.port));
   const agentOfServer = (sid: string) => agents.find((a) => a.id === srvOf(sid)?.agentId);
   const serving = (d: Domain) => domainServing(d, agentOfServer);
   const shown = (d: Domain) => effectiveDomainStatus(d, serving(d));
@@ -127,10 +127,10 @@ export default function SpreadsheetOverview() {
           </p>
         ) : (
           <p className="text-sm font-medium text-fg">
-            {t('counts.agents', { count: agents.length })} · {t('counts.domains', { count: domains.length })} · {t('spreadsheet.active', { count: domains.filter((d) => shown(d) === 'active').length })}
+            {t('counts.agents', { count: agents.length })} · {t('counts.domains', { count: domains.length })} · {t('spreadsheet.active', { count: domains.filter((d) => shown(d) === 'active' || shown(d) === 'not_applied').length })}
           </p>
         )}
-        <Link to="/domains" className={buttonClass('primary', 'sm')}>{t('domains.manageDomains')}</Link>
+        <Link to="/domains" className={buttonClass('primary', 'sm')}>{t('nav.domains')}</Link>
       </div>
       <AttentionChips attention={attention} dim={failing} />
 

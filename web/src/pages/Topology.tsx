@@ -76,7 +76,7 @@ export default function Topology() {
       loadedOnce.current = true;
     } catch (err) {
       // No toast per failed poll: the error card (nothing loaded yet) or the
-      // stale note (older graph still shown) says what is wrong.
+      // summary above says what is wrong; an older graph is shown dimmed.
       setLoadError(err);
       setStale(loadedOnce.current);
     } finally {
@@ -233,7 +233,7 @@ export default function Topology() {
   // Accessible names (the connector SVG is decorative, so relationships live here).
   const agentLabel = (a: Agent) => t('topology.agentAria', { name: a.name, status: t(`status.${a.status}`), count: serversOf(a.id).length });
   const serverLabel = (s: Server) => { const a = agentOf(s); return t('topology.serverAria', { name: s.name, address: s.address, agent: a ? t('topology.onAgent', { name: a.name }) : '', count: domainsOfServer(s.id).length }); };
-  const domainLabel = (d: Domain) => { const s = allServers.find((x) => x.id === d.server_id); const a = s ? agentOf(s) : undefined; return t('topology.domainAria', { fqdn: fqdn(d), status: t(`status.${shownStatus(d)}`), target: s ? formatTarget(s.address, d.port) : t('topology.portOnly', { port: d.port }), agent: a ? t('topology.onAgent', { name: a.name }) : '' }); };
+  const domainLabel = (d: Domain) => { const s = allServers.find((x) => x.id === d.server_id); const a = s ? agentOf(s) : undefined; return t('topology.domainAria', { fqdn: fqdn(d), status: t(`status.${shownStatus(d)}`), target: d.cert_only ? t('domains.modeCertOnly') : s ? formatTarget(s.address, d.port) : t('topology.portOnly', { port: d.port }), agent: a ? t('topology.onAgent', { name: a.name }) : '' }); };
 
   if (loading) return <div className="py-12 text-center text-sm text-fg-muted">{t('topology.loading')}</div>;
   // Nothing ever loaded: an empty graph would read as "nothing set up".
@@ -268,8 +268,8 @@ export default function Topology() {
           <div className="min-w-0 flex-1 space-y-3">
             {/* Aggregate health + filter */}
             <div className="flex flex-wrap items-center justify-between gap-3">
-              {/* Counts and problems live in the summary above. */}
-              {stale ? <p className="text-sm text-danger-fg">{t('overview.staleNote')}</p> : <span />}
+              {/* Counts, problems and a failed refresh live in the summary above. */}
+              <span />
               <div className="relative">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-muted" />
                 <Input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder={t('topology.filter')} aria-label={t('topology.filterAria')}
@@ -277,13 +277,12 @@ export default function Topology() {
               </div>
             </div>
 
-            {/* Screen-reader summary — the connector lines are decorative. */}
+            {/* Screen-reader list of the routes; the connector lines are decorative. */}
             <div className="sr-only">
-              {t('topology.summaryAria', { agents: agents.length, servers: allServers.length, domains: domains.length })}
               <ul>{domains.map((d) => <li key={d.id}>{domainLabel(d)}</li>)}</ul>
             </div>
 
-            <div ref={containerRef} className="relative overflow-x-auto rounded-xl border border-border bg-surface-2/40 p-5">
+            <div ref={containerRef} className={cn('relative overflow-x-auto rounded-xl border border-border bg-surface-2/40 p-5', stale && 'opacity-60')}>
               <svg aria-hidden="true" width={size.w} height={size.h} className="pointer-events-none absolute left-0 top-0" style={{ overflow: 'visible' }}>
                 {paths.map((p) => (
                   <path key={p.id} d={p.d} fill="none" strokeWidth={1.5} stroke={p.active ? 'var(--accent)' : 'var(--fg-faint)'} strokeDasharray={p.active ? undefined : '4 4'} />
@@ -291,7 +290,8 @@ export default function Topology() {
               </svg>
 
               <div className="relative z-10 grid min-w-[44rem] grid-cols-4 items-start gap-10">
-                <Column title={t('topology.colInternet')}>
+                {/* The node says "Internet"; a column heading would only repeat it. */}
+                <Column title="">
                   <NodeCard innerRef={setNodeRef('internet')} ariaLabel={t('topology.internetAria')} selected={selected?.kind === 'internet'}
                     onClick={() => setSelected({ kind: 'internet', id: 'internet' })}
                     onContextMenu={(e) => openMenu(e, { kind: 'internet', id: 'internet' })}
@@ -334,7 +334,7 @@ export default function Topology() {
                     <NodeCard key={d.id} innerRef={setNodeRef(`domain:${d.id}`)} ariaLabel={domainLabel(d)} selected={selected?.kind === 'domain' && selected.id === String(d.id)}
                       onClick={() => setSelected({ kind: 'domain', id: String(d.id) })}
                       onContextMenu={(e) => openMenu(e, { kind: 'domain', id: String(d.id) })}
-                      status={shownStatus(d)} title={fqdn(d)} sub={`→ ${formatTarget(allServers.find((x) => x.id === d.server_id)?.address, d.port)}`} />
+                      status={shownStatus(d)} title={fqdn(d)} sub={d.cert_only ? t('domains.modeCertOnly') : `→ ${formatTarget(allServers.find((x) => x.id === d.server_id)?.address, d.port)}`} />
                   ))}
                 </Column>
               </div>
@@ -413,7 +413,7 @@ function renderInspector(sel: Selection, ctx: InspectorCtx) {
       <StatusBadge status={ctx.shownStatus(d)} />
       {d.error_msg && <div className="rounded-lg border border-danger/40 bg-danger-soft px-3 py-2 text-sm text-danger-fg">{d.error_msg}</div>}
       <Rows rows={[
-        [t('topology.target'), formatTarget(srv?.address, d.port)], [t('domains.zone'), ctx.zoneName(d.zone_id) || '—'],
+        [t('topology.target'), d.cert_only ? t('domains.modeCertOnly') : formatTarget(srv?.address, d.port)], [t('domains.zone'), ctx.zoneName(d.zone_id) || '—'],
         [t('domains.forceHttps'), d.force_https ? t('topology.on') : t('topology.off')], [t('domains.websocket'), d.websocket ? t('topology.on') : t('topology.off')], [t('topology.lastSyncedRow'), seen(t, d.last_synced)],
       ]} />
     </div>
@@ -424,7 +424,8 @@ function renderInspector(sel: Selection, ctx: InspectorCtx) {
 function Column({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <div className="flex min-w-0 flex-col gap-3">
-      <span className="text-xs font-semibold uppercase tracking-wider text-fg-muted">{title}</span>
+      {/* An empty title keeps the row height, so the nodes of all columns line up. */}
+      <span className="min-h-4 text-xs font-semibold uppercase tracking-wider text-fg-muted" aria-hidden={!title || undefined}>{title}</span>
       {children}
     </div>
   );

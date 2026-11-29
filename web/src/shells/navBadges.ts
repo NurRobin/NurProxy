@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { useAttention } from '../lib/attention';
+import { ackKey, attentionParts, useAttention } from '../lib/attention';
 
 export interface NavBadgeInfo {
   count: number | '?';
@@ -15,73 +15,86 @@ export interface NavBadgeInfo {
  */
 export function useNavBadges(): Record<string, NavBadgeInfo> {
   const { t } = useTranslation();
-  const { attention: a } = useAttention();
+  const { attention: a, acked } = useAttention();
   const badges: Record<string, NavBadgeInfo> = {};
+  // Counts per problem kind, without what this viewer acknowledged.
+  const parts = new Map(attentionParts(a).filter((p) => !acked.has(ackKey(p))).map((p) => [p.key, p] as const));
+  const n = (key: string) => parts.get(key)?.count ?? 0;
+  const red = (...keys: string[]) => keys.some((k) => parts.get(k)?.severe);
   const join = (parts: (string | false)[]) => parts.filter(Boolean).join(', ');
 
   if (a.unknown) badges['/'] = { count: '?', tone: 'neutral', label: t('attention.statusUnknown') };
 
-  const agentCount = a.agentsOffline + a.agentsProxyDown + a.agentErrors + a.agentsWithIssues + a.agentsDegraded + a.pendingAgents;
+  const agentKeys = ['agents-offline', 'proxy-down', 'agent-errors', 'agent-problems', 'cant-apply', 'agents-limited'];
+  const agentCount = agentKeys.reduce((sum, k) => sum + n(k), 0) + a.pendingAgents;
   if (agentCount > 0) {
     badges['/agents'] = {
       count: agentCount,
-      tone: a.agentsOffline + a.agentsProxyDown + a.agentErrors + a.agentsWithIssues > 0 ? 'danger' : 'warning',
+      tone: red(...agentKeys) ? 'danger' : 'warning',
       label: join([
-        a.agentsOffline > 0 && t('attention.agentsOffline', { count: a.agentsOffline }),
-        a.agentsProxyDown > 0 && t('attention.proxyDown', { count: a.agentsProxyDown }),
-        a.agentErrors > 0 && t('attention.agentErrors', { count: a.agentErrors }),
-        a.agentsWithIssues > 0 && t('attention.agentsWithIssues', { count: a.agentsWithIssues }),
-        a.agentsDegraded > 0 && t('attention.agentsDegraded', { count: a.agentsDegraded }),
+        n('agents-offline') > 0 && t('attention.agentsOffline', { count: a.agentsOffline }),
+        n('proxy-down') > 0 && t('attention.proxyDown', { count: a.agentsProxyDown }),
+        n('agent-errors') > 0 && t('attention.agentErrors', { count: a.agentErrors }),
+        n('agent-problems') > 0 && t('attention.agentsWithIssues', { count: a.agentsWithIssues }),
+        n('cant-apply') > 0 && t('attention.cantApply', { count: a.agentsCantApply }),
+        n('agents-limited') > 0 && t('attention.agentsDegraded', { count: a.agentsDegraded }),
         a.pendingAgents > 0 && t('overview.awaiting', { count: a.pendingAgents }),
       ]),
     };
   }
 
-  const domainCount = a.domainErrors + a.domainDegraded;
+  const domainCount = n('domain-errors') + n('domains-limited');
   if (domainCount > 0) {
     badges['/domains'] = {
       count: domainCount,
-      tone: a.domainErrors > 0 ? 'danger' : 'warning',
+      tone: n('domain-errors') > 0 ? 'danger' : 'warning',
       label: join([
-        a.domainErrors > 0 && t('attention.domainErrors', { count: a.domainErrors }),
-        a.domainDegraded > 0 && t('attention.domainDegraded', { count: a.domainDegraded }),
+        n('domain-errors') > 0 && t('attention.domainErrors', { count: a.domainErrors }),
+        n('domains-limited') > 0 && t('attention.domainDegraded', { count: a.domainDegraded }),
       ]),
     };
   }
 
-  const certCount = a.certsFailing + a.certsExpiring + (a.caUnreachable ? 1 : 0);
+  if (n('backends-down') > 0) {
+    badges['/servers'] = { count: n('backends-down'), tone: 'warning', label: t('attention.backendsDown', { count: a.backendsDown }) };
+  }
+
+  // The same number the Certificates page shows under "Problems" (+ the CA and
+  // what expires soon, each named in the label).
+  const certCount = n('certs') + n('certs-expiring') + n('ca');
   if (certCount > 0) {
     badges['/certificates'] = {
       count: certCount,
-      tone: a.certsFailing > 0 || a.caUnreachable ? 'danger' : 'warning',
+      tone: red('certs', 'ca') ? 'danger' : 'warning',
       label: join([
-        a.caUnreachable && t('attention.caUnreachable'),
-        a.certsFailing > 0 && t('attention.certsFailing', { count: a.certsFailing }),
-        a.certsExpiring > 0 && t('attention.certsExpiring', { count: a.certsExpiring }),
+        n('ca') > 0 && t('attention.caUnreachable'),
+        n('certs') > 0 && t('attention.certProblems', { count: a.certProblems }),
+        n('certs-expiring') > 0 && t('attention.certsExpiring', { count: a.certsExpiring }),
       ]),
     };
   }
 
-  const configCount = a.drifted + a.applyFailed;
+  const configCount = n('drifted') + n('apply-failed');
   if (configCount > 0) {
     badges['/config'] = {
       count: configCount,
-      tone: a.applyFailed > 0 ? 'danger' : 'warning',
+      tone: n('apply-failed') > 0 ? 'danger' : 'warning',
       label: join([
-        a.applyFailed > 0 && t('attention.applyFailed', { count: a.applyFailed }),
-        a.drifted > 0 && t('attention.drifted', { count: a.drifted }),
+        n('apply-failed') > 0 && t('attention.applyFailed', { count: a.applyFailed }),
+        n('drifted') > 0 && t('attention.drifted', { count: a.drifted }),
       ]),
     };
   }
 
-  const settingsCount = (a.noAcmeEmail ? 1 : 0) + a.dnsCleanupFailing;
+  // Problems, not records: two failing DNS cleanups are one thing to fix.
+  const settingsCount = n('acme-email') + n('dns-cleanup');
   if (settingsCount > 0) {
     badges['/settings'] = {
       count: settingsCount,
       tone: 'warning',
       label: join([
-        a.noAcmeEmail && t('attention.noAcmeEmail'),
-        a.dnsCleanupFailing > 0 && t('attention.dnsCleanupFailing', { count: a.dnsCleanupFailing }),
+        n('acme-email') > 0 && t('attention.noAcmeEmail'),
+        n('dns-cleanup') > 0 && t('attention.dnsCleanupFailing', { count: a.dnsCleanupFailing }),
       ]),
     };
   }

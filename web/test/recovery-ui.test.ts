@@ -280,3 +280,13 @@ test('resolveAgentRef finds agents by id, name or hostname; agentRef prefers a u
   assert.equal(agentRef(agents[0], agents), 'edge1');
   assert.equal(agentRef(agents[1], agents), 'id-2');
 });
+
+test('pending agents are named by the first label of their hostname, and approve links open the dialog', async () => {
+  const { pendingName, approveLink, secondsUntil } = await import('../src/lib/recovery-ui.ts');
+  assert.equal(pendingName({ name: '', fqdn: 'zz-onb-edge9.sandbox.test' }), 'zz-onb-edge9');
+  assert.equal(pendingName({ name: 'edge9', fqdn: 'x.test' }), 'edge9');
+  assert.equal(approveLink('a b'), '/agents?agent=a%20b&approve=1');
+  assert.equal(secondsUntil('2026-01-01T00:00:20Z', Date.parse('2026-01-01T00:00:00Z')), 20);
+  assert.equal(secondsUntil('2026-01-01T00:00:00Z', Date.parse('2026-01-01T00:00:20Z')), 0);
+  assert.equal(secondsUntil(undefined), null);
+});

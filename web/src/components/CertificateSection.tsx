@@ -3,7 +3,10 @@ import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { Copy, Download, KeyRound, RefreshCw, Upload } from 'lucide-react';
 import { api } from '../lib/api';
-import { canRenew, daysLeft, formatDay, formatWhen, isFuture, isImported, isUntrusted, type CertificateView } from '../lib/certificates';
+import {
+  canRenew, daysLeft, formatDay, formatWhen, isFuture, isImported, isUntrusted, renewProminent, uploadCertificate, uploadToast,
+  type CertificateView,
+} from '../lib/certificates';
 import { describeReason } from '../lib/reasons';
 import { copyText } from '../lib/clipboard';
 import { usePolling } from '../lib/usePolling';
@@ -41,6 +44,28 @@ function CopyPath({ path }: { path: string }) {
   );
 }
 
+/**
+ * Why a self-signed certificate is a problem and the way out, in one line.
+ * onReplace is left out where renewing is not possible right now.
+ */
+export function UntrustedLine({ onReplace, className }: { onReplace?: () => void; className?: string }) {
+  const { t } = useTranslation();
+  return (
+    <p className={className}>
+      {t('certs.selfSignedWarning')}
+      {onReplace && (
+        <>
+          {' '}
+          <button type="button" onClick={onReplace}
+            className="font-semibold underline decoration-current/60 underline-offset-2 hover:decoration-2">
+            {t('certs.untrustedFix')} →
+          </button>
+        </>
+      )}
+    </p>
+  );
+}
+
 /** Last failure of the host: translated cause, next step, and the raw text on demand. */
 export function CertErrorCallout({ cert }: { cert: CertificateView }) {
   const { t, i18n } = useTranslation();
@@ -60,7 +85,7 @@ export function CertErrorCallout({ cert }: { cert: CertificateView }) {
         {reason.helpHref && <Link to={reason.helpHref}>{t('certs.learnMore')}</Link>}
         <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open}
           className="font-semibold underline decoration-current/60 underline-offset-2 hover:decoration-2">
-          {open ? t('certs.hideDetails') : t('certs.details')}
+          {open ? t('certs.hideRawText') : t('certs.rawText')}
         </button>
       </p>
       {open && <p className="mt-1 break-words font-mono text-xs">{cert.last_error}</p>}
@@ -68,11 +93,12 @@ export function CertErrorCallout({ cert }: { cert: CertificateView }) {
   );
 }
 
-function UploadForm({ domainId, onDone, onCancel }: { domainId: number; onDone: () => void; onCancel: () => void }) {
+function UploadForm({ domainId, initialKeep, onDone, onCancel }: { domainId: number; initialKeep: boolean; onDone: () => void; onCancel: () => void }) {
   const { t, i18n } = useTranslation();
   const toast = useToast();
   const [certPem, setCertPem] = useState('');
   const [keyPem, setKeyPem] = useState('');
+  const [keep, setKeep] = useState(initialKeep);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -86,8 +112,12 @@ function UploadForm({ domainId, onDone, onCancel }: { domainId: number; onDone: 
     setSaving(true);
     setError('');
     try {
-      const res = await api.importDomainCertificate(domainId, certPem, keyPem);
-      toast.success(t('certs.uploadDone', { date: formatDay(res.expires_at, i18n.language) }));
+      const res = await uploadCertificate(domainId, certPem, keyPem, keep);
+      const done = uploadToast(res);
+      toast.success(t(done.key, {
+        date: formatDay(done.expires, i18n.language),
+        replace: done.replace ? formatDay(done.replace, i18n.language) : '',
+      }));
       if (res.warning) toast.push(describeReason(t, res.warning).text, 'info');
       onDone();
     } catch (err) {
@@ -114,6 +144,7 @@ function UploadForm({ domainId, onDone, onCancel }: { domainId: number; onDone: 
         <Textarea id={`key-pem-${domainId}`} rows={4} spellCheck={false} autoComplete="off" value={keyPem}
           onChange={(e) => setKeyPem(e.target.value)} placeholder="-----BEGIN PRIVATE KEY-----" className="font-mono text-xs" />
       </Field>
+      <Checkbox label={t('certs.uploadKeep')} checked={keep} onChange={(e) => setKeep(e.target.checked)} />
       {error && <p role="alert" className="text-sm text-danger-fg">{t('certs.uploadFailed')}: {error}</p>}
       <div className="flex justify-end gap-2">
         <Button variant="ghost" size="sm" onClick={onCancel}>{t('common.cancel')}</Button>
@@ -186,7 +217,12 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
   const sourceLabel = cert.source ? t(`certs.source.${cert.source}`) : '';
   const adoptedAgent = cert.adopted_from?.split(':')[0];
   const imported = isImported(cert);
-  const renewLabel = imported ? t('certs.replaceWithLe') : cert.expires_at ? t('certs.renewNow') : t('certs.issueNow');
+  // Labelled and bordered only when renewing is due or something failed;
+  // otherwise a quiet text button, as on the list.
+  const prominent = renewProminent(cert);
+  const renewLabel = imported ? t('certs.replaceWithLe')
+    : !cert.expires_at ? t('certs.issueNow')
+      : prominent ? t('certs.renewNow') : t('certs.renewQuiet');
   const hasCert = !!cert.expires_at;
 
   return (
@@ -199,24 +235,28 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
               <Upload className="h-3.5 w-3.5" aria-hidden="true" />{t('certs.upload')}
             </Button>
           )}
-          <Button variant="secondary" size="sm" loading={busy === cert.host} disabled={!canRenew(cert)}
+          <Button variant={prominent ? 'secondary' : 'ghost'} size="sm" loading={busy === cert.host} disabled={!canRenew(cert)}
             title={cert.next_attempt_at ? t('certs.renewBlocked', { time: formatWhen(cert.next_attempt_at, i18n.language) }) : undefined}
             onClick={() => renew(cert)}>
-            {busy !== cert.host && <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}{renewLabel}
+            {busy !== cert.host && prominent && <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}{renewLabel}
           </Button>
         </div>
       </div>
 
       <CertErrorCallout cert={cert} />
       {cert.staging && <Callout tone="warning">{t('certs.stagingWarning')}</Callout>}
-      {isUntrusted(cert) && <Callout tone="warning">{t('certs.selfSignedWarning')}</Callout>}
+      {isUntrusted(cert) && (
+        <Callout tone="warning">
+          <UntrustedLine onReplace={canRenew(cert) ? () => renew(cert) : undefined} />
+        </Callout>
+      )}
       {cert.state === 'pending' && (
         <p className="text-sm text-fg-muted">
           {cert.adoption_hold_until ? t('certs.holdText', { time: formatWhen(cert.adoption_hold_until, i18n.language) }) : t('certs.pendingText')}
         </p>
       )}
 
-      {uploading && <UploadForm domainId={domainId} onCancel={() => setUploading(false)} onDone={() => { setUploading(false); changed(); }} />}
+      {uploading && <UploadForm domainId={domainId} initialKeep={!!cert.keep_imported} onCancel={() => setUploading(false)} onDone={() => { setUploading(false); changed(); }} />}
 
       <dl className="space-y-2">
         {cert.expires_at && (
@@ -259,7 +299,7 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
           <>
             <Row label={t('certs.fieldPath')}><CopyPath path={cert.cert_path} /></Row>
             {cert.key_path && <Row label={t('certs.fieldKeyPath')}><CopyPath path={cert.key_path} /></Row>}
-            <p className="text-xs text-fg-faint sm:pl-[calc(9rem+0.75rem)]">{t('certs.pathHint')}</p>
+            <p className="text-xs text-fg-faint sm:pl-[calc(9rem+0.75rem)]">{cert.path_agent ? t('certs.pathHintOn', { agent: cert.path_agent }) : t('certs.pathHint')}</p>
           </>
         )}
       </dl>

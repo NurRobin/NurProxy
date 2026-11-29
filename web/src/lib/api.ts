@@ -81,9 +81,31 @@ async function requestFile(path: string): Promise<{ blob: Blob; filename: string
   return { blob: await res.blob(), filename };
 }
 
+/** The shared fetch helpers, for feature modules that keep their calls in their own lib file. */
+export const apiRequest = request;
+export const apiRequestFile = requestFile;
+
 export interface AuthStatus {
   setup_required: boolean;
   authenticated: boolean;
+  /** First-run setup from this client needs the one-time setup token. */
+  setup_token_required?: boolean;
+}
+
+/** One named admin API key; the secret itself is only in the create answer. */
+export interface APIKeyInfo {
+  id: number;
+  name: string;
+  hint: string;
+  created_at: string;
+  last_used_at?: string;
+}
+
+/** GET /system: host facts for commands run on the orchestrator. */
+export interface SystemInfo {
+  version: string;
+  /** Absolute data directory; empty for an in-memory database. */
+  data_dir: string;
 }
 
 export interface AuditLogResponse {
@@ -149,7 +171,8 @@ export interface DomainConfig {
 export const api = {
   // Auth
   authStatus: () => request<AuthStatus>('/auth/status'),
-  setup: (password: string) => request<{ message: string }>('/auth/setup', { method: 'POST', body: JSON.stringify({ password }) }),
+  setup: (password: string, setup_token?: string) =>
+    request<{ message: string }>('/auth/setup', { method: 'POST', body: JSON.stringify({ password, setup_token }) }),
   login: (password: string) => request<{ message: string }>('/auth/login', { method: 'POST', body: JSON.stringify({ password }) }),
   logout: () => request<{ message: string }>('/auth/logout', { method: 'POST' }),
   changePassword: (current_password: string, new_password: string) =>
@@ -378,9 +401,11 @@ export const api = {
     request<void>(`/agents/${agentId}/admin-ops/${opId}`, { method: 'DELETE' }),
 
   // Admin API key
-  getAPIKey: () => request<{ exists: boolean; masked?: string }>('/api-key'),
-  generateAPIKey: () => request<{ api_key: string }>('/api-key', { method: 'POST' }),
-  revokeAPIKey: () => request<{ message: string }>('/api-key', { method: 'DELETE' }),
+  listAPIKeys: () => request<APIKeyInfo[]>('/api-keys'),
+  createAPIKey: (name: string) =>
+    request<APIKeyInfo & { api_key: string }>('/api-keys', { method: 'POST', body: JSON.stringify({ name }) }),
+  deleteAPIKey: (id: number) => request<{ message: string }>(`/api-keys/${id}`, { method: 'DELETE' }),
+  systemInfo: () => request<SystemInfo>('/system'),
 
   // Sessions: logout (above) ends this browser only; this ends every device.
   logoutAll: () => request<{ message: string }>('/auth/logout-all', { method: 'POST' }),

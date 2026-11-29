@@ -211,3 +211,99 @@ export function errorLine(text: string, message: string): number | null {
   const p = /^((?:[A-Za-z_][\w-]*|\[\d+\])(?:\.[A-Za-z_][\w-]*|\[\d+\])*):?\s/.exec(message.trim());
   return p ? jsonPathLine(text, p[1]) : null;
 }
+
+/** What a config does, as far as the reason line of a version needs it. */
+interface RouteFacts {
+  upstreams: string[];
+  forceHttps: boolean;
+  basicAuth: boolean;
+  ipRules: string;
+  headers: string;
+}
+
+/** One change between two config versions, named for the version history. */
+export type ConfigChange =
+  | { kind: 'port'; from: string; to: string }
+  | { kind: 'upstream'; from: string; to: string }
+  | { kind: 'forceHttps' | 'basicAuth'; on: boolean }
+  | { kind: 'ipRules' | 'headers' };
+
+function caddyFacts(route: unknown): RouteFacts {
+  const facts: RouteFacts = { upstreams: [], forceHttps: false, basicAuth: false, ipRules: '', headers: '' };
+  const ip: string[] = [];
+  const headers: string[] = [];
+  const walk = (node: unknown, depth: number) => {
+    if (depth > 40 || node === null || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const n of node) walk(n, depth + 1); return; }
+    const o = node as Record<string, unknown>;
+    if (typeof o.dial === 'string') facts.upstreams.push(o.dial);
+    if (o.handler === 'authentication') facts.basicAuth = true;
+    if (o.handler === 'static_response') {
+      const loc = (o.headers as Record<string, unknown> | undefined)?.Location;
+      if (Array.isArray(loc) && loc.some((l) => typeof l === 'string' && l.startsWith('https://'))) facts.forceHttps = true;
+    }
+    if (o.handler === 'headers') headers.push(JSON.stringify(o));
+    if (o.handler === 'reverse_proxy' && o.headers) headers.push(JSON.stringify(o.headers));
+    for (const k of ['remote_ip', 'client_ip']) if (o[k] !== undefined) ip.push(JSON.stringify(o[k]));
+    for (const v of Object.values(o)) walk(v, depth + 1);
+  };
+  walk(route, 0);
+  facts.ipRules = ip.join('|');
+  facts.headers = headers.join('|');
+  return facts;
+}
+
+function nginxFacts(text: string): RouteFacts {
+  // One directive per entry, so "location / { proxy_pass …; }" on one line counts too.
+  const lines = text.split('\n').map((l) => l.replace(/#.*$/, '')).join('\n').split(/[;{}]/).map((l) => l.trim());
+  const upstreams = lines.flatMap((l) => {
+    const m = /^proxy_pass\s+\w+:\/\/([^/\s]+)/.exec(l);
+    return m ? [m[1]] : [];
+  });
+  return {
+    upstreams,
+    forceHttps: lines.some((l) => /^return\s+30[1278]\s+https:\/\//.test(l)),
+    basicAuth: lines.some((l) => /^auth_basic\s+(?!off\b)/.test(l)),
+    ipRules: lines.filter((l) => /^(allow|deny)\s/.test(l)).join('|'),
+    headers: lines.filter((l) => /^(add_header|proxy_set_header|more_set_headers)\s/.test(l)).join('|'),
+  };
+}
+
+function routeFacts(content: string): RouteFacts | null {
+  const s = content.trim();
+  if (!s) return null;
+  if (s.startsWith('{')) {
+    try { return caddyFacts(JSON.parse(s)); } catch { return null; }
+  }
+  return nginxFacts(s);
+}
+
+function splitHostPort(addr: string): [string, string] {
+  const i = addr.lastIndexOf(':');
+  return i > 0 ? [addr.slice(0, i), addr.slice(i + 1)] : [addr, ''];
+}
+
+/**
+ * What changed between two versions of a route, in terms a person set:
+ * the target or its port, Force HTTPS, a password, IP rules, headers.
+ * Empty when none of these changed (or the text cannot be read).
+ */
+export function describeConfigChange(before: string, after: string): ConfigChange[] {
+  const a = routeFacts(before);
+  const b = routeFacts(after);
+  if (!a || !b) return [];
+  const out: ConfigChange[] = [];
+  const from = a.upstreams.join(', ');
+  const to = b.upstreams.join(', ');
+  if (from !== to && from && to) {
+    const [ha, pa] = splitHostPort(a.upstreams[0]);
+    const [hb, pb] = splitHostPort(b.upstreams[0]);
+    if (a.upstreams.length === 1 && b.upstreams.length === 1 && ha === hb && pa && pb) out.push({ kind: 'port', from: pa, to: pb });
+    else out.push({ kind: 'upstream', from, to });
+  }
+  if (a.forceHttps !== b.forceHttps) out.push({ kind: 'forceHttps', on: b.forceHttps });
+  if (a.basicAuth !== b.basicAuth) out.push({ kind: 'basicAuth', on: b.basicAuth });
+  if (a.ipRules !== b.ipRules) out.push({ kind: 'ipRules' });
+  if (a.headers !== b.headers) out.push({ kind: 'headers' });
+  return out;
+}

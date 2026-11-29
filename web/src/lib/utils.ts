@@ -1,4 +1,24 @@
 import i18n from './i18n';
+import { clockTime, setClockLocale } from './attention';
+
+/** The dashboard language for dates and times: a German UI writes "22:42", whatever the browser says. */
+function lang(): string {
+  return i18n.resolvedLanguage || i18n.language || 'en';
+}
+
+// Times formatted outside React (the CA banner, problem lines) follow the language switcher too.
+setClockLocale(lang());
+i18n.on('languageChanged', () => setClockLocale(lang()));
+
+/** "14:20" today, otherwise "28.11., 14:20", in the dashboard language. */
+export function formatClock(iso: string): string {
+  return clockTime(iso, new Date(), lang());
+}
+
+/** Full date and time ("30.11.2026, 22:42"), in the dashboard language. */
+export function formatDateTime(iso: string): string {
+  return new Date(iso).toLocaleString(lang(), { dateStyle: 'medium', timeStyle: 'short' });
+}
 
 /**
  * Locale-aware compact relative time (e.g. "5m ago" / "vor 5 Min."). Uses

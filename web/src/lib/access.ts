@@ -17,6 +17,12 @@ export interface AccessDraft {
   authPassword: string;
   /** The server already stores a password for this domain. */
   passwordSet: boolean;
+  /**
+   * "Copy from domain…" picked a domain with a password: on save the API
+   * takes that domain's stored hash (the hash never reaches the browser).
+   * A typed password wins over it.
+   */
+  passwordFrom?: { id: number; fqdn: string };
   /** One IP or CIDR range per line. */
   allowlist: string;
   blocklist: string;
@@ -129,7 +135,7 @@ export function accessPatch(draft: AccessDraft, original: AccessDraft): AccessPa
   const patch: AccessPatch = {};
   if (!draft.authEnabled) {
     if (original.authEnabled) patch.basic_auth = null;
-  } else if (!original.authEnabled || draft.authUser.trim() !== original.authUser.trim() || draft.authPassword !== '') {
+  } else if (!original.authEnabled || draft.authUser.trim() !== original.authUser.trim() || draft.authPassword !== '' || !!draft.passwordFrom) {
     const auth: BasicAuth = { username: draft.authUser.trim() };
     if (draft.authPassword !== '') auth.password = draft.authPassword;
     patch.basic_auth = auth;
@@ -153,6 +159,65 @@ export function accessDirty(draft: AccessDraft, original: AccessDraft): boolean 
   return Object.keys(accessPatch(draft, original)).length > 0;
 }
 
+/**
+ * Which tab of the domain dialog holds the changes: response headers (and
+ * HSTS) live on Headers, everything else of the draft on Access.
+ */
+export function accessDirtyTabs(draft: AccessDraft, original: AccessDraft): { headers: boolean; access: boolean } {
+  const keys = Object.keys(accessPatch(draft, original));
+  return {
+    headers: keys.includes('custom_response_headers'),
+    access: keys.some((k) => k !== 'custom_response_headers'),
+  };
+}
+
+/** The dialog tab an accessErrors / accessErrorFromApi key belongs to. */
+export function accessErrorTab(key: string): 'headers' | 'access' {
+  return key === 'headers' || key.startsWith('header.') ? 'headers' : 'access';
+}
+
+/**
+ * The domain whose stored password the API should copy on save, when the
+ * draft still relies on it (auth on, no password typed).
+ */
+export function accessPasswordFrom(draft: AccessDraft): number | undefined {
+  return draft.authEnabled && draft.authPassword === '' && draft.passwordFrom ? draft.passwordFrom.id : undefined;
+}
+
+/**
+ * The Access tab of another domain copied into this draft: password
+ * protection, IP lists, rate limit and timeouts. Response headers belong to
+ * the Headers tab and stay as they are. The other domain's password comes
+ * along by reference (passwordFrom), since the browser never sees a hash.
+ */
+export function copyAccessFrom(current: AccessDraft, source: ProxyConfig | undefined, from: { id: number; fqdn: string }): AccessDraft {
+  const s = accessDraftFromConfig(source);
+  return {
+    ...current,
+    authEnabled: s.authEnabled,
+    authUser: s.authUser,
+    authPassword: '',
+    passwordFrom: s.authEnabled && s.passwordSet ? from : undefined,
+    allowlist: s.allowlist,
+    blocklist: s.blocklist,
+    rateLimit: s.rateLimit,
+    timeoutRead: s.timeoutRead,
+    timeoutWrite: s.timeoutWrite,
+    timeoutIdle: s.timeoutIdle,
+  };
+}
+
+/** Access settings worth copying: a password, IP lists, a rate limit or timeouts. */
+export function hasAccessSettings(pc: ProxyConfig | undefined): boolean {
+  return !!pc && (!!pc.basic_auth || (pc.ip_allowlist?.length ?? 0) > 0 || (pc.ip_blocklist?.length ?? 0) > 0
+    || !!pc.rate_limit || !!pc.timeout_read || !!pc.timeout_write || !!pc.timeout_idle);
+}
+
+/** Who may open the domain is limited: a password or an allow list. */
+export function isProtected(pc: ProxyConfig | undefined): boolean {
+  return !!pc?.basic_auth || (pc?.ip_allowlist?.length ?? 0) > 0;
+}
+
 const headerNameRe = /^[A-Za-z0-9_-]+$/;
 // eslint-disable-next-line no-control-regex
 const badValueRe = /[\u0000-\u001f\u007f\\]/;
@@ -173,7 +238,7 @@ export function accessErrors(draft: AccessDraft): Record<string, string> {
     const user = draft.authUser.trim();
     if (user === '') errors.authUser = 'access.errUserRequired';
     else if (user.includes(':')) errors.authUser = 'access.errUserColon';
-    if (draft.authPassword === '' && !draft.passwordSet) errors.authPassword = 'access.errPasswordRequired';
+    if (draft.authPassword === '' && !draft.passwordSet && !draft.passwordFrom) errors.authPassword = 'access.errPasswordRequired';
     else if (new TextEncoder().encode(draft.authPassword).length > MAX_PASSWORD_BYTES) errors.authPassword = 'access.errPasswordLong';
   }
   if (invalidIpEntries(draft.allowlist).length > 0) errors.allowlist = 'access.errIpList';

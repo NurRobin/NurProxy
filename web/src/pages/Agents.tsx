@@ -1,14 +1,15 @@
 import { Fragment, useState, useCallback, useEffect, useRef } from 'react';
 import i18n from '../lib/i18n';
-import { usePolling } from '../lib/usePolling';
+import { usePolling, useTick } from '../lib/usePolling';
 import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { Check, ChevronLeft, ChevronRight, CircleCheck, Copy, History, Plus, X } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, CircleCheck, Copy, History, Plus, RotateCw, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { refreshAttention } from '../lib/attention';
 import type { Agent, Zone, Server, Domain, ProxyPermissions, RuntimeEnv, RemediationStep, UpgradeRollout } from '../lib/types';
 import { CommandBlock } from '../components/CommandBlock';
-import { domainFqdn, formatRelativeTime } from '../lib/utils';
+import { domainFqdn, formatDateTime, formatRelativeTime } from '../lib/utils';
+import { cannotApply, effectiveDomainStatus } from '../lib/status';
 import { copyText } from '../lib/clipboard';
 import { cn } from '../lib/cn';
 import StatusBadge from '../components/StatusBadge';
@@ -28,10 +29,10 @@ import LogTailViewer, { LogLinks } from '../components/LogTailViewer';
 import RecoveryPanel from '../components/RecoveryPanel';
 import { AgentUpgradePanel, UpgradeRolloutPanel } from '../components/AgentUpgrade';
 import AddAgentPanel, { ApproveAgentDialog, DdnsIntervalField, DnsModeToggle, ZonePicker } from '../components/AddAgentPanel';
-import { isPrerelease, outdatedAgents, rolloutRunning } from '../lib/upgrade';
+import { isPrerelease, outdatedAgents, rolloutRunning, updateOnHost } from '../lib/upgrade';
 import { AGENT_UNINSTALL_COMMAND, fqdnInZone, fqdnTaken, normalizeFqdn } from '../lib/install';
 import {
-  agentErrorInfo, agentProblem, agentRef, isOwnAgentLog, portCheckCommand, problemRank, proxyDown, resolveAgentRef,
+  agentErrorInfo, agentProblem, agentRef, isOwnAgentLog, portCheckCommand, problemRank, proxyDown, resolveAgentRef, secondsUntil,
   type AgentProblem,
 } from '../lib/recovery-ui';
 
@@ -194,6 +195,16 @@ export default function Agents() {
 
   const selected = agents.find((a) => a.id === selectedId) ?? null;
 
+  // "Approve edge9" on the Overview links here with &approve=1: open the dialog
+  // right away, then drop the flag so a reload does not open it again.
+  const wantApprove = searchParams.get('approve') === '1';
+  useEffect(() => {
+    if (!wantApprove || agents.length === 0) return;
+    const target = resolveAgentRef(agents, wantAgent);
+    if (target?.status === 'pending') setAdoptAgent(target);
+    setParam('approve', null);
+  }, [wantApprove, agents, wantAgent, setParam]);
+
   // An alert about open issues links here with #agent-recovery: once that
   // agent's detail is on screen, bring its diagnoses into view (once per link).
   const { hash, key: locationKey } = useLocation();
@@ -347,7 +358,7 @@ export default function Agents() {
   // Versions are only known for agents that report right now.
   const reachable = agents.filter((a) => a.status === 'adopted');
   const reachableCurrent = reachable.length > 0 && !reachable.some((a) => a.version_status === 'outdated');
-  const someUnreachable = agents.some((a) => a.status === 'offline' || a.status === 'error');
+  const unreachableCount = agents.filter((a) => a.status === 'offline' || a.status === 'error').length;
   const running = rolloutRunning(rollout);
   const showRollout = rollout !== null && (running || rollout.id !== dismissedRolloutId);
   const problemCounts = Object.fromEntries(
@@ -370,6 +381,7 @@ export default function Agents() {
   const empty = agents.length === 0;
   const openAdd = () => setParam('add', '1');
   const selectedProxyDown = !!selected && proxyDown(selected);
+  const proxyCalloutShown = !!selected && selected.status !== 'pending' && selected.status !== 'offline' && selected.proxy_mode !== 'existing' && (selectedProxyDown || !!selected.last_error);
 
   return (
     <div className="space-y-6">
@@ -397,7 +409,9 @@ export default function Agents() {
           ) : outdated.length === 0 && reachableCurrent && (
             <p className="flex items-center gap-1.5 text-sm text-fg-muted">
               <CircleCheck className="h-4 w-4 text-success-fg" aria-hidden="true" />
-              {t(someUnreachable ? 'agents.versionsCurrentOnline' : 'agents.versionsCurrent')}
+              {t('agents.versionsCurrent')}
+              {/* Offline agents report no version: said as a footnote, the headline stays the same. */}
+              {unreachableCount > 0 && <span className="text-xs text-fg-faint">· {t('agents.versionsOfflineNote', { count: unreachableCount })}</span>}
             </p>
           ))}
           {!empty && (
@@ -539,7 +553,7 @@ export default function Agents() {
                 {selected.status === 'offline' && (
                   <OfflineCallout agent={selected} domainCount={agentDomains(selected).length} />
                 )}
-                {selected.status !== 'pending' && selected.status !== 'offline' && selected.proxy_mode !== 'existing' && (selectedProxyDown || selected.last_error) && (
+                {proxyCalloutShown && (
                   <ProxyProblemCallout agent={selected} down={selectedProxyDown} domainCount={agentDomains(selected).length} />
                 )}
                 {selected.status !== 'pending' && selected.dns_error && (
@@ -555,7 +569,7 @@ export default function Agents() {
                     <dl className="space-y-2 text-sm">
                       <Row label={t('agents.ip')} value={selected.public_ip ? <span className="font-mono text-xs">{selected.public_ip}</span> : '—'} />
                       <Row label={t('agents.version')} value={selected.version ? <span className="font-mono text-xs">{selected.version}</span> : '—'} />
-                      <Row label={t('agents.registered')} value={<span title={new Date(selected.created_at).toLocaleString()}>{seen(selected.created_at)}</span>} />
+                      <Row label={t('agents.registered')} value={<span title={formatDateTime(selected.created_at)}>{seen(selected.created_at)}</span>} />
                       <Row label={t('agents.lastSeen')} value={seen(selected.last_seen)} />
                     </dl>
                   </div>
@@ -630,7 +644,8 @@ export default function Agents() {
                         <Row label={t('agents.lastSeen')} value={seen(selected.last_seen)} />
                         <Row label={t('agents.id')} value={<CopyId id={selected.id} />} />
                       </dl>
-                      <LogLinks agent={selected} className="mt-3 flex flex-wrap gap-2" />
+                      {/* The proxy callout above already offers the logs. */}
+                      {!proxyCalloutShown && <LogLinks agent={selected} className="mt-3 flex flex-wrap gap-2" />}
                       <div className="mt-3 flex items-start gap-1">
                         <Checkbox
                           label={t('agents.autoReconcile')}
@@ -674,12 +689,12 @@ export default function Agents() {
                             </div>
                             <ul className="mt-3 divide-y divide-border rounded-lg border border-border">
                               {list.map((d) => (
-                                <li key={d.id} className="flex items-center justify-between gap-3 px-3 py-2 text-sm">
+                                <li key={d.id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-2 text-sm">
                                   <Link to={`/domains?edit=${encodeURIComponent(d.id)}`} className="min-w-0 truncate text-fg hover:text-accent hover:underline">
                                     {domainName(d)}
                                   </Link>
                                   {!notServing ? (
-                                    <StatusBadge status={d.status} />
+                                    <StatusBadge status={effectiveDomainStatus(d, cannotApply(selected) ? 'not_applied' : 'served')} />
                                   ) : d.active_server_id && d.active_server_id !== d.server_id ? (
                                     <span className="whitespace-nowrap rounded-full bg-info-soft px-2.5 py-0.5 text-xs font-medium text-info-fg">{t('agents.offline.onBackup')}</span>
                                   ) : (
@@ -839,10 +854,13 @@ function ListRow({ agent, active, onClick }: { agent: Agent; active: boolean; on
   const warnRow = tone === 'warning';
   // The FQDN usually just repeats the name ("edge1" / "edge1.example.com").
   const showFqdn = !!agent.fqdn && agent.fqdn !== agent.name && !agent.fqdn.startsWith(agent.name + '.');
+  // The dot next to it says online or not; the value alone is enough. The
+  // version only shows when it differs from the orchestrator's (ahead); an
+  // outdated one gets its chip.
   const details = [
     showFqdn ? agent.fqdn : null,
-    agent.last_seen ? t('agents.seenAgo', { when: formatRelativeTime(agent.last_seen) }) : t('agents.neverSeen'),
-    agent.version ?? null,
+    agent.last_seen ? formatRelativeTime(agent.last_seen) : t('agents.neverSeen'),
+    agent.version_status === 'ahead' && agent.version ? agent.version : null,
   ].filter(Boolean);
   const issues = agent.open_issues ?? 0;
   return (
@@ -869,20 +887,28 @@ function ListRow({ agent, active, onClick }: { agent: Agent; active: boolean; on
         {pending && <StatusBadge status="pending" />}
         {p === 'offline' && <StatusBadge status="offline" />}
         {p === 'error' && (
-          <Chip tone="danger">
+          <Chip tone="danger" dot>
             {proxyDown(agent) ? t('agents.state.proxyDown') : issues > 0 ? t('agents.issues', { count: issues }) : t('status.error')}
           </Chip>
         )}
-        {p === 'degraded' && <Chip>{t('status.degraded')}</Chip>}
-        {agent.version_status === 'outdated' && <Chip>{t('agents.versionStatus.outdated')}</Chip>}
+        {p === 'degraded' && <Chip dot>{cannotApply(agent) ? t('attention.cantApplyShort') : t('status.degraded')}</Chip>}
+        {agent.version_status === 'outdated' && <Chip tone="neutral">{t(updateOnHost(agent) ? 'agents.updateOnHost' : 'agents.updateAvailable')}</Chip>}
       </span>
     </button>
   );
 }
 
-function Chip({ children, tone = 'warning' }: { children: React.ReactNode; tone?: 'warning' | 'danger' }) {
+const CHIP_TONE = {
+  danger: 'bg-danger-soft text-danger-fg',
+  warning: 'bg-warning-soft text-warning-fg',
+  neutral: 'bg-surface-2 text-fg-muted',
+} as const;
+
+// A state chip carries a dot like StatusBadge ("Offline"), so every state in the list reads the same.
+function Chip({ children, tone = 'warning', dot = false }: { children: React.ReactNode; tone?: keyof typeof CHIP_TONE; dot?: boolean }) {
   return (
-    <span className={cn('rounded-full px-2 py-0.5 text-xs font-medium', tone === 'danger' ? 'bg-danger-soft text-danger-fg' : 'bg-warning-soft text-warning-fg')}>
+    <span className={cn('inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-xs font-medium', CHIP_TONE[tone])}>
+      {dot && <span className={cn('h-1.5 w-1.5 rounded-full', tone === 'danger' ? 'bg-danger' : 'bg-warning')} aria-hidden="true" />}
       {children}
     </span>
   );
@@ -1007,6 +1033,7 @@ function OfflineCallout({ agent, domainCount }: { agent: Agent; domainCount: num
 function ProxyProblemCallout({ agent, down, domainCount }: { agent: Agent; down: boolean; domainCount: number }) {
   const { t } = useTranslation();
   const info = agentErrorInfo(agent.last_error);
+  const retry = agent.proxy_retry ?? null;
   const ports = info.kind === 'port_in_use' || info.kind === 'port_denied' ? info.ports : [];
   const body = info.kind === 'port_in_use' ? t('agents.proxyErr.portInUse', { ports: ports.map((p) => ':' + p).join(', ') })
     : info.kind === 'port_denied' ? t('agents.proxyErr.portDenied', { ports: ports.map((p) => ':' + p).join(', ') })
@@ -1018,13 +1045,19 @@ function ProxyProblemCallout({ agent, down, domainCount }: { agent: Agent; down:
       <Callout tone="danger" title={down ? t('agents.proxyErr.title') : t('agents.agentError')}>
         {down && domainCount > 0 && <p>{t('agents.proxyErr.domains', { count: domainCount })}</p>}
         {body && <p className={down && domainCount > 0 ? 'mt-1' : undefined}>{body}</p>}
-        {info.kind === 'port_in_use' && (
-          <div className="mt-3"><CommandBlock text={portCheckCommand(ports)} label={t('agents.proxyErr.whoHoldsPort')} /></div>
-        )}
-        {/* The agent does not restart its proxy on a timer, so say what brings it back. */}
-        {down && (
-          <div className="mt-3"><CommandBlock text={AGENT_RESTART_COMMAND} label={t('agents.proxyErr.thenRestart')} /></div>
-        )}
+        {down && retry && <RetryLine retry={retry} />}
+        {/* While the agent retries on its own, the host commands are the fallback, folded away. */}
+        {(info.kind === 'port_in_use' || down) && (retry ? (
+          <details className="group mt-3">
+            <summary className="flex min-h-8 cursor-pointer list-none items-center gap-1 text-sm font-medium [&::-webkit-details-marker]:hidden">
+              <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
+              {t('agents.proxyErr.fixByHand')}
+            </summary>
+            <HostCommands ports={ports} portInUse={info.kind === 'port_in_use'} down={down} retrying />
+          </details>
+        ) : (
+          <HostCommands ports={ports} portInUse={info.kind === 'port_in_use'} down={down} />
+        ))}
         {info.kind !== 'unknown' && agent.last_error && (
           <details className="mt-2 text-xs">
             <summary className="cursor-pointer font-medium">{t('agents.proxyErr.raw')}</summary>
@@ -1034,6 +1067,38 @@ function ProxyProblemCallout({ agent, down, domainCount }: { agent: Agent; down:
         <LogLinks agent={agent} className="mt-3 flex flex-wrap gap-2" />
       </Callout>
     </div>
+  );
+}
+
+// HostCommands are the SSH way back: who holds the port, then restart the agent.
+function HostCommands({ ports, portInUse, down, retrying = false }: { ports: number[]; portInUse: boolean; down: boolean; retrying?: boolean }) {
+  const { t } = useTranslation();
+  return (
+    <>
+      {portInUse && (
+        <div className="mt-3"><CommandBlock text={portCheckCommand(ports)} label={t('agents.proxyErr.whoHoldsPort')} /></div>
+      )}
+      {down && (
+        <div className="mt-3"><CommandBlock text={AGENT_RESTART_COMMAND} label={t(retrying ? 'agents.proxyErr.restartNow' : 'agents.proxyErr.thenRestart')} /></div>
+      )}
+    </>
+  );
+}
+
+// RetryLine: the agent starts its proxy again by itself. "Retrying · attempt 3 · next in 20 s", ticking down.
+function RetryLine({ retry }: { retry: NonNullable<Agent['proxy_retry']> }) {
+  const { t } = useTranslation();
+  useTick(1000);
+  const next = secondsUntil(retry.next_at);
+  return (
+    <p className="mt-2 flex items-center gap-1.5 text-sm font-medium" role="status">
+      <RotateCw className="h-3.5 w-3.5 flex-shrink-0 animate-spin [animation-duration:3s]" aria-hidden="true" />
+      {[
+        t('agents.proxyErr.retrying'),
+        t('agents.proxyErr.attempt', { n: retry.attempts }),
+        next !== null && (next > 0 ? t('agents.proxyErr.nextIn', { seconds: next }) : t('agents.proxyErr.nextNow')),
+      ].filter(Boolean).join(' · ')}
+    </p>
   );
 }
 

@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ChevronLeft, ChevronDown, ChevronRight, FileCode, RotateCcw, History, LayoutGrid, Code, Save, X, Search, Pencil, Copy, MousePointerClick, Pin } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import type { TFunction } from 'i18next';
 import type { Agent, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, Domain, Server, Zone } from '../lib/types';
 import { formatRelativeTime, domainFqdn } from '../lib/utils';
 import { refreshAttention } from '../lib/attention';
@@ -10,9 +11,11 @@ import { usePolling } from '../lib/usePolling';
 import { useUnsavedGuard } from '../lib/useUnsavedGuard';
 import { copyText } from '../lib/clipboard';
 import { cn } from '../lib/cn';
-import { diffLines, diffStats, errorLine, prettyContent } from '../lib/diff';
+import { describeConfigChange, diffLines, diffStats, errorLine, prettyContent } from '../lib/diff';
+import { changeText, outcomeReported, toastOutcome, waitForApply } from '../lib/artifact-apply';
 import ArtifactStatusBadge from '../components/ArtifactStatusBadge';
 import DiffView, { CodeEditor, CodeView } from '../components/DiffView';
+import { ResetToSettingsDialog } from '../components/ResetToSettingsDialog';
 import Modal from '../components/Modal';
 import EmptyState from '../components/EmptyState';
 import Button, { Spinner } from '../components/Button';
@@ -75,6 +78,27 @@ function sourceLabelKey(a: ConfigArtifact): string {
   return isPinned(a) ? 'config.source.pinned' : `config.source.${a.source}`;
 }
 
+/** The source of an artifact in words; "Manual" explains itself in a tooltip. */
+function SourceLabel({ artifact }: { artifact: ConfigArtifact }) {
+  const { t } = useTranslation();
+  const manual = artifact.source !== 'generated';
+  return <span title={manual ? t('config.manualTip') : undefined}>{t(sourceLabelKey(artifact))}</span>;
+}
+
+/**
+ * Why a domain's route is manual, from the newest version at or below the live
+ * one that made it so: a raw edit, a restored version, a kept host change.
+ */
+function pinSource(versions: ConfigArtifactVersion[], live: number, t: TFunction): string {
+  for (const v of [...versions].sort((a, b) => b.version - a.version)) {
+    if (v.version > live) continue;
+    const { code, params } = parseNote(v.note);
+    if (code === 'raw_edit' || code === 'accept_drift' || code === 'bulk_accept_drift' || code === 'adopted') return t(`config.pinnedSource.${code}`);
+    if (code === 'rollback') return t('config.pinnedSource.rollback', { version: params.get('version') ?? '' });
+  }
+  return t('config.source.pinned');
+}
+
 export default function Config() {
   const { t } = useTranslation();
   const toast = useToast();
@@ -100,6 +124,9 @@ export default function Config() {
 
   const selectedId = params.get('artifact');
   const driftedOnly = params.get('drift') === '1';
+  // ?edit=1 (the domain dialog's "Edit in Config") opens the raw editor once;
+  // the parameter is dropped right after, so a reload does not reopen it.
+  const wantEdit = params.get('edit') === '1';
 
   const updateParams = useCallback((patch: Record<string, string | null>) => {
     setParams((prev) => {
@@ -153,7 +180,7 @@ export default function Config() {
       const prev = prevStates.current;
       if (prev) {
         for (const a of arts) {
-          if (prev.get(a.id) !== 'applying') continue;
+          if (prev.get(a.id) !== 'applying' || outcomeReported(a.id, a.live_version)) continue;
           if (a.apply_state === 'live') toast.success(t('config.appliedToast', { agent: name(a.agent_id) }));
           else if (a.apply_state === 'apply_failed') toast.error(t('config.applyFailedToast', { agent: name(a.agent_id) }));
         }
@@ -378,10 +405,6 @@ export default function Config() {
               <div className="space-y-4">
                 {agentGroups.map((ag) => {
                   const agentCollapsed = collapsed.has(ag.agentId);
-                  // A server sub-header only earns its row when it separates
-                  // something: with one server the name moves into each row's
-                  // subline instead.
-                  const splitByServer = ag.servers.length > 1;
                   return (
                     <section key={ag.agentId}>
                       <button
@@ -399,29 +422,19 @@ export default function Config() {
                         <span className="ml-auto shrink-0 rounded-full bg-surface-2 px-2 py-0.5 text-xs tabular-nums text-fg-muted">{ag.items.length}</span>
                       </button>
                       {!agentCollapsed && (
-                        <div className="mt-1.5 space-y-3">
-                          {ag.servers.map((sg) => (
-                            <div key={sg.key}>
-                              {splitByServer && (
-                                <p className="mb-1.5 flex items-center gap-1.5 pl-5 text-xs font-medium text-fg-muted">
-                                  <span className="truncate">{sg.label}</span>
-                                  <span className="tabular-nums">· {sg.items.length}</span>
-                                </p>
-                              )}
-                              <div className="space-y-2">
-                                {sg.items.map((a) => (
-                                  <ArtifactRow
-                                    key={a.id}
-                                    active={selectedId === a.id}
-                                    artifact={a}
-                                    label={labelFor(a)}
-                                    server={!splitByServer && sg.key !== '__other__' ? sg.label : undefined}
-                                    onClick={() => requestSelect(a.id)}
-                                  />
-                                ))}
-                              </div>
-                            </div>
-                          ))}
+                        // One row layout for every agent: the server is named in
+                        // each row's subline; rows are ordered by server.
+                        <div className="mt-1.5 space-y-2">
+                          {ag.servers.flatMap((sg) => sg.items.map((a) => (
+                            <ArtifactRow
+                              key={a.id}
+                              active={selectedId === a.id}
+                              artifact={a}
+                              label={labelFor(a)}
+                              server={sg.key !== '__other__' ? sg.label : undefined}
+                              onClick={() => requestSelect(a.id)}
+                            />
+                          )))}
                         </div>
                       )}
                     </section>
@@ -452,6 +465,8 @@ export default function Config() {
                 onBack={() => requestSelect(null)}
                 onChanged={fetchData}
                 onDirtyChange={setRawDirty}
+                startEditing={wantEdit}
+                onEditStarted={() => updateParams({ edit: null })}
               />
             )}
           </div>
@@ -489,12 +504,11 @@ function ArtifactRow({
 }: {
   artifact: ConfigArtifact;
   label: ArtifactLabel;
-  /** Server name, shown in the subline when there is no server sub-header. */
+  /** Server name, shown in the subline. */
   server?: string;
   active: boolean;
   onClick: () => void;
 }) {
-  const { t } = useTranslation();
   // Only states that need attention get a badge; a healthy, enabled artifact is
   // the normal case and stays quiet so drift stands out in a long list.
   const flagged = artifact.apply_state !== 'live' || !artifact.enabled;
@@ -504,8 +518,8 @@ function ArtifactRow({
     label.upstream ? `→ ${label.upstream}` : undefined,
     label.dir,
     server,
-    artifact.source !== 'generated' ? t(sourceLabelKey(artifact)) : undefined,
   ].filter(Boolean).join(' · ');
+  const manual = artifact.source !== 'generated';
   return (
     <button
       onClick={onClick}
@@ -522,7 +536,10 @@ function ArtifactRow({
     >
       <div className="min-w-0">
         <p className={cn('truncate text-sm font-medium text-fg', label.mono && 'font-mono')}>{label.title}</p>
-        <p className="truncate text-xs text-fg-muted">{meta}</p>
+        <p className="truncate text-xs text-fg-muted">
+          {meta}
+          {manual && <>{meta && ' · '}<SourceLabel artifact={artifact} /></>}
+        </p>
       </div>
       {flagged && <ArtifactStatusBadge state={artifact.apply_state} enabled={artifact.enabled} />}
     </button>
@@ -608,6 +625,8 @@ function ArtifactDetail({
   onBack,
   onChanged,
   onDirtyChange,
+  startEditing: startInEditor = false,
+  onEditStarted,
 }: {
   artifact: ConfigArtifact;
   label: ArtifactLabel;
@@ -618,6 +637,10 @@ function ArtifactDetail({
   onChanged: () => void;
   /** Reports whether the raw editor holds unsaved changes. */
   onDirtyChange: (dirty: boolean) => void;
+  /** Open the raw editor right away (the "Edit in Config" link). */
+  startEditing?: boolean;
+  /** Called once the editor was opened for startEditing. */
+  onEditStarted?: () => void;
 }) {
   const { t } = useTranslation();
   const toast = useToast();
@@ -626,6 +649,7 @@ function ArtifactDetail({
   const [busy, setBusy] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [pending, setPending] = useState<PendingChange | null>(null);
+  const [resetOpen, setResetOpen] = useState(false);
 
   // §6 mask: toggle between the structured Form view and the Raw text. Only
   // nginx has a structured view; the toggle is hidden for other backends.
@@ -658,6 +682,7 @@ function ArtifactDetail({
     setEditing(false);
     setSaveError(null);
     setPending(null);
+    setResetOpen(false);
   }, [artifact.id]);
 
   const loadMask = useCallback(async () => {
@@ -685,6 +710,15 @@ function ArtifactDetail({
     setView('raw');
   }
 
+  // Declared after the reset above, so a link that asks for the editor wins.
+  useEffect(() => {
+    if (!startInEditor) return;
+    if (!artifact.drifted) startEditing();
+    onEditStarted?.();
+    // Only when the link asks for it, not on every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [startInEditor, artifact.id]);
+
   const draftError = editing ? editorError(artifact.backend, draft, t) : null;
   const draftUnchanged = editing && sameContent(draft, artifact.content);
   // The line an error points at: marked in the editor gutter; a server-side
@@ -696,7 +730,30 @@ function ArtifactDetail({
   useEffect(() => { onDirtyChange(dirty); }, [dirty, onDirtyChange]);
   useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
   const [cancelAsk, setCancelAsk] = useState(false);
-  const cancelEditing = () => { if (dirty) setCancelAsk(true); else setEditing(false); };
+  const cancelEditing = useCallback(() => { if (dirty) setCancelAsk(true); else setEditing(false); }, [dirty]);
+  // Esc cancels the edit from anywhere on the page, not only inside the
+  // textarea (which handles it itself), unless a dialog is open.
+  const dialogOpen = cancelAsk || historyOpen || pending !== null || resetOpen;
+  useEffect(() => {
+    if (!editing || dialogOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      e.preventDefault();
+      // After this key is handled, so the discard prompt it may open does not
+      // see the same Escape.
+      setTimeout(cancelEditing, 0);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [editing, dialogOpen, cancelEditing]);
+
+  // One toast per change: it waits for the agent's confirmation in the
+  // background (the header shows "Applying…" meanwhile) and then says how it
+  // ended, "Version 3 saved · live on edge1".
+  const reportApply = (version: number, what: string) => {
+    void waitForApply(artifact.id, version, { agentOffline: agent?.status === 'offline' })
+      .then((outcome) => { toastOutcome(toast, t, what, agentName, outcome); onChanged(); });
+  };
 
   async function handleSaveRaw() {
     if (draftError || draftUnchanged || busy) return;
@@ -704,7 +761,7 @@ function ArtifactDetail({
     setSaveError(null);
     try {
       const ver = await api.editArtifactContent(artifact.id, draft);
-      toast.success(t('config.saved', { v: ver.version, agent: agentName }));
+      reportApply(ver.version, t('config.done.saved', { v: ver.version }));
       setEditing(false);
       onChanged();
       void refreshAttention();
@@ -745,7 +802,7 @@ function ArtifactDetail({
       run: async () => {
         try {
           const ver = await api.rollbackArtifact(artifact.id, v.version);
-          toast.success(t('config.restored', { n: v.version, v: ver.version, agent: agentName }));
+          reportApply(ver.version, t('config.done.restored', { n: v.version, v: ver.version }));
           setPending(null);
           setHistoryOpen(false);
           onChanged();
@@ -770,6 +827,8 @@ function ArtifactDetail({
         try {
           const ver = await api.acceptArtifact(artifact.id);
           toast.success(t('config.kept', { v: ver.version }));
+          // Keeping what the host runs needs no apply.
+          waitForApply(artifact.id, ver.version, { timeoutMs: 0 }).catch(() => {});
           setPending(null);
           onChanged();
           void refreshAttention();
@@ -791,8 +850,8 @@ function ArtifactDetail({
         : undefined,
       run: async () => {
         try {
-          await api.rejectArtifact(artifact.id);
-          toast.success(t('config.overwritten', { agent: agentName }));
+          const res = await api.rejectArtifact(artifact.id);
+          reportApply(res.live_version, t('config.done.overwritten'));
           setPending(null);
           onChanged();
           void refreshAttention();
@@ -803,43 +862,9 @@ function ArtifactDetail({
     });
   }
 
-  // askReset shows what the reset would put on the host, like every other
-  // change: the route rendered from the domain's settings next to the pinned
-  // one. File backends are rendered by the agent, so there is no exact preview.
-  async function askReset() {
-    setBusy(true);
-    let preview: { content: string; exact: boolean };
-    try {
-      preview = await api.previewResetArtifactToModel(artifact.id);
-    } catch (err) {
-      toast.error(errMessage(err, t('config.resetFailed')));
-      return;
-    } finally {
-      setBusy(false);
-    }
-    const notes: ReactNode[] = [t('config.resetBody', { domain: label.title, n: artifact.live_version })];
-    if (!preview.exact) notes.push(t('config.resetNoPreview', { agent: agentName }));
-    setPending({
-      title: t('config.resetTitle'),
-      confirmLabel: t('config.resetToModel'),
-      notes,
-      diff: preview.exact
-        ? { before: artifact.content, after: preview.content, beforeLabel: curLabel, afterLabel: t('config.fromSettings') }
-        : undefined,
-      run: async () => {
-        try {
-          await api.resetArtifactToModel(artifact.id);
-          toast.success(t('config.resetDone', { agent: agentName }));
-          setPending(null);
-          onChanged();
-          setMask(null);
-          void refreshAttention();
-        } catch (err) {
-          toast.error(errMessage(err, t('config.resetFailed')));
-        }
-      },
-    });
-  }
+  // The reset shows what it would put on the host before it happens, in the
+  // same dialog the domain dialog uses.
+  const askReset = () => setResetOpen(true);
 
   async function handleCopyChecksum() {
     if (await copyText(artifact.checksum)) toast.success(t('config.checksumCopied'));
@@ -869,7 +894,7 @@ function ArtifactDetail({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <h2 className={cn('min-w-0 text-lg font-semibold tracking-normal text-fg [overflow-wrap:anywhere]', label.mono && 'font-mono')}>
+            <h2 className={cn('min-w-0 text-lg font-semibold tracking-normal text-fg [overflow-wrap:anywhere]', label.mono && 'font-mono')} title={artifact.target.path}>
               {artifact.domain_id != null ? (
                 <Link to={`/domains?edit=${artifact.domain_id}`} className="hover:text-accent hover:underline" title={t('config.openDomain')}>
                   {label.title}
@@ -878,11 +903,11 @@ function ArtifactDetail({
             </h2>
             <ArtifactStatusBadge state={artifact.apply_state} enabled={artifact.enabled} />
           </div>
-          {label.title !== artifact.target.path && (
+          {artifact.target.kind !== 'caddy-route' && label.title !== artifact.target.path && (
             <p className="mt-0.5 font-mono text-xs text-fg-muted [overflow-wrap:anywhere]" title={t('config.fullName')}>{artifact.target.path}</p>
           )}
           <p className="mt-1 text-sm text-fg-muted">
-            <span className="font-mono">{agentName}</span> · {artifact.backend} · {t(sourceLabelKey(artifact))} · {t('config.versionN', { n: artifact.live_version })}
+            <span className="font-mono">{agentName}</span> · <SourceLabel artifact={artifact} /> · {t('config.versionN', { n: artifact.live_version })}
           </p>
           {artifact.apply_state === 'applying' && (
             <p className="mt-1 flex items-center gap-1.5 text-sm text-info-fg" role="status">
@@ -902,7 +927,7 @@ function ArtifactDetail({
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-sm text-warning-fg">
           <span className="flex min-w-0 items-center gap-2">
             <Pin className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>{t('config.pinnedBody', { domain: label.title })}</span>
+            <span><strong className="font-semibold" title={t('config.manualTip')}>{pinSource(versions, artifact.live_version, t)}</strong>: {t('config.pinnedBody', { domain: label.title })}</span>
           </span>
           <Button variant="secondary" size="sm" onClick={askReset} disabled={busy}>
             <RotateCcw className="h-3.5 w-3.5" />
@@ -1002,7 +1027,13 @@ function ArtifactDetail({
                 onChange={(e) => { setDraft(e.target.value); setSaveError(null); }}
                 onKeyDown={(e) => {
                   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); handleSaveRaw(); }
-                  else if (e.key === 'Escape') { e.preventDefault(); cancelEditing(); }
+                  else if (e.key === 'Escape') {
+                    // Stop here: the discard prompt this opens listens for
+                    // Escape on the document and would close on this same key.
+                    e.preventDefault();
+                    e.stopPropagation();
+                    cancelEditing();
+                  }
                 }}
                 spellCheck={false}
                 autoFocus
@@ -1035,7 +1066,10 @@ function ArtifactDetail({
 
       <dl className="mt-5 grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-6 gap-y-2 border-t border-border pt-4 text-sm">
         <dt className="text-fg-muted">{t('config.target')}</dt>
-        <dd className="text-fg">{t(`config.kind.${artifact.target.kind}`, { defaultValue: artifact.target.kind })}</dd>
+        <dd className="text-fg">
+          {t(`config.kind.${artifact.target.kind}`, { defaultValue: artifact.target.kind })}
+          {artifact.target.kind !== 'caddy-route' && ` · ${artifact.backend}`}
+        </dd>
         <dt className="text-fg-muted">{t('config.checksum')}</dt>
         <dd className="flex min-w-0 items-center gap-1">
           <span className="truncate font-mono text-xs text-fg" title={artifact.checksum}>{artifact.checksum.slice(0, 16)}</span>
@@ -1071,6 +1105,12 @@ function ArtifactDetail({
       </Modal>
 
       <ConfirmChange change={pending} onClose={() => setPending(null)} />
+      <ResetToSettingsDialog
+        artifactId={artifact.id}
+        open={resetOpen}
+        onClose={() => setResetOpen(false)}
+        onDone={() => { setResetOpen(false); onChanged(); setMask(null); void refreshAttention(); }}
+      />
       <ConfirmDialog
         open={cancelAsk}
         onClose={() => setCancelAsk(false)}
@@ -1340,14 +1380,20 @@ const LEGACY_NOTES: Record<string, string> = {
 
 const NOTE_CODES = new Set(['apply', 'initial_apply', 'adopted', 'accept_drift', 'bulk_accept_drift', 'raw_edit', 'rollback', 'reset_to_model']);
 
-function versionNoteText(note: string | undefined, t: (k: string, o?: Record<string, unknown>) => string): string {
-  if (!note) return '';
+/** A version note as its code and parameters; code '' for a note that is not one. */
+function parseNote(note: string | undefined): { code: string; params: URLSearchParams } {
+  if (!note) return { code: '', params: new URLSearchParams() };
   let coded = LEGACY_NOTES[note] ?? note;
   const legacyRollback = note.match(/^rollback to version (\d+)( \(pinned, generated → manual\))?$/);
   if (legacyRollback) coded = `rollback?version=${legacyRollback[1]}${legacyRollback[2] ? '&pinned=1' : ''}`;
   const [code, query = ''] = coded.split('?', 2);
-  if (!NOTE_CODES.has(code)) return note;
-  const params = new URLSearchParams(query);
+  return NOTE_CODES.has(code) ? { code, params: new URLSearchParams(query) } : { code: '', params: new URLSearchParams() };
+}
+
+function versionNoteText(note: string | undefined, t: (k: string, o?: Record<string, unknown>) => string): string {
+  if (!note) return '';
+  const { code, params } = parseNote(note);
+  if (!code) return note;
   const text = t(`config.note.${code}`, { version: params.get('version') ?? '' });
   return params.get('pinned') === '1' ? `${text} · ${t('config.note.pinned')}` : text;
 }
@@ -1404,9 +1450,16 @@ function VersionHistory({
   return (
     <div className="space-y-4">
       <ul className={cn('space-y-2', comparable && 'max-h-64 overflow-y-auto')}>
-        {versions.map((v) => {
+        {versions.map((v, i) => {
           const who = actorLabel(v.actor, agentNameById, t('config.unknownActor'));
-          const what = versionNoteText(v.note, t) || t(`config.source.${v.source}`);
+          const note = versionNoteText(v.note, t) || t(`config.source.${v.source}`);
+          // The reason, read from what changed against the version before
+          // ("Force HTTPS on"): for a change applied from the domain's
+          // settings it replaces "Applied on the host", otherwise it follows the note.
+          const older = versions[i + 1];
+          const reason = older ? changeText(describeConfigChange(older.content, v.content), t) : '';
+          const fromSettings = parseNote(v.note).code === 'apply';
+          const what = reason ? (fromSettings ? reason : `${note} · ${reason}`) : note;
           const isLive = v.version === liveVersion;
           return (
             <li key={v.id} className="flex flex-col gap-2 rounded-lg border border-border px-3 py-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3">

@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { agentHealth, domainServing, effectiveDomainStatus, domainUrgency } from '../src/lib/status.ts';
+import { agentHealth, cannotApply, domainServing, effectiveDomainStatus, domainUrgency } from '../src/lib/status.ts';
 
 const agents = {
   up: { status: 'adopted', caddy_running: true },
   off: { status: 'offline' },
   stopped: { status: 'adopted', caddy_running: false },
   existing: { status: 'adopted', caddy_running: false, proxy_mode: 'existing' },
+  noReload: { status: 'adopted', proxy_mode: 'existing', proxy_permissions: { checked: true, ok: false, can_reload: false } },
 };
 const of = (sid: string) => (agents as Record<string, { status: string }>)[sid];
 
@@ -18,6 +19,7 @@ test('serving follows the agent of the active server', () => {
     ['stopped built-in proxy', { server_id: 'stopped' }, 'proxy_down'],
     ['existing-mode proxy has no Caddy flag', { server_id: 'existing' }, 'served'],
     ['unknown server', { server_id: 'nope' }, 'served'],
+    ['existing agent without reload right', { server_id: 'noReload' }, 'not_applied'],
   ];
   for (const [name, d, want] of cases) assert.equal(domainServing(d, of), want, name);
 });
@@ -36,4 +38,15 @@ test('agent health: a stopped built-in proxy is an error', () => {
   assert.equal(agentHealth(agents.stopped), 'error');
   assert.equal(agentHealth(agents.existing), 'online');
   assert.equal(agentHealth(agents.up), 'online');
+});
+
+test('an agent that cannot reload its host proxy keeps serving, but changes are not applied', () => {
+  assert.equal(cannotApply(agents.noReload), true);
+  assert.equal(cannotApply(agents.existing), false);
+  assert.equal(cannotApply({ ...agents.noReload, proxy_mode: 'built-in' }), false);
+  assert.equal(effectiveDomainStatus({ status: 'active' }, 'not_applied'), 'not_applied');
+  // An error or a limited domain says more than "not applied".
+  assert.equal(effectiveDomainStatus({ status: 'error' }, 'not_applied'), 'error');
+  assert.equal(effectiveDomainStatus({ status: 'degraded' }, 'not_applied'), 'degraded');
+  assert.ok(domainUrgency('not_applied') < domainUrgency('active'));
 });

@@ -5,7 +5,8 @@ import { Check, ChevronRight, Circle, CircleCheck, CircleX, Minus, RotateCcw, X 
 import { api } from '../lib/api';
 import { refreshAttention } from '../lib/attention';
 import type { Agent, AgentUpgrade, UpgradeRollout, UpgradeRolloutAgent } from '../lib/types';
-import { isPrerelease, upgradeActive, upgradeAvailability, upgradeTone } from '../lib/upgrade';
+import { hostUpdateCommand, isPrerelease, updateOnHost, upgradeActive, upgradeAvailability, upgradeErrorInfo, upgradeTone } from '../lib/upgrade';
+import { CommandBlock } from './CommandBlock';
 import { formatRelativeTime } from '../lib/utils';
 import Button, { Spinner } from './Button';
 import Modal from './Modal';
@@ -21,6 +22,11 @@ import { LogLinks } from './LogTailViewer';
 export function UpgradeStatusLine({ upgrade, agent }: { upgrade: AgentUpgrade; agent?: Agent }) {
   const { t } = useTranslation();
   const tone = upgradeTone(upgrade.state);
+  // The state line already says "rolled back"; the error adds only the cause.
+  const plainError = (raw: string) => {
+    const info = upgradeErrorInfo(raw);
+    return info.kind === 'other' ? info.text : t('agents.upgrade.rollout.unhealthy', { count: info.minutes });
+  };
   const color = tone === 'success' ? 'text-success-fg' : tone === 'danger' ? 'text-danger-fg' : 'text-fg';
   return (
     <div className={`text-sm ${color}`}>
@@ -32,7 +38,7 @@ export function UpgradeStatusLine({ upgrade, agent }: { upgrade: AgentUpgrade; a
           {t(`agents.upgrade.state.${upgrade.state}`, { from: upgrade.from_version, to: upgrade.target_version })}
         </span>
       </p>
-      {upgrade.error && <p className="mt-1 break-words pl-6 text-xs">{upgrade.error}</p>}
+      {upgrade.error && <p className="mt-1 break-words pl-6 text-xs">{plainError(upgrade.error)}</p>}
       <p className="mt-0.5 pl-6 text-xs text-fg-muted">
         {t(`agents.upgrade.trigger.${upgrade.trigger}`)} · {formatRelativeTime(upgrade.updated_at)}
       </p>
@@ -65,7 +71,8 @@ export function AgentUpgradePanel({ agent, orchestratorVersion, onAgentChanged }
   const availability = upgradeAvailability(agent);
   const canUpgrade = availability.allowed && !offline;
   const outdated = agent.version_status === 'outdated';
-  const selfUpdateUnsupported = !!agent.self_update && !agent.self_update.supported;
+  const selfUpdateUnsupported = updateOnHost(agent);
+  const hostCommand = hostUpdateCommand(agent);
   const disabledHint = offline
     ? t('agents.upgrade.disabled.offline')
     : availability.allowed
@@ -127,19 +134,27 @@ export function AgentUpgradePanel({ agent, orchestratorVersion, onAgentChanged }
           <h3 className="text-base font-semibold text-fg">{t('agents.upgrade.title')}</h3>
           <VersionLine agent={agent} orchestratorVersion={orchestratorVersion} />
         </div>
-        <Button
-          size="sm"
-          variant={outdated && canUpgrade ? 'primary' : 'secondary'}
-          disabled={!canUpgrade}
-          title={disabledHint}
-          onClick={openDialog}
-        >
-          {t('agents.upgrade.button')}
-        </Button>
+        {/* A package install is updated on its host: no button that can never work. */}
+        {!selfUpdateUnsupported && (
+          <Button
+            size="sm"
+            variant={outdated && canUpgrade ? 'primary' : 'secondary'}
+            disabled={!canUpgrade}
+            title={disabledHint}
+            onClick={openDialog}
+          >
+            {t('agents.upgrade.button')}
+          </Button>
+        )}
       </div>
 
+      {selfUpdateUnsupported && !offline && (outdated || !hostCommand) && (
+        hostCommand
+          ? <div className="mt-3"><CommandBlock text={hostCommand} label={t('agents.upgrade.onHost')} /></div>
+          : <p className="mt-2 text-xs text-fg-muted">{disabledHint}</p>
+      )}
       {/* While an upgrade runs the status line below says why the button is off. */}
-      {!canUpgrade && (offline || (!availability.allowed && availability.reason !== 'in_progress')) && (
+      {!selfUpdateUnsupported && !canUpgrade && (offline || (!availability.allowed && availability.reason !== 'in_progress')) && (
         <p className="mt-2 text-xs text-fg-muted">{disabledHint}</p>
       )}
 
@@ -149,7 +164,7 @@ export function AgentUpgradePanel({ agent, orchestratorVersion, onAgentChanged }
         </div>
       )}
 
-      <div className="mt-4">
+      {(!selfUpdateUnsupported || autoChecked) && <div className="mt-4">
         <Checkbox
           label={t('agents.upgrade.auto')}
           checked={autoChecked}
@@ -157,7 +172,7 @@ export function AgentUpgradePanel({ agent, orchestratorVersion, onAgentChanged }
           onChange={(e) => toggleAuto(e.target.checked)}
         />
         <p className="mt-0.5 pl-[26px] text-xs text-fg-muted">{t('agents.upgrade.autoHint')}</p>
-      </div>
+      </div>}
 
       <details
         className="group mt-3 text-sm"
@@ -241,11 +256,12 @@ function VersionLine({ agent, orchestratorVersion }: { agent: Agent; orchestrato
       </p>
     );
   }
+  // The version itself is in the details above; here only whether it is current.
   if (agent.version_status === 'current') {
     return (
       <p className="mt-0.5 flex items-center gap-1.5 text-sm text-fg-muted">
         <CircleCheck className="h-4 w-4 flex-shrink-0 text-success-fg" aria-hidden="true" />
-        <span className="min-w-0 break-all">{t('agents.upgrade.statusCurrent', { version: agent.version })}</span>
+        <span className="min-w-0">{t('agents.upgrade.current')}</span>
       </p>
     );
   }
@@ -308,6 +324,12 @@ export function UpgradeRolloutPanel({ rollout, agents = [], onDismiss, onChanged
   const finished = rollout.agents.filter((a) => a.state === 'done').length;
   const skipped = rollout.agents.filter((a) => a.state === 'skipped').length;
   const total = rollout.agents.length - skipped;
+  const stoppedAt = rollout.state === 'failed' ? rollout.agents.find((a) => a.state === 'failed' && a.error) : undefined;
+  const errorText = (raw: string) => {
+    const info = upgradeErrorInfo(raw);
+    if (info.kind === 'other') return info.text;
+    return t(info.rolledBack ? 'agents.upgrade.rollout.unhealthyRolledBack' : 'agents.upgrade.rollout.unhealthy', { count: info.minutes });
+  };
   const border = rollout.state === 'failed' ? 'border-danger/40' : rollout.state === 'done' ? 'border-success/35' : 'border-border';
 
   async function retry(a: UpgradeRolloutAgent) {
@@ -339,7 +361,9 @@ export function UpgradeRolloutPanel({ rollout, agents = [], onDismiss, onChanged
             {rollout.state === 'running' && <Spinner className="h-4 w-4" />}
             {rollout.state === 'done' && <CircleCheck className="h-4 w-4 text-success-fg" aria-hidden="true" />}
             {rollout.state === 'failed' && <CircleX className="h-4 w-4 text-danger-fg" aria-hidden="true" />}
-            {t(`agents.upgrade.rollout.${rollout.state}`, { version: rollout.target_version })}
+            {stoppedAt
+              ? t('agents.upgrade.rollout.stoppedAt', { name: stoppedAt.name, version: rollout.target_version })
+              : t(`agents.upgrade.rollout.${rollout.state}`, { version: rollout.target_version })}
           </p>
           <p className="mt-0.5 text-xs text-fg-faint">
             {t('agents.upgrade.rollout.progress', { done: finished, total })}
@@ -360,7 +384,8 @@ export function UpgradeRolloutPanel({ rollout, agents = [], onDismiss, onChanged
           </button>
         )}
       </div>
-      {rollout.error && <p className="mt-2 break-words text-sm text-danger-fg">{rollout.error}</p>}
+      {/* The failed row says why; the rollout's own error would say it again. */}
+      {rollout.error && !stoppedAt && <p className="mt-2 break-words text-sm text-danger-fg">{rollout.error}</p>}
       {rollout.agents.length > 0 && (
         <ul className="mt-3 space-y-1.5">
           {rollout.agents.map((a) => {
@@ -384,7 +409,7 @@ export function UpgradeRolloutPanel({ rollout, agents = [], onDismiss, onChanged
                     </Button>
                   )}
                 </div>
-                {a.error && !retryRow && <p className={`mt-0.5 break-words pl-6 text-xs ${failed ? 'text-danger-fg' : 'text-fg-muted'}`}>{a.error}</p>}
+                {a.error && !retryRow && <p className={`mt-0.5 break-words pl-6 text-xs ${failed ? 'text-danger-fg' : 'text-fg-muted'}`}>{errorText(a.error)}</p>}
                 {failed && current && <LogLinks agent={current} kinds={['agent']} className="mt-1.5 flex pl-6" />}
               </li>
             );

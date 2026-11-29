@@ -126,6 +126,15 @@ export function AddAgentBody({ agents, zones, onRefresh, onApprove }: AddAgentBo
         />
       </div>
 
+      {/* A host that already runs nginx or Apache on :80/:443 needs no extra flag:
+          the agent detects it and offers existing mode once it is approved. */}
+      <p className="-mt-2 text-xs text-fg-muted">
+        {t('agents.add.existingHint')}{' '}
+        <button type="button" onClick={() => openHelp('existing-proxies')} className="font-medium text-accent hover:underline">
+          {t('agents.add.existingHintLink')}
+        </button>
+      </p>
+
       <div aria-live="polite">
         {pending.length > 0 ? (
           <ul className="space-y-2">

@@ -6,7 +6,7 @@ import { api, ApiError } from '../lib/api';
 import { LANGUAGES } from '../lib/i18n';
 import { cn } from '../lib/cn';
 import type { Provider, Zone, Setting } from '../lib/types';
-import type { HealthResponse, ProviderZoneCandidate, TestProviderZone } from '../lib/api';
+import type { HealthResponse, ProviderZoneCandidate, SystemInfo, TestProviderZone } from '../lib/api';
 import Modal from '../components/Modal';
 import ConfirmDialog from '../components/ConfirmDialog';
 import Button from '../components/Button';
@@ -17,6 +17,7 @@ import MultiSelect from '../components/MultiSelect';
 import DiscoverySources from '../components/DiscoverySources';
 import SettingsSection, { FieldError, SaveFooter } from '../components/SettingsSection';
 import NotificationSettings from '../components/NotificationSettings';
+import ApiKeys from '../components/ApiKeys';
 import { CommandBlock } from '../components/CommandBlock';
 import { useToast } from '../components/toast-context';
 import { useUIVariant, UI_VARIANTS } from '../lib/ui-variant-context';
@@ -97,6 +98,8 @@ export default function Settings() {
   const [selectedZones, setSelectedZones] = useState<Set<string>>(new Set());
   const [provSaveLoading, setProvSaveLoading] = useState(false);
   const [provModalStep, setProvModalStep] = useState<'token' | 'zones'>('token');
+  // Optional; prefilled from the first zone so two accounts don't both read "cloudflare".
+  const [provName, setProvName] = useState('');
   const provType = 'cloudflare';
 
   const [deleteProviderId, setDeleteProviderId] = useState<string | null>(null);
@@ -149,10 +152,8 @@ export default function Settings() {
   const [confirmLogoutAll, setConfirmLogoutAll] = useState(false);
   const [logoutAllBusy, setLogoutAllBusy] = useState(false);
 
-  const [apiKeyInfo, setApiKeyInfo] = useState<{ exists: boolean; masked?: string }>({ exists: false });
-  const [apiKeyPlaintext, setApiKeyPlaintext] = useState('');
-  const [confirmKeyAction, setConfirmKeyAction] = useState<'regenerate' | 'revoke' | null>(null);
-  const [keyBusy, setKeyBusy] = useState(false);
+  const [apiKeyCount, setApiKeyCount] = useState<number | null>(null);
+  const [system, setSystem] = useState<SystemInfo | null>(null);
 
   const [notifDirty, setNotifDirty] = useState(false);
 
@@ -190,13 +191,27 @@ export default function Settings() {
     finally { setHealthChecking(false); }
   }, []);
 
-  const loadKey = useCallback(async () => {
-    try { setApiKeyInfo(await api.getAPIKey()); } catch { /* the card offers Generate; a real failure shows on use */ }
+  const loadSystem = useCallback(async () => {
+    try { setSystem(await api.systemInfo()); } catch { /* the backup command falls back to a placeholder */ }
   }, []);
 
   useEffect(() => {
-    Promise.allSettled([loadProviders(), loadSettings(), loadHealth(), loadKey()]).finally(() => setLoading(false));
-  }, [loadProviders, loadSettings, loadHealth, loadKey]);
+    Promise.allSettled([loadProviders(), loadSettings(), loadHealth(), loadSystem()]).finally(() => setLoading(false));
+  }, [loadProviders, loadSettings, loadHealth, loadSystem]);
+
+  // The error cards say "retrying": while any part failed to load, ask again
+  // every few seconds so the page recovers by itself after an outage.
+  const anyLoadFailed = !!settingsError || !!providersError || healthError;
+  useEffect(() => {
+    if (loading || !anyLoadFailed) return;
+    const timer = window.setInterval(() => {
+      if (settingsError) void loadSettings();
+      if (providersError) void loadProviders();
+      if (healthError) void loadHealth();
+      if (!system) void loadSystem();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [loading, anyLoadFailed, settingsError, providersError, healthError, system, loadSettings, loadProviders, loadHealth, loadSystem]);
 
   // Deep links: /settings#tls scrolls to that section once the page is there.
   useEffect(() => {
@@ -228,6 +243,14 @@ export default function Settings() {
   }, [loading]);
 
   const intervalDirty = reconcilerInterval !== savedInterval;
+  // Checked while typing: an invalid value disables Save and says why right there.
+  const intervalProblem = useMemo(() => {
+    if (!intervalDirty) return '';
+    const n = Number(reconcilerInterval.trim());
+    if (reconcilerInterval.trim() === '' || !Number.isInteger(n) || n < 5) return t('settings.intervalInvalid');
+    if (n > 86400) return t('settings.intervalTooLarge');
+    return '';
+  }, [intervalDirty, reconcilerInterval, t]);
   const repairDirty = safeAutoRepair !== savedSafeAutoRepair;
   const acmeDirty = acmeEmail.trim() !== savedAcme.email || acmeStaging !== savedAcme.staging;
   const passwordDirty = !!(currentPassword || newPassword || confirmPassword);
@@ -235,7 +258,7 @@ export default function Settings() {
 
   function resetProviderModal() {
     setProvApiToken(''); setProvTestLoading(false); setProvTestError('');
-    setProvZones([]); setSelectedZones(new Set()); setProvSaveLoading(false); setProvModalStep('token');
+    setProvZones([]); setSelectedZones(new Set()); setProvSaveLoading(false); setProvModalStep('token'); setProvName('');
   }
 
   async function handleTestToken() {
@@ -247,6 +270,7 @@ export default function Settings() {
       if (result.zones && result.zones.length > 0) {
         setProvZones(result.zones);
         setSelectedZones(new Set(result.zones.map((z) => z.id)));
+        setProvName((prev) => prev || result.zones![0].name);
         setProvModalStep('zones');
       } else {
         setProvTestError(t('settings.tokenNoZones'));
@@ -262,10 +286,11 @@ export default function Settings() {
     if (selectedZones.size === 0) return;
     setProvSaveLoading(true);
     try {
-      const provider = await api.createProvider({ type: provType, name: provType, config: { api_token: provApiToken } });
+      const name = provName.trim() || provType;
+      const provider = await api.createProvider({ type: provType, name, config: { api_token: provApiToken } });
       const zonesToCreate = provZones.filter((z) => selectedZones.has(z.id)).map((z) => ({ external_id: z.id, name: z.name }));
       await api.createZonesBatch({ provider_id: provider.id, zones: zonesToCreate });
-      toast.success(t('setup.zonesAdded', { count: zonesToCreate.length }));
+      toast.success(t('settings.providerAdded', { name: provider.name || name, count: zonesToCreate.length }));
       setShowAddProvider(false);
       resetProviderModal();
       loadProviders();
@@ -418,8 +443,8 @@ export default function Settings() {
   }
 
   async function handleSaveReconciler() {
+    if (intervalProblem) return;
     const n = Number(reconcilerInterval.trim());
-    if (!Number.isInteger(n) || n < 5 || n > 86400) { setIntervalError(t('settings.intervalInvalid')); return; }
     setIntervalError('');
     setReconcilerSaving(true);
     try {
@@ -537,33 +562,6 @@ export default function Settings() {
       setLogoutAllBusy(false);
       setConfirmLogoutAll(false);
     }
-  }
-
-  async function handleGenerateAPIKey() {
-    setApiKeyPlaintext('');
-    setKeyBusy(true);
-    try {
-      const res = await api.generateAPIKey();
-      setApiKeyPlaintext(res.api_key);
-      setApiKeyInfo(await api.getAPIKey());
-      setConfirmKeyAction(null);
-    } catch (err) {
-      toast.error(serverErrorText(t, err, t('settings.keyGenFailed')));
-    } finally {
-      setKeyBusy(false);
-    }
-  }
-  async function handleRevokeAPIKey() {
-    setApiKeyPlaintext('');
-    setKeyBusy(true);
-    try {
-      await api.revokeAPIKey();
-      toast.success(t('settings.keyRevoked'));
-      setApiKeyInfo({ exists: false });
-      setConfirmKeyAction(null);
-    }
-    catch (err) { toast.error(serverErrorText(t, err, t('settings.keyRevokeFailed'))); }
-    finally { setKeyBusy(false); }
   }
 
   // Open problems that live on this page, one line each, pinned on top.
@@ -836,24 +834,7 @@ export default function Settings() {
             action={<Button variant="danger-ghost" size="sm" onClick={() => setConfirmLogoutAll(true)} className={rowAction}>{t('settings.signOutEverywhere')}</Button>}
           />
 
-          <SettingsSection id="api-key" title={t('settings.adminApiKey')} help="admin-api-key">
-            {apiKeyPlaintext && <CommandBlock text={apiKeyPlaintext} label={t('settings.copyNow')} />}
-            {apiKeyInfo.exists ? (
-              <div className="flex flex-col gap-3 rounded-lg border border-border px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-                <div className="min-w-0 text-sm">
-                  <span className="text-fg-muted">{t('settings.activeKey')}</span>{' '}
-                  <code className="break-all font-mono text-fg">{apiKeyInfo.masked ?? '••••'}</code>
-                </div>
-                <div className="flex flex-shrink-0 gap-2">
-                  <Button variant="secondary" size="sm" className={cn('max-sm:flex-1', rowAction)} onClick={() => setConfirmKeyAction('regenerate')}>{t('settings.regenerate')}</Button>
-                  <Button variant="danger-ghost" size="sm" className={cn('max-sm:flex-1', rowAction)} onClick={() => setConfirmKeyAction('revoke')}>{t('settings.revoke')}</Button>
-                </div>
-              </div>
-            ) : (
-              <div>
-                <Button onClick={handleGenerateAPIKey} loading={keyBusy} className="max-sm:h-10">{t('settings.generateKey')}</Button>
-              </div>
-            )}
+          <ApiKeys id="api-key" onCount={setApiKeyCount}>
             {serverSettings(
               <div className="space-y-3 border-t border-border pt-4">
                 <Checkbox
@@ -861,7 +842,7 @@ export default function Settings() {
                   checked={mcpEnabled}
                   disabled={mcpSaving}
                   onChange={(e) => handleToggleMcp(e.target.checked)}
-                  hint={mcpEnabled && !apiKeyInfo.exists ? <span className="text-warning-fg">{t('settings.mcpNeedsKey')}</span> : undefined}
+                  hint={mcpEnabled && apiKeyCount === 0 ? <span className="text-warning-fg">{t('settings.mcpNeedsKey')}</span> : undefined}
                 />
                 {mcpEnabled && (
                   <>
@@ -874,14 +855,14 @@ export default function Settings() {
                 )}
               </div>,
             )}
-          </SettingsSection>
+          </ApiKeys>
 
           {serverSettings(
             <SettingsSection
               id="sync"
               title={t('settings.reconciler')}
               help="reconciler"
-              footer={<SaveFooter dirty={intervalDirty} saving={reconcilerSaving} onSave={handleSaveReconciler} />}
+              footer={<SaveFooter dirty={intervalDirty} saving={reconcilerSaving} onSave={handleSaveReconciler} disabled={!!intervalProblem} />}
             >
               <Field label={t('settings.intervalSeconds')} htmlFor="reconciler-interval" className="max-w-xs">
                 <Input
@@ -891,12 +872,13 @@ export default function Settings() {
                   className="w-40"
                   value={reconcilerInterval}
                   onChange={(e) => { setReconcilerInterval(e.target.value); setIntervalError(''); }}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && intervalDirty && !intervalProblem) void handleSaveReconciler(); }}
                   min={5}
                   max={86400}
-                  aria-invalid={!!intervalError}
-                  aria-describedby={intervalError ? 'reconciler-interval-error' : undefined}
+                  aria-invalid={!!(intervalProblem || intervalError)}
+                  aria-describedby={intervalProblem || intervalError ? 'reconciler-interval-error' : undefined}
                 />
-                <FieldError id="reconciler-interval-error">{intervalError}</FieldError>
+                <FieldError id="reconciler-interval-error">{intervalProblem || intervalError}</FieldError>
               </Field>
             </SettingsSection>,
           )}
@@ -949,7 +931,14 @@ export default function Settings() {
               ))}
             </dl>
             <div className="space-y-1.5 border-t border-border pt-4">
-              <CommandBlock text="nurproxy backup --data-dir /var/lib/nurproxy" label={t('settings.backupLabel')} />
+              {system?.data_dir ? (
+                <CommandBlock text={`sudo nurproxy backup --data-dir ${system.data_dir}`} label={t('settings.backupLabel')} />
+              ) : (
+                <>
+                  <CommandBlock text={`sudo nurproxy backup --data-dir ${t('login.dataDirPlaceholder')}`} label={t('settings.backupLabel')} placeholders={[t('login.dataDirPlaceholder')]} />
+                  <p className="text-xs text-fg-muted">{t('login.dataDirHint')}</p>
+                </>
+              )}
               <p className="text-xs text-fg-muted">
                 <Link to="/help/backup" className="font-medium underline">{t('settings.backupLink')}</Link>
               </p>
@@ -965,7 +954,6 @@ export default function Settings() {
         wide
         footer={provModalStep === 'token' ? (
           <>
-            {!provApiToken && <span className="mr-auto text-xs text-fg-muted">{t('settings.tokenNeeded')}</span>}
             <Button variant="secondary" onClick={() => setShowAddProvider(false)}>{t('common.cancel')}</Button>
             <Button onClick={handleTestToken} loading={provTestLoading} disabled={!provApiToken}>{t('common.connect')}</Button>
           </>
@@ -1003,6 +991,9 @@ export default function Settings() {
             <>
               <Callout tone="success">{t('setup.tokenValid', { count: provZones.length })}</Callout>
               {provTestError && <Callout tone="danger">{provTestError}</Callout>}
+              <Field label={t('settings.providerName')} htmlFor="new-provider-name" className="max-w-sm">
+                <Input id="new-provider-name" value={provName} onChange={(e) => setProvName(e.target.value)} placeholder={provType} autoComplete="off" />
+              </Field>
               <div>
                 <span className="mb-2 block text-sm font-medium text-fg">{t('settings.zonesToAdd')}</span>
                 <MultiSelect
@@ -1145,26 +1136,6 @@ export default function Settings() {
       <ConfirmDialog open={deleteProviderId !== null} onClose={() => setDeleteProviderId(null)} onConfirm={handleDeleteProvider} title={t('settings.deleteProviderTitle')} message={t('settings.deleteProviderMsg')} confirmLabel={t('common.delete')} danger confirmText={providers.find((p) => p.id === deleteProviderId)?.name} />
       <ConfirmDialog open={deleteZoneId !== null && zoneCascadeDomains === null} onClose={() => setDeleteZoneId(null)} onConfirm={handleDeleteZone} title={t('settings.removeZoneTitle')} message={t('settings.removeZoneMsg')} confirmLabel={t('common.remove')} danger />
       <ConfirmDialog open={zoneCascadeDomains !== null} onClose={() => { setZoneCascadeDomains(null); setDeleteZoneId(null); }} onConfirm={handleCascadeDeleteZone} title={t('common.cascadeTitle')} message={`${t('common.cascadeMessage')} ${(zoneCascadeDomains ?? []).join(', ')}`} confirmLabel={t('common.cascadeConfirm')} danger />
-      <ConfirmDialog
-        open={confirmKeyAction === 'regenerate'}
-        onClose={() => setConfirmKeyAction(null)}
-        onConfirm={handleGenerateAPIKey}
-        title={t('settings.regenerateTitle')}
-        message={t('settings.regenerateMsg')}
-        confirmLabel={t('settings.regenerate')}
-        loading={keyBusy}
-        danger
-      />
-      <ConfirmDialog
-        open={confirmKeyAction === 'revoke'}
-        onClose={() => setConfirmKeyAction(null)}
-        onConfirm={handleRevokeAPIKey}
-        title={t('settings.revokeTitle')}
-        message={t('settings.revokeMsg')}
-        confirmLabel={t('settings.revoke')}
-        loading={keyBusy}
-        danger
-      />
     </div>
   );
 }

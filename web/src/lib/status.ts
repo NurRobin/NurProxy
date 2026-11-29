@@ -2,7 +2,7 @@
  * Single source of truth for entity status presentation (badge + topology dot).
  * Keeps StatusBadge and the topology node dots from drifting apart.
  */
-export type Status = 'active' | 'adopted' | 'pending' | 'error' | 'offline' | 'deleting' | 'degraded' | 'not_served';
+export type Status = 'active' | 'adopted' | 'pending' | 'error' | 'offline' | 'deleting' | 'degraded' | 'not_served' | 'not_applied';
 
 export interface StatusMeta {
   label: string;
@@ -26,6 +26,8 @@ const META: Record<Status, StatusMeta> = {
   degraded: { label: 'Limited',  badge: 'bg-warning-soft text-warning-fg', dot: 'bg-warning',  pulse: false },
   // Derived, never stored: the domain is fine, but its agent or that agent's proxy is down.
   not_served: { label: 'Not served', badge: 'bg-danger-soft text-danger-fg', dot: 'bg-danger', pulse: false },
+  // Derived, never stored: served as before, but its agent cannot reload the host proxy, so edits do not arrive.
+  not_applied: { label: 'Active · changes not applied', badge: 'bg-warning-soft text-warning-fg', dot: 'bg-warning', pulse: false },
 };
 
 // A status this build does not know yet: neutral, never "Offline" or green.
@@ -65,7 +67,11 @@ export function isDegraded(agent: {
  */
 export type AgentHealth = 'online' | 'degraded' | 'offline' | 'error' | 'pending';
 
-type AgentLike = Parameters<typeof isDegraded>[0] & { caddy_running?: boolean; proxy_mode?: string };
+type AgentLike = Parameters<typeof isDegraded>[0] & {
+  caddy_running?: boolean;
+  proxy_mode?: string;
+  proxy_permissions?: { checked?: boolean; ok?: boolean; can_reload?: boolean };
+};
 
 /**
  * The agent is connected but its built-in Caddy is not running, so nothing it
@@ -74,6 +80,15 @@ type AgentLike = Parameters<typeof isDegraded>[0] & { caddy_running?: boolean; p
  */
 export function proxyDown(agent: AgentLike): boolean {
   return agent.status === 'adopted' && agent.proxy_mode !== 'existing' && agent.caddy_running === false;
+}
+
+/**
+ * An existing-mode agent whose permission self-test says it may not reload the
+ * host proxy: what runs keeps running, but no change reaches it.
+ */
+export function cannotApply(agent: AgentLike): boolean {
+  const p = agent.proxy_permissions;
+  return agent.status === 'adopted' && agent.proxy_mode === 'existing' && !!p?.checked && p.can_reload === false;
 }
 
 export function agentHealth(agent: AgentLike): AgentHealth {
@@ -86,7 +101,7 @@ export function agentHealth(agent: AgentLike): AgentHealth {
   return isDegraded(agent) ? 'degraded' : 'online';
 }
 
-export type DomainServing = 'served' | 'agent_offline' | 'proxy_down';
+export type DomainServing = 'served' | 'agent_offline' | 'proxy_down' | 'not_applied';
 
 /**
  * Whether the agent behind a domain can serve it right now. Follows a
@@ -101,22 +116,25 @@ export function domainServing(
   if (!agent) return 'served';
   if (agent.status === 'offline') return 'agent_offline';
   if (proxyDown(agent)) return 'proxy_down';
+  if (cannotApply(agent)) return 'not_applied';
   return 'served';
 }
 
 /**
  * The status to show for a domain: its stored status, unless its agent cannot
  * serve it, then 'not_served'. Error and deleting stay as they are (they say
- * more than "not served").
+ * more than "not served"). An active domain whose agent cannot apply changes
+ * is 'not_applied': still served, but edits do not reach it.
  */
 export function effectiveDomainStatus(d: { status: string }, serving: DomainServing): string {
   if (serving === 'served') return d.status;
+  if (serving === 'not_applied') return d.status === 'active' ? 'not_applied' : d.status;
   return d.status === 'error' || d.status === 'deleting' ? d.status : 'not_served';
 }
 
 /** Sort rank for a domain status: most urgent first. */
 export function domainUrgency(status: string): number {
-  return ({ not_served: 0, error: 0, degraded: 1, pending: 2, deleting: 3, active: 4 } as Record<string, number>)[status] ?? 5;
+  return ({ not_served: 0, error: 0, degraded: 1, not_applied: 1, pending: 2, deleting: 3, active: 4 } as Record<string, number>)[status] ?? 5;
 }
 
 export interface HealthMeta {

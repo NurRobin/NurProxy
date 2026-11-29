@@ -3,7 +3,8 @@ import { CloudOff } from 'lucide-react';
 import { formatRelativeTime } from '../lib/utils';
 import { useTick } from '../lib/usePolling';
 import { useAttention, servingServer } from '../lib/attention';
-import { agentHealth, domainServing, effectiveDomainStatus, healthMeta, type AgentHealth } from '../lib/status';
+import { agentHealth, cannotApply, domainServing, effectiveDomainStatus, healthMeta, type AgentHealth } from '../lib/status';
+import { approveLink, pendingName } from '../lib/recovery-ui';
 import { cn } from '../lib/cn';
 import { AttentionChips } from '../components/StatusBadge';
 import { LoadErrorText } from '../components/LoadError';
@@ -29,7 +30,8 @@ export default function Wallboard() {
   // What each domain shows: a domain on a down agent is "not served", however its own status reads.
   const byId = new Map(agents.map((x) => [x.id, x]));
   const domains = stored.map((d) => ({ ...d, status: effectiveDomainStatus(d, domainServing(d, (sid) => byId.get(serverAgent[sid] ?? ''))) }));
-  const active = count(domains, 'active');
+  // Served, only edits do not arrive: still counted as active.
+  const active = count(domains, 'active') + count(domains, 'not_applied');
   // Domains each agent that cannot serve was carrying: what is actually down right now.
   const serving = new Map<string, number>();
   for (const d of stored) {
@@ -70,7 +72,7 @@ export default function Wallboard() {
           </p>
         </div>
         {!failing && a.notSetUp && (
-          pendingAgent ? <Link to={`/agents?agent=${encodeURIComponent(pendingAgent.id)}`} className={buttonClass('primary')}>{t('overview.approveAgent', { name: pendingAgent.name || pendingAgent.fqdn })}</Link>
+          pendingAgent ? <Link to={approveLink(pendingAgent.id)} className={buttonClass('primary')}>{t('overview.approveAgent', { name: pendingName(pendingAgent) })}</Link>
             : a.pendingAgents > 0 ? <Link to="/agents" className={buttonClass('primary')}>{t('overview.reviewPending', { count: a.pendingAgents })}</Link>
               : <Link to="/agents?add=1" className={buttonClass('primary')}>{t('overview.connectAgent')}</Link>
         )}
@@ -93,6 +95,7 @@ export default function Wallboard() {
             {count(domains, 'not_served') > 0 && <span className="text-danger-fg">{t('wallboard.notServed', { count: count(domains, 'not_served') })}</span>}
             {count(domains, 'error') > 0 && <span className="text-danger-fg">{t('wallboard.error', { count: count(domains, 'error') })}</span>}
             {count(domains, 'degraded') > 0 && <span className="text-warning-fg">{t('wallboard.limited', { count: count(domains, 'degraded') })}</span>}
+            {count(domains, 'not_applied') > 0 && <span className="text-warning-fg">{t('wallboard.notApplied', { count: count(domains, 'not_applied') })}</span>}
             {count(domains, 'deleting') > 0 && <span>{t('wallboard.deleting', { count: count(domains, 'deleting') })}</span>}
           </div>
         </div>
@@ -108,7 +111,7 @@ export default function Wallboard() {
                 <p className="min-w-0 truncate text-lg font-semibold text-fg">{agent.name}</p>
               </div>
               <p className="mt-0.5 truncate pl-5.5 font-mono text-xs text-fg-muted">{agent.fqdn}</p>
-              <p className={cn('mt-4 font-display text-3xl font-bold tracking-tight', m.text)}>{proxyStopped ? t('wallboard.proxyDown') : t(`wallboard.health.${h}`)}</p>
+              <p className={cn('mt-4 font-display text-3xl font-bold tracking-tight', m.text)}>{proxyStopped ? t('wallboard.proxyDown') : cannotApply(agent) ? t('attention.cantApplyShort') : t(`wallboard.health.${h}`)}</p>
               {down > 0 && <p className="mt-1 text-sm font-medium text-danger-fg">{t('attention.affected', { count: down })}</p>}
               <p className="mt-1 text-sm text-fg-muted">
                 {t('wallboard.lastSeen', { time: agent.last_seen ? formatRelativeTime(agent.last_seen) : t('time.neverLower') })}

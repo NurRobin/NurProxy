@@ -223,6 +223,8 @@ export interface Agent {
   upgrade?: AgentUpgrade;
   /** Unresolved error/critical recovery diagnostics (GET /agents only). */
   open_issues?: number;
+  /** Set while the agent keeps retrying to start its built-in proxy. */
+  proxy_retry?: { attempts: number; next_at?: string; last_error?: string } | null;
   created_at: string;
   updated_at: string;
   servers?: Server[];
@@ -439,6 +441,8 @@ export interface Server {
   discovery_missing_since?: string;
   /** List response only: a cascade delete of this server is in progress. */
   removing?: boolean;
+  /** The agent's latest TCP reachability check per backend port. */
+  probes?: { port: number; ok: boolean; since?: string; checked_at: string; error?: string }[];
 }
 
 export interface DiscoveryType {

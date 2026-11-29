@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { ChevronRight, CircleCheck, TriangleAlert } from 'lucide-react';
 import type { Agent, HardRecoveryPlan, RecoveryDiagnostic, RecoveryHelperStatus, RecoveryOperation } from '../lib/types';
 import { api } from '../lib/api';
-import { formatRelativeTime } from '../lib/utils';
+import { formatDateTime, formatRelativeTime } from '../lib/utils';
 import { diagnosticBreaker, diagnosticHostPath, diagnosticLocation, diagnosticResolutionLabelKey, diagnosticStateLabelKey, hardPlanAvailability, helperBootstrapCommand, helperEnrollmentNeeded, newestHardPlan, parseHelperHello, recoveryErrorCode, recoveryHistory, RecoveryHistoryCardSummary, recoveryOperationTerminal, repairAvailability, type RecoveryErrorKind } from '../lib/recovery-ui';
 import { usePolling } from '../lib/usePolling';
 import { useToast, errMessage } from './toast-context';
@@ -47,8 +47,8 @@ function OperationDetails({ operation }: { operation: RecoveryOperation }) {
         <div><dt className="text-fg-faint">{t('recovery.action')}</dt><dd className="text-fg-muted">{t(`recovery.actions.${details.action}`)}</dd></div>
         <div><dt className="text-fg-faint">{t('recovery.source')}</dt><dd className="text-fg-muted">{t(`recovery.sources.${details.source}`)}</dd></div>
         <div><dt className="text-fg-faint">{t('recovery.operationId')}</dt><dd className="break-all font-mono text-fg-muted">{details.operation_id}</dd></div>
-        <div><dt className="text-fg-faint">{t('recovery.started')}</dt><dd className="text-fg-muted">{new Date(details.started_at).toLocaleString()}</dd></div>
-        <div><dt className="text-fg-faint">{t('recovery.finished')}</dt><dd className="text-fg-muted">{details.finished_at ? new Date(details.finished_at).toLocaleString() : t('recovery.inProgress')}</dd></div>
+        <div><dt className="text-fg-faint">{t('recovery.started')}</dt><dd className="text-fg-muted">{formatDateTime(details.started_at)}</dd></div>
+        <div><dt className="text-fg-faint">{t('recovery.finished')}</dt><dd className="text-fg-muted">{details.finished_at ? formatDateTime(details.finished_at) : t('recovery.inProgress')}</dd></div>
         <div><dt className="text-fg-faint">{t('recovery.snapshot')}</dt><dd className="break-all text-fg-muted">{details.snapshot_reference || '—'}</dd></div>
         <div><dt className="text-fg-faint">{t('recovery.validation')}</dt><dd className="text-fg-muted">{details.validation_outcome || '—'}</dd></div>
         <div><dt className="text-fg-faint">{t('recovery.rollback')}</dt><dd className="text-fg-muted">{details.rollback_outcome || '—'}</dd></div>
@@ -59,7 +59,7 @@ function OperationDetails({ operation }: { operation: RecoveryOperation }) {
         <ol className="mt-1 space-y-1 border-l border-border pl-3">
           {details.steps.map((step, index) => (
             <li key={`${step.at}-${index}`} className="text-xs text-fg-muted">
-              <span className="font-medium text-fg">{t(`recovery.states.${step.state}`)}</span> — {step.summary} · {new Date(step.at).toLocaleString()}
+              <span className="font-medium text-fg">{t(`recovery.states.${step.state}`)}</span> — {step.summary} · {formatDateTime(step.at)}
             </li>
           ))}
         </ol>
@@ -93,6 +93,7 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
   const [helperEnrolling, setHelperEnrolling] = useState(false);
   const [enrollOpen, setEnrollOpen] = useState(false);
   const [helloError, setHelloError] = useState('');
+  const [policyOpen, setPolicyOpen] = useState(false);
 
   const fetchRecovery = useCallback(async () => {
     try {
@@ -210,6 +211,14 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
   const helperKind = agent.proxy_mode === 'existing' && (agent.proxy_detection?.kind === 'nginx' || agent.proxy_detection?.kind === 'apache')
     ? agent.proxy_detection.kind : undefined;
   const helperNeeded = helperEnrollmentNeeded(activeDiagnostics);
+  // Open findings by weight, counted the way the agent list counts them (error and critical are problems).
+  const problemCount = activeDiagnostics.filter((d) => d.severity === 'error' || d.severity === 'critical').length;
+  const warningCount = activeDiagnostics.length - problemCount;
+  // Nothing open: the whole block is one line, the policy behind "Change".
+  const quiet = !loading && !loadError && !operationError && activeDiagnostics.length === 0 && !managedBreaker?.open && !managedLeftovers;
+  const policySummary = overrideMode === 'inherit'
+    ? t('recovery.policyLineInherit', { state: t(agent.safe_auto_repair_effective ? 'recovery.on' : 'recovery.off') })
+    : t('recovery.policyLine', { state: t(overrideMode === 'enabled' ? 'recovery.on' : 'recovery.off') });
 
   function renderDiagnostic(diagnostic: RecoveryDiagnostic) {
     const isActive = activeIDs.has(diagnostic.id);
@@ -316,14 +325,14 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
               {hardPlan.signed_plan.envelope.payload.steps.map((step, index) => <li key={`${step.kind}-${index}`}>{step.summary}</li>)}
             </ol>
             <p className="mt-2 break-all font-mono text-fg-faint">{t('recovery.planHash')}: {hardPlan.display_plan_hash}</p>
-            <p className="mt-1 text-fg-faint">{t('recovery.planExpires')}: {new Date(hardPlan.expires_at).toLocaleString()} · {t('recovery.confirmations')}: {hardPlan.confirmation_event_ids.length}/2</p>
+            <p className="mt-1 text-fg-faint">{t('recovery.planExpires')}: {formatDateTime(hardPlan.expires_at)} · {t('recovery.confirmations')}: {hardPlan.confirmation_event_ids.length}/2</p>
           </div>
         )}
 
         {breaker.open && (
           <div className="mt-3"><Callout tone="danger" title={t('recovery.breakerOpen')}>
             <p>{t(`recovery.breakerReasons.${breaker.reason ?? 'failure_threshold'}`)}</p>
-            {breaker.expires_at && <p className="mt-1 text-xs">{t('recovery.breakerExpires', { time: new Date(breaker.expires_at).toLocaleString() })}</p>}
+            {breaker.expires_at && <p className="mt-1 text-xs">{t('recovery.breakerExpires', { time: formatDateTime(breaker.expires_at) })}</p>}
             {validationEscape && <p className="mt-1 font-semibold">{t('recovery.manualValidationEscape')}</p>}
           </Callout></div>
         )}
@@ -340,9 +349,9 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
                 {t(`recovery.ownershipValues.${diagnostic.ownership}`)}
                 {diagnostic.ownership_confidence && ` (${t(`recovery.ownershipConfidence.${diagnostic.ownership_confidence}`)})`}
               </dd></div>
-              <div><dt className="text-fg-faint">{t('recovery.firstSeen')}</dt><dd className="text-fg-muted">{new Date(diagnostic.first_seen_at).toLocaleString()}</dd></div>
-              <div><dt className="text-fg-faint">{t('recovery.lastSeen')}</dt><dd className="text-fg-muted">{new Date(diagnostic.last_seen_at).toLocaleString()}</dd></div>
-              {diagnostic.resolved_at && <div><dt className="text-fg-faint">{t('recovery.resolvedAt')}</dt><dd className="text-fg-muted">{new Date(diagnostic.resolved_at).toLocaleString()}</dd></div>}
+              <div><dt className="text-fg-faint">{t('recovery.firstSeen')}</dt><dd className="text-fg-muted">{formatDateTime(diagnostic.first_seen_at)}</dd></div>
+              <div><dt className="text-fg-faint">{t('recovery.lastSeen')}</dt><dd className="text-fg-muted">{formatDateTime(diagnostic.last_seen_at)}</dd></div>
+              {diagnostic.resolved_at && <div><dt className="text-fg-faint">{t('recovery.resolvedAt')}</dt><dd className="text-fg-muted">{formatDateTime(diagnostic.resolved_at)}</dd></div>}
               {diagnostic.resolution_operation_id && <div><dt className="text-fg-faint">{t('recovery.resolutionOperation')}</dt><dd className="break-all font-mono text-fg-muted">{diagnostic.resolution_operation_id}</dd></div>}
             </dl>
             <p className="break-all font-mono text-xs text-fg-faint">{t('recovery.fingerprint')}: {diagnostic.resource_fingerprint}</p>
@@ -377,8 +386,28 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
 
   return (
     <section id="agent-recovery" className="mt-6 scroll-mt-20 border-t border-border pt-6" aria-live={nonTerminal ? 'polite' : undefined}>
-      <h3 className="text-base font-semibold text-fg">{t('recovery.title')}</h3>
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <h3 className="text-base font-semibold text-fg">{t('recovery.title')}</h3>
+        {activeDiagnostics.length > 0 && (
+          <span className="text-sm text-fg-muted">
+            {[
+              problemCount > 0 && t('recovery.problemCount', { count: problemCount }),
+              warningCount > 0 && t('recovery.warningCount', { count: warningCount }),
+            ].filter(Boolean).join(' · ')}
+          </span>
+        )}
+      </div>
 
+      {loading ? null : quiet && !policyOpen ? (
+        <p className="mt-3 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-sm text-fg-muted">
+          <CircleCheck className="h-4 w-4 flex-shrink-0 text-success-fg" aria-hidden="true" />
+          <span className="font-medium text-fg">{t('recovery.noProblems')}</span>
+          <span aria-hidden="true">·</span>
+          <span>{policySummary}</span>
+          <span aria-hidden="true">·</span>
+          <button type="button" onClick={() => setPolicyOpen(true)} className="font-medium text-accent hover:underline">{t('recovery.change')}</button>
+        </p>
+      ) : (
       <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1.5">
         <label className="text-sm text-fg" htmlFor={`recovery-policy-${agent.id}`}>{t('recovery.agentPolicy')}</label>
         <Select
@@ -404,6 +433,7 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
           </p>
         )}
       </div>
+      )}
 
       {!agent.recovery_capability && (
         <div className="mt-4"><Callout tone="warning" title={t('recovery.upgradeRequired')}>{t('recovery.upgradeRequiredBody')}</Callout></div>
@@ -500,10 +530,10 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
         <p className="mt-4 text-sm text-fg-muted">{t('common.loading')}</p>
       ) : (
         <>
-          {activeDiagnostics.length === 0 && !managedBreaker?.open && !managedLeftovers && (
+          {activeDiagnostics.length === 0 && !managedBreaker?.open && !managedLeftovers && !quiet && (
             <div className="mt-4 flex gap-2.5 text-sm">
               <CircleCheck className="mt-0.5 h-4 w-4 flex-shrink-0 text-success-fg" aria-hidden="true" />
-              <p className="min-w-0 font-medium text-fg">{t('recovery.healthy')}</p>
+              <p className="min-w-0 font-medium text-fg">{t('recovery.noProblems')}</p>
             </div>
           )}
           {helperStatus && !helperStatus.enrolled && !helperNeeded && !enrollOpen && helperKind && (

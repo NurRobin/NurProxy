@@ -194,8 +194,9 @@ export default function LogTailViewer({ agentId, path, open, onClose, title }: P
           ))
         )}
       </div>
-      <p className="mt-2 text-xs text-fg-muted">
-        {done ? t('logtail.ended') : t('logtail.live')}
+      <p className="mt-2 flex items-center gap-1.5 text-xs text-fg-muted" title={done ? undefined : t('logtail.liveHint')}>
+        {!done && !error && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-success" aria-hidden="true" />}
+        {done ? t('logtail.ended') : error ? null : t('logtail.liveShort')}
       </p>
     </Modal>
   );

@@ -304,3 +304,20 @@ export function agentRef(agent: Pick<Agent, 'id' | 'name'>, agents: Pick<Agent, 
   const same = agents.filter((a) => a.name.trim().toLowerCase() === name.toLowerCase());
   return same.length === 1 ? name : agent.id;
 }
+
+/** How a pending agent is named before it has a name: the first label of its hostname ("edge9"). */
+export function pendingName(agent: Pick<Agent, 'name' | 'fqdn'>): string {
+  return agent.name.trim() || agent.fqdn.split('.')[0] || agent.fqdn;
+}
+
+/** The agent page with its approve dialog open. */
+export function approveLink(id: string): string {
+  return `/agents?agent=${encodeURIComponent(id)}&approve=1`;
+}
+
+/** Whole seconds until iso, never negative; null without a time. */
+export function secondsUntil(iso: string | undefined, now = Date.now()): number | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso) - now;
+  return Number.isNaN(ms) ? null : Math.max(0, Math.round(ms / 1000));
+}

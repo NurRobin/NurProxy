@@ -47,6 +47,14 @@ function settingLabel(t: TFunction, key: string): string {
   return t(`activity.setting.${key}`, { defaultValue: key });
 }
 
+/** One setting value in words: "60" becomes "60 s", "true" becomes "on". */
+function settingValue(t: TFunction, key: string, v: string): string {
+  if (v === '–') return v;
+  if (v === 'true' || v === 'false') return t(`activity.change.${v === 'true' ? 'on' : 'off'}`);
+  const unit = SETTING_UNIT[key];
+  return unit ? `${v} ${unit}` : v;
+}
+
 /** "60 → 120" from the server becomes "60 s → 120 s", "true → false" becomes "on → off". */
 function settingChangeText(t: TFunction, key: string, details?: string): string {
   const d = (details ?? '').trim();
@@ -54,13 +62,22 @@ function settingChangeText(t: TFunction, key: string, details?: string): string 
   if (d === 'set' || d === 'replaced' || d === 'cleared') return t(`activity.change.${d}`);
   const m = /^(.*) → (.*)$/.exec(d);
   if (!m) return d;
-  const unit = SETTING_UNIT[key];
-  const show = (v: string) => {
-    if (v === '–') return v;
-    if (v === 'true' || v === 'false') return t(`activity.change.${v === 'true' ? 'on' : 'off'}`);
-    return unit ? `${v} ${unit}` : v;
-  };
-  return `${show(m[1])} → ${show(m[2])}`;
+  return `${settingValue(t, key, m[1])} → ${settingValue(t, key, m[2])}`;
+}
+
+/**
+ * Several changes of one setting in a row as one chain, oldest first:
+ * "60 s → 120 s → 60 s". Empty when a change does not say its values.
+ */
+function settingChain(t: TFunction, key: string, newestFirst: AuditLogEntry[]): string {
+  const values: string[] = [];
+  for (const e of [...newestFirst].reverse()) {
+    const m = /^(.*) → (.*)$/.exec((e.details ?? '').trim());
+    if (!m) return '';
+    if (values.length === 0) values.push(m[1]);
+    values.push(m[2]);
+  }
+  return values.map((v) => settingValue(t, key, v)).join(' → ');
 }
 
 /** "name cf → cf2, token replaced" from the server, in the UI language. */
@@ -86,6 +103,57 @@ function serverAgent(e: AuditLogEntry): string | undefined {
   return /\(on ([^)]+)\)\s*$/.exec(e.details ?? '')?.[1];
 }
 
+/** The discovery source a server was imported from, from "<name> (imported from <source>, <path>)". */
+function importSource(e: AuditLogEntry): string | undefined {
+  if (e.entity_type !== 'server' || e.action !== 'create') return undefined;
+  return /\(imported from ([^,)]+)/.exec(e.details ?? '')?.[1];
+}
+
+// Object kinds whose name alone does not say what it is ("pve-dry", "edge1"):
+// their lines read "Discovery source pve-dry created". Domains, certificates
+// and configs are named by their host, which says it.
+const KIND_IN_SUBJECT = new Set(['agent', 'server', 'zone', 'provider', 'discovery_source']);
+
+/** The subject of a line: kind and name, and the agent for a server ("Server app on edge1"). */
+function subjectText(t: TFunction, e: AuditLogEntry, name: string | undefined): string {
+  if (!name) return t(`overview.entity.${e.entity_type}`, { defaultValue: humanize(e.entity_type) });
+  const agent = serverAgent(e);
+  if (agent) return t('activity.subject.serverOn', { name, agent });
+  if (KIND_IN_SUBJECT.has(e.entity_type)) return t(`activity.subject.${e.entity_type}`, { name });
+  return name;
+}
+
+/** A date from the details ("2027-01-08") in the reader's format. */
+function day(iso: string): string {
+  const d = new Date(`${iso}T00:00:00Z`);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString(undefined, { timeZone: 'UTC' });
+}
+
+/**
+ * What a certificate user action's details add, in the UI language; '' when
+ * the line already says everything; undefined for other entries.
+ */
+function certDetailText(t: TFunction, e: AuditLogEntry): string | undefined {
+  const d = e.details ?? '';
+  switch (e.action) {
+    case 'cert_downloaded':
+    case 'cert_keep':
+    case 'cert_keep_released':
+      return '';
+    case 'cert_renew_requested':
+      return /replacing the uploaded/.test(d) ? t('activity.detail.replacesUpload') : '';
+    case 'cert_imported': {
+      const expires = /expires (\d{4}-\d{2}-\d{2})/.exec(d)?.[1];
+      const from = /takes over from (\d{4}-\d{2}-\d{2})/.exec(d)?.[1];
+      return [
+        expires ? t('activity.detail.expires', { date: day(expires) }) : '',
+        from ? t('activity.detail.replacedFrom', { date: day(from) }) : /kept/.test(d) ? t('activity.detail.kept') : '',
+      ].filter(Boolean).join(' · ');
+    }
+  }
+  return undefined;
+}
+
 /**
  * The raw details worth showing under an entry, or '' when they only repeat
  * what the line already says in words: a setting's old → new, a server's
@@ -93,7 +161,9 @@ function serverAgent(e: AuditLogEntry): string | undefined {
  */
 function rawDetails(t: TFunction, e: AuditLogEntry): string {
   const d = (e.details ?? '').trim();
-  if (!d || d === e.entity_name || changeText(t, e) || serverAgent(e)) return '';
+  const cert = certDetailText(t, e);
+  if (cert !== undefined) return cert;
+  if (!d || d === e.entity_name || changeText(t, e) || serverAgent(e) || importSource(e)) return '';
   if (e.action === 'status_change' || e.action === 'caddy_state') return '';
   return d;
 }
@@ -102,14 +172,15 @@ function rawDetails(t: TFunction, e: AuditLogEntry): string {
 function eventText(t: TFunction, group: ActivityGroup, name: string | undefined): string {
   const e = group.primary;
   if (e.entity_type === 'setting' && e.action === 'update') {
-    const keys = [...new Set(group.entries.filter((x) => x.entity_type === 'setting').map((x) => x.entity_id))];
+    const settings = group.entries.filter((x) => x.entity_type === 'setting');
+    const keys = [...new Set(settings.map((x) => x.entity_id))];
     if (keys.length > 1) return t('activity.ev.setting.updateMany', { names: keys.map((k) => settingLabel(t, k)).join(', ') });
-    const change = changeText(t, e);
+    const change = (settings.length > 1 ? settingChain(t, e.entity_id, settings) : '') || changeText(t, e);
     return change ? `${settingLabel(t, e.entity_id)}: ${change}` : t('activity.ev.setting.update', { name: settingLabel(t, e.entity_id) });
   }
-  let subject = name || t(`overview.entity.${e.entity_type}`, { defaultValue: humanize(e.entity_type) });
-  const agent = serverAgent(e);
-  if (agent && name) subject = t('activity.onAgent', { name, agent });
+  const subject = subjectText(t, e, name);
+  const source = importSource(e);
+  if (source) return t('activity.ev.server.imported', { name: subject, source });
   let action = effectiveAction(e);
   if (action === 'cert_renew_requested' && group.entries.some((x) => x.action === 'renewed' || x.action === 'cert_issued')) action = 'renewed_manual';
   const text = t([`activity.ev.${e.entity_type}.${action}`, `activity.ev.${action}`], { name: subject, defaultValue: '' });
@@ -146,11 +217,12 @@ function EntryLine({ entry: e, name }: { entry: AuditLogEntry; name?: string }) 
   const subject = e.entity_type === 'setting'
     ? settingLabel(t, e.entity_id)
     : `${t(`overview.entity.${e.entity_type}`, { defaultValue: humanize(e.entity_type) })}${e.entity_name && e.entity_name !== name ? ` ${e.entity_name}` : ''}`;
+  const tone = action === 'cert_key_downloaded' ? 'warn' : severityOf(e);
   const raw = rawDetails(t, e);
   return (
     <li className="text-xs">
       <p className="flex flex-wrap items-center gap-x-2 text-fg-muted">
-        <SeverityDot severity={severityOf(e)} />
+        <SeverityDot severity={tone} />
         <span className="font-medium text-fg">{t(`overview.event.${action}`, { defaultValue: humanize(action) })}</span>
         <span>{subject}{change ? `: ${change}` : ''}</span>
         <span>· {new Date(e.created_at).toLocaleTimeString()}</span>
@@ -165,22 +237,27 @@ function EntryLine({ entry: e, name }: { entry: AuditLogEntry; name?: string }) 
 export function ActivityRow({ group }: { group: ActivityGroup }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
-  const { primary, entries, severity, link, more, repeats } = group;
+  const { primary, entries, severity, tone, link, parts, extra, repeats } = group;
   const headline = eventText(t, group, group.name);
-  const settingsMany = primary.entity_type === 'setting' && new Set(entries.map((e) => e.entity_id)).size > 1;
   const hasDetails = entries.length > 1 || !!rawDetails(t, primary);
   // A provider change names what changed right in the line.
   const providerChange = primary.entity_type === 'provider' ? changeText(t, primary) : '';
+  // What else the group holds, by name: "· certificate, config, DNS". A
+  // settings line already names every setting or value it holds.
+  const steps = primary.entity_type === 'setting' ? [] : [
+    ...parts.map((p) => t(`activity.part.${p}`)),
+    ...(extra > 0 ? [t('activity.moreEvents', { count: extra })] : []),
+  ];
 
   return (
     <li className="px-4 py-3">
       <div className="flex items-start gap-3">
-        <SeverityIcon severity={severity} />
+        <SeverityIcon severity={tone} />
         <div className="min-w-0 flex-1">
           <p className={cn('break-words text-sm text-fg', severity === 'error' && 'font-medium')}>
             {link ? <Link to={link} className="rounded hover:text-accent hover:underline">{headline}</Link> : headline}
             {providerChange && <span className="text-fg-muted"> · {providerChange}</span>}
-            {more > 0 && !settingsMany && <span className="text-fg-muted"> {t('activity.more', { count: more })}</span>}
+            {steps.length > 0 && <span className="text-fg-muted"> · {steps.join(', ')}</span>}
             {repeats && <span className="text-fg-muted tabular-nums"> · {t('overview.repeated', { count: entries.length })}</span>}
           </p>
         </div>
@@ -273,7 +350,10 @@ export default function Activity() {
       const res = await api.getAuditLog({ ...query, limit: String(wanted), offset: '0' });
       // An older orchestrator ignores ?access, so the filter is applied here as well.
       const list = res.entries ?? [];
-      setEntries(type === ACCESS ? list.filter(isAccess) : list.filter((e) => !isAccess(e)));
+      // Under "Only problems" a line shows and counts only problem entries,
+      // also when an orchestrator sends the info entries around them.
+      const kept = type === ACCESS ? list.filter(isAccess) : list.filter((e) => !isAccess(e));
+      setEntries(problems ? kept.filter((e) => severityOf(e) !== 'info') : kept);
       setTotal(res.total);
       setError(null);
       setLastOk(new Date().toISOString());
@@ -282,7 +362,7 @@ export default function Activity() {
     } finally {
       setLoaded(true);
     }
-  }, [query, wanted, type]);
+  }, [query, wanted, type, problems]);
   usePolling(fetchLog, 30000);
 
   const loadingMore = loaded && entries.length < Math.min(wanted, total);

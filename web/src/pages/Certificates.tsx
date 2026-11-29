@@ -4,14 +4,14 @@ import { useTranslation } from 'react-i18next';
 import { Download, KeyRound, MoreHorizontal, RefreshCw, Search, ShieldCheck } from 'lucide-react';
 import { api } from '../lib/api';
 import {
-  canRenew, certNeedsAttention, daysLeft, formatDay, formatWhen, isImported, matchesCertFilter, renewDue, sortCertificates,
+  canRenew, certNeedsAttention, daysLeft, formatDay, formatWhen, isImported, isUntrusted, matchesCertFilter, renewDue, sortCertificates,
   type CertFilter, type CertificateView,
 } from '../lib/certificates';
 import { describeReason } from '../lib/reasons';
 import { usePolling } from '../lib/usePolling';
 import { cn } from '../lib/cn';
 import CertificateChip from '../components/CertificateChip';
-import { CertErrorCallout } from '../components/CertificateSection';
+import { CertErrorCallout, UntrustedLine } from '../components/CertificateSection';
 import { useCertificateDownload, useRenewCertificate } from '../components/useRenewCertificate';
 import ContextMenu, { type MenuState } from '../components/ContextMenu';
 import LoadError from '../components/LoadError';
@@ -88,10 +88,6 @@ function ErrorLine({ cert }: { cert: CertificateView }) {
   );
 }
 
-/**
- * Renew now: labelled where a renewal is due or something is wrong, an icon
- * with a tooltip elsewhere. An uploaded certificate says it gets replaced.
- */
 /** The error line of a row with its Details expander (cause, hint, next try, raw text). */
 function DetailsToggle({ cert, open, onToggle }: { cert: CertificateView; open: boolean; onToggle: () => void }) {
   const { t } = useTranslation();
@@ -107,6 +103,10 @@ function DetailsToggle({ cert, open, onToggle }: { cert: CertificateView; open: 
   );
 }
 
+/**
+ * Renew now: labelled where a renewal is due or something is wrong, an icon
+ * with a tooltip elsewhere. An uploaded certificate says it gets replaced.
+ */
 function RenewButton({ cert, busy, onRenew }: { cert: CertificateView; busy: string; onRenew: (cert: CertificateView) => void }) {
   const { t, i18n } = useTranslation();
   const loading = busy === cert.host;
@@ -274,6 +274,9 @@ export default function Certificates() {
                   <CertificateChip cert={c} compact />
                 </div>
                 <DetailsToggle cert={c} open={expanded === c.host} onToggle={() => setExpanded(expanded === c.host ? null : c.host)} />
+                {isUntrusted(c) && !c.last_error && (
+                  <UntrustedLine className="text-xs text-warning-fg" onReplace={canRenew(c) ? () => renew(c) : undefined} />
+                )}
                 {(c.expires_at || canRenew(c)) && (
                   <div className="flex items-center justify-between gap-2 text-sm">
                     <span className="min-w-0">{c.expires_at && <Expiry cert={c} />}</span>
@@ -312,6 +315,9 @@ export default function Certificates() {
                         <Domains cert={c} />
                         <div className="mt-1 empty:hidden">
                           <DetailsToggle cert={c} open={open} onToggle={() => setExpanded(open ? null : c.host)} />
+                          {isUntrusted(c) && !c.last_error && (
+                            <UntrustedLine className="text-xs text-warning-fg" onReplace={canRenew(c) ? () => renew(c) : undefined} />
+                          )}
                         </div>
                       </td>
                       <td className="px-4 py-3"><CertificateChip cert={c} compact /></td>

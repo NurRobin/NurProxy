@@ -2,13 +2,13 @@ import { useState, useCallback, useMemo } from 'react';
 import i18n from '../lib/i18n';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { CircleCheck, CloudOff, Plug, TriangleAlert } from 'lucide-react';
+import { BellOff, CircleCheck, CloudOff, Plug, TriangleAlert } from 'lucide-react';
 import { api } from '../lib/api';
 import { usePolling, useTick } from '../lib/usePolling';
 import { useAttention, refreshAttention, openProblemRefs } from '../lib/attention';
 import type { Agent, AuditLogEntry } from '../lib/types';
-import { groupActivity, type ActivityGroup } from '../lib/activity';
-import { problemRank } from '../lib/recovery-ui';
+import { groupActivity, pinProblems, type ActivityGroup } from '../lib/activity';
+import { approveLink, pendingName, problemRank } from '../lib/recovery-ui';
 import { upgradeActive } from '../lib/upgrade';
 import { ActivityRow } from './Activity';
 import { LoadErrorText } from '../components/LoadError';
@@ -143,7 +143,7 @@ export function HealthSummary({ hideWhenEmpty = false }: { hideWhenEmpty?: boole
   if (!failing && a.notSetUp) {
     const pendingAgent = a.pendingAgentId ? agents.find((x) => x.id === a.pendingAgentId) : undefined;
     const action = pendingAgent
-      ? { to: `/agents?agent=${encodeURIComponent(pendingAgent.id)}`, label: t('overview.approveAgent', { name: pendingAgent.name || pendingAgent.fqdn }) }
+      ? { to: approveLink(pendingAgent.id), label: t('overview.approveAgent', { name: pendingName(pendingAgent) }) }
       : a.pendingAgents > 0
         ? { to: '/agents', label: t('overview.reviewPending', { count: a.pendingAgents }) }
         : { to: '/agents?add=1', label: t('overview.connectAgent') };
@@ -165,9 +165,12 @@ export function HealthSummary({ hideWhenEmpty = false }: { hideWhenEmpty?: boole
     );
   }
 
+  const pendingOne = a.pendingAgentId ? agents.find((x) => x.id === a.pendingAgentId) : undefined;
   const healthy = !failing && a.total === 0;
-  const tone = failing ? 'bg-surface-2 text-fg-muted' : healthy ? 'bg-success-soft text-success-fg' : a.severe ? 'bg-danger-soft text-danger-fg' : 'bg-warning-soft text-warning-fg';
-  const Icon = failing ? CloudOff : healthy ? CircleCheck : TriangleAlert;
+  // Only acknowledged problems left: quiet, but not "all normal".
+  const onlyAcked = healthy && a.acknowledged > 0;
+  const tone = failing || onlyAcked ? 'bg-surface-2 text-fg-muted' : healthy ? 'bg-success-soft text-success-fg' : a.severe ? 'bg-danger-soft text-danger-fg' : 'bg-warning-soft text-warning-fg';
+  const Icon = failing ? CloudOff : onlyAcked ? BellOff : healthy ? CircleCheck : TriangleAlert;
 
   return (
     <section className="rounded-xl border border-border bg-surface p-4 shadow-card">
@@ -178,7 +181,7 @@ export function HealthSummary({ hideWhenEmpty = false }: { hideWhenEmpty?: boole
           </span>
           <div className="min-w-0">
             <p className="font-medium text-fg">
-              {failing ? t('attention.statusUnknown') : healthy ? t('overview.allNormal') : t('overview.attention', { count: a.total })}
+              {failing ? t('attention.statusUnknown') : onlyAcked ? t('overview.onlyAcked', { count: a.acknowledged }) : healthy ? t('overview.allNormal') : t('overview.attention', { count: a.total })}
             </p>
             <p className="text-sm text-fg-muted">
               {failing
@@ -195,11 +198,11 @@ export function HealthSummary({ hideWhenEmpty = false }: { hideWhenEmpty?: boole
             <button type="button" onClick={() => void refreshAttention()} className={buttonClass('secondary', 'sm')}>{t('common.retry')}</button>
           )}
           {!failing && a.pendingAgents > 0 && (
-            <Link to={a.pendingAgentId ? `/agents?agent=${encodeURIComponent(a.pendingAgentId)}` : '/agents'} className="inline-flex min-h-9 items-center rounded-lg bg-warning-soft px-3 py-1.5 text-sm font-medium text-warning-fg hover:brightness-105">
-              {t('overview.reviewPending', { count: a.pendingAgents })}
+            <Link to={a.pendingAgentId ? approveLink(a.pendingAgentId) : '/agents'} className="inline-flex min-h-9 items-center rounded-lg bg-warning-soft px-3 py-1.5 text-sm font-medium text-warning-fg hover:brightness-105">
+              {pendingOne ? t('overview.approveAgent', { name: pendingName(pendingOne) }) : t('overview.reviewPending', { count: a.pendingAgents })}
             </Link>
           )}
-          <AttentionChips attention={a} dim={failing} />
+          <AttentionChips attention={a} dim={failing} acknowledge={!failing} />
         </div>
       </div>
     </section>
@@ -221,12 +224,7 @@ const READ_ONLY_ACTIONS = new Set(['log_tail_start', 'log_tail_stop', 'discovery
  */
 function previewGroups(groups: ActivityGroup[], open: Set<string>, max: number): ActivityGroup[] {
   const isOpen = (g: ActivityGroup) => g.severity !== 'info' && g.entries.some((e) => open.has(`${e.entity_type}:${e.entity_id}`));
-  const pinnedObjects = new Set<string>();
-  const pinned: ActivityGroup[] = [];
-  for (const g of groups) {
-    if (isOpen(g) && !pinnedObjects.has(g.object)) { pinned.push(g); pinnedObjects.add(g.object); }
-  }
-  return [...pinned, ...groups.filter((g) => !pinned.includes(g))].slice(0, max);
+  return pinProblems(groups, isOpen, max);
 }
 
 function ActivityPreview({ entries }: { entries: AuditLogEntry[] }) {

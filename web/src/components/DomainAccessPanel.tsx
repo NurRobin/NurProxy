@@ -2,7 +2,7 @@ import { useId, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { HelpCircle, Plus, X } from 'lucide-react';
 import Button from './Button';
-import { Checkbox, Input, PasswordInput, Textarea } from './Field';
+import { Checkbox, Input, PasswordInput, Select, Textarea } from './Field';
 import { invalidIpEntries, type AccessDraft } from '../lib/access';
 import type { ProxyCapabilities } from '../lib/types';
 
@@ -14,6 +14,16 @@ interface Props {
   disabled?: boolean;
   /** The serving agent's capabilities; an option it reports false is greyed out unless a value is set. */
   caps?: ProxyCapabilities;
+  /**
+   * Which half of the draft to show: "access" (password, IP lists, limits) on
+   * the Access tab, "response" (HSTS and response headers) on the Headers tab.
+   */
+  section?: 'access' | 'response';
+  /** Called when a field loses focus, so the dialog starts showing its error. */
+  onTouch?: (key: string) => void;
+  /** Other domains with access settings, for "Copy from domain…". */
+  copyOptions?: { id: number; fqdn: string }[];
+  onCopyFrom?: (id: number) => void;
 }
 
 /** "?" next to a label: the text shows on hover, focus or tap. */
@@ -48,13 +58,14 @@ function Label({ htmlFor, children, tip }: { htmlFor?: string; children: ReactNo
   );
 }
 
-function Section({ title, tip, note, children }: { title: string; tip?: string; note?: string; children: ReactNode }) {
+function Section({ title, tip, note, action, children }: { title: string; tip?: string; note?: string; action?: ReactNode; children: ReactNode }) {
   return (
     <section className="space-y-3 border-t border-border pt-4 first:border-t-0 first:pt-0">
-      <div className="flex items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
         <h3 className="text-sm font-semibold text-fg">{title}</h3>
         {tip && <Tip label={title} text={tip} />}
         {note && <span className="text-xs text-fg-faint">· {note}</span>}
+        {action && <div className="ml-auto">{action}</div>}
       </div>
       {children}
     </section>
@@ -62,11 +73,12 @@ function Section({ title, tip, note, children }: { title: string; tip?: string; 
 }
 
 /**
- * The Access tab of the domain dialog: basic auth, IP allow/block lists,
- * response headers with HSTS, rate limit and timeouts. Controlled: the dialog
+ * The access draft of the domain dialog. The Access tab shows basic auth, IP
+ * allow/block lists, rate limit and timeouts; the Headers tab shows the
+ * response headers with HSTS (section="response"). Controlled: the dialog
  * keeps the draft, counts it as unsaved and saves it with its one Save button.
  */
-export default function DomainAccessPanel({ value, onChange, errors, disabled = false, caps }: Props) {
+export default function DomainAccessPanel({ value, onChange, errors, disabled = false, caps, section = 'access', onTouch, copyOptions = [], onCopyFrom }: Props) {
   const { t } = useTranslation();
   const uid = useId();
   // The password field opens on "change", or right away when none is stored.
@@ -80,7 +92,10 @@ export default function DomainAccessPanel({ value, onChange, errors, disabled = 
   };
   const err = (key: string, text?: string) =>
     text ? <p id={`${uid}-${key}-err`} className="mt-1.5 text-xs text-danger-fg">{text}</p> : null;
-  const describe = (key: string, text?: string) => (text ? { 'aria-invalid': true as const, 'aria-describedby': `${uid}-${key}-err` } : {});
+  const describe = (key: string, text?: string) => ({
+    onBlur: () => onTouch?.(key),
+    ...(text ? { 'aria-invalid': true as const, 'aria-describedby': `${uid}-${key}-err` } : {}),
+  });
 
   // An option the backend cannot render stays editable while it holds a value,
   // so it can still be removed.
@@ -92,7 +107,8 @@ export default function DomainAccessPanel({ value, onChange, errors, disabled = 
   const headersOk = supported('custom_headers', value.hsts || value.headers.length > 0);
   const rateOk = supported('rate_limit', value.rateLimit.trim() !== '');
 
-  const showPasswordInput = !value.passwordSet || changingPassword;
+  const hasStoredPassword = value.passwordSet || !!value.passwordFrom;
+  const showPasswordInput = !hasStoredPassword || changingPassword;
   const userErr = msg('authUser');
   const pwErr = msg('authPassword');
   const allowErr = msg('allowlist', invalidIpEntries(value.allowlist).join(', '));
@@ -119,9 +135,58 @@ export default function DomainAccessPanel({ value, onChange, errors, disabled = 
     );
   };
 
+  const responseHeaders = () => (
+    <>
+        <Checkbox checked={value.hsts} disabled={disabled || !headersOk} onChange={(e) => set({ hsts: e.target.checked })}
+          label={<span className="inline-flex items-center gap-1.5">{t('access.hsts')}<Tip label={t('access.hsts')} text={t('access.hstsTip')} /></span>} />
+        {value.headers.map((h, i) => {
+          const e = msg(`header.${i}`);
+          return (
+            <div key={i}>
+              <div className="flex items-center gap-2">
+                <Input aria-label={t('access.headerName')} placeholder={t('access.headerName')} className="min-w-0 flex-1" value={h.key}
+                  disabled={disabled || !headersOk} {...describe(`header.${i}`, e)} onChange={(ev) => updateHeader(i, { key: ev.target.value })} />
+                <Input aria-label={t('access.headerValue')} placeholder={t('access.headerValue')} className="min-w-0 flex-1" value={h.value}
+                  disabled={disabled || !headersOk} onChange={(ev) => updateHeader(i, { value: ev.target.value })} />
+                <button type="button" disabled={disabled} aria-label={t('access.headerRemove')} title={t('access.headerRemove')}
+                  onClick={() => set({ headers: value.headers.filter((_, j) => j !== i) })}
+                  className="flex h-[38px] w-9 flex-shrink-0 items-center justify-center rounded-lg text-fg-muted transition-colors hover:bg-danger-soft hover:text-danger-fg">
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              {err(`header.${i}`, e)}
+            </div>
+          );
+        })}
+        {err('headers', headersErr)}
+        <Button variant="secondary" size="sm" disabled={disabled || !headersOk || value.headers.length >= 32}
+          onClick={() => set({ headers: [...value.headers, { key: '', value: '' }] })}>
+          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+          {t('access.headerAdd')}
+        </Button>
+    </>
+  );
+
+  // "Copy from domain…" fills the whole tab, so it sits in the first section's header.
+  const copySelect = onCopyFrom && copyOptions.length > 0 ? (
+    <Select controlSize="sm" value="" aria-label={t('access.copyFrom')} disabled={disabled} className="w-auto max-w-64"
+      onChange={(e) => { if (e.target.value) onCopyFrom(Number(e.target.value)); }}>
+      <option value="">{t('access.copyFrom')}</option>
+      {copyOptions.map((o) => <option key={o.id} value={o.id}>{o.fqdn}</option>)}
+    </Select>
+  ) : undefined;
+
+  if (section === 'response') {
+    return (
+      <Section title={t('access.responseTitle')} tip={t('access.headersTip')} note={headersOk ? undefined : unsupported}>
+        {responseHeaders()}
+      </Section>
+    );
+  }
+
   return (
     <div className="space-y-5">
-      <Section title={t('access.authTitle')} tip={t('access.authTip')} note={authOk ? undefined : unsupported}>
+      <Section title={t('access.authTitle')} action={copySelect} tip={t('access.authTip')} note={authOk ? undefined : unsupported}>
         <Checkbox label={t('access.authEnable')} checked={value.authEnabled} disabled={disabled || !authOk}
           onChange={(e) => set({ authEnabled: e.target.checked })} />
         {value.authEnabled && (
@@ -137,9 +202,9 @@ export default function DomainAccessPanel({ value, onChange, errors, disabled = 
               {showPasswordInput ? (
                 <>
                   <PasswordInput id={`${uid}-pw`} autoComplete="new-password" value={value.authPassword} disabled={disabled}
-                    placeholder={value.passwordSet ? t('access.passwordNew') : undefined} {...describe('authPassword', pwErr)}
+                    placeholder={hasStoredPassword ? t('access.passwordNew') : undefined} {...describe('authPassword', pwErr)}
                     onChange={(e) => set({ authPassword: e.target.value })} />
-                  {value.passwordSet && (
+                  {hasStoredPassword && (
                     <button type="button" disabled={disabled}
                       onClick={() => { setChangingPassword(false); set({ authPassword: '' }); }}
                       className="mt-1.5 text-xs font-medium text-accent hover:underline">
@@ -149,7 +214,7 @@ export default function DomainAccessPanel({ value, onChange, errors, disabled = 
                 </>
               ) : (
                 <div className="flex h-[38px] items-center gap-1.5 text-sm text-fg-muted">
-                  <span>{t('access.passwordSet')}</span>
+                  <span className="min-w-0 truncate">{value.passwordFrom ? t('access.passwordFrom', { fqdn: value.passwordFrom.fqdn }) : t('access.passwordSet')}</span>
                   <span aria-hidden="true">·</span>
                   <button type="button" disabled={disabled} onClick={() => setChangingPassword(true)}
                     className="font-medium text-accent hover:underline">
@@ -180,36 +245,6 @@ export default function DomainAccessPanel({ value, onChange, errors, disabled = 
             {err('blocklist', blockErr)}
           </div>
         </div>
-      </Section>
-
-      <Section title={t('access.headersTitle')} tip={t('access.headersTip')} note={headersOk ? undefined : unsupported}>
-        <Checkbox checked={value.hsts} disabled={disabled || !headersOk} onChange={(e) => set({ hsts: e.target.checked })}
-          label={<span className="inline-flex items-center gap-1.5">{t('access.hsts')}<Tip label={t('access.hsts')} text={t('access.hstsTip')} /></span>} />
-        {value.headers.map((h, i) => {
-          const e = msg(`header.${i}`);
-          return (
-            <div key={i}>
-              <div className="flex items-center gap-2">
-                <Input aria-label={t('access.headerName')} placeholder={t('access.headerName')} className="min-w-0 flex-1" value={h.key}
-                  disabled={disabled || !headersOk} {...describe(`header.${i}`, e)} onChange={(ev) => updateHeader(i, { key: ev.target.value })} />
-                <Input aria-label={t('access.headerValue')} placeholder={t('access.headerValue')} className="min-w-0 flex-1" value={h.value}
-                  disabled={disabled || !headersOk} onChange={(ev) => updateHeader(i, { value: ev.target.value })} />
-                <button type="button" disabled={disabled} aria-label={t('access.headerRemove')} title={t('access.headerRemove')}
-                  onClick={() => set({ headers: value.headers.filter((_, j) => j !== i) })}
-                  className="flex h-[38px] w-9 flex-shrink-0 items-center justify-center rounded-lg text-fg-muted transition-colors hover:bg-danger-soft hover:text-danger-fg">
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              {err(`header.${i}`, e)}
-            </div>
-          );
-        })}
-        {err('headers', headersErr)}
-        <Button variant="secondary" size="sm" disabled={disabled || !headersOk || value.headers.length >= 32}
-          onClick={() => set({ headers: [...value.headers, { key: '', value: '' }] })}>
-          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-          {t('access.headerAdd')}
-        </Button>
       </Section>
 
       <Section title={t('access.limitsTitle')} tip={t('access.limitsTip')}>

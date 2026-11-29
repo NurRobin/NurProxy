@@ -1,4 +1,5 @@
 import type { CertificateInfo, CertificateState } from './types';
+import { apiRequest } from './api.ts';
 
 /**
  * A certificate as GET /certificates reports it, with the trust and keep
@@ -11,6 +12,48 @@ export interface CertificateView extends CertificateInfo {
   trusted?: boolean;
   /** Uploaded/adopted certificate the operator keeps; renewal leaves it alone. */
   keep_imported?: boolean;
+  /** Cert-only domains: the agent whose disk cert_path/key_path are on. */
+  path_agent?: string;
+}
+
+/** Answer of PUT /domains/{id}/certificate. */
+export interface CertificateUpload {
+  host?: string;
+  message: string;
+  expires_at: string;
+  /** When Let's Encrypt takes over; absent for a kept certificate. */
+  renewal_after?: string;
+  keep?: boolean;
+  warning?: string;
+}
+
+/**
+ * Uploads a certificate for a domain. keep=true stops renewal from replacing
+ * it. A server from before keep-at-upload ignores the field and answers
+ * without "keep"; then it is set with a second call, so the result is the same.
+ */
+export async function uploadCertificate(domainId: number, certPem: string, keyPem: string, keep: boolean): Promise<CertificateUpload> {
+  const res = await apiRequest<CertificateUpload>(`/domains/${domainId}/certificate`, {
+    method: 'PUT', body: JSON.stringify({ cert_pem: certPem, key_pem: keyPem, keep }),
+  });
+  if (keep && res.keep !== true) {
+    await apiRequest(`/domains/${domainId}/certificate/keep`, { method: 'PUT', body: JSON.stringify({ keep: true }) });
+    return { ...res, keep: true, renewal_after: undefined, warning: undefined };
+  }
+  return res;
+}
+
+/**
+ * The success toast after an upload: kept, replaced from a future day, or
+ * plain (already inside the renewal window, which the warning then explains).
+ * A kept upload never names a replacement.
+ */
+export function uploadToast(res: CertificateUpload, now = Date.now()): { key: string; expires: string; replace?: string } {
+  if (res.keep) return { key: 'certs.uploadDoneKept', expires: res.expires_at };
+  if (res.renewal_after && Date.parse(res.renewal_after) > now) {
+    return { key: 'certs.uploadDoneReplaced', expires: res.expires_at, replace: res.renewal_after };
+  }
+  return { key: 'certs.uploadDone', expires: res.expires_at };
 }
 
 /** Uploaded or adopted: renewing replaces it with a Let's Encrypt certificate. */
@@ -101,6 +144,15 @@ export function renewDue(c: RenewFields, now = Date.now()): boolean {
 export function renewEarlyDays(c: RenewFields, now = Date.now()): number | null {
   if (c.source === 'dryrun' || renewDue(c, now)) return null;
   return daysLeft(c, now);
+}
+
+/**
+ * The Certificate tab's renew action earns a labelled button only when a
+ * renewal is due or the last attempt failed; otherwise it is a quiet text
+ * button. Same rule as the list (renewDue), plus a recorded error.
+ */
+export function renewProminent(c: RenewFields & Pick<CertificateInfo, 'last_error'>, now = Date.now()): boolean {
+  return renewDue(c, now) || !!c.last_error;
 }
 
 /** Renew now is pointless while the CA holds the host back or nothing is managed. */

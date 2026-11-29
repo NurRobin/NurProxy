@@ -60,3 +60,30 @@ test('errorLine reads the API validator formats', async () => {
   assert.equal(errorLine(text, 'invalid JSON at line 4, column 7: invalid character'), 4);
   assert.equal(errorLine(text, 'handle[0]: every handler needs a "handler" name, e.g. "reverse_proxy"'), 3);
 });
+
+test('describeConfigChange names what a person changed in a Caddy route', async () => {
+  const { describeConfigChange } = await import('../src/lib/diff.ts');
+  const route = (dial: string, https = false) => JSON.stringify({
+    match: [{ host: ['a.test'] }],
+    handle: [
+      ...(https ? [{ handler: 'subroute', routes: [{ match: [{ protocol: 'http' }], handle: [{ handler: 'static_response', status_code: '302', headers: { Location: ['https://{http.request.host}{http.request.uri}'] } }] }] }] : []),
+      { handler: 'subroute', routes: [{ handle: [{ handler: 'reverse_proxy', upstreams: [{ dial }] }] }] },
+    ],
+  });
+  const cases: Array<[string, string, string, unknown[]]> = [
+    ['port', route('10.0.0.5:3000'), route('10.0.0.5:3001'), [{ kind: 'port', from: '3000', to: '3001' }]],
+    ['target', route('10.0.0.5:3000'), route('10.0.0.6:3000'), [{ kind: 'upstream', from: '10.0.0.5:3000', to: '10.0.0.6:3000' }]],
+    ['force https on', route('10.0.0.5:3000'), route('10.0.0.5:3000', true), [{ kind: 'forceHttps', on: true }]],
+    ['two at once', route('10.0.0.5:3000', true), route('10.0.0.5:3001'), [{ kind: 'port', from: '3000', to: '3001' }, { kind: 'forceHttps', on: false }]],
+    ['nothing a person set', route('10.0.0.5:3000'), route('10.0.0.5:3000'), []],
+    ['unreadable', '{broken', route('10.0.0.5:3000'), []],
+  ];
+  for (const [name, a, b, want] of cases) assert.deepEqual(describeConfigChange(a, b), want, name);
+});
+
+test('describeConfigChange reads nginx vhosts', async () => {
+  const { describeConfigChange } = await import('../src/lib/diff.ts');
+  const a = 'server {\n  listen 80;\n  location / { proxy_pass http://10.0.0.1:8080; }\n}';
+  const b = 'server {\n  listen 80;\n  return 301 https://$host$request_uri;\n  auth_basic "x";\n  location / {\n    proxy_pass http://10.0.0.1:9090;\n  }\n}';
+  assert.deepEqual(describeConfigChange(a, b), [{ kind: 'port', from: '8080', to: '9090' }, { kind: 'forceHttps', on: true }, { kind: 'basicAuth', on: true }]);
+});

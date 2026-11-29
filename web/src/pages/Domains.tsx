@@ -4,10 +4,12 @@ import i18n from '../lib/i18n';
 import { usePolling } from '../lib/usePolling';
 import { useUnsavedGuard } from '../lib/useUnsavedGuard';
 import { useTranslation } from 'react-i18next';
-import { ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Check, ExternalLink, HelpCircle, Pencil, Plus, RotateCw, Search, Trash2, X } from 'lucide-react';
-import { api, ApiError } from '../lib/api';
+import { AlertCircle, ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Check, ExternalLink, HelpCircle, Lock, Pencil, Plus, RotateCw, Search, Trash2, X } from 'lucide-react';
+import { api } from '../lib/api';
 import { proxyConfigChanges, wildcardEligible, pathRouteEdit, splitTypedName, type PathRouteEdit, type ProxyConfigUpdate } from '../lib/proxy-config';
-import { accessDraftFromConfig, accessPatch, accessErrors, accessDirty, accessErrorFromApi, type AccessDraft } from '../lib/access';
+import { accessDraftFromConfig, accessPatch, accessErrors, accessDirtyTabs, accessErrorFromApi, accessErrorTab, accessPasswordFrom, copyAccessFrom, hasAccessSettings, isProtected, type AccessDraft } from '../lib/access';
+import LoadError from '../components/LoadError';
+import { ResetToSettingsDialog } from '../components/ResetToSettingsDialog';
 import DomainAccessPanel from '../components/DomainAccessPanel';
 import type { Domain, Agent, Server, Zone, Provider, ProxyCapabilities, DNSTakeoverPlan, CertificateInfo, ConfigArtifact } from '../lib/types';
 import { formatRelativeTime, domainFqdn } from '../lib/utils';
@@ -61,6 +63,25 @@ function TextTip({ text, label }: { text: string; label: string }) {
     </span>
   );
 }
+
+/**
+ * A host name that wraps only after a dot, never inside a label, so a long
+ * name on a phone reads "gitea-13.sandbox." / "test" rather than "gitea-13.sandbox.t" / "est".
+ */
+function FqdnText({ fqdn }: { fqdn: string }) {
+  const labels = fqdn.split('.');
+  return (
+    <span className="[overflow-wrap:normal] [word-break:normal]">
+      {labels.map((label, i) => (
+        <span key={i}>{label}{i < labels.length - 1 && <>.<wbr /></>}</span>
+      ))}
+    </span>
+  );
+}
+
+// The DNS provider refused the token: the docs section that lists the
+// permissions it needs (the fix itself is "Check DNS provider").
+const DNS_AUTH_HELP = '/help/domains#dns-provider-refuses-the-token-401-403';
 
 // The upstream a pinned (hand-edited) route really sends traffic to: the first
 // Caddy "dial", nginx proxy_pass or Apache ProxyPass target in the artifact.
@@ -207,13 +228,15 @@ function formFingerprint(f: EditForm): Record<FormTab, string> {
 }
 
 const FORM_TABS: FormTab[] = ['general', 'headers', 'routes', 'advanced'];
+// The last entry of the create dialog's server select: leave to add a server.
+const NEW_SERVER = '__new__';
 const STATUS_FILTERS = ['all', 'active', 'degraded', 'pending', 'error', 'not_served', 'deleting'];
 // Chips that stay visible at zero; the others only show up when they count something.
 const ALWAYS_SHOWN_FILTERS = new Set(['all', 'active']);
 type SortKey = 'name' | 'status' | 'agent' | 'synced';
 const SORT_KEYS: SortKey[] = ['name', 'status', 'agent', 'synced'];
 // Status sort puts what needs attention first.
-const STATUS_RANK: Record<string, number> = { error: 0, not_served: 1, degraded: 2, pending: 3, deleting: 4, active: 5 };
+const STATUS_RANK: Record<string, number> = { error: 0, not_served: 1, degraded: 2, not_applied: 3, pending: 4, deleting: 5, active: 6 };
 // How many names the bulk-delete confirmation lists before "and N more".
 const BULK_NAMES_SHOWN = 8;
 // Mirrors proxymodel.ErrorLogLevels, most to least verbose.
@@ -236,7 +259,7 @@ export default function Domains() {
   const [loading, setLoading] = useState(true);
   // R3: a failed first load shows an error card, never the first-run empty
   // state; a failed refresh keeps the last data and marks it stale.
-  const [loadError, setLoadError] = useState('');
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [stale, setStale] = useState(false);
   const [lastOkAt, setLastOkAt] = useState<string | null>(null);
   const hasData = useRef(false);
@@ -265,6 +288,8 @@ export default function Domains() {
     return () => window.clearTimeout(id);
   }, [query, setParam]);
   const setStatusFilter = (s: string) => setParam('status', s === 'all' ? '' : s);
+  // ?protected=1: only domains behind a password or an IP allow list.
+  const protectedOnly = searchParams.get('protected') === '1';
   const [agentFilter, setAgentFilter] = useState('all');
   const [sort, setSort] = useState<{ key: SortKey; dir: 'asc' | 'desc' }>({ key: 'name', dir: 'asc' });
 
@@ -320,6 +345,16 @@ export default function Domains() {
   const [accessBaseline, setAccessBaseline] = useState<AccessDraft | null>(null);
   // A field the API refused on the last Save; cleared by the next edit there.
   const [accessApiErrors, setAccessApiErrors] = useState<Record<string, string>>({});
+  // Access fields left once (blur) show their error; before that only a
+  // Save attempt reveals them, so ticking "Require a password" is not red.
+  const [accessTouched, setAccessTouched] = useState<Set<string>>(new Set());
+  const [saveAttempted, setSaveAttempted] = useState(false);
+  // Rename: the draft name while the rename dialog is open.
+  const [rename, setRename] = useState<{ sub: string; zone: string } | null>(null);
+  const [renameError, setRenameError] = useState('');
+  const [renaming, setRenaming] = useState(false);
+  // "Open it" on a duplicate name while the create form holds more input.
+  const [openDupConfirm, setOpenDupConfirm] = useState<Domain | null>(null);
   const [failoverReload, setFailoverReload] = useState(0);
   // Inline confirmation next to Save; the dialog stays open after saving.
   const [savedNote, setSavedNote] = useState<{ text: string; at: number } | null>(null);
@@ -367,19 +402,17 @@ export default function Domains() {
       );
       setAllServers(serverResults.flat());
       hasData.current = true;
-      setLoadError('');
+      setLoadError(null);
       setStale(false);
       setLastOkAt(new Date().toISOString());
     } catch (err) {
       // No toast per failed poll: the page itself says what is wrong.
       if (hasData.current) setStale(true);
-      // A network failure says nothing beyond the card's title; an API error
-      // carries the server's reason.
-      else setLoadError(err instanceof ApiError ? errMessage(err, t('domains.loadFailed')) : t('domains.unreachableBody'));
+      else setLoadError(err);
     } finally {
       setLoading(false);
     }
-  }, [t]);
+  }, []);
 
   // Poll instead of fetching once: domain status flips out-of-band (agent
   // apply-ACKs, DNS reconciliation, TLS issuance) and the table should reflect
@@ -562,16 +595,18 @@ export default function Domains() {
       default: return byName;
     }
   };
+  const protectedCount = scoped.filter((d) => isProtected(d.proxy_config)).length;
   const filtered = scoped
     .filter((d) => statusFilter === 'all' || infoOf(d).status === statusFilter)
+    .filter((d) => !protectedOnly || isProtected(d.proxy_config))
     .sort((a, b) => (sort.dir === 'asc' ? compare(a, b) : compare(b, a)));
-  const filtersActive = statusFilter !== 'all' || agentFilter !== 'all' || !!serverFilter || !!needle;
+  const filtersActive = statusFilter !== 'all' || agentFilter !== 'all' || !!serverFilter || !!needle || protectedOnly;
   const clearFilters = () => {
     setAgentFilter('all');
     setQuery('');
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
-      ['status', 'server', 'q'].forEach((k) => next.delete(k));
+      ['status', 'server', 'q', 'protected'].forEach((k) => next.delete(k));
       return next;
     }, { replace: true });
   };
@@ -732,6 +767,8 @@ export default function Domains() {
     setAccessDraft(access);
     setAccessBaseline(access);
     setAccessApiErrors({});
+    setAccessTouched(new Set());
+    setSaveAttempted(false);
   }
 
   function openDetail(d: Domain, tab?: EditTab) {
@@ -822,17 +859,84 @@ export default function Domains() {
   const routePortInvalid = editRoutes.map((r) => r.port.trim() !== '' && !validPort(r.port));
   const routesInvalid = routeProblems.some(Boolean) || routePortInvalid.some(Boolean);
   const backupsDirty = editBackups.join(',') !== backupsBaseline.join(',');
-  const accessChanged = !!accessDraft && !!accessBaseline && accessDirty(accessDraft, accessBaseline);
+  const accessTabsDirty = accessDraft && accessBaseline ? accessDirtyTabs(accessDraft, accessBaseline) : { headers: false, access: false };
+  const accessChanged = accessTabsDirty.headers || accessTabsDirty.access;
   const accessProblems = accessDraft ? accessErrors(accessDraft) : {};
-  const accessInvalid = Object.keys(accessProblems).length > 0;
+  // What the access fields show: errors of fields already left, all of them
+  // after a Save attempt, and whatever the API refused.
+  const accessShown: Record<string, string> = { ...accessApiErrors };
+  for (const [key, msg] of Object.entries(accessProblems)) {
+    if (saveAttempted || accessTouched.has(key)) accessShown[key] = msg;
+  }
   // Every tab with an unsaved edit, in tab order, for the footer and the dots.
   const unsavedLabels: EditTab[] = EDIT_TABS.filter((tab) =>
-    (dirtyTabs as EditTab[]).includes(tab) || (tab === 'failover' && backupsDirty) || (tab === 'access' && accessChanged));
+    (dirtyTabs as EditTab[]).includes(tab) || (tab === 'failover' && backupsDirty)
+    || (tab === 'access' && accessTabsDirty.access) || (tab === 'headers' && accessTabsDirty.headers));
   const detailDirty = !!detailDomain && unsavedLabels.length > 0;
-  const saveBlocked = portInvalid || bodyInvalid || routesInvalid || accessInvalid;
+  // Problems per tab. The form fields mark themselves as they are typed; the
+  // access fields count once they are shown.
+  const errorCount: Partial<Record<EditTab, number>> = {};
+  const addErrors = (tab: EditTab, n: number) => { if (n > 0) errorCount[tab] = (errorCount[tab] ?? 0) + n; };
+  addErrors('general', portInvalid ? 1 : 0);
+  addErrors('advanced', bodyInvalid ? 1 : 0);
+  addErrors('routes', routeProblems.filter((p, i) => p && (editRoutes[i].path !== '' || saveAttempted)).length + routePortInvalid.filter(Boolean).length);
+  for (const key of Object.keys(accessShown)) addErrors(accessErrorTab(key), 1);
+  const errorTabs = EDIT_TABS.filter((tab) => (errorCount[tab] ?? 0) > 0);
+  const shownErrors = errorTabs.reduce((n, tab) => n + (errorCount[tab] ?? 0), 0);
+  // Any problem at all, shown or not yet: Save then goes to it instead of the API.
+  const saveBlocked = portInvalid || bodyInvalid || routesInvalid || Object.keys(accessProblems).length > 0;
   // Links inside the dialog (Edit in Config, Open agent, …) ask first while
   // something is unsaved.
   const guard = useUnsavedGuard(detailDirty);
+
+  const touchAccess = (key: string) => setAccessTouched((prev) => (prev.has(key) ? prev : new Set(prev).add(key)));
+  const changeAccess = (next: AccessDraft) => { setAccessDraft(next); setAccessApiErrors({}); };
+  // Other domains whose access settings can be copied into this one.
+  const copyOptions = detailDomain
+    ? domains.filter((x) => x.id !== detailDomain.id && !x.cert_only && hasAccessSettings(x.proxy_config))
+      .map((x) => ({ id: x.id, fqdn: fqdnOf(x) }))
+      .sort((a, b) => naturalCompare(a.fqdn, b.fqdn))
+    : [];
+  function copyAccess(fromId: number) {
+    const src = domains.find((x) => x.id === fromId);
+    if (!src || !accessDraft) return;
+    changeAccess(copyAccessFrom(accessDraft, src.proxy_config, { id: src.id, fqdn: fqdnOf(src) }));
+    toast.push(t('domains.accessCopied', { fqdn: fqdnOf(src) }), 'info');
+  }
+
+  function startRename() {
+    if (!liveDomain) return;
+    setRenameError('');
+    setRename({ sub: liveDomain.subdomain, zone: liveDomain.zone_id });
+  }
+  const renameTaken = rename && detailDomain
+    ? domains.find((x) => x.id !== detailDomain.id && x.zone_id === rename.zone && x.subdomain.toLowerCase() === rename.sub.trim().toLowerCase())
+    : undefined;
+  const renameUnchanged = !!rename && !!detailDomain && rename.sub.trim() === detailDomain.subdomain && rename.zone === detailDomain.zone_id;
+  // Renames only the name: unsaved edits on the tabs stay drafts.
+  async function handleRename() {
+    if (!detailDomain || !rename) return;
+    const id = detailDomain.id;
+    const sub = rename.sub.trim();
+    setRenaming(true);
+    setRenameError('');
+    try {
+      await api.updateDomain(id, {
+        ...(sub !== detailDomain.subdomain ? { subdomain: sub } : {}),
+        ...(rename.zone !== detailDomain.zone_id ? { zone_id: rename.zone } : {}),
+      });
+      const fresh = await api.getDomain(id).catch(() => null);
+      if (fresh && openDomainId.current === id) setDetailDomain(fresh);
+      toast.success(t('domains.renamed', { fqdn: domainFqdn(sub, getZoneName(rename.zone)) }));
+      setRename(null);
+      fetchData();
+      void refreshAttention();
+    } catch (err) {
+      setRenameError(errMessage(err, t('domains.renameFailed')));
+    } finally {
+      setRenaming(false);
+    }
+  }
 
   function closeDetail() {
     openDomainId.current = null;
@@ -914,10 +1018,20 @@ export default function Domains() {
   async function handleSaveDetail() {
     if (!detailDomain) return;
     const certOnly = !!detailDomain.cert_only;
-    if (!certOnly && !validPort(editPort)) { selectTab('general'); return; }
-    if (bodyInvalid) { selectTab('advanced'); return; }
-    if (routesInvalid) { selectTab('routes'); return; }
-    if (accessInvalid) { selectTab('access'); return; }
+    if (saveBlocked) {
+      // Save stays clickable: it reveals every problem and goes to the first.
+      setSaveAttempted(true);
+      const accessTabs = new Set<EditTab>(Object.keys(accessProblems).map(accessErrorTab));
+      const firstTab = EDIT_TABS.find((tab) =>
+        (tab === 'general' && portInvalid) || (tab === 'advanced' && bodyInvalid) || (tab === 'routes' && routesInvalid) || accessTabs.has(tab));
+      if (firstTab) selectTab(firstTab);
+      window.setTimeout(() => {
+        const el = document.querySelector<HTMLElement>('[role="dialog"] [aria-invalid="true"]');
+        el?.focus();
+        el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }, 50);
+      return;
+    }
     const id = detailDomain.id;
     const formChanged = dirtyTabs.length > 0 || accessChanged;
     const serverChanged = !!editServer && editServer !== detailDomain.server_id;
@@ -931,6 +1045,7 @@ export default function Domains() {
         const port = Number(editPort);
         const portChanged = !certOnly && port !== detailDomain.port;
         const schemeChanged = !certOnly && editScheme !== (detailDomain.proxy_config?.upstream_scheme === 'https' ? 'https' : '');
+        const copyPasswordFrom = accessChanged && accessDraft ? accessPasswordFrom(accessDraft) : undefined;
         const proxyConfig: ProxyConfigUpdate = {
           ...proxyConfigChanges(detailDomain.proxy_config, {
             websocket: editWebsocket, force_https: editForceHttps,
@@ -942,13 +1057,17 @@ export default function Domains() {
           ...(schemeChanged ? { upstream_scheme: editScheme || null } : {}),
           ...(accessChanged && accessDraft && accessBaseline ? accessPatch(accessDraft, accessBaseline) as ProxyConfigUpdate : {}),
         };
-        await api.updateDomain(id, {
+        // basic_auth_from: a password copied from another domain is taken
+        // over on the server, since the browser never sees the hash.
+        const body: Parameters<typeof api.updateDomain>[1] & { basic_auth_from?: number } = {
           ...(serverChanged ? { server_id: editServer } : {}),
           ...(portChanged ? { port } : {}),
           ...(proxiedChanged ? { proxied: proxiedValue(editProxied) } : {}),
           websocket: editWebsocket, force_https: editForceHttps,
           proxy_config: Object.keys(proxyConfig).length > 0 ? proxyConfig : undefined,
-        });
+          ...(copyPasswordFrom !== undefined ? { basic_auth_from: copyPasswordFrom } : {}),
+        };
+        await api.updateDomain(id, body);
         formSaved = true;
       }
       if (backupsDirty) await api.setDomainBackups(id, editBackups);
@@ -967,7 +1086,7 @@ export default function Domains() {
       const accessErr = formSaved ? undefined : accessErrorFromApi(err);
       if (accessErr) {
         setAccessApiErrors(accessErr);
-        selectTab('access');
+        selectTab(accessErrorTab(Object.keys(accessErr)[0]));
       }
       toast.error(errMessage(err, backupsDirty && (formSaved || !formChanged) ? t('failover.saveFailed') : t('domains.saveFailed')));
       // The settings went through but the backups did not: take the saved
@@ -1015,25 +1134,6 @@ export default function Domains() {
       toast.error(errMessage(err, t('domains.retryFailed')));
     } finally {
       setRetrying(false);
-    }
-  }
-
-  // Runs after the confirmation. The dialog stays open so the operator sees
-  // the domain follow its settings again.
-  async function handleResetConfig() {
-    if (!detailDomain) return;
-    setResetConfirm(false);
-    setEditLoading(true);
-    try {
-      await api.resetDomainConfig(detailDomain.id);
-      toast.success(t('domains.configReset'));
-      setConfigManual(false);
-      fetchData();
-      void refreshAttention();
-    } catch (err) {
-      toast.error(errMessage(err, t('domains.resetFailed')));
-    } finally {
-      setEditLoading(false);
     }
   }
 
@@ -1152,8 +1252,17 @@ export default function Domains() {
       <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
     </a>
   ));
+  const protectedTitle = (d: Domain) => [
+    d.proxy_config?.basic_auth ? t('domains.protectedPassword') : '',
+    d.proxy_config?.ip_allowlist?.length ? t('domains.protectedAllowlist', { count: d.proxy_config.ip_allowlist.length }) : '',
+  ].filter(Boolean).join(' · ');
   const nameExtras = (d: Domain, info: RowInfo) => (
     <>
+      {isProtected(d.proxy_config) && (
+        <span title={protectedTitle(d)} className={cn(chip, 'bg-surface-2 text-fg-muted')}>
+          <Lock className="h-3 w-3" aria-hidden="true" />{t('domains.protectedChip')}
+        </span>
+      )}
       {d.proxied === true && (
         <span title={t('domains.proxiedBadgeTitle')} className={cn(chip, 'bg-warning-soft text-warning-fg')}>{t('domains.proxiedBadge')}</span>
       )}
@@ -1271,10 +1380,7 @@ export default function Domains() {
       </div>
 
       {loadError && !lastOkAt ? (
-        <Callout tone="danger" title={t('domains.unreachableTitle')}>
-          <p>{loadError}</p>
-          <Button variant="secondary" size="sm" className="mt-2" onClick={() => { setLoading(true); fetchData(); }}>{t('common.retry')}</Button>
-        </Callout>
+        <LoadError error={loadError} what={t('domains.title')} onRetry={() => { setLoading(true); fetchData(); }} />
       ) : (
         <>
           {stale && (
@@ -1323,9 +1429,9 @@ export default function Domains() {
               )}
             </div>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-              {showStatusChips && (
-              <div className="-mx-4 flex gap-1.5 overflow-x-auto px-4 sm:mx-0 sm:flex-wrap sm:overflow-visible sm:px-0" role="group" aria-label={t('domains.colStatus')}>
-                {STATUS_FILTERS.map((s) => {
+              {(showStatusChips || protectedCount > 0 || protectedOnly) && (
+              <div className="-mx-4 flex gap-1.5 overflow-x-auto px-4 sm:mx-0 sm:flex-wrap sm:overflow-visible sm:px-0" role="group" aria-label={t('domains.filtersLabel')}>
+                {showStatusChips && STATUS_FILTERS.map((s) => {
                   const active = statusFilter === s;
                   const count = statusCount(s);
                   if (count === 0 && !active && !ALWAYS_SHOWN_FILTERS.has(s)) return null;
@@ -1343,6 +1449,18 @@ export default function Domains() {
                     </button>
                   );
                 })}
+                {(protectedCount > 0 || protectedOnly) && (
+                  <button type="button" onClick={() => setParam('protected', protectedOnly ? '' : '1')} aria-pressed={protectedOnly}
+                    className={cn(
+                      'inline-flex h-10 flex-shrink-0 items-center gap-1.5 rounded-lg border px-3 text-sm font-medium transition-colors sm:h-8',
+                      protectedOnly ? 'border-accent bg-accent-soft text-fg' : 'border-border bg-surface text-fg-muted hover:bg-surface-2 hover:text-fg',
+                      showStatusChips && 'sm:ml-2',
+                    )}>
+                    <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                    {t('domains.protectedChip')}
+                    <span className={cn('tabular-nums text-xs', protectedOnly ? 'text-fg-muted' : 'text-fg-faint')}>{protectedCount}</span>
+                  </button>
+                )}
               </div>
               )}
               {selectedRows.length > 0 && (
@@ -1384,15 +1502,22 @@ export default function Domains() {
                             aria-label={t('domains.selectOne', { fqdn: info.fqdn })} />
                         </label>
                         <div className="min-w-0 flex-1 py-2">
+                          {/* The reason gets its own line below, so the name keeps the width. */}
                           <div className="flex items-start justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-0.5">
-                              <button type="button" onClick={() => openDetail(d)} className="min-w-0 break-words text-left font-medium text-fg hover:underline">
-                                {info.fqdn}
+                              <button type="button" onClick={() => openDetail(d)} className="min-w-0 text-left font-medium text-fg hover:underline">
+                                <FqdnText fqdn={info.fqdn} />
                               </button>
                               {openSite(d, info.fqdn)}
                             </div>
-                            {statusCell(info)}
+                            <span className="flex-shrink-0"><StatusBadge status={info.status} /></span>
                           </div>
+                          {info.reason && !info.certInChip && (
+                            <p title={info.reasonRaw ?? info.reason}
+                              className={cn('mt-0.5 line-clamp-2 text-xs', info.status === 'degraded' ? 'text-warning-fg' : 'text-danger-fg')}>
+                              {info.reason}
+                            </p>
+                          )}
                           <p className="mt-0.5 truncate text-xs text-fg-muted" title={info.targetTitle}>
                             {info.target !== '—' && <><span className="font-mono">{info.target}</span> · </>}{info.agentName}
                           </p>
@@ -1450,7 +1575,7 @@ export default function Domains() {
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="inline-flex items-center gap-0.5">
                                 <button type="button" onClick={() => openDetail(d)} className="text-left font-medium text-fg hover:underline">
-                                  {info.fqdn}
+                                  <FqdnText fqdn={info.fqdn} />
                                 </button>
                                 {openSite(d, info.fqdn)}
                               </span>
@@ -1501,21 +1626,20 @@ export default function Domains() {
           <div role="radiogroup" aria-label={t('domains.modeLabel')} className="grid grid-cols-2 gap-2">
             {([false, true] as const).map((certOnly) => {
               const active = createCertOnly === certOnly;
+              const label = certOnly ? t('domains.modeCertOnly') : t('domains.modeProxy');
               return (
-                <button key={String(certOnly)} type="button" role="radio" aria-checked={active}
-                  onClick={() => setCreateCertOnly(certOnly)}
-                  className={cn(
-                    'flex flex-col justify-start rounded-lg border px-3 py-2.5 text-left transition-colors',
-                    active ? 'border-accent bg-accent-soft/60' : 'border-border-input hover:bg-surface-2',
-                  )}>
-                  <span className="flex items-center gap-2 text-sm font-medium text-fg">
+                <div key={String(certOnly)}
+                  className={cn('flex items-center rounded-lg border pr-2 transition-colors',
+                    active ? 'border-accent bg-accent-soft/60' : 'border-border-input hover:bg-surface-2')}>
+                  <button type="button" role="radio" aria-checked={active} onClick={() => setCreateCertOnly(certOnly)}
+                    className="flex min-w-0 flex-1 items-center gap-2 py-2.5 pl-3 text-left text-sm font-medium text-fg">
                     <span className={cn('flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-full border', active ? 'border-accent' : 'border-border-strong')} aria-hidden="true">
                       {active && <span className="h-2 w-2 rounded-full bg-accent" />}
                     </span>
-                    {certOnly ? t('domains.modeCertOnly') : t('domains.modeProxy')}
-                  </span>
-                  <span className="mt-1 block text-xs text-fg-muted">{certOnly ? t('domains.modeCertOnlyDesc') : t('domains.modeProxyDesc')}</span>
-                </button>
+                    {label}
+                  </button>
+                  <TextTip label={label} text={certOnly ? t('domains.modeCertOnlyDesc') : t('domains.modeProxyDesc')} />
+                </div>
               );
             })}
           </div>
@@ -1524,7 +1648,12 @@ export default function Domains() {
               <span className="text-danger-fg">
                 {t('domains.duplicate', { fqdn: domainFqdn(createSub.trim(), getZoneName(createZone)) })}{' '}
                 <button type="button" className="font-medium underline underline-offset-2 hover:no-underline"
-                  onClick={() => { const dup = createDuplicate; closeCreate(); openDetail(dup); }}>{t('domains.duplicateOpen')}</button>
+                  onClick={() => {
+                    const dup = createDuplicate;
+                    // The name itself is taken anyway; anything else typed would be lost.
+                    if (createServer || createPort !== '80' || createCertOnly || createWebsocket || createWildcard) setOpenDupConfirm(dup);
+                    else { closeCreate(); openDetail(dup); }
+                  }}>{t('domains.duplicateOpen')}</button>
               </span>
             ) : createStripped
               ? <span className="text-info-fg">{t('domains.zoneStripped', { zone: createStripped })}</span>
@@ -1547,9 +1676,15 @@ export default function Domains() {
                 </Link>
               </p>
             ) : (
-              <Select id="create-server" value={createServer} onChange={(e) => setCreateServer(e.target.value)}>
+              <Select id="create-server" value={createServer} onChange={(e) => {
+                if (e.target.value !== NEW_SERVER) { setCreateServer(e.target.value); return; }
+                // Same hand-off as "+ Add server" with no servers yet.
+                if (addServerLoses) setAddServerConfirm(true);
+                else navigate(addServerHref);
+              }}>
                 <option value="">{t('domains.selectServer')}</option>
                 {serverOptions.map((s) => <option key={s.id} value={s.id}>{serverLabel(s)}</option>)}
+                <option value={NEW_SERVER}>{t('domains.newServerOption')}</option>
               </Select>
             )}
           </Field>
@@ -1625,12 +1760,18 @@ export default function Domains() {
         open={detailDomain !== null}
         onClose={requestCloseDetail}
         title={liveDomain ? fqdnOf(liveDomain) : ''}
-        description={liveDomain && !liveDomain.cert_only ? (
-          <a href={siteUrl(liveDomain, fqdnOf(liveDomain))} target="_blank" rel="noreferrer"
-            className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline">
-            {t('domains.openSite')}
-            <ExternalLink className="h-3 w-3" aria-hidden="true" />
-          </a>
+        description={liveDomain ? (
+          <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+            {!liveDomain.cert_only && (
+              <a href={siteUrl(liveDomain, fqdnOf(liveDomain))} target="_blank" rel="noreferrer"
+                className="inline-flex items-center gap-1 font-medium text-accent hover:underline">
+                {t('domains.openSite')}
+                <ExternalLink className="h-3 w-3" aria-hidden="true" />
+              </a>
+            )}
+            <button type="button" onClick={startRename} disabled={editLoading || liveDomain.status === 'deleting'}
+              className="font-medium text-accent hover:underline disabled:opacity-60">{t('domains.rename')}</button>
+          </span>
         ) : undefined}
         wide
         footer={liveDomain && (
@@ -1641,7 +1782,12 @@ export default function Domains() {
             </Button>
             <div className="ml-auto flex min-w-0 items-center gap-3">
               <span className="min-w-0 text-right text-xs text-fg-muted" aria-live="polite">
-                {unsavedLabels.length > 0
+                {shownErrors > 0 ? (
+                  <span className="inline-flex items-center gap-1 font-medium text-danger-fg">
+                    <AlertCircle className="h-3.5 w-3.5 flex-shrink-0" aria-hidden="true" />
+                    {t('domains.fixErrors', { count: shownErrors, tabs: errorTabs.map(tabLabel).join(', ') })}
+                  </span>
+                ) : unsavedLabels.length > 0
                   ? t('domains.unsavedIn', { tabs: unsavedLabels.map(tabLabel).join(', ') })
                   : savedNote && (
                     <span className="inline-flex items-center gap-1 text-success-fg">
@@ -1653,7 +1799,7 @@ export default function Domains() {
                   there when another tab holds edits. */}
               {(editTab !== 'certificate' || unsavedLabels.length > 0) && (
                 <Button className="flex-shrink-0" onClick={handleSaveDetail} loading={editLoading}
-                  disabled={unsavedLabels.length === 0 || saveBlocked}>{t('domains.saveChanges')}</Button>
+                  disabled={unsavedLabels.length === 0}>{t('domains.saveChanges')}</Button>
               )}
             </div>
           </>
@@ -1666,6 +1812,9 @@ export default function Domains() {
           const problem = info.status === 'not_served' || ((info.status === 'error' || info.status === 'degraded') && !!(info.reason || rawProblem));
           const described = info.reasonRaw ? describeReason(t, info.reasonRaw) : { text: info.reason ?? describeReason(t, rawProblem).text, hint: undefined, helpHref: undefined };
           const cause = errorCause(rawProblem);
+          // A refused DNS token already links to the provider settings; Learn
+          // more goes to the docs on what the token needs instead.
+          const helpHref = cause === 'dns_auth' && info.status !== 'not_served' ? DNS_AUTH_HELP : described.helpHref;
           const ownsRecord = !!d.dns_record_id && !!d.dns_managed;
           const canTakeover = !d.cert_only && !ownsRecord;
           const configLink = `/config?artifact=dom-${d.id}`;
@@ -1750,9 +1899,9 @@ export default function Domains() {
                     {info.status !== 'not_served' && cause === 'apply' && (
                       <Link to={configLink} className={actionLink}>{t('domains.viewConfig')}</Link>
                     )}
-                    {described.helpHref && (described.helpHref.startsWith('/')
-                      ? <Link to={described.helpHref} className={actionLink}>{t('domains.learnMore')}</Link>
-                      : <a href={described.helpHref} target="_blank" rel="noreferrer" className={actionLink}>{t('domains.learnMore')}</a>)}
+                    {helpHref && (helpHref.startsWith('/')
+                      ? <Link to={helpHref} className={actionLink}>{t('domains.learnMore')}</Link>
+                      : <a href={helpHref} target="_blank" rel="noreferrer" className={actionLink}>{t('domains.learnMore')}</a>)}
                   </div>
                 </Callout>
               )}
@@ -1800,22 +1949,26 @@ export default function Domains() {
             {/* Tabs: a select on phones, where seven tabs do not fit in a row. */}
             <Select aria-label={t('domains.tabsLabel')} value={editTab} onChange={(e) => selectTab(e.target.value as EditTab)} className="sm:hidden">
               {tabs.map((tab) => (
-                <option key={tab} value={tab}>{tabLabel(tab)}{unsavedLabels.includes(tab) ? ' •' : ''}</option>
+                <option key={tab} value={tab}>{tabLabel(tab)}{errorTabs.includes(tab) ? ` (${t('domains.tabHasError')})` : unsavedLabels.includes(tab) ? ' •' : ''}</option>
               ))}
             </Select>
             <div role="tablist" aria-label={t('domains.tabsLabel')} className="-mx-1 hidden overflow-x-auto border-b border-border px-1 sm:flex">
               {tabs.map((tab) => {
                 const active = editTab === tab;
                 const dirty = unsavedLabels.includes(tab);
+                const hasError = errorTabs.includes(tab);
                 return (
                   <button key={tab} type="button" role="tab" aria-selected={active}
                     onClick={() => selectTab(tab)}
                     className={cn(
                       'inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-sm font-medium transition-colors',
                       active ? 'border-accent text-accent' : 'border-transparent text-fg-muted hover:text-fg',
+                      hasError && !active && 'text-danger-fg',
                     )}>
                     {tabLabel(tab)}
-                    {dirty && (
+                    {hasError ? (
+                      <AlertCircle className="h-3.5 w-3.5 text-danger-fg" role="img" aria-label={t('domains.tabHasError')} />
+                    ) : dirty && (
                       <span className="h-1.5 w-1.5 rounded-full bg-accent" title={t('domains.unsavedTab')}>
                         <span className="sr-only">{t('domains.unsavedTab')}</span>
                       </span>
@@ -1950,38 +2103,37 @@ export default function Domains() {
             )}
 
             {editTab === 'headers' && (
-              <div className="space-y-4">
+              <div className="space-y-5">
                 {!supports('custom_headers') && (
                   <Callout tone="warning">{unsupportedHint('custom_headers')}</Callout>
                 )}
-                <div className="flex items-center justify-between gap-3">
-                  <p className="text-sm font-medium text-fg">{t('domains.customHeaders')}</p>
-                  {editHeaders.length > 0 && (
-                    <Button variant="secondary" size="sm" onClick={() => setEditHeaders([...editHeaders, { key: '', value: '' }])} disabled={!supports('custom_headers')}>
-                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                      {t('domains.addHeader')}
-                    </Button>
-                  )}
-                </div>
-                {editHeaders.length === 0 && (
-                  <div className="rounded-lg border border-dashed border-border-strong px-4 py-6 text-center">
-                    <p className="text-sm text-fg-muted">{t('domains.noHeaders')}</p>
-                    <Button variant="secondary" size="sm" className="mt-3" onClick={() => setEditHeaders([{ key: '', value: '' }])} disabled={!supports('custom_headers')}>
-                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                      {t('domains.addHeader')}
-                    </Button>
+                <section className="space-y-3">
+                  <div className="flex items-center gap-1.5">
+                    <h3 className="text-sm font-semibold text-fg">{t('domains.requestHeaders')}</h3>
+                    <TextTip label={t('domains.requestHeaders')} text={t('domains.requestHeadersTip')} />
+                  </div>
+                  {editHeaders.map((h, i) => (
+                    <div key={i} className="flex items-center gap-2">
+                      <Input aria-label={t('domains.headerName')} className="min-w-0 flex-1" value={h.key} disabled={!supports('custom_headers')} onChange={(e) => { const n = [...editHeaders]; n[i] = { ...n[i], key: e.target.value }; setEditHeaders(n); }} placeholder={t('domains.headerName')} />
+                      <Input aria-label={t('domains.headerValue')} className="min-w-0 flex-1" value={h.value} disabled={!supports('custom_headers')} onChange={(e) => { const n = [...editHeaders]; n[i] = { ...n[i], value: e.target.value }; setEditHeaders(n); }} placeholder={t('domains.headerValue')} />
+                      <button type="button" onClick={() => setEditHeaders(editHeaders.filter((_, j) => j !== i))} aria-label={t('domains.removeHeader')} title={t('domains.removeHeader')}
+                        className="flex h-[38px] w-9 flex-shrink-0 items-center justify-center rounded-lg text-fg-muted transition-colors hover:bg-danger-soft hover:text-danger-fg">
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  ))}
+                  <Button variant="secondary" size="sm" onClick={() => setEditHeaders([...editHeaders, { key: '', value: '' }])}
+                    disabled={!supports('custom_headers') || editHeaders.length >= 32}>
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    {t('domains.addHeader')}
+                  </Button>
+                </section>
+                {accessDraft && (
+                  <div className="border-t border-border pt-4">
+                    <DomainAccessPanel section="response" value={accessDraft} errors={accessShown} disabled={editLoading} caps={caps}
+                      onTouch={touchAccess} onChange={changeAccess} />
                   </div>
                 )}
-                {editHeaders.map((h, i) => (
-                  <div key={i} className="flex items-center gap-2">
-                    <Input aria-label={t('domains.headerName')} className="min-w-0 flex-1" value={h.key} disabled={!supports('custom_headers')} onChange={(e) => { const n = [...editHeaders]; n[i] = { ...n[i], key: e.target.value }; setEditHeaders(n); }} placeholder={t('domains.headerName')} />
-                    <Input aria-label={t('domains.headerValue')} className="min-w-0 flex-1" value={h.value} disabled={!supports('custom_headers')} onChange={(e) => { const n = [...editHeaders]; n[i] = { ...n[i], value: e.target.value }; setEditHeaders(n); }} placeholder={t('domains.headerValue')} />
-                    <button type="button" onClick={() => setEditHeaders(editHeaders.filter((_, j) => j !== i))} aria-label={t('domains.removeHeader')} title={t('domains.removeHeader')}
-                      className="flex h-[38px] w-9 flex-shrink-0 items-center justify-center rounded-lg text-fg-muted transition-colors hover:bg-danger-soft hover:text-danger-fg">
-                      <X className="h-4 w-4" />
-                    </button>
-                  </div>
-                ))}
               </div>
             )}
 
@@ -1990,8 +2142,9 @@ export default function Domains() {
             )}
 
             {editTab === 'access' && accessDraft && (
-              <DomainAccessPanel value={accessDraft} errors={{ ...accessApiErrors, ...accessProblems }} disabled={editLoading} caps={caps}
-                onChange={(next) => { setAccessDraft(next); setAccessApiErrors({}); }} />
+              <DomainAccessPanel value={accessDraft} errors={accessShown} disabled={editLoading} caps={caps}
+                onTouch={touchAccess} onChange={changeAccess}
+                copyOptions={copyOptions} onCopyFrom={copyAccess} />
             )}
 
             {editTab === 'routes' && (
@@ -2035,8 +2188,8 @@ export default function Domains() {
                       </Select>
                       <div className="min-w-40 flex-1">
                         <Input aria-label={t('domains.routePath')} value={r.path} onChange={(e) => updateRoute(i, { path: e.target.value })} placeholder="/api"
-                          aria-invalid={!!routeProblems[i] && r.path !== ''} className="font-mono placeholder:font-sans" />
-                        {routeProblems[i] && r.path !== '' && (
+                          aria-invalid={!!routeProblems[i] && (r.path !== '' || saveAttempted)} className="font-mono placeholder:font-sans" />
+                        {routeProblems[i] && (r.path !== '' || saveAttempted) && (
                           <p className="mt-1 text-xs text-danger-fg">{t(`domains.routePathProblem.${routeProblems[i]}`)}</p>
                         )}
                       </div>
@@ -2075,6 +2228,53 @@ export default function Domains() {
           );
         })()}
       </Modal>
+
+      <Modal
+        open={rename !== null}
+        onClose={() => { if (!renaming) setRename(null); }}
+        title={t('domains.renameTitle')}
+        footer={
+          <div className="ml-auto flex gap-2">
+            <Button variant="secondary" onClick={() => setRename(null)} disabled={renaming}>{t('common.cancel')}</Button>
+            <Button onClick={handleRename} loading={renaming}
+              disabled={!rename || !rename.sub.trim() || !rename.zone || renameUnchanged || !!renameTaken}>{t('domains.renameConfirm')}</Button>
+          </div>
+        }
+      >
+        {rename && detailDomain && (
+          <div className="space-y-4">
+            {renameError && <Callout tone="danger">{renameError}</Callout>}
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label={t('domains.subdomain')} htmlFor="rename-subdomain"
+                hint={renameTaken ? <span className="text-danger-fg">{t('domains.duplicate', { fqdn: domainFqdn(rename.sub.trim(), getZoneName(rename.zone)) })}</span> : undefined}>
+                <Input id="rename-subdomain" value={rename.sub} autoFocus aria-invalid={!!renameTaken}
+                  onChange={(e) => setRename({ ...rename, sub: e.target.value })}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && !renameUnchanged && !renameTaken && rename.sub.trim()) void handleRename(); }} />
+              </Field>
+              <Field label={t('domains.zone')} htmlFor="rename-zone">
+                <Select id="rename-zone" value={rename.zone} onChange={(e) => setRename({ ...rename, zone: e.target.value })}>
+                  {zones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+                </Select>
+              </Field>
+            </div>
+            <p className="text-sm text-fg-muted">
+              {detailDomain.cert_only
+                ? t('domains.renameMsgCertOnly', { from: fqdnOf(detailDomain) })
+                : t('domains.renameMsg', { from: fqdnOf(detailDomain) })}
+            </p>
+          </div>
+        )}
+      </Modal>
+
+      <ConfirmDialog
+        open={openDupConfirm !== null}
+        onClose={() => setOpenDupConfirm(null)}
+        onConfirm={() => { const dup = openDupConfirm; setOpenDupConfirm(null); closeCreate(); if (dup) openDetail(dup); }}
+        title={t('domains.discardTitle')}
+        message={t('domains.discardCreateMsg')}
+        confirmLabel={t('domains.duplicateOpenConfirm')}
+        danger
+      />
 
       <ConfirmDialog
         open={deleteTarget !== null}
@@ -2116,15 +2316,10 @@ export default function Domains() {
         danger
       />
 
-      <ConfirmDialog
-        open={resetConfirm}
-        onClose={() => setResetConfirm(false)}
-        onConfirm={handleResetConfig}
-        title={t('domains.resetTitle')}
-        message={t('domains.resetMsg')}
-        confirmLabel={t('domains.resetConfirm')}
-        danger
-      />
+      {detailDomain && (
+        <ResetToSettingsDialog artifactId={`dom-${detailDomain.id}`} open={resetConfirm} onClose={() => setResetConfirm(false)}
+          onDone={() => { setResetConfirm(false); setConfigManual(false); fetchData(); void refreshAttention(); }} />
+      )}
     </div>
   );
 }
