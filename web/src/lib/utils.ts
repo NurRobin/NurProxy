@@ -32,3 +32,8 @@ export function domainFqdn(subdomain: string, zoneName: string): string {
   if (!zoneName) return subdomain;
   return subdomain === '@' ? zoneName : `${subdomain}.${zoneName}`;
 }
+
+/** The API already reports versions as "v0.5.1"; only add the prefix when it is missing. */
+export function formatVersion(v: string): string {
+  return /^v\d/i.test(v) ? v : `v${v}`;
+}

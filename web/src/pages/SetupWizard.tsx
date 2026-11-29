@@ -15,6 +15,7 @@ import BrandMark from '../components/BrandMark';
 import MultiSelect from '../components/MultiSelect';
 import StatusBadge from '../components/StatusBadge';
 import { CommandBlock } from '../components/CommandBlock';
+import { formatVersion } from '../lib/utils';
 
 interface SetupWizardProps {
   onComplete: () => void;
@@ -548,7 +549,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                             <StatusBadge status={agent.status} />
                           </div>
                           <p className="mt-0.5 text-xs text-fg-muted">
-                            {agent.public_ip && `IP ${agent.public_ip}`}{agent.version && ` · v${agent.version}`}
+                            {agent.public_ip && `IP ${agent.public_ip}`}{agent.version && ` · ${formatVersion(agent.version)}`}
                           </p>
                         </div>
                         {adoptingId !== agent.id && <Button size="sm" onClick={() => startAdopt(agent)}>{t('setup.approve')}</Button>}

@@ -6,7 +6,7 @@ import { CircleCheck, TriangleAlert } from 'lucide-react';
 import { api } from '../lib/api';
 import { usePolling } from '../lib/usePolling';
 import type { Agent, Domain, AuditLogEntry } from '../lib/types';
-import { formatRelativeTime } from '../lib/utils';
+import { formatRelativeTime, formatVersion } from '../lib/utils';
 import { isDegraded } from '../lib/status';
 import { cn } from '../lib/cn';
 import { buttonClass } from '../components/button-styles';
@@ -15,11 +15,6 @@ import EmptyState from '../components/EmptyState';
 
 function seen(date?: string) {
   return date ? formatRelativeTime(date) : i18n.t('time.never');
-}
-
-/** The API already reports versions as "v0.5.1"; only add the prefix when it is missing. */
-function formatVersion(v: string) {
-  return /^v\d/i.test(v) ? v : `v${v}`;
 }
 
 const sectionLabel = 'mb-3 text-xs font-semibold uppercase tracking-wider text-fg-muted';
