@@ -1,9 +1,17 @@
 package api
 
 import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base32"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"log"
+	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,8 +65,9 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	hash, err := s.db.GetSetting("admin_password_hash")
 	if err != nil || hash == "" {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"setup_required": true,
-			"authenticated":  false,
+			"setup_required":       true,
+			"setup_token_required": s.setupTokenRequired(r),
+			"authenticated":        false,
 		})
 		return
 	}
@@ -88,11 +97,28 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Password string `json:"password"`
+		Password   string `json:"password"`
+		SetupToken string `json:"setup_token"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if s.setupTokenRequired(r) {
+		if req.SetupToken == "" {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error": "setup token required: copy it from the orchestrator log or " + s.setupToken.displayPath(),
+				"code":  "setup_token_required",
+			})
+			return
+		}
+		if !s.setupToken.matches(req.SetupToken) {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error": "wrong setup token: copy it from the orchestrator log or " + s.setupToken.displayPath(),
+				"code":  "setup_token_invalid",
+			})
+			return
+		}
 	}
 	if req.Password == "" {
 		writeError(w, http.StatusBadRequest, "password is required")
@@ -118,6 +144,8 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "admin password already configured")
 		return
 	}
+
+	s.setupToken.consume()
 
 	// Create session
 	s.setSessionCookie(w, r)
@@ -397,4 +425,171 @@ func (s *Server) sessionDuration() time.Duration {
 		return def
 	}
 	return time.Duration(hours) * time.Hour
+}
+
+// setupTokenFile is the name of the one-time setup token inside the data dir.
+const setupTokenFile = "setup-token"
+
+// setupTokenState holds the one-time token that guards first-run setup from
+// anywhere but direct loopback. Without it, whoever reached a fresh instance
+// first would set the admin password. Nil when there is nothing to guard
+// (setup done at start) or no data directory to keep the file in.
+type setupTokenState struct {
+	mu    sync.Mutex
+	token string // normalized; empty once setup completed
+	path  string // <data-dir>/setup-token; empty when it could not be written
+}
+
+// normalizeSetupToken makes pasted tokens compare equal regardless of case,
+// dashes and surrounding whitespace.
+func normalizeSetupToken(v string) string {
+	v = strings.ToUpper(strings.TrimSpace(v))
+	return strings.NewReplacer("-", "", " ", "").Replace(v)
+}
+
+// formatSetupToken groups a normalized token as XXXX-XXXX-XXXX-XXXX.
+func formatSetupToken(v string) string {
+	var b strings.Builder
+	for i, c := range v {
+		if i > 0 && i%4 == 0 {
+			b.WriteByte('-')
+		}
+		b.WriteRune(c)
+	}
+	return b.String()
+}
+
+// newSetupToken returns 80 random bits as 16 base32 characters.
+func newSetupToken() (string, error) {
+	buf := make([]byte, 10)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base32.StdEncoding.EncodeToString(buf), nil
+}
+
+// initSetupToken runs once at construction. While setup is still required it
+// reuses the token file from an earlier start (so the logged token stays
+// valid across restarts) or creates one, and logs the token once. When setup
+// is already done it removes a leftover file.
+func (s *Server) initSetupToken() *setupTokenState {
+	dir := s.db.DataDir()
+	if dir == "" {
+		return nil
+	}
+	path := filepath.Join(dir, setupTokenFile)
+	if hash, err := s.db.GetSetting("admin_password_hash"); err == nil && hash != "" {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			log.Printf("setup token: failed to remove leftover %s: %v", path, err)
+		}
+		return nil
+	}
+	st := &setupTokenState{path: path}
+	if raw, err := os.ReadFile(path); err == nil {
+		if tok := normalizeSetupToken(string(raw)); len(tok) == 16 {
+			st.token = tok
+		}
+	}
+	if st.token == "" {
+		tok, err := newSetupToken()
+		if err != nil {
+			log.Printf("setup token: %v", err)
+			return nil
+		}
+		st.token = tok
+		if err := os.WriteFile(path, []byte(formatSetupToken(tok)+"\n"), 0o600); err != nil {
+			log.Printf("setup token: failed to write %s: %v", path, err)
+			st.path = ""
+		}
+	}
+	where := ""
+	if st.path != "" {
+		where = " (also in " + st.path + ")"
+	}
+	log.Printf("first-run setup: setting the admin password from another machine needs setup token %s%s; not needed on this machine via localhost", formatSetupToken(st.token), where)
+	return st
+}
+
+// matches reports whether v is the active setup token (constant time).
+func (st *setupTokenState) matches(v string) bool {
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.token == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(st.token), []byte(normalizeSetupToken(v))) == 1
+}
+
+// active reports whether a token still guards setup.
+func (st *setupTokenState) active() bool {
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.token != ""
+}
+
+// consume ends the token after setup and deletes its file.
+func (st *setupTokenState) consume() {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.token = ""
+	if st.path != "" {
+		if err := os.Remove(st.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			log.Printf("setup token: failed to remove %s: %v", st.path, err)
+		}
+	}
+}
+
+// displayPath names where an operator finds the token.
+func (st *setupTokenState) displayPath() string {
+	if st == nil || st.path == "" {
+		return "<data-dir>/" + setupTokenFile
+	}
+	return st.path
+}
+
+// setupTokenRequired reports whether a setup request must carry the token:
+// always, unless it comes straight from loopback without any forwarding
+// header. A reverse proxy on the same host forwards from loopback too, so any
+// forwarding header counts as "from elsewhere".
+func (s *Server) setupTokenRequired(r *http.Request) bool {
+	return s.setupToken.active() && !isDirectLoopback(r)
+}
+
+// forwardingHeaders mark a request relayed by a proxy.
+var forwardingHeaders = []string{"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-Ip", "Forwarded"}
+
+// isDirectLoopback reports whether the peer is a loopback address and the
+// request carries no forwarding header.
+func isDirectLoopback(r *http.Request) bool {
+	for _, h := range forwardingHeaders {
+		if r.Header.Get(h) != "" {
+			return false
+		}
+	}
+	ip := net.ParseIP(clientIP(r))
+	return ip != nil && ip.IsLoopback()
+}
+
+// GET /api/v1/system — facts about this orchestrator an operator needs for
+// commands run on its host (the backup command's data dir).
+func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
+	dir := s.db.DataDir()
+	if dir != "" {
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"version":  s.version,
+		"data_dir": dir,
+	})
 }

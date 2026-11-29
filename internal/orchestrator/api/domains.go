@@ -470,6 +470,10 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 		ErrorLogLevel *string `json:"error_log_level"`
 		// TLSWildcard is the shortcut for proxy_config.tls_wildcard.
 		TLSWildcard *bool `json:"tls_wildcard"`
+		// BasicAuthFrom names another domain whose stored password a
+		// proxy_config.basic_auth without a password takes over ("copy access
+		// from domain"). The hash never leaves the server.
+		BasicAuthFrom *int64 `json:"basic_auth_from"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -494,6 +498,17 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		dom.ZoneID = *req.ZoneID
+	}
+	// A rename onto a name another domain already has in that zone is a
+	// conflict, not a failed write.
+	if dom.Subdomain != before.Subdomain || dom.ZoneID != before.ZoneID {
+		existing, _ := s.db.ListDomains(db.DomainFilter{})
+		for _, d := range existing {
+			if d.ID != dom.ID && strings.EqualFold(d.Subdomain, dom.Subdomain) && d.ZoneID == dom.ZoneID {
+				writeError(w, http.StatusConflict, "subdomain already exists for this zone")
+				return
+			}
+		}
 	}
 	if req.ServerID != nil {
 		if _, err := s.db.GetServer(*req.ServerID); err != nil {
@@ -528,7 +543,16 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := prepareAccess(&merged, before.ProxyConfig.BasicAuth); err != nil {
+		storedAuth := before.ProxyConfig.BasicAuth
+		if req.BasicAuthFrom != nil {
+			src, err := s.db.GetDomain(*req.BasicAuthFrom)
+			if err != nil || src.ProxyConfig.BasicAuth == nil || src.ProxyConfig.BasicAuth.Password == "" {
+				writeBadRequest(w, &fieldError{"basic_auth.password", "The domain to copy the password from has no password"})
+				return
+			}
+			storedAuth = src.ProxyConfig.BasicAuth
+		}
+		if err := prepareAccess(&merged, storedAuth); err != nil {
 			writeBadRequest(w, err)
 			return
 		}

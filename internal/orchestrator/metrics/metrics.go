@@ -16,7 +16,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
-	"github.com/NurRobin/NurProxy/internal/shared/auth"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
@@ -224,8 +223,7 @@ func Handler(database *db.DB) http.Handler {
 	promHandler := promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		stored, err := database.GetSetting("admin_api_key")
-		if err != nil || stored == "" {
+		if has, err := database.HasAPIKeys(); err != nil || !has {
 			http.Error(w, "metrics require an admin API key", http.StatusUnauthorized)
 			return
 		}
@@ -235,8 +233,7 @@ func Handler(database *db.DB) http.Handler {
 			http.Error(w, "authentication required", http.StatusUnauthorized)
 			return
 		}
-		ok, _ := auth.MatchesStoredAPIKey(stored, strings.TrimSpace(authz[len(prefix):]))
-		if !ok {
+		if _, err := database.MatchAPIKey(strings.TrimSpace(authz[len(prefix):])); err != nil {
 			http.Error(w, "authentication required", http.StatusUnauthorized)
 			return
 		}

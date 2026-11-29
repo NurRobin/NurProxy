@@ -79,6 +79,12 @@ type Server struct {
 	// one IP trip a temporary lockout.
 	loginLimiter *ratelimit.Limiter
 
+	// apiKeyTouched throttles last_used_at writes per API key id.
+	apiKeyTouched sync.Map
+
+	// setupToken guards first-run setup from anywhere but direct loopback.
+	setupToken *setupTokenState
+
 	// tokenBackfilled guards the once-per-agent encrypted-token backfill in
 	// requireAgentAuth (see backfillAgentToken).
 	tokenBackfilled sync.Map
@@ -184,6 +190,7 @@ func NewServer(database *db.DB, version string) *Server {
 		func(v string) error { return database.SetSetting(revokedSessionsKey, v) },
 	)
 	s.sessions.WithRevocation(s.revocations.isRevoked)
+	s.setupToken = s.initSetupToken()
 
 	s.registerRoutes()
 	return s
@@ -414,6 +421,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/api-key", s.requireAuth(s.handleGetAPIKey))
 	s.mux.HandleFunc("POST /api/v1/api-key", s.requireAuth(s.handleGenerateAPIKey))
 	s.mux.HandleFunc("DELETE /api/v1/api-key", s.requireAuth(s.handleRevokeAPIKey))
+	s.mux.HandleFunc("GET /api/v1/api-keys", s.requireAuth(s.handleListAPIKeys))
+	s.mux.HandleFunc("POST /api/v1/api-keys", s.requireAuth(s.handleCreateAPIKey))
+	s.mux.HandleFunc("DELETE /api/v1/api-keys/{id}", s.requireAuth(s.handleDeleteAPIKey))
+	s.mux.HandleFunc("GET /api/v1/system", s.requireAuth(s.handleSystemInfo))
 }
 
 // audit inserts an audit log entry, deriving the actor and source channel from

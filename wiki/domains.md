@@ -12,10 +12,26 @@ configures the agent's proxy (Caddy) to forward traffic to your backend.
   `name · agent (address)`.
 - **Port** — the port your backend listens on.
 
+The server select ends with **+ New server…**: it opens the server form and
+comes back to this dialog with subdomain, zone and port filled in and the new
+server picked.
+
 Server, port and upstream scheme (http/https) stay editable in the domain's
 **General** tab under **Target**. Picking a server on another agent moves the
 domain: the DNS record and certificate follow, and the old agent removes the
 route.
+
+## Renaming a domain
+
+**Rename…** under the name in the domain's dialog changes subdomain and zone.
+The DNS record and the certificate move to the new name: NurProxy creates the
+new record, issues a certificate for the new name, removes the old record (if
+NurProxy created it) and the old route. The old name stops working. Imported
+and zone wildcard certificates stay, since they are not NurProxy's to drop.
+Unsaved edits on the dialog's tabs stay as they are.
+
+API: `PUT /api/v1/domains/{id}` with `subdomain` and/or `zone_id`. A name that
+another domain of the zone already has is refused with `409`.
 
 ## Proxy settings
 
@@ -33,12 +49,19 @@ body size and the log options are in **Advanced**, above the raw config.
 - **Max body size** — the largest request the proxy accepts: a number with an
   optional unit, e.g. `10m`, `1g`; `0` means unlimited. Raise it for large
   uploads; leave blank for the default.
-- **Custom request headers** — extra headers added to requests sent upstream.
+
+The **Headers** tab has two parts: **Request** headers are added to every
+request sent to your server, **Response** headers (with **HSTS**) to every
+answer sent to visitors.
 
 ## Access
 
 The **Access** tab protects a domain. Every option applies to the whole domain,
 path routes included, and is saved with the dialog's **Save** button.
+**Copy from domain…** fills the tab from another domain's access settings
+(password, IP lists, limits); its password is taken over on the server, the
+browser never sees it. Domains with a password or an *Allow only* list show a
+**Protected** chip in the list, and the **Protected** filter shows only those.
 
 - **Password protection** — visitors enter a user and password before the site
   loads (HTTP basic auth). The password is stored only as a bcrypt hash and is
@@ -47,17 +70,22 @@ path routes included, and is saved with the dialog's **Save** button.
 - **IP access** — *Allow only*: one IP or CIDR range per line (`192.168.1.0/24`,
   `10.0.0.5`, `fd00::/8`); when the list is not empty, everyone else gets `403`.
   *Block*: these addresses get `403`, even when they are also allowed.
-- **Response headers** — headers added to every response. **HSTS** sets
-  `Strict-Transport-Security: max-age=31536000` (one year, this host only).
-  Browsers then refuse plain HTTP for that time, so turn it on only once HTTPS
-  works reliably.
 - **Limits** — *Rate limit*: requests per second per visitor IP (built-in Caddy
   needs the `rate_limit` module; without it the field is greyed out).
   *Read / Write / Idle timeout*: seconds the proxy waits for the backend; empty
   keeps the proxy default.
 
+Response headers sit on the **Headers** tab. **HSTS** sets
+`Strict-Transport-Security: max-age=31536000` (one year, this host only).
+Browsers then refuse plain HTTP for that time, so turn it on only once HTTPS
+works reliably.
+
 An option the agent's proxy cannot render is greyed out and marked *not
 supported*; a value that is already set stays editable so it can be removed.
+
+A field shows its error once you leave it, or when you press **Save**. An error
+on another tab marks that tab red, the footer says *Fix 1 error in Access*, and
+**Save** goes to the first error instead of saving.
 
 ### API fields
 
@@ -72,6 +100,10 @@ value, `null` clears it, and lists and header maps are replaced as a whole.
 | `custom_response_headers` | object | Names: letters, digits, `-`, `_`. Values: no control characters or backslash. |
 | `rate_limit` | number | Requests per second, `0` (off) to `100000`. |
 | `timeout_read`, `timeout_write`, `timeout_idle` | integer | Seconds, `0` (proxy default) to `86400`. |
+
+`basic_auth_from` (top level of the PUT body, a domain id) copies that domain's
+stored password into a `basic_auth` sent without `password`; a source without a
+password is refused with `400` and `field: basic_auth.password`.
 
 Responses never contain the hash: `basic_auth` comes back as
 `{"username": "ops", "password_set": true}`. A refused value returns `400` with
@@ -290,7 +322,8 @@ The domain dialog shows the reason with the fix next to it:
   reconcile cycle: route push to its agent(s), DNS pass and, for central TLS,
   certificate issuance.
 - A DNS record that already exists offers **Take over DNS…**.
-- A rejected DNS token (401/403) links to **Check DNS provider** in Settings.
+- A rejected DNS token (401/403) links to **Check DNS provider** in Settings
+  (see below).
 - A failed apply links to **View config** (the route's config and history).
 - An offline agent shows when it was last seen and links to it.
 
@@ -301,5 +334,14 @@ of being pushed; they get the change when they reconnect. A domain that is
 being deleted is refused with `409`. Every retry is written to the audit log
 (`retry`).
 
-Links: `/domains?edit=<id>&tab=general|headers|routes|failover|certificate|advanced`
+### DNS provider refuses the token (401/403)
+
+The DNS provider answered *unauthorized* or *forbidden*: the API token was
+revoked, expired, or lacks a permission for this zone. A Cloudflare token needs
+**Zone → Read** and **DNS → Edit** on the zone (see
+[Cloudflare API token](cloudflare-token)). Create a new token, paste it under
+**Settings → DNS providers**, then press **Try again** on the domain.
+
+Links: `/domains?edit=<id>&tab=general|headers|routes|access|failover|certificate|advanced`
 opens a domain's dialog on that tab, and the URL keeps both while it is open.
+`/domains?protected=1` lists only protected domains.

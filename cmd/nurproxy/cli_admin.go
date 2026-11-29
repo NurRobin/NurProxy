@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -293,6 +294,7 @@ func truncate(s string, n int) string {
 // certInfo mirrors the API's CertificateInfo (GET /api/v1/certificates).
 type certInfo struct {
 	Host          string   `json:"host"`
+	DomainIDs     []int64  `json:"domain_ids"`
 	Domains       []string `json:"domains"`
 	IsWildcard    bool     `json:"is_wildcard"`
 	Source        string   `json:"source"`
@@ -333,7 +335,7 @@ func cmdCert(args []string) {
 		for i, ct := range certs {
 			rows[i] = certRow(ct, now)
 		}
-		printTable([]string{"HOST", "STATE", "EXPIRES", "ISSUER", "DOMAINS", "LAST ERROR"}, rows)
+		printTable([]string{"HOST", "STATE", "EXPIRES", "SOURCE", "ISSUER", "DOMAINS", "LAST ERROR"}, rows)
 
 	case "renew":
 		var replace bool
@@ -369,9 +371,120 @@ func cmdCert(args []string) {
 		}
 		c.emit(raw, "staging certificates queued for re-issue: "+gjson(raw, "count"))
 
+	case "download":
+		var withKey bool
+		var out string
+		c, _, host := parseClient("cert download", rest, "host", func(fs *flag.FlagSet) {
+			fs.BoolVar(&withKey, "private-key", false, "Download the private key instead of the certificate chain (the download is logged; --key is the API key)")
+			fs.StringVar(&out, "out", "", "File to write (default: <host>-fullchain.pem or <host>-privkey.pem in the current directory; - for stdout)")
+		})
+		ct := findCert(c, host)
+		part := "fullchain"
+		if withKey {
+			part = "key"
+		}
+		data, hdr, err := c.doHeader(http.MethodGet, fmt.Sprintf("/api/v1/domains/%d/certificate/download?part=%s", ct.DomainIDs[0], part), nil)
+		if err != nil {
+			fatalf("%v", err)
+		}
+		if out == "-" {
+			_, _ = os.Stdout.Write(data)
+			return
+		}
+		if out == "" {
+			out = downloadName(hdr.Get("Content-Disposition"), ct.Host, part)
+		}
+		// O_EXCL: a download never overwrites an existing file, least of all a key.
+		f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			fatalf("cert download: %v", err)
+		}
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			fatalf("cert download: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			fatalf("cert download: %v", err)
+		}
+		fmt.Println("wrote " + out)
+
+	case "keep":
+		var off bool
+		c, _, host := parseClient("cert keep", rest, "host", func(fs *flag.FlagSet) {
+			fs.BoolVar(&off, "off", false, "Stop keeping it: automatic renewal may replace it with a Let's Encrypt certificate again")
+		})
+		ct := findCert(c, host)
+		raw, err := c.do(http.MethodPut, fmt.Sprintf("/api/v1/domains/%d/certificate/keep", ct.DomainIDs[0]), map[string]bool{"keep": !off})
+		if err != nil {
+			fatalf("%v", err)
+		}
+		msg := "kept: automatic renewal will not replace the certificate for " + ct.Host + "; upload the next one before it expires"
+		if off {
+			msg = "released: Let's Encrypt replaces the certificate for " + ct.Host + " when it nears expiry"
+		}
+		c.emit(raw, msg)
+
 	default:
-		usage("cert", "list", "renew <host> [--replace]   order a new certificate now", "reissue-staging   replace Let's Encrypt staging certificates with trusted ones")
+		usage("cert", "list", "renew <host> [--replace]   order a new certificate now",
+			"download <host> [--private-key] [--out FILE]   save the certificate chain (or the private key)",
+			"keep <host> [--off]   keep an uploaded certificate instead of replacing it with Let's Encrypt",
+			"reissue-staging   replace Let's Encrypt staging certificates with trusted ones")
 	}
+}
+
+// findCert looks up the certificate for host (case-insensitive) in GET
+// /certificates; it exits when there is none or no domain uses it.
+func findCert(c *client, host string) certInfo {
+	host = strings.ToLower(strings.TrimSpace(host))
+	var certs []certInfo
+	if err := c.getInto("/api/v1/certificates", &certs); err != nil {
+		fatalf("%v", err)
+	}
+	for _, ct := range certs {
+		if ct.Host == host {
+			if len(ct.DomainIDs) == 0 {
+				fatalf("no domain uses the certificate for %s", host)
+			}
+			return ct
+		}
+	}
+	fatalf("no certificate for %s (see: nurproxy cert list)", host)
+	return certInfo{}
+}
+
+// downloadName takes the file name from a Content-Disposition header and
+// falls back to <host>-<part>.pem. Only the base name is used, so a header
+// can never point the file outside the current directory.
+func downloadName(disposition, host, part string) string {
+	if _, params, err := mime.ParseMediaType(disposition); err == nil {
+		if name := filepath.Base(params["filename"]); name != "" && name != "." && name != "/" && name != ".." {
+			return name
+		}
+	}
+	if part == "key" {
+		part = "privkey"
+	}
+	return strings.ReplaceAll(host, "*", "_wildcard") + "-" + part + ".pem"
+}
+
+// certSource names where a certificate came from, for the SOURCE column.
+func certSource(ct certInfo) string {
+	src := ct.Source
+	switch ct.Source {
+	case "acme", "":
+		src = "acme"
+		if ct.Staging {
+			src = "acme staging"
+		}
+	case "imported":
+		src = "uploaded"
+	case "dryrun":
+		src = "dry-run"
+	}
+	if ct.KeepImported {
+		src += ", kept"
+	}
+	return src
 }
 
 // renewNote warns before renewing a certificate that is not due yet: every
@@ -434,21 +547,14 @@ func certRow(ct certInfo, now time.Time) []string {
 		}
 	}
 	issuer := dash(ct.Issuer)
-	if ct.Staging {
-		issuer += " (staging, untrusted)"
-	} else if ct.SelfSigned {
+	if ct.Staging || ct.SelfSigned {
 		issuer += " (untrusted)"
-	} else if ct.Source != "" && ct.Source != "acme" {
-		issuer += " (" + ct.Source + ")"
 	}
 	state := dash(ct.State)
-	if ct.KeepImported {
-		state += ", kept"
-	}
 	if t, err := time.Parse(time.RFC3339, ct.NextAttemptAt); err == nil && t.After(now) {
 		state += ", next try " + t.Local().Format("15:04")
 	}
-	return []string{ct.Host, state, expires, issuer, dash(strings.Join(ct.Domains, ", ")), truncate(ct.LastError, 60)}
+	return []string{ct.Host, state, expires, certSource(ct), issuer, dash(strings.Join(ct.Domains, ", ")), truncate(ct.LastError, 60)}
 }
 
 // --- auth status / reset-password ---------------------------------------

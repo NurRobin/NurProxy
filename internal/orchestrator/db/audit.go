@@ -367,7 +367,35 @@ func (d *DB) resolveDomainName(id string) auditEntityName {
 			}
 		}
 	}
-	return auditEntityName{name: sub, gone: true}
+	return auditEntityName{name: d.hostForSubdomain(sub), gone: true}
+}
+
+// hostForSubdomain completes the bare subdomain a deleted domain's history
+// kept ("app") to its host name from the certificate entries ("app.example.com"),
+// for domains that never had a DNS record or applied config to take it from.
+// It only does so when exactly one host matches, so a subdomain used in two
+// zones keeps its bare name.
+func (d *DB) hostForSubdomain(sub string) string {
+	if sub == "" || strings.Contains(sub, ".") {
+		return sub
+	}
+	rows, err := d.read.Query(`SELECT DISTINCT entity_id FROM audit_log
+		WHERE entity_type = 'certificate' AND entity_id LIKE ? ESCAPE '\' LIMIT 2`, escapeLike(strings.ToLower(sub))+".%")
+	if err != nil {
+		return sub
+	}
+	defer rows.Close()
+	var hosts []string
+	for rows.Next() {
+		var h string
+		if rows.Scan(&h) == nil {
+			hosts = append(hosts, h)
+		}
+	}
+	if len(hosts) == 1 && !strings.Contains(strings.TrimPrefix(hosts[0], strings.ToLower(sub)+"."), "*") {
+		return hosts[0]
+	}
+	return sub
 }
 
 // lastAuditDetail returns the details of the newest audit entry of k with one

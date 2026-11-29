@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/NurRobin/NurProxy/internal/shared/caddygen"
@@ -60,8 +61,9 @@ func (s *Server) handleArtifactMask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := maskResponse{Backend: art.Backend}
-	switch art.Backend {
+	backend := s.artifactBackend(art)
+	resp := maskResponse{Backend: backend}
+	switch backend {
 	case "nginx":
 		res := nginxparse.Parse(art.Content)
 		resp.OK = res.OK
@@ -76,7 +78,7 @@ func (s *Server) handleArtifactMask(w http.ResponseWriter, r *http.Request) {
 		resp.Notes = []string{"structured mask not yet available for the caddy backend; edit raw"}
 	default:
 		resp.OK = false
-		resp.Notes = []string{fmt.Sprintf("no structured mask for backend %q; edit raw", art.Backend)}
+		resp.Notes = []string{fmt.Sprintf("no structured mask for backend %q; edit raw", backend)}
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -105,7 +107,7 @@ func (s *Server) handleEditArtifactContent(w http.ResponseWriter, r *http.Reques
 	// Refuse content the agent could never apply, before it becomes the live
 	// version and takes the domain down (the reconciler would push it and the
 	// agent would fail the whole route).
-	if vErr := validateArtifactContent(art.Backend, body.Content); vErr != nil {
+	if vErr := validateArtifactContent(s.artifactBackend(art), body.Content); vErr != nil {
 		writeError(w, http.StatusBadRequest, vErr.Error())
 		return
 	}
@@ -134,6 +136,26 @@ func (s *Server) handleEditArtifactContent(w http.ResponseWriter, r *http.Reques
 		s.reapplyArtifact(updated)
 	}
 	writeJSON(w, http.StatusOK, ver)
+}
+
+// artifactBackend is the proxy that applies the artifact now. For a domain's
+// artifact that is the serving agent's current backend (backendForDomain, the
+// same rule handleUpdateDomainConfig and the reconciler use), not the label
+// stored on the artifact, which can be stale after the agent switched proxy
+// mode. Artifacts without a domain keep their stored backend.
+func (s *Server) artifactBackend(art *models.ConfigArtifact) string {
+	if art.DomainID == nil {
+		return art.Backend
+	}
+	dom, err := s.db.GetDomain(*art.DomainID)
+	if err != nil {
+		return art.Backend
+	}
+	srv, err := s.db.GetServer(dom.ServerID)
+	if err != nil {
+		return art.Backend
+	}
+	return s.backendForDomain(srv)
 }
 
 // validateArtifactContent checks raw config text before it is stored as a new
@@ -545,7 +567,8 @@ func (s *Server) handleResetArtifactToModel(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	content, err := s.renderModelContent(*art.DomainID, art.Backend)
+	backend := s.artifactBackend(art)
+	content, err := s.renderModelContent(*art.DomainID, backend)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "failed to re-render from model: "+err.Error())
 		return
@@ -556,7 +579,7 @@ func (s *Server) handleResetArtifactToModel(w http.ResponseWriter, r *http.Reque
 	// here byte for byte; file backends are re-rendered by the agent, so their
 	// preview says it cannot show the exact result.
 	if v := r.URL.Query().Get("dry"); v == "1" || v == "true" {
-		exact := art.Backend == "caddy"
+		exact := backend == "caddy"
 		if !exact {
 			content = ""
 		}
@@ -570,6 +593,18 @@ func (s *Server) handleResetArtifactToModel(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.audit(r, "config_artifact", id, "reset_to_model", fmt.Sprintf("re-rendered from domain %d (version %d)", *art.DomainID, ver.Version))
+	// A raw override still on the domain row would pin the route again on the
+	// next push; the domain dialog's reset uses this endpoint too, so it clears
+	// that as well.
+	if dom, dErr := s.db.GetDomain(*art.DomainID); dErr == nil && (dom.ManualConfig || !dom.ProxyConfig.RawConfig.IsZero()) {
+		dom.ManualConfig = false
+		dom.ProxyConfig.RawConfig = models.RawConfig{}
+		if uErr := s.db.UpdateDomain(dom); uErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to clear the domain's manual config")
+			return
+		}
+		s.audit(r, "domain", strconv.FormatInt(dom.ID, 10), "reset_config", "manual config cleared")
+	}
 
 	if updated, gErr := s.db.GetConfigArtifact(id); gErr == nil {
 		s.reapplyArtifact(updated)

@@ -3,6 +3,33 @@
 NurProxy is self-hosted infrastructure that edits your DNS and serves your
 traffic. A few things worth knowing.
 
+## First launch: the setup token
+
+A fresh orchestrator has no password yet, so whoever opens the dashboard first
+would set it. To stop someone else on the network from doing that, setup from
+another machine needs a one-time **setup token**:
+
+- The orchestrator creates it at start, prints it once in its log and writes it
+  to `<data-dir>/setup-token` (mode 0600). It stays the same across restarts
+  until setup is done, then the file is deleted and the token stops working.
+- The setup form asks for it only when it is needed.
+- Opening the dashboard on the orchestrator's own host via `localhost` /
+  `127.0.0.1` needs no token. A request that went through a reverse proxy
+  (it carries `X-Forwarded-For`, `X-Real-IP`, `Forwarded` or another
+  forwarding header) always needs it, even when the proxy runs on the same host.
+
+```bash
+# Package / systemd install
+sudo cat /var/lib/nurproxy/setup-token     # or: journalctl -u nurproxy | grep "setup token"
+
+# Docker
+docker logs nurproxy 2>&1 | grep "setup token"
+```
+
+`GET /api/v1/auth/status` reports `setup_token_required`; `POST /api/v1/auth/setup`
+takes it as `setup_token` and answers 403 with `code` `setup_token_required` or
+`setup_token_invalid` when it is missing or wrong.
+
 ## The admin account
 
 - There is **one admin password**, set on first launch. There is no email
@@ -55,12 +82,24 @@ never finished setup (open the dashboard for that).
   stay as they are.
 - Revoke the token in your provider if you stop using NurProxy.
 
-## Admin API key
+## API keys
 
-- The API key in **Settings → Admin API key** is a `Bearer` token for the REST
-  API, the CLI (`NP_API_KEY`) and the MCP endpoint. It's shown **once** at
-  creation, with a copy button. Copy it then.
-- **Regenerate** to roll it; **Revoke** to disable programmatic access entirely.
+- **Settings → API keys** holds named `Bearer` tokens for the REST API, the CLI
+  (`NP_API_KEY` or `--key`), the MCP endpoint and `/metrics`. Give each tool its
+  own key ("ci", "laptop", "mcp"); every key has full admin rights.
+- A key is shown **once** at creation, with a copy button. Only its SHA-256 is
+  stored, so it cannot be read back from the database or a backup.
+- The list shows when each key was created and last used (updated at most once
+  a minute). **Revoke** ends one key; the others keep working. To rotate without
+  an outage, create the new key, switch the tool over, then revoke the old one.
+- Creating and revoking keys is in the activity log with the key's name, and
+  requests made with a key are logged as `api_key:<name>`.
+- The key that existed before keys had names is called `default`. The older
+  single-key endpoints still work on it: `GET/POST/DELETE /api/v1/api-key`
+  (POST rotates `default` only).
+- API: `GET /api/v1/api-keys`, `POST /api/v1/api-keys` with `{"name":"ci"}`
+  (answer includes `api_key` once; 409 `name_taken` for a duplicate name),
+  `DELETE /api/v1/api-keys/{id}`.
 
 ## MCP endpoint
 
@@ -68,11 +107,11 @@ NurProxy can expose a [Model Context Protocol](https://modelcontextprotocol.io)
 endpoint so AI tools can list and change domains, agents and servers. It is
 **off by default**.
 
-- Turn it on in **Settings → Admin API key → MCP endpoint for AI tools** (or
+- Turn it on in **Settings → API keys → MCP endpoint for AI tools** (or
   `PUT /api/v1/settings/mcp_enabled` with `{"value": "true"}`). While it is off,
   `/mcp` answers 404.
 - The endpoint is `https://<your-dashboard>/mcp` (JSON-RPC 2.0 over HTTP). Every
-  request needs the admin API key as `Authorization: Bearer <key>`; without a
+  request needs an API key as `Authorization: Bearer <key>`; without a
   generated key MCP stays unusable. Failed key attempts are rate-limited per IP.
 - MCP actions are audited with source `mcp`.
 
@@ -90,7 +129,7 @@ Example client config:
 }
 ```
 
-An MCP client acts with the full rights of the admin API key. Turn the endpoint
+An MCP client acts with the full rights of an API key. Turn the endpoint
 off when you don't use it.
 
 ## Agent trust

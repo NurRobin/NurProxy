@@ -37,6 +37,54 @@ func parseClient(name string, args []string, positional string, setup func(*flag
 	return clientFromFlags(*u, *k, *p, *j), fs, arg
 }
 
+// parseClientArgs is parseClient for commands with several positional
+// arguments, named in order by positionals; all of them are required.
+func parseClientArgs(name string, args []string, positionals []string, setup func(*flag.FlagSet)) (*client, *flag.FlagSet, []string) {
+	fs := flag.NewFlagSet(name, flag.ExitOnError)
+	u, k, p, j := registerClientFlags(fs)
+	if setup != nil {
+		setup(fs)
+	}
+	pos, err := parseInterspersed(fs, args)
+	if err == nil {
+		err = checkPositionals(pos, positionals)
+	}
+	if err != nil {
+		fatalf("%s: %v", name, err)
+	}
+	return clientFromFlags(*u, *k, *p, *j), fs, pos
+}
+
+// checkPositionals reports a missing or surplus positional argument.
+func checkPositionals(pos, names []string) error {
+	if len(pos) < len(names) {
+		return fmt.Errorf("missing %s", names[len(pos)])
+	}
+	if len(pos) > len(names) {
+		return fmt.Errorf("unexpected argument %q", pos[len(names)])
+	}
+	return nil
+}
+
+// flagSet reports whether the flag name was given on the command line.
+func flagSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+// day shortens an RFC 3339 time from the API to its local date.
+func day(s string) string {
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.Local().Format("2006-01-02")
+	}
+	return s
+}
+
 // parseArgs parses args with interspersed flags and checks that exactly the
 // expected positional argument (or none, when positional is empty) remains.
 func parseArgs(fs *flag.FlagSet, args []string, positional string) (string, error) {
@@ -807,21 +855,34 @@ func cmdDomain(args []string) {
 
 	case "set-cert":
 		var certFile, keyFile string
-		c, _, id := parseClient("domain set-cert", rest, "domain id", func(fs *flag.FlagSet) {
+		var keep bool
+		c, fs, id := parseClient("domain set-cert", rest, "domain id", func(fs *flag.FlagSet) {
 			fs.StringVar(&certFile, "cert", "", "PEM file with the certificate, leaf first, chain optional (e.g. fullchain.pem)")
-			fs.StringVar(&keyFile, "key", "", "PEM file with the unencrypted private key (e.g. privkey.pem)")
+			// --key is the API key (shared client flag), so the key file has its own name.
+			fs.StringVar(&keyFile, "key-file", "", "PEM file with the unencrypted private key (e.g. privkey.pem)")
+			fs.StringVar(&keyFile, "privkey", "", "Alias for --key-file")
+			fs.BoolVar(&keep, "keep", false, "Keep this certificate: automatic renewal does not replace it with a Let's Encrypt one (--keep=false hands it back)")
 		})
 		if certFile == "" || keyFile == "" {
-			fatalf("domain set-cert: --cert and --key are required")
+			fatalf("domain set-cert: --cert and --key-file are required")
 		}
-		raw, err := c.do(http.MethodPut, "/api/v1/domains/"+id+"/certificate", map[string]string{
+		body := map[string]any{
 			"cert_pem": string(readFileArg(certFile)),
 			"key_pem":  string(readFileArg(keyFile)),
-		})
+		}
+		if flagSet(fs, "keep") {
+			body["keep"] = keep
+		}
+		raw, err := c.do(http.MethodPut, "/api/v1/domains/"+id+"/certificate", body)
 		if err != nil {
 			fatalf("%v", err)
 		}
-		msg := "certificate imported for domain " + id + ", expires " + gjson(raw, "expires_at")
+		msg := "certificate imported for domain " + id + ", expires " + day(gjson(raw, "expires_at"))
+		if gjson(raw, "keep") == "true" {
+			msg += "; kept, automatic renewal will not replace it"
+		} else if after := gjson(raw, "renewal_after"); after != "" {
+			msg += "; Let's Encrypt replaces it from " + day(after) + "\nto keep it instead: nurproxy cert keep " + gjson(raw, "host")
+		}
 		if warning := gjson(raw, "warning"); warning != "" {
 			msg += "\nwarning: " + warning
 		}
@@ -924,7 +985,7 @@ func cmdDomain(args []string) {
 		cmdDomainRoute(rest)
 
 	default:
-		usage("domain", "list", "get <id>", "add", "update <id>", "delete <id>", "dns-takeover [--dry-run] <id>", "set-cert <id> --cert FILE --key FILE",
+		usage("domain", "list", "get <id>", "add", "update <id>", "delete <id>", "dns-takeover [--dry-run] <id>", "set-cert <id> --cert FILE --key-file FILE [--keep]",
 			"route list <id>", "route add <id> --path P --server S --port N [--match prefix|exact]", "route remove <id> --path P [--match prefix|exact]",
 			"backups <id> [--set srv-a,srv-b | --clear]", "failover <id>",
 			"cert-candidates <id>", "adopt-cert <id> [--fingerprint FP [--from-agent ID]]", "issue-cert <id>")

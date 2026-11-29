@@ -755,3 +755,40 @@ func TestRenewer_rateLimit_marksBackoffAndSuccessClears(t *testing.T) {
 		t.Errorf("no rate limit should be marked on success, got %v", store2.rateLimited)
 	}
 }
+
+// TestRenewer_rateLimit_auditsOneEvent asserts that a rate-limited attempt
+// writes cert_rate_limited only, never also renew_failed/issue_failed, so the
+// activity feed shows one line and the notifier sends one message.
+func TestRenewer_rateLimit_auditsOneEvent(t *testing.T) {
+	const host = "limited.example.com"
+	tests := []struct {
+		name string
+		run  func(r *Renewer) error
+		want []string
+	}{
+		{
+			name: "renewal scan",
+			run:  func(r *Renewer) error { return r.RunOnce(context.Background()) },
+			want: []string{"cert_rate_limited:" + host},
+		},
+		{
+			name: "on-demand issuance",
+			run:  func(r *Renewer) error { return r.EnsureCertForHost(context.Background(), host) },
+			want: []string{"cert_rate_limited:" + host},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			target := RenewTarget{Host: host, Names: []string{host}, Provider: newFakeProvider("TXT")}
+			store := &fakeStore{due: []RenewTarget{target}, forHost: map[string]*RenewTarget{host: &target}}
+			audit := &fakeAudit{}
+			r := newRenewer(store, &fakeACME{err: lightweightRateLimitErr{}}, &fakeReloader{}, audit)
+			if err := tc.run(r); err == nil {
+				t.Fatal("expected the rate limit to surface as an error")
+			}
+			if strings.Join(audit.events, ",") != strings.Join(tc.want, ",") {
+				t.Errorf("audit events = %v, want %v", audit.events, tc.want)
+			}
+		})
+	}
+}

@@ -27,7 +27,9 @@ type certHostLocker interface {
 // has a valid certificate, typically when Let's Encrypt would refuse a duplicate
 // order. The bundle is validated, stored host-keyed with its key encrypted like
 // an issued cert, and pushed to the serving agent right away. Central renewal
-// replaces it with an ACME cert for the same host once it enters the renew window.
+// replaces it with an ACME cert for the same host once it enters the renew window,
+// unless the request sets "keep": true (false hands it back to renewal; leaving
+// it out keeps whatever the host had before).
 func (s *Server) handleImportDomainCertificate(w http.ResponseWriter, r *http.Request) {
 	dom, host, ok := s.certificateDomain(w, r)
 	if !ok {
@@ -37,6 +39,7 @@ func (s *Server) handleImportDomainCertificate(w http.ResponseWriter, r *http.Re
 	var req struct {
 		CertPEM string `json:"cert_pem"`
 		KeyPEM  string `json:"key_pem"`
+		Keep    *bool  `json:"keep"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -61,9 +64,28 @@ func (s *Server) handleImportDomainCertificate(w http.ResponseWriter, r *http.Re
 	if err := s.db.SetCertOrigin(host, ""); err != nil {
 		log.Printf("api: recording certificate origin for %s: %v", host, err)
 	}
-	s.audit(r, "certificate", host, "cert_imported",
-		fmt.Sprintf("domain %d, %d name(s), expires %s; ACME renewal takes over from %s",
-			dom.ID, len(bundle.Names), bundle.NotAfter.UTC().Format("2006-01-02"), resp["renewal_after"].(time.Time).Format("2006-01-02")))
+	if req.Keep != nil {
+		if err := s.db.SetCertKeepImported(host, *req.Keep); err != nil {
+			// The certificate is stored and served; only the keep mark is
+			// missing, which the operator can set again from the views.
+			log.Printf("api: keep flag for imported certificate %s: %v", host, err)
+			resp["warning"] = "certificate imported, but the keep setting was not saved; set it again"
+		}
+	}
+	kept, err := s.db.KeptImportedHosts()
+	if err != nil {
+		log.Printf("api: reading keep flag for %s: %v", host, err)
+	}
+	resp["keep"] = kept[host]
+	detail := fmt.Sprintf("domain %d, %d name(s), expires %s; ACME renewal takes over from %s",
+		dom.ID, len(bundle.Names), bundle.NotAfter.UTC().Format("2006-01-02"), resp["renewal_after"].(time.Time).Format("2006-01-02"))
+	if kept[host] {
+		delete(resp, "renewal_after")
+		delete(resp, "warning")
+		detail = fmt.Sprintf("domain %d, %d name(s), expires %s; kept, automatic renewal will not replace it",
+			dom.ID, len(bundle.Names), bundle.NotAfter.UTC().Format("2006-01-02"))
+	}
+	s.audit(r, "certificate", host, "cert_imported", detail)
 	s.triggerAgentPush(dom.ServerID)
 	resp["message"] = "certificate imported; pushing to the serving agent"
 	writeJSON(w, http.StatusOK, resp)

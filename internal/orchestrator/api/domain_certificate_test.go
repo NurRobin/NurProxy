@@ -364,6 +364,9 @@ func TestListCertificates(t *testing.T) {
 			if (c.CertPath != "") != tc.certPath {
 				t.Errorf("cert_path = %q, want present=%v", c.CertPath, tc.certPath)
 			}
+			if wantAgent := map[bool]string{true: "Agent"}[tc.certPath]; c.PathAgent != wantAgent {
+				t.Errorf("path_agent = %q, want %q", c.PathAgent, wantAgent)
+			}
 			if (c.ExpiresAt != nil) != tc.hasExpiry || (c.RenewAfter != nil) != tc.hasExpiry {
 				t.Errorf("expires_at/renew_after presence wrong: %v %v", c.ExpiresAt, c.RenewAfter)
 			}

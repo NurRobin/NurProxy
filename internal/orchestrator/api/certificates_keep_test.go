@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -175,5 +176,59 @@ func TestDownloadDomainCertificate(t *testing.T) {
 	}
 	if keyAudits != 1 {
 		t.Errorf("private key downloads audited %d times, want 1", keyAudits)
+	}
+}
+
+func TestImportDomainCertificate_keep(t *testing.T) {
+	tests := []struct {
+		name        string
+		keptBefore  bool
+		keep        *bool
+		wantKept    bool
+		wantRenewal bool
+	}{
+		{name: "keep at upload", keep: boolPtr(true), wantKept: true},
+		{name: "not kept at upload", keep: boolPtr(false), wantRenewal: true},
+		{name: "flag left out", wantRenewal: true},
+		{name: "flag left out keeps an earlier keep", keptBefore: true, wantKept: true},
+		{name: "unchecked releases an earlier keep", keptBefore: true, keep: boolPtr(false), wantRenewal: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f, srv := seedCertFixture(t, &renewingIssuer{}, true)
+			if tc.keptBefore {
+				importAppCert(t, srv, 60)
+				if err := srv.db.SetCertKeepImported("app.example.com", true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			certPEM, keyPEM := selfSignedPEM(t, time.Now().Add(60*24*time.Hour), "app.example.com")
+			body := map[string]any{"cert_pem": certPEM, "key_pem": keyPEM}
+			if tc.keep != nil {
+				body["keep"] = *tc.keep
+			}
+			path := "/api/v1/domains/" + strconv.FormatInt(f.ids["app"], 10) + "/certificate"
+			w := doRequest(t, f.handler, "PUT", path, body, f.cookie)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+			}
+			var resp map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if resp["keep"] != tc.wantKept {
+				t.Errorf("response keep = %v, want %v", resp["keep"], tc.wantKept)
+			}
+			if _, has := resp["renewal_after"]; has != tc.wantRenewal {
+				t.Errorf("response renewal_after present = %v, want %v", has, tc.wantRenewal)
+			}
+			info := listCerts(t, f)["app.example.com"]
+			if info.KeepImported != tc.wantKept {
+				t.Errorf("listed keep_imported = %v, want %v", info.KeepImported, tc.wantKept)
+			}
+			if (info.RenewAfter != nil) != tc.wantRenewal {
+				t.Errorf("listed renew_after = %v, want present=%v", info.RenewAfter, tc.wantRenewal)
+			}
+		})
 	}
 }

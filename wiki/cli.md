@@ -164,19 +164,58 @@ nurproxy discovery delete <source-id>       # imported servers are kept
 ### cert
 
 ```bash
-nurproxy cert list                      # every certificate: state, expiry, issuer, domains, last error
+nurproxy cert list                      # every certificate: state, expiry, source, issuer, domains, last error
 nurproxy cert renew <host> [--replace]  # order a new certificate now
+nurproxy cert download <host> [--private-key] [--out FILE|-]
+nurproxy cert keep <host> [--off]       # keep an uploaded certificate (or hand it back to renewal)
 nurproxy cert reissue-staging           # replace Let's Encrypt staging certificates with trusted ones
 ```
 
 `STATE` is `valid`, `expiring` (under 14 days, or 30 for a kept upload),
-`expired`, `failed`, `backoff` (with the next try), `pending` or `missing`;
-`kept` marks an uploaded certificate that renewal leaves alone. Staging and
-self-signed certificates are marked "untrusted".
+`expired`, `failed`, `backoff` (with the next try), `pending` or `missing`.
+`SOURCE` is `acme`, `acme staging`, `uploaded`, `adopted` or `dry-run`, with
+`kept` for an upload that renewal leaves alone. Staging and self-signed
+certificates are marked "untrusted" in `ISSUER`.
 
 `cert renew` waits up to 20 seconds for the order. Before a certificate is due
 it notes that early renewals count against Let's Encrypt's weekly limit. An
 uploaded or adopted certificate is only replaced with `--replace`.
+
+`cert download` writes `<host>-fullchain.pem` to the current directory, or
+`<host>-privkey.pem` (mode 0600) with `--private-key`; it never overwrites a
+file. `--out -` prints to stdout. Both downloads are logged. (`--key` is the
+API key on every command, hence `--private-key`.)
+
+### config
+
+Stored proxy configs, their history and host changes. See
+[Config, history and drift](config.md).
+
+```bash
+nurproxy config list [--agent <id|name>] [--drifted]
+nurproxy config show <config> [--version N | --host]
+nurproxy config history <config>
+nurproxy config rollback <config> <version>   # restore; the config turns manual
+nurproxy config accept <config>               # keep the change made on the host
+nurproxy config overwrite <config>            # replace it with the live version
+nurproxy config reset <config>                # generate from the domain's settings again
+```
+
+`<config>` is a config ID (`dom-3`), a domain name or a domain ID. A domain
+with configs on several agents needs the config ID.
+
+### settings
+
+```bash
+nurproxy settings list
+nurproxy settings get <key>
+nurproxy settings set <key> <value>       # - reads the value from stdin
+```
+
+Only the keys the dashboard can change are accepted, with the same checks
+(for example `reconciler_interval` between 5 and 86400 seconds). Secrets such
+as `webhook_secret` are listed as set or not set, never shown; pass them via
+stdin so they stay out of the shell history.
 
 ### audit
 
@@ -213,7 +252,16 @@ nurproxy domain update <domain-id> [--subdomain s] [--port n] [--websocket] [--f
 nurproxy domain delete <domain-id>          # marks for deletion; reconciler cleans up
 nurproxy domain backups <domain-id> [--set <server-id>,<server-id> | --clear]
 nurproxy domain failover <domain-id>        # candidates, their health, the active agent
+nurproxy domain set-cert <domain-id> --cert fullchain.pem --key-file privkey.pem [--keep]
+nurproxy domain cert-candidates <domain-id> # certificates agents found on disk
+nurproxy domain adopt-cert <domain-id> [--fingerprint FP [--from-agent <agent-id>]]
+nurproxy domain issue-cert <domain-id>      # order now instead of waiting to adopt
 ```
+
+`set-cert` uploads your own certificate (`--privkey` is an alias for
+`--key-file`). Let's Encrypt replaces it 30 days before it expires unless you
+add `--keep`; `--keep=false` hands a kept one back to renewal. See
+[Certificates](certificates.md#your-own-certificate).
 
 `domain backups` without flags shows the same view as `domain failover`. With
 `--set` it replaces the backup servers (most preferred first, each on its own

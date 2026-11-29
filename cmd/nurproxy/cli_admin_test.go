@@ -153,11 +153,46 @@ func TestCertRow(t *testing.T) {
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	row := certRow(certInfo{Host: "app1.test", State: "valid", Issuer: "(STAGING) Ersatz Edamame E1", Staging: true,
 		ExpiresAt: now.Add(30 * 24 * time.Hour).Format(time.RFC3339), Domains: []string{"app1.test"}}, now)
-	if !strings.Contains(row[2], "in 30 d") || !strings.Contains(row[3], "staging") {
+	if !strings.Contains(row[2], "in 30 d") || row[3] != "acme staging" || !strings.Contains(row[4], "untrusted") {
 		t.Errorf("row = %v", row)
 	}
 	backoff := certRow(certInfo{Host: "app2.test", State: "backoff", NextAttemptAt: now.Add(time.Hour).Format(time.RFC3339), LastError: "rate limited"}, now)
-	if !strings.Contains(backoff[1], "next try") || backoff[5] != "rate limited" {
+	if !strings.Contains(backoff[1], "next try") || backoff[6] != "rate limited" {
 		t.Errorf("backoff row = %v", backoff)
+	}
+}
+
+func TestCertSource(t *testing.T) {
+	tests := []struct {
+		ct   certInfo
+		want string
+	}{
+		{certInfo{Source: "acme"}, "acme"},
+		{certInfo{Source: "acme", Staging: true}, "acme staging"},
+		{certInfo{Source: "imported"}, "uploaded"},
+		{certInfo{Source: "imported", KeepImported: true}, "uploaded, kept"},
+		{certInfo{Source: "adopted"}, "adopted"},
+		{certInfo{Source: "dryrun"}, "dry-run"},
+	}
+	for _, tc := range tests {
+		if got := certSource(tc.ct); got != tc.want {
+			t.Errorf("certSource(%+v) = %q, want %q", tc.ct, got, tc.want)
+		}
+	}
+}
+
+func TestDownloadName(t *testing.T) {
+	tests := []struct {
+		disposition, host, part, want string
+	}{
+		{`attachment; filename="app.test-privkey.pem"`, "app.test", "key", "app.test-privkey.pem"},
+		{`attachment; filename="../../etc/passwd"`, "app.test", "key", "passwd"},
+		{"", "app.test", "fullchain", "app.test-fullchain.pem"},
+		{"", "*.test", "key", "_wildcard.test-privkey.pem"},
+	}
+	for _, tc := range tests {
+		if got := downloadName(tc.disposition, tc.host, tc.part); got != tc.want {
+			t.Errorf("downloadName(%q) = %q, want %q", tc.disposition, got, tc.want)
+		}
 	}
 }

@@ -10,6 +10,9 @@ config pushed again.
 | Docker Compose (`deploy/docker-compose.yml`) | volume `nurproxy-data`, mounted at `/data` |
 | Started by hand | `--data-dir`, else `$NP_DATA_DIR`, else `./data` |
 
+**Settings → System** shows the backup command with the data directory this
+orchestrator actually runs with (from `GET /api/v1/system`, field `data_dir`).
+
 ## What a backup contains
 
 `nurproxy backup` writes one `.tar.gz` with:

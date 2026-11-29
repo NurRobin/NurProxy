@@ -283,10 +283,13 @@ func (r *Renewer) RunOnce(ctx context.Context) error {
 			// A CA-unreachable failure is an orchestrator EGRESS problem (#91) —
 			// audit it distinctly so it is never mistaken for per-domain
 			// DNS/validation flakiness.
-			if IsCAUnreachable(err) {
+			switch {
+			case IsCAUnreachable(err):
 				r.auditEvent("certificate", t.Host, "cert_ca_unreachable",
 					fmt.Sprintf("orchestrator cannot reach the ACME CA (egress problem on the orchestrator host, not a domain/DNS issue): %v", err))
-			} else {
+			case isRateLimit(err):
+				// issueAndSave already audited cert_rate_limited.
+			default:
 				r.auditEvent("certificate", t.Host, "renew_failed", err.Error())
 			}
 			continue
@@ -329,10 +332,13 @@ func (r *Renewer) EnsureCertForHost(ctx context.Context, host string) error {
 			r.logger.InfoContext(ctx, "tls: on-demand issuance skipped — ACME contact email not configured", slog.String("host", host))
 			return nil
 		}
-		if IsCAUnreachable(err) {
+		switch {
+		case IsCAUnreachable(err):
 			r.auditEvent("certificate", host, "cert_ca_unreachable",
 				fmt.Sprintf("orchestrator cannot reach the ACME CA (egress problem on the orchestrator host, not a domain/DNS issue): %v", err))
-		} else {
+		case isRateLimit(err):
+			// issueAndSave already audited cert_rate_limited.
+		default:
 			r.auditEvent("certificate", host, "issue_failed", err.Error())
 		}
 		return err
@@ -462,10 +468,14 @@ func (r *Renewer) issueAndSave(ctx context.Context, t RenewTarget) error {
 		// the remaining quota every interval (#70).
 		var rl *RateLimitError
 		if asRateLimit(err, &rl) {
+			// This is the one audit event for a rate-limited attempt: the
+			// callers skip their renew_failed/issue_failed for it, so the
+			// activity feed and the notifier report it once.
 			next, mErr := r.store.MarkRateLimited(ctx, t.Host, rl.Detail, rl.RetryAfter)
 			if mErr != nil {
 				r.logger.WarnContext(ctx, "tls: could not record rate-limit backoff",
 					slog.String("host", t.Host), slog.Any("error", mErr))
+				r.auditEvent("certificate", t.Host, "cert_rate_limited", rl.Detail)
 			} else {
 				r.logger.WarnContext(ctx, "tls: issuance rate-limited, backing off",
 					slog.String("host", t.Host), slog.Time("next_attempt", next))
@@ -614,6 +624,12 @@ func trimWildcard(host string) string {
 		return host[2:]
 	}
 	return host
+}
+
+// isRateLimit reports whether err is (or wraps) a CA rate limit.
+func isRateLimit(err error) bool {
+	var rl *RateLimitError
+	return asRateLimit(err, &rl)
 }
 
 func (r *Renewer) auditEvent(entityType, entityID, action, details string) {

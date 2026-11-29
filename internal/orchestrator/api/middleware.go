@@ -21,8 +21,8 @@ const (
 )
 
 // requireAuth wraps an operator-only (admin) handler. It accepts EXACTLY two
-// credentials: 1) a valid admin session cookie (dashboard) or 2) the admin API
-// key as a Bearer token (REST API).
+// credentials: 1) a valid admin session cookie (dashboard) or 2) one of the
+// named admin API keys as a Bearer token (REST API).
 //
 // It deliberately does NOT accept agent bearer tokens. Every route guarded by
 // requireAuth is operator-only (providers, zones, domains, servers, settings,
@@ -47,26 +47,16 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 
-		// 2) Bearer token — admin API key only → REST API. An agent token is NOT
-		// a substitute here (see the doc comment above); it is rejected so a
-		// leaked agent credential cannot reach admin routes.
+		// 2) Bearer token — any active named admin API key → REST API. An agent
+		// token is NOT a substitute here (see the doc comment above); it is
+		// rejected so a leaked agent credential cannot reach admin routes.
 		if token := bearerToken(r); token != "" {
-			apiKey, err := s.db.GetSetting("admin_api_key")
-			if err == nil && apiKey != "" {
-				// The setting holds the key's SHA-256 (never the plaintext, so a
-				// leaked DB cannot mint admin access); legacy pre-hashing rows hold
-				// the plaintext and are upgraded in place on first use.
-				if ok, legacy := auth.MatchesStoredAPIKey(apiKey, token); ok {
-					if legacy {
-						if err := s.db.SetSetting("admin_api_key", auth.HashToken(token)); err != nil {
-							log.Printf("api-key: failed to upgrade legacy plaintext key to hash: %v", err)
-						}
-					}
-					ctx := context.WithValue(r.Context(), ctxActor, "api_key")
-					ctx = context.WithValue(ctx, ctxSource, models.AuditSourceAPI)
-					next.ServeHTTP(w, r.WithContext(ctx))
-					return
-				}
+			if key, err := s.db.MatchAPIKey(token); err == nil {
+				s.noteAPIKeyUse(key.ID)
+				ctx := context.WithValue(r.Context(), ctxActor, "api_key:"+key.Name)
+				ctx = context.WithValue(ctx, ctxSource, models.AuditSourceAPI)
+				next.ServeHTTP(w, r.WithContext(ctx))
+				return
 			}
 		}
 
@@ -104,6 +94,22 @@ func cookieMutationOriginAllowed(r *http.Request) bool {
 		expectedScheme = "https"
 	}
 	return strings.EqualFold(parsed.Scheme, expectedScheme) && strings.EqualFold(parsed.Host, r.Host)
+}
+
+// apiKeyTouchInterval limits how often a key's last_used_at is written, so a
+// busy CLI or CI job does not turn every request into a database write.
+const apiKeyTouchInterval = time.Minute
+
+// noteAPIKeyUse records the key's last use, at most once per interval.
+func (s *Server) noteAPIKeyUse(id int64) {
+	now := time.Now()
+	if prev, ok := s.apiKeyTouched.Load(id); ok && now.Sub(prev.(time.Time)) < apiKeyTouchInterval {
+		return
+	}
+	s.apiKeyTouched.Store(id, now)
+	if err := s.db.TouchAPIKey(id, now); err != nil {
+		log.Printf("api-key: failed to record last use: %v", err)
+	}
 }
 
 // requireAgentAuth wraps a handler to require agent-specific auth.

@@ -108,6 +108,10 @@ func TestResolveAuditEntities(t *testing.T) {
 	insertAuditAt(t, d, base, "domain", "77", "create", "ui", "old")
 	insertAuditAt(t, d, base, "domain", "77", "dns_created", "dryrun", "created CNAME old.example.com -> p.edge.example.com (DNS only)")
 	insertAuditAt(t, d, base, "domain", "78", "create", "ui", "bare")
+	// A certificate-only domain: no DNS record or config, only its certificate
+	// carries the host name.
+	insertAuditAt(t, d, base, "domain", "79", "create", "ui", "certonly")
+	insertAuditAt(t, d, base, "certificate", "certonly.example.com", "cert_issued", "dryrun", "issued 1 name(s)")
 	insertAuditAt(t, d, base, "server", "srv-gone", "create", "ui", "grafana")
 
 	entries := []models.AuditLogEntry{
@@ -120,6 +124,7 @@ func TestResolveAuditEntities(t *testing.T) {
 		{EntityType: "certificate", EntityID: "app.example.com"},
 		{EntityType: "domain", EntityID: "77"},
 		{EntityType: "domain", EntityID: "78"},
+		{EntityType: "domain", EntityID: "79"},
 		{EntityType: "server", EntityID: "srv-gone"},
 		{EntityType: "system", EntityID: "admin"},
 	}
@@ -137,6 +142,7 @@ func TestResolveAuditEntities(t *testing.T) {
 		{"app.example.com", false},
 		{"old.example.com", true},
 		{"bare", true},
+		{"certonly.example.com", true},
 		{"grafana", true},
 		{"", false},
 	}

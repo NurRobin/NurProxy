@@ -49,29 +49,31 @@ const agentCertDir = "/var/lib/nurproxy-agent/certs"
 
 // certificateInfo is one certificate host as the certificate views show it.
 type certificateInfo struct {
-	Host              string     `json:"host"`
-	DomainIDs         []int64    `json:"domain_ids"`
-	Domains           []string   `json:"domains"`
-	Names             []string   `json:"names"`
-	IsWildcard        bool       `json:"is_wildcard"`
-	Source            string     `json:"source"`
-	Issuer            string     `json:"issuer"`
-	Staging           bool       `json:"staging"`
-	SelfSigned        bool       `json:"self_signed"`
-	Trusted           bool       `json:"trusted"`
+	Host       string   `json:"host"`
+	DomainIDs  []int64  `json:"domain_ids"`
+	Domains    []string `json:"domains"`
+	Names      []string `json:"names"`
+	IsWildcard bool     `json:"is_wildcard"`
+	Source     string   `json:"source"`
+	Issuer     string   `json:"issuer"`
+	Staging    bool     `json:"staging"`
+	SelfSigned bool     `json:"self_signed"`
+	Trusted    bool     `json:"trusted"`
 	// KeepImported: the operator keeps this uploaded or adopted certificate,
 	// so central renewal never replaces it (RenewAfter is then omitted).
-	KeepImported bool `json:"keep_imported,omitempty"`
-	IssuedAt          *time.Time `json:"issued_at,omitempty"`
-	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
-	RenewAfter        *time.Time `json:"renew_after,omitempty"`
-	State             string     `json:"state"`
-	LastError         string     `json:"last_error,omitempty"`
-	LastErrorAt       *time.Time `json:"last_error_at,omitempty"`
-	NextAttemptAt     *time.Time `json:"next_attempt_at,omitempty"`
-	SharedWith        int        `json:"shared_with,omitempty"`
-	CertPath          string     `json:"cert_path,omitempty"`
-	KeyPath           string     `json:"key_path,omitempty"`
+	KeepImported  bool       `json:"keep_imported,omitempty"`
+	IssuedAt      *time.Time `json:"issued_at,omitempty"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	RenewAfter    *time.Time `json:"renew_after,omitempty"`
+	State         string     `json:"state"`
+	LastError     string     `json:"last_error,omitempty"`
+	LastErrorAt   *time.Time `json:"last_error_at,omitempty"`
+	NextAttemptAt *time.Time `json:"next_attempt_at,omitempty"`
+	SharedWith    int        `json:"shared_with,omitempty"`
+	CertPath      string     `json:"cert_path,omitempty"`
+	KeyPath       string     `json:"key_path,omitempty"`
+	// PathAgent names the agent the cert-only paths are on.
+	PathAgent         string     `json:"path_agent,omitempty"`
 	AdoptedFrom       string     `json:"adopted_from,omitempty"`
 	AdoptionHoldUntil *time.Time `json:"adoption_hold_until,omitempty"`
 }
@@ -302,6 +304,7 @@ func (s *Server) buildCertificates(snap *certSnapshot) []certificateInfo {
 				base := agentCertBase(out[i].Host)
 				out[i].CertPath = agentCertDir + "/" + base + ".crt"
 				out[i].KeyPath = agentCertDir + "/" + base + ".key.plain"
+				out[i].PathAgent = s.servingAgentName(dom.ServerID)
 				break
 			}
 		}
@@ -309,6 +312,23 @@ func (s *Server) buildCertificates(snap *certSnapshot) []certificateInfo {
 
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Host < out[j].Host })
 	return out
+}
+
+// servingAgentName is the name of the agent behind serverID, or "" when
+// either is gone.
+func (s *Server) servingAgentName(serverID string) string {
+	srv, err := s.db.GetServer(serverID)
+	if err != nil {
+		return ""
+	}
+	agent, err := s.db.GetAgent(srv.AgentID)
+	if err != nil {
+		return ""
+	}
+	if agent.Name != "" {
+		return agent.Name
+	}
+	return agent.FQDN
 }
 
 // agentCertBase is the file name base the agent's cert store uses for host

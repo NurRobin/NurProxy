@@ -262,6 +262,11 @@ func TestResetArtifactToModel_dryRunPreviewsWithoutStaging(t *testing.T) {
 	h := srv.Handler()
 	cookie := setupAdmin(t, h)
 	domID, _ := seedDomainTopology(t, srv, cookie)
+	// The preview follows the agent's current proxy: run it built-in, so the
+	// route is rendered here byte for byte.
+	if err := srv.db.UpdateAgentHealth("agent-1", "", "", "", true, "built-in"); err != nil {
+		t.Fatal(err)
+	}
 	art := &models.ConfigArtifact{
 		ID: "dom-y", AgentID: "agent-1", DomainID: &domID, Backend: "caddy",
 		Target:  models.Target{Kind: models.TargetKindCaddyRoute, Path: "caddy:route:dom-y"},
@@ -290,5 +295,67 @@ func TestResetArtifactToModel_dryRunPreviewsWithoutStaging(t *testing.T) {
 	after, _ := srv.db.GetConfigArtifact("dom-y")
 	if after.LiveVersion != before.LiveVersion || after.Source != models.ArtifactSourceManual {
 		t.Errorf("dry run changed the artifact: %+v", after)
+	}
+}
+
+// TestArtifactEdit_validatesWithCurrentBackend covers an artifact whose stored
+// backend label no longer matches the agent serving its domain: raw edits and
+// the mask follow the agent's current proxy (backendForDomain), as the domain
+// config editor does, not the stale label.
+func TestArtifactEdit_validatesWithCurrentBackend(t *testing.T) {
+	const nginxText = "server {\n    listen 80;\n    server_name health.example.com;\n    location / { proxy_pass http://10.0.0.1:8080; }\n}\n"
+	const caddyRoute = `{"match":[{"host":["health.example.com"]}],"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"10.0.0.1:8080"}]}]}`
+	tests := []struct {
+		name        string
+		proxyMode   string // the agent's live mode
+		label       string // the (wrong) backend stored on the artifact
+		content     string
+		wantCode    int
+		wantBackend string
+	}{
+		{"existing nginx, labelled caddy: nginx text accepted", "existing", "caddy", nginxText, http.StatusOK, "nginx"},
+		{"existing nginx, labelled caddy: broken nginx refused", "existing", "caddy", "server {\n listen 80;\n", http.StatusBadRequest, "nginx"},
+		{"built-in, labelled nginx: route JSON accepted", "built-in", "nginx", caddyRoute, http.StatusOK, "caddy"},
+		{"built-in, labelled nginx: nginx text refused", "built-in", "nginx", nginxText, http.StatusBadRequest, "caddy"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := testServer(t)
+			h := srv.Handler()
+			cookie := setupAdmin(t, h)
+			domainID, _ := seedDomainTopology(t, srv, cookie)
+			if err := srv.db.UpdateAgentHealth("agent-1", "", "", "", true, tc.proxyMode); err != nil {
+				t.Fatal(err)
+			}
+			id := artifactIDForDomainID(domainID)
+			if _, err := srv.db.GetConfigArtifact(id); err == nil {
+				if err := srv.db.DeleteConfigArtifact(id); err != nil {
+					t.Fatalf("DeleteConfigArtifact: %v", err)
+				}
+			}
+			art := &models.ConfigArtifact{
+				ID: id, AgentID: "agent-1", Backend: tc.label, DomainID: &domainID,
+				Target:  models.Target{Kind: models.TargetKindFile, Path: "/etc/nginx/sites-available/health.conf"},
+				Source:  models.ArtifactSourceGenerated,
+				Content: "# old\n",
+			}
+			if err := srv.db.CreateConfigArtifact(art, "tester", "seed"); err != nil {
+				t.Fatalf("CreateConfigArtifact: %v", err)
+			}
+
+			w := doRequest(t, h, "GET", "/api/v1/artifacts/"+id+"/mask", nil, cookie)
+			var mask maskResponse
+			if err := json.NewDecoder(w.Body).Decode(&mask); err != nil {
+				t.Fatal(err)
+			}
+			if mask.Backend != tc.wantBackend {
+				t.Errorf("mask backend = %q, want %q", mask.Backend, tc.wantBackend)
+			}
+
+			w = doRequest(t, h, "PUT", "/api/v1/artifacts/"+id+"/content", map[string]string{"content": tc.content}, cookie)
+			if w.Code != tc.wantCode {
+				t.Errorf("edit: got %d (%s), want %d", w.Code, strings.TrimSpace(w.Body.String()), tc.wantCode)
+			}
+		})
 	}
 }

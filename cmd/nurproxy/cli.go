@@ -27,33 +27,31 @@ import (
 // there is no dashboard to mint the first API key: `nurproxy auth setup` then
 // `nurproxy apikey create` gets you a key with nothing but the binary.
 
+// cliGroups maps each management subcommand group to its handler. The help
+// test walks this map, so a group registered here is covered automatically.
+var cliGroups = map[string]func([]string){
+	"provider":  cmdProvider,
+	"zone":      cmdZone,
+	"agent":     cmdAgent,
+	"server":    cmdServer,
+	"discovery": cmdDiscovery,
+	"domain":    cmdDomain,
+	"apikey":    cmdAPIKey,
+	"auth":      cmdAuth,
+	"audit":     cmdAudit,
+	"cert":      cmdCert,
+	"config":    cmdConfig,
+	"settings":  cmdSettings,
+}
+
 // runCLI dispatches a management subcommand. It returns false if name is not a
 // CLI subcommand, letting main() fall through to running the server.
 func runCLI(name string, args []string) bool {
-	switch name {
-	case "provider":
-		cmdProvider(args)
-	case "zone":
-		cmdZone(args)
-	case "agent":
-		cmdAgent(args)
-	case "server":
-		cmdServer(args)
-	case "discovery":
-		cmdDiscovery(args)
-	case "domain":
-		cmdDomain(args)
-	case "apikey":
-		cmdAPIKey(args)
-	case "auth":
-		cmdAuth(args)
-	case "audit":
-		cmdAudit(args)
-	case "cert":
-		cmdCert(args)
-	default:
+	cmd, ok := cliGroups[name]
+	if !ok {
 		return false
 	}
+	cmd(args)
 	return true
 }
 
@@ -154,22 +152,29 @@ func (c *client) login(password string) error {
 // do performs an authenticated request and returns the decoded response body.
 // A non-2xx status is turned into an error carrying the API's message.
 func (c *client) do(method, path string, body interface{}) ([]byte, error) {
+	data, _, err := c.doHeader(method, path, body)
+	return data, err
+}
+
+// doHeader is do that also returns the response headers, for downloads that
+// name their file in Content-Disposition.
+func (c *client) doHeader(method, path string, body interface{}) ([]byte, http.Header, error) {
 	if err := c.ensureAuth(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var reader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		reader = bytes.NewReader(b)
 	}
 
 	req, err := http.NewRequest(method, c.baseURL+path, reader)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -182,19 +187,19 @@ func (c *client) do(method, path string, body interface{}) ([]byte, error) {
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 
 	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode >= 400 {
-		return nil, &apiStatusError{
+		return nil, resp.Header, &apiStatusError{
 			Status: resp.StatusCode,
 			Body:   data,
 			msg:    fmt.Sprintf("%s %s: %s", method, path, apiErrorBytes(resp.StatusCode, data)),
 		}
 	}
-	return data, nil
+	return data, resp.Header, nil
 }
 
 // apiStatusError is a non-2xx answer from the API. Error() is the short

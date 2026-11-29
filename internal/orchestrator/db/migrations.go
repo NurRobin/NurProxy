@@ -1009,6 +1009,10 @@ var migrations = []string{
 	ALTER TABLE certificates ADD COLUMN keep_imported INTEGER NOT NULL DEFAULT 0
 		CHECK (keep_imported IN (0, 1));
 	`,
+
+	// Migration 45: named admin API keys. Creates api_keys and moves the single
+	// admin_api_key setting into it as "default" (Go step, see api_keys.go).
+	migrationNamedAPIKeys,
 }
 
 // migrationRestrictParentFKs is the placeholder text of the migration that
@@ -1022,6 +1026,7 @@ const migrationRestrictParentFKs = "-- migration 36: rebuildParentFKsRestrict (G
 // cannot attach a step to the wrong migration.
 var goMigrations = map[string]func(ctx context.Context, tx *sql.Tx) error{
 	migrationRestrictParentFKs: rebuildParentFKsRestrict,
+	migrationNamedAPIKeys:      migrateNamedAPIKeys,
 }
 
 // migrate applies any outstanding migrations. It uses a simple
