@@ -495,3 +495,46 @@ func TestHeartbeatOrchestratorFeatures(t *testing.T) {
 		})
 	}
 }
+
+func TestHeartbeatSyncReport(t *testing.T) {
+	tests := []struct {
+		name string
+		rep  *SyncReport // nil = no SetSyncStateFn
+		want map[string]string
+	}{
+		{"not wired", nil, map[string]string{}},
+		{"nothing applied", &SyncReport{}, map[string]string{}},
+		{"applied", &SyncReport{AppliedRevision: "rev-1"}, map[string]string{"applied_revision": `"rev-1"`}},
+		{"resync", &SyncReport{AppliedRevision: "rev-1", Resync: true, ResyncReason: "cert gone"},
+			map[string]string{"applied_revision": `"rev-1"`, "resync": "true", "resync_reason": `"cert gone"`}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var body map[string]json.RawMessage
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/ip" {
+					_, _ = w.Write([]byte("203.0.113.4"))
+					return
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			defer server.Close()
+			old4, old6 := defaultServices, defaultServices6
+			defaultServices, defaultServices6 = []string{server.URL + "/ip"}, nil
+			defer func() { defaultServices, defaultServices6 = old4, old6 }()
+
+			h := New(server.URL, "agent-1", "token", "v1", time.Hour, nil)
+			if tc.rep != nil {
+				rep := *tc.rep
+				h.SetSyncStateFn(func() SyncReport { return rep })
+			}
+			h.sendHeartbeat(context.Background())
+			for _, k := range []string{"applied_revision", "resync", "resync_reason"} {
+				if got, want := string(body[k]), tc.want[k]; got != want {
+					t.Errorf("%s = %s, want %q", k, got, want)
+				}
+			}
+		})
+	}
+}

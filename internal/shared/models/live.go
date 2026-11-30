@@ -18,7 +18,23 @@ const (
 	// AgentFeatureDetectNow: the agent refreshes its cached proxy detection on
 	// a "detect_now" stream event.
 	AgentFeatureDetectNow = "detect_now"
+	// AgentFeatureDesiredRevision: the agent reads the revision of a pushed
+	// desired state (the SSE "id:" line), returns it in the apply-ACK and
+	// reports the last cleanly applied one, with a resync request when it sees
+	// local divergence, in every heartbeat. The orchestrator then pushes only
+	// on change instead of every reconcile cycle.
+	AgentFeatureDesiredRevision = "desired_revision"
 )
+
+// AgentSyncReport is the desired-state part of an agent's heartbeat: the
+// features it announced, the revision it last applied cleanly, and whether it
+// asks for a full push because it saw local divergence.
+type AgentSyncReport struct {
+	Features        []string
+	AppliedRevision string
+	Resync          bool
+	ResyncReason    string
+}
 
 // OrchestratorFeatures returns the features the orchestrator announces in its
 // heartbeat answer. An agent only relies on a stream event the orchestrator

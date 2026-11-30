@@ -198,7 +198,11 @@ type ArtifactReport struct {
 // in a single message (atomic apply-report, §3/B1).
 type ApplyAck struct {
 	// Reports is one entry per attempted artifact (success or per-item error).
-	Reports           []ArtifactReport                   `json:"reports"`
+	Reports []ArtifactReport `json:"reports"`
+	// Revision is the revision of the pushed desired state this ACK answers
+	// (the SSE "id:" line of its push); empty from an older agent or for a
+	// push without one.
+	Revision          string                             `json:"revision,omitempty"`
 	ExportDeployments []certmodel.ExportDeployment       `json:"export_deployments,omitempty"`
 	ExportCleanups    []certmodel.CleanupAcknowledgement `json:"export_cleanups,omitempty"`
 }
