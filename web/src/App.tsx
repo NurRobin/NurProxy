@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, createContext, useContext } from 'react';
+import { useState, useEffect, useCallback, createContext, useContext, lazy, Suspense } from 'react';
 import { useTranslation } from 'react-i18next';
 import { BrowserRouter, Routes, Route, RouterProvider, createBrowserRouter } from 'react-router-dom';
 import { api, onUnauthorized } from './lib/api';
@@ -6,21 +6,25 @@ import { useUIVariant } from './lib/ui-variant-context';
 import { Spinner } from './components/Button';
 import LoadError from './components/LoadError';
 import Login from './pages/Login';
-import SetupWizard from './pages/SetupWizard';
-import ClassicShell from './shells/Classic';
-import WorkbenchShell from './shells/Workbench';
-import WallboardShell from './shells/Wallboard';
-import SpreadsheetShell from './shells/Spreadsheet';
+import { ChunkBoundary, DelayedSpinner } from './components/ChunkBoundary';
 import DryRunBanner from './components/DryRunBanner';
 import { UnsavedGuardProvider } from './lib/useUnsavedGuard';
 import { flushPendingDeletes } from './lib/undo';
 
+// Only the chosen layout is downloaded; the other three load when picked.
+const SetupWizard = lazy(() => import('./pages/SetupWizard'));
+const ClassicShell = lazy(() => import('./shells/Classic'));
 const SHELLS = {
   classic: ClassicShell,
-  workbench: WorkbenchShell,
-  wallboard: WallboardShell,
-  spreadsheet: SpreadsheetShell,
+  workbench: lazy(() => import('./shells/Workbench')),
+  wallboard: lazy(() => import('./shells/Wallboard')),
+  spreadsheet: lazy(() => import('./shells/Spreadsheet')),
 } as const;
+
+/** Full-screen loading state while a shell or the setup wizard downloads. */
+function ScreenFallback() {
+  return <DelayedSpinner className="min-h-screen bg-bg py-0" />;
+}
 
 // Logout reaches the shell through context, so the router (created once per
 // sign-in) never has to be rebuilt when the callback changes.
@@ -33,7 +37,11 @@ function ShellRoot() {
   const Shell = SHELLS[variant] ?? ClassicShell;
   return (
     <UnsavedGuardProvider>
-      <Shell onLogout={onLogout} />
+      <ChunkBoundary resetKey={variant}>
+        <Suspense fallback={<ScreenFallback />}>
+          <Shell onLogout={onLogout} />
+        </Suspense>
+      </ChunkBoundary>
     </UnsavedGuardProvider>
   );
 }
@@ -142,7 +150,11 @@ function App() {
   if (authState === 'needs_setup_wizard') {
     return (
       <BrowserRouter>
-        <Routes><Route path="*" element={<SetupWizard onComplete={() => setAuthState('authenticated')} />} /></Routes>
+        <ChunkBoundary>
+          <Suspense fallback={<ScreenFallback />}>
+            <Routes><Route path="*" element={<SetupWizard onComplete={() => setAuthState('authenticated')} />} /></Routes>
+          </Suspense>
+        </ChunkBoundary>
       </BrowserRouter>
     );
   }

@@ -326,25 +326,12 @@ func main() {
 			_ = database.Close()
 			log.Fatalf("failed to load embedded assets: %v", err)
 		}
-		fileServer := http.FileServer(http.FS(distFS))
-		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			// Try to serve the file directly
-			if r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/api/") {
-				f, err := distFS.Open(strings.TrimPrefix(r.URL.Path, "/"))
-				if err == nil {
-					f.Close()
-					fileServer.ServeHTTP(w, r)
-					return
-				}
-			}
-			// SPA fallback: serve index.html for all non-file routes
-			if r.URL.Path == "/" || !strings.Contains(r.URL.Path, ".") {
-				r.URL.Path = "/"
-				fileServer.ServeHTTP(w, r)
-				return
-			}
-			fileServer.ServeHTTP(w, r)
-		})
+		dashboard, err := web.NewHandler(distFS)
+		if err != nil {
+			_ = database.Close()
+			log.Fatalf("failed to index embedded assets: %v", err)
+		}
+		mux.Handle("/", dashboard)
 	} else {
 		// Headless build: no embedded dashboard. The API (/api/v1) and MCP (/mcp)
 		// endpoints above are the entire surface.

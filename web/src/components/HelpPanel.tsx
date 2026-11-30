@@ -4,6 +4,8 @@ import { useTranslation } from 'react-i18next';
 import { HelpContext } from './help-context';
 import { TOPICS, getTopic, DEFAULT_SLUG } from '../lib/wiki';
 import Markdown from './Markdown';
+import { useTopicContent } from '../lib/useWikiContent';
+import { ChunkLoadFailed, DelayedSpinner } from './ChunkBoundary';
 
 const WIDTH_KEY = 'nurproxy-help-width';
 const MIN_W = 300;
@@ -152,7 +154,7 @@ export function HelpProvider({ children }: { children: ReactNode }) {
                 </button>
               </header>
               <div lang="en" className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
-                <Markdown source={topic.content} onLink={(s) => setSlug(s)} />
+                <TopicBody slug={topic.slug} onLink={(s) => setSlug(s)} />
               </div>
             </aside>
           </>
@@ -160,4 +162,13 @@ export function HelpProvider({ children }: { children: ReactNode }) {
       </div>
     </HelpContext.Provider>
   );
+}
+
+/** The panel's page text, fetched with the wiki chunk on first open. */
+function TopicBody({ slug, onLink }: { slug: string; onLink: (slug: string) => void }) {
+  const { t } = useTranslation();
+  const { content, failed, retry } = useTopicContent(slug);
+  if (failed) return <ChunkLoadFailed message={t('chunk.helpFailed')} onRetry={retry} />;
+  if (content === null) return <DelayedSpinner />;
+  return <Markdown source={content} onLink={onLink} />;
 }

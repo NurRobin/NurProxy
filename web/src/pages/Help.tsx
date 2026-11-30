@@ -6,6 +6,8 @@ import Markdown from '../components/Markdown';
 import { Select } from '../components/Field';
 import { cn } from '../lib/cn';
 import { TOPICS, TOPIC_GROUPS, TOPIC_GROUP_TITLES, getTopic, getHeadings, type Heading } from '../lib/wiki';
+import { useTopicContent } from '../lib/useWikiContent';
+import { ChunkLoadFailed, DelayedSpinner } from '../components/ChunkBoundary';
 
 /** Smoothly scrolls to a heading and records it in the URL without a history entry. */
 function useJumpTo() {
@@ -120,7 +122,8 @@ export default function Help() {
   }, [slug, known, navigate]);
 
   const current = getTopic(slug);
-  const headings = useMemo(() => getHeadings(current.content), [current.content]);
+  const { content, failed, retry } = useTopicContent(current.slug);
+  const headings = useMemo(() => getHeadings(content ?? ''), [content]);
   const gridRef = useRef<HTMLDivElement>(null);
   const stickyTop = useStickyTop(gridRef);
   const active = useActiveHeading(headings, stickyTop);
@@ -136,7 +139,7 @@ export default function Help() {
     const el = id ? document.getElementById(id) : null;
     if (el) el.scrollIntoView();
     else (scrollParent(gridRef.current) ?? window).scrollTo({ top: 0 });
-  }, [current.slug]);
+  }, [current.slug, content]);
 
   return (
     <div className="space-y-6">
@@ -200,7 +203,9 @@ export default function Help() {
               </details>
             )}
             <div className="max-w-[44rem]">
-              <Markdown key={current.slug} source={current.content} anchors />
+              {failed ? <ChunkLoadFailed message={t('chunk.helpFailed')} onRetry={retry} />
+                : content === null ? <DelayedSpinner />
+                : <Markdown key={current.slug} source={content} anchors />}
             </div>
           </article>
 

@@ -1,24 +1,3 @@
-import gettingStarted from '../../../wiki/getting-started.md?raw';
-import cloudflareToken from '../../../wiki/cloudflare-token.md?raw';
-import agentReachability from '../../../wiki/agent-reachability.md?raw';
-import dnsModes from '../../../wiki/dns-modes.md?raw';
-import domainsDoc from '../../../wiki/domains.md?raw';
-import failoverDoc from '../../../wiki/failover.md?raw';
-import agentsDoc from '../../../wiki/agents.md?raw';
-import agentUpgrades from '../../../wiki/agent-upgrades.md?raw';
-import existingProxies from '../../../wiki/existing-proxies.md?raw';
-import existingProxyPermissions from '../../../wiki/existing-proxy-permissions.md?raw';
-import security from '../../../wiki/security.md?raw';
-import glossary from '../../../wiki/glossary.md?raw';
-import serversDoc from '../../../wiki/servers.md?raw';
-import serverDiscovery from '../../../wiki/server-discovery.md?raw';
-import troubleshooting from '../../../wiki/troubleshooting.md?raw';
-import cli from '../../../wiki/cli.md?raw';
-import notifications from '../../../wiki/notifications.md?raw';
-import backup from '../../../wiki/backup.md?raw';
-import certificates from '../../../wiki/certificates.md?raw';
-import activityDoc from '../../../wiki/activity.md?raw';
-
 /** Sidebar sections. */
 export type TopicGroup = 'start' | 'concepts' | 'operations' | 'reference' | 'troubleshooting';
 
@@ -39,31 +18,30 @@ export interface Topic {
   title: string;
   blurb: string;
   group: TopicGroup;
-  content: string;
 }
 
 // Ordered by group, so TOPICS doubles as the reading order for previous/next links.
 export const TOPICS: Topic[] = [
-  { slug: 'getting-started', title: 'Getting started', group: 'start', blurb: 'The two-step setup, end to end.', content: gettingStarted },
-  { slug: 'cloudflare-token', title: 'Cloudflare API token', group: 'start', blurb: 'Exactly which permissions, and where to click.', content: cloudflareToken },
-  { slug: 'agents', title: 'Agents', group: 'concepts', blurb: 'Register, approve, and manage edge servers.', content: agentsDoc },
-  { slug: 'servers', title: 'Servers', group: 'concepts', blurb: 'Backends an agent forwards to, and config suggestions.', content: serversDoc },
-  { slug: 'domains', title: 'Domains', group: 'concepts', blurb: 'Proxy a subdomain to a server, plus advanced config.', content: domainsDoc },
-  { slug: 'certificates', title: 'Certificates', group: 'concepts', blurb: 'HTTPS certificates: states, renewal, failures, staging.', content: certificates },
-  { slug: 'dns-modes', title: 'DNS modes', group: 'concepts', blurb: 'Static vs DDNS — which to choose.', content: dnsModes },
-  { slug: 'failover', title: 'Failover', group: 'concepts', blurb: 'Move a domain to a backup agent when its agent goes down.', content: failoverDoc },
-  { slug: 'agent-upgrades', title: 'Agent upgrades', group: 'operations', blurb: 'Upgrade agents from the dashboard, safely and one at a time.', content: agentUpgrades },
-  { slug: 'server-discovery', title: 'Server discovery (Proxmox)', group: 'operations', blurb: 'Import VMs and containers from Proxmox VE as servers.', content: serverDiscovery },
-  { slug: 'existing-proxies', title: 'Managing existing proxies', group: 'operations', blurb: 'Built-in vs Existing, and the apply-code flow.', content: existingProxies },
-  { slug: 'existing-proxy-permissions', title: 'Existing-mode permissions', group: 'operations', blurb: 'Least-privilege grants for nginx/Apache, no blanket sudo.', content: existingProxyPermissions },
-  { slug: 'activity', title: 'Activity', group: 'operations', blurb: 'What happened, filtered to problems or one object.', content: activityDoc },
-  { slug: 'notifications', title: 'Notifications', group: 'operations', blurb: 'Alerts to a webhook, ntfy, Discord or Slack.', content: notifications },
-  { slug: 'security', title: 'Security', group: 'operations', blurb: 'Passwords, tokens, API keys, agent trust.', content: security },
-  { slug: 'backup', title: 'Backup & restore', group: 'operations', blurb: 'Back up the orchestrator and bring it back on a new host.', content: backup },
-  { slug: 'cli', title: 'CLI', group: 'reference', blurb: 'Headless setup and the apply-code flow from a shell.', content: cli },
-  { slug: 'glossary', title: 'Glossary', group: 'reference', blurb: 'Every term in one place.', content: glossary },
-  { slug: 'agent-reachability', title: "Agent can't connect", group: 'troubleshooting', blurb: 'Fix the #1 setup snag: the orchestrator URL.', content: agentReachability },
-  { slug: 'troubleshooting', title: 'Troubleshooting', group: 'troubleshooting', blurb: 'The problems people actually hit, and where to look.', content: troubleshooting },
+  { slug: 'getting-started', title: 'Getting started', group: 'start', blurb: 'The two-step setup, end to end.' },
+  { slug: 'cloudflare-token', title: 'Cloudflare API token', group: 'start', blurb: 'Exactly which permissions, and where to click.' },
+  { slug: 'agents', title: 'Agents', group: 'concepts', blurb: 'Register, approve, and manage edge servers.' },
+  { slug: 'servers', title: 'Servers', group: 'concepts', blurb: 'Backends an agent forwards to, and config suggestions.' },
+  { slug: 'domains', title: 'Domains', group: 'concepts', blurb: 'Proxy a subdomain to a server, plus advanced config.' },
+  { slug: 'certificates', title: 'Certificates', group: 'concepts', blurb: 'HTTPS certificates: states, renewal, failures, staging.' },
+  { slug: 'dns-modes', title: 'DNS modes', group: 'concepts', blurb: 'Static vs DDNS — which to choose.' },
+  { slug: 'failover', title: 'Failover', group: 'concepts', blurb: 'Move a domain to a backup agent when its agent goes down.' },
+  { slug: 'agent-upgrades', title: 'Agent upgrades', group: 'operations', blurb: 'Upgrade agents from the dashboard, safely and one at a time.' },
+  { slug: 'server-discovery', title: 'Server discovery (Proxmox)', group: 'operations', blurb: 'Import VMs and containers from Proxmox VE as servers.' },
+  { slug: 'existing-proxies', title: 'Managing existing proxies', group: 'operations', blurb: 'Built-in vs Existing, and the apply-code flow.' },
+  { slug: 'existing-proxy-permissions', title: 'Existing-mode permissions', group: 'operations', blurb: 'Least-privilege grants for nginx/Apache, no blanket sudo.' },
+  { slug: 'activity', title: 'Activity', group: 'operations', blurb: 'What happened, filtered to problems or one object.' },
+  { slug: 'notifications', title: 'Notifications', group: 'operations', blurb: 'Alerts to a webhook, ntfy, Discord or Slack.' },
+  { slug: 'security', title: 'Security', group: 'operations', blurb: 'Passwords, tokens, API keys, agent trust.' },
+  { slug: 'backup', title: 'Backup & restore', group: 'operations', blurb: 'Back up the orchestrator and bring it back on a new host.' },
+  { slug: 'cli', title: 'CLI', group: 'reference', blurb: 'Headless setup and the apply-code flow from a shell.' },
+  { slug: 'glossary', title: 'Glossary', group: 'reference', blurb: 'Every term in one place.' },
+  { slug: 'agent-reachability', title: "Agent can't connect", group: 'troubleshooting', blurb: 'Fix the #1 setup snag: the orchestrator URL.' },
+  { slug: 'troubleshooting', title: 'Troubleshooting', group: 'troubleshooting', blurb: 'The problems people actually hit, and where to look.' },
 ];
 
 export const DEFAULT_SLUG = 'getting-started';
@@ -116,4 +94,19 @@ export function getHeadings(source: string): Heading[] {
     if (h[1].length === 2 || h[1].length === 3) out.push({ id, text: stripInline(h[2]), level: h[1].length });
   }
   return out;
+}
+
+let contentLoad: Promise<Record<string, string>> | null = null;
+
+/**
+ * The Markdown of every page (about 150 kB), loaded on first use: most
+ * sessions never open the help, and topic titles above are enough for the
+ * command palette and the help menu.
+ */
+export function loadWikiContent(): Promise<Record<string, string>> {
+  contentLoad ??= import('./wiki-content').then((m) => m.WIKI_CONTENT).catch((err: unknown) => {
+    contentLoad = null; // let the next attempt try again
+    throw err;
+  });
+  return contentLoad;
 }

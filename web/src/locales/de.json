@@ -2389,6 +2389,11 @@
     "serverSaid": "Serverfehler: {{detail}}",
     "dashboard": "Das Dashboard"
   },
+  "chunk": {
+    "failed": "Dieser Teil des Dashboards konnte nicht geladen werden. Wurde NurProxy gerade aktualisiert, hilft es, die Seite neu zu laden.",
+    "reload": "Seite neu laden",
+    "helpFailed": "Die Hilfeseiten konnten nicht geladen werden."
+  },
   "notFound": {
     "title": "Seite nicht gefunden",
     "home": "Zur Übersicht"

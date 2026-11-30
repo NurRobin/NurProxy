@@ -3,7 +3,7 @@ import { Link, useLocation } from 'react-router-dom';
 import { useTranslation, Trans } from 'react-i18next';
 import { AlertTriangle, Check, CheckCircle2, Moon, Pencil, Plus, Sun, Trash2, X, XCircle } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
-import { LANGUAGES } from '../lib/i18n';
+import { LANGUAGES, changeLanguage } from '../lib/i18n';
 import { cn } from '../lib/cn';
 import type { Provider, Zone, Setting } from '../lib/types';
 import type { DNSCleanup, HealthResponse, ProviderZoneCandidate, SystemInfo, TestProviderZone } from '../lib/api';
@@ -674,7 +674,7 @@ export default function Settings() {
             </div>
             <div className="flex flex-wrap items-start gap-x-6 gap-y-4">
               <Field label={t('settings.language')} className="w-full max-w-sm">
-                <Select value={i18n.resolvedLanguage} onChange={(e) => i18n.changeLanguage(e.target.value)}>
+                <Select value={i18n.resolvedLanguage} onChange={(e) => { void changeLanguage(e.target.value); }}>
                   {LANGUAGES.map((l) => <option key={l.code} value={l.code}>{l.label}</option>)}
                 </Select>
               </Field>

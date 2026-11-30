@@ -1,17 +1,32 @@
 import { Routes, Route, Navigate, Link, useLocation } from 'react-router-dom';
-import type { ReactNode } from 'react';
+import { lazy, Suspense, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import Agents from '../pages/Agents';
-import Servers from '../pages/Servers';
-import Domains from '../pages/Domains';
-import Certificates from '../pages/Certificates';
-import Config from '../pages/Config';
-import Activity from '../pages/Activity';
-import Settings from '../pages/Settings';
-import Help from '../pages/Help';
+import { ChunkBoundary, DelayedSpinner } from '../components/ChunkBoundary';
 import { buttonClass } from '../components/button-styles';
 
+// Each page is its own chunk, loaded on first visit. The overview comes with
+// the shell, so the landing page needs no second round trip.
+const Agents = lazy(() => import('../pages/Agents'));
+const Servers = lazy(() => import('../pages/Servers'));
+const Domains = lazy(() => import('../pages/Domains'));
+const Certificates = lazy(() => import('../pages/Certificates'));
+const Config = lazy(() => import('../pages/Config'));
+const Activity = lazy(() => import('../pages/Activity'));
+const Settings = lazy(() => import('../pages/Settings'));
+const Help = lazy(() => import('../pages/Help'));
+
 export function AppRoutes({ overview }: { overview: ReactNode }) {
+  const { pathname } = useLocation();
+  return (
+    <ChunkBoundary resetKey={pathname}>
+      <Suspense fallback={<DelayedSpinner />}>
+        <PageRoutes overview={overview} />
+      </Suspense>
+    </ChunkBoundary>
+  );
+}
+
+function PageRoutes({ overview }: { overview: ReactNode }) {
   return (
     <Routes>
       <Route path="/" element={overview} />
