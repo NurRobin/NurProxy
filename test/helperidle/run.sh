@@ -101,6 +101,9 @@ run_image() {
   docker build -q -t "$tag" - >/dev/null <<DOCKERFILE
 FROM $image
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends systemd systemd-sysv >/dev/null && rm -rf /var/lib/apt/lists/*
+# The container is privileged: keep its udev and anything touching hardware
+# off, so it can never re-trigger device events (monitors, disks) on the host.
+RUN for u in systemd-udevd.service systemd-udevd-control.socket systemd-udevd-kernel.socket systemd-udev-trigger.service systemd-udev-settle.service systemd-logind.service getty.target console-getty.service; do ln -sf /dev/null /etc/systemd/system/\$u; done
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]
 DOCKERFILE
