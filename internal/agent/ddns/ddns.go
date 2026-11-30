@@ -43,8 +43,11 @@ type Heartbeat struct {
 	onSuccess            func()
 	kick                 chan struct{}
 	client               *http.Client
-	cancel               context.CancelFunc
-	wg                   sync.WaitGroup
+	// lastSent is the address pair of the last logged successful heartbeat;
+	// "" after a failure. Only the heartbeat goroutine touches it.
+	lastSent string
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
 }
 
 // heartbeatPayload is the JSON body sent to the orchestrator.
@@ -345,12 +348,14 @@ func (h *Heartbeat) sendHeartbeat(ctx context.Context) {
 	resp, err := h.client.Do(req)
 	if err != nil {
 		log.Printf("Heartbeat: failed to send: %v", err)
+		h.lastSent = ""
 		return
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
 		log.Printf("Heartbeat: orchestrator returned status %d", resp.StatusCode)
+		h.lastSent = ""
 		return
 	}
 	if h.onSuccess != nil {
@@ -374,11 +379,25 @@ func (h *Heartbeat) sendHeartbeat(ctx context.Context) {
 		}
 	}
 
+	if !h.noteSent(ip, ip6) {
+		return
+	}
 	if ip6 != "" {
 		log.Printf("Heartbeat sent (IPv4: %s, IPv6: %s)", ip, ip6)
 	} else {
 		log.Printf("Heartbeat sent (IP: %s)", ip)
 	}
+}
+
+// noteSent records a successful heartbeat and reports whether it is worth a
+// log line: the first one, the first after a failure, or a changed address.
+func (h *Heartbeat) noteSent(ip, ip6 string) bool {
+	key := "sent|" + ip + "|" + ip6
+	if key == h.lastSent {
+		return false
+	}
+	h.lastSent = key
+	return true
 }
 
 // defaultServices is the list of public IPv4 detection services. The v4-only

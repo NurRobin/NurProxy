@@ -225,6 +225,7 @@
   | `NP_PROXY_SERVICE` | agent | `-proxy-service` | "" | `config.go:258` |
   | `NP_LOG_LEVEL` | both | (none) | `info` | `internal/shared/logging/logging.go:30,54` |
   | `NP_LOG_FORMAT` | both | (none) | `text` | `logging.go:33` |
+  | `NP_LOG_REQUESTS` | orchestrator | (none) | "" (`all` logs every agent heartbeat, status, plan poll, recovery report, route ACK and stream request; otherwise only those with status >= 400 or > 1 s) | `internal/orchestrator/api/server.go` |
 
   Note: there is **no** `NP_CADDY_ADMIN_PORT` env var (unlike the three `NP_CADDY_*` listener vars above) — `-caddy-admin-port` is flag-only on the agent (`config.go:222-264` reads no such key; settable in `agent.yaml` as `caddy_admin_port`). `NP_API_URL`/`NP_API_KEY`/`NP_API_PASSWORD` only seed flag defaults for the **management CLI** subcommands (`provider|zone|agent|server|domain|apikey|auth`), not the run-mode server. A grep of `os.Getenv("NP_`/`LookupEnv("NP_` across the two cmd trees + `internal/agent/config` + `internal/shared/logging` yields exactly the rows above.
 - **Steps:**

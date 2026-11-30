@@ -158,6 +158,25 @@ func (d *DB) GetCertificate(host string) (*models.Certificate, error) {
 	return c, nil
 }
 
+// CertificateHosts returns the hosts that have a certificate on file. Unlike
+// ListCertificates it decrypts nothing.
+func (d *DB) CertificateHosts() (map[string]bool, error) {
+	rows, err := d.read.Query(`SELECT host FROM certificates`)
+	if err != nil {
+		return nil, fmt.Errorf("listing certificate hosts: %w", err)
+	}
+	defer rows.Close()
+	hosts := map[string]bool{}
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, fmt.Errorf("scanning certificate host: %w", err)
+		}
+		hosts[h] = true
+	}
+	return hosts, rows.Err()
+}
+
 // ListCertificates returns all stored certificates with private keys decrypted.
 func (d *DB) ListCertificates() ([]models.Certificate, error) {
 	rows, err := d.read.Query(`

@@ -114,8 +114,8 @@ What must already be true before any test in this file:
   # WORKDIR (default ./.dev-sandbox). Export them, then watch the DNS phase + audit:
   export BASE=http://localhost:8080
   export API_KEY=...                       # the np_ak_… key the launcher printed
-  # Reconcile cycles are visible in the orchestrator log:
-  grep -nE 'reconciler: (starting cycle|cycle complete)' ./.dev-sandbox/orch.log | tail
+  # Clean reconcile cycles are silent; failed phases show up in the orchestrator log:
+  grep -nE 'reconciler: .*failed' ./.dev-sandbox/orch.log | tail
   # The DNS ownership events live in the audit log (not the orch.log), source=dryrun:
   curl -fsS -H "Authorization: Bearer $API_KEY" "$BASE/api/v1/audit-log?limit=20" \
     | python3 -c 'import sys,json;[print(e["action"],e["source"],e["details"]) for e in json.load(sys.stdin)["entries"] if e["entity_type"]=="domain"]'

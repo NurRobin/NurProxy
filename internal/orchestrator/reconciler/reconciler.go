@@ -604,12 +604,14 @@ func (r *Reconciler) currentInterval() time.Duration {
 }
 
 // RunOnce executes a single reconciliation cycle. It is safe to call
-// concurrently with the periodic loop.
+// concurrently with the periodic loop. A clean cycle logs nothing of its own;
+// failed phases are logged where they fail and counted in a closing line.
 func (r *Reconciler) RunOnce(ctx context.Context) error {
-	log.Println("reconciler: starting cycle")
+	failed := 0
 
 	if err := r.reconcileAgents(ctx); err != nil {
 		log.Printf("reconciler: agents phase failed: %v", err)
+		failed++
 		// Continue with the other phases even if agents fail.
 	}
 
@@ -617,6 +619,7 @@ func (r *Reconciler) RunOnce(ctx context.Context) error {
 	// don't re-create records/routes for them.
 	if err := r.reconcileDeletions(ctx); err != nil {
 		log.Printf("reconciler: deletions phase failed: %v", err)
+		failed++
 	}
 
 	// Finalize deferred cascade deletions (#104): a parent (server/agent/zone)
@@ -640,6 +643,7 @@ func (r *Reconciler) RunOnce(ctx context.Context) error {
 		}
 		if err := r.reconcileRoutes(ctx, &agents[i]); err != nil {
 			log.Printf("reconciler: routes for agent %s failed: %v", agents[i].ID, err)
+			failed++
 		}
 	}
 
@@ -647,6 +651,7 @@ func (r *Reconciler) RunOnce(ctx context.Context) error {
 
 	if err := r.reconcileAgentDNS(ctx); err != nil {
 		log.Printf("reconciler: agent DNS phase failed: %v", err)
+		failed++
 	}
 
 	// Delete anchor records released by agent renames/deletions (#152). Runs
@@ -654,9 +659,12 @@ func (r *Reconciler) RunOnce(ctx context.Context) error {
 	// already been taken back out of the queue.
 	if err := r.reconcileAgentAnchorCleanups(ctx); err != nil {
 		log.Printf("reconciler: anchor cleanup phase failed: %v", err)
+		failed++
 	}
 
-	log.Println("reconciler: cycle complete")
+	if failed > 0 {
+		log.Printf("reconciler: cycle finished with %d failed phase(s)", failed)
+	}
 	return nil
 }
 
