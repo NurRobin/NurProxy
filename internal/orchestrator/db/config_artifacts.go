@@ -50,6 +50,21 @@ func (d *DB) CreateConfigArtifact(art *models.ConfigArtifact, actor, note string
 	if art.ID == "" {
 		return fmt.Errorf("config artifact id is required")
 	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return fmt.Errorf("beginning create artifact: %w", err)
+	}
+	defer tx.Rollback()
+	if err := createConfigArtifact(tx, art, actor, note); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func createConfigArtifact(tx *sql.Tx, art *models.ConfigArtifact, actor, note string) error {
+	if art.ID == "" {
+		return fmt.Errorf("config artifact id is required")
+	}
 	now := time.Now().UTC()
 	art.UpdatedAt = now
 	art.Checksum = ChecksumContent(art.Content)
@@ -60,12 +75,6 @@ func (d *DB) CreateConfigArtifact(art *models.ConfigArtifact, actor, note string
 	if art.ApplyState == "" {
 		art.ApplyState = models.ArtifactStateLive
 	}
-
-	tx, err := d.sql.Begin()
-	if err != nil {
-		return fmt.Errorf("beginning create artifact: %w", err)
-	}
-	defer tx.Rollback()
 
 	if _, err := tx.Exec(`
 		INSERT INTO config_artifacts (id, agent_id, backend, target_kind, target_path,
@@ -89,11 +98,25 @@ func (d *DB) CreateConfigArtifact(art *models.ConfigArtifact, actor, note string
 	); err != nil {
 		return fmt.Errorf("inserting initial artifact version: %w", err)
 	}
-
-	return tx.Commit()
+	return nil
 }
 
 func (d *DB) ReplaceConfigArtifactTarget(existingID string, art *models.ConfigArtifact, actor, note string) error {
+	if existingID == "" || art == nil || art.ID == "" || existingID == art.ID {
+		return fmt.Errorf("config artifact replacement identity is invalid")
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return fmt.Errorf("beginning artifact target replacement: %w", err)
+	}
+	defer tx.Rollback()
+	if err := replaceConfigArtifactTarget(tx, existingID, art, actor, note); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func replaceConfigArtifactTarget(tx *sql.Tx, existingID string, art *models.ConfigArtifact, actor, note string) error {
 	if existingID == "" || art == nil || art.ID == "" || existingID == art.ID {
 		return fmt.Errorf("config artifact replacement identity is invalid")
 	}
@@ -107,11 +130,6 @@ func (d *DB) ReplaceConfigArtifactTarget(existingID string, art *models.ConfigAr
 	if art.ApplyState == "" {
 		art.ApplyState = models.ArtifactStateLive
 	}
-	tx, err := d.sql.Begin()
-	if err != nil {
-		return fmt.Errorf("beginning artifact target replacement: %w", err)
-	}
-	defer tx.Rollback()
 	var existingAgent, existingKind, existingPath string
 	if err := tx.QueryRow(`SELECT agent_id, target_kind, target_path FROM config_artifacts WHERE id = ?`, existingID).
 		Scan(&existingAgent, &existingKind, &existingPath); err != nil {
@@ -144,7 +162,7 @@ func (d *DB) ReplaceConfigArtifactTarget(existingID string, art *models.ConfigAr
 	); err != nil {
 		return fmt.Errorf("inserting canonical replacement version: %w", err)
 	}
-	return tx.Commit()
+	return nil
 }
 
 const configArtifactColumns = `id, agent_id, backend, target_kind, target_path,
@@ -306,25 +324,48 @@ func (d *DB) StageConfigArtifactVersion(artifactID, content string, source model
 }
 
 func (d *DB) appendConfigArtifactVersion(artifactID, content string, source models.ArtifactSource, actor, note string, staged bool) (*models.ConfigArtifactVersion, bool, error) {
-	now := time.Now().UTC()
-	checksum := ChecksumContent(content)
-
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return nil, false, fmt.Errorf("beginning append version: %w", err)
 	}
 	defer tx.Rollback()
+	res, err := appendArtifactVersion(tx, artifactID, content, source, actor, note, staged)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, fmt.Errorf("committing artifact version: %w", err)
+	}
+	if res.appended != nil {
+		return res.appended, res.changed, nil
+	}
+	ver, err := d.GetConfigArtifactVersion(artifactID, res.live)
+	return ver, res.changed, err
+}
+
+// appendResult is what appendArtifactVersion did: appended is the new
+// version, or nil when the content was semantically unchanged and live is
+// still the current version.
+type appendResult struct {
+	appended *models.ConfigArtifactVersion
+	live     int
+	changed  bool
+}
+
+func appendArtifactVersion(tx *sql.Tx, artifactID, content string, source models.ArtifactSource, actor, note string, staged bool) (appendResult, error) {
+	now := time.Now().UTC()
+	checksum := ChecksumContent(content)
 
 	var liveVersion, curDrifted int
 	var curSource, curContent, backend, curState string
-	err = tx.QueryRow(
+	err := tx.QueryRow(
 		"SELECT live_version, source, content, backend, drifted, apply_state FROM config_artifacts WHERE id = ?", artifactID,
 	).Scan(&liveVersion, &curSource, &curContent, &backend, &curDrifted, &curState)
 	if err == sql.ErrNoRows {
-		return nil, false, fmt.Errorf("%w: %s", ErrArtifactNotFound, artifactID)
+		return appendResult{}, fmt.Errorf("%w: %s", ErrArtifactNotFound, artifactID)
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("reading artifact version: %w", err)
+		return appendResult{}, fmt.Errorf("reading artifact version: %w", err)
 	}
 
 	if source == "" {
@@ -351,14 +392,14 @@ func (d *DB) appendConfigArtifactVersion(artifactID, content string, source mode
 					WHERE id = ?`,
 					source, models.ArtifactStateApplying, now.Format(time.RFC3339), artifactID,
 				); err != nil {
-					return nil, false, fmt.Errorf("re-staging unchanged artifact: %w", err)
+					return appendResult{}, fmt.Errorf("re-staging unchanged artifact: %w", err)
 				}
 				changed = true
 			case source != curSource:
 				// In sync with the host; only a different source is news.
 				if _, err := tx.Exec(`UPDATE config_artifacts SET source = ?, updated_at = ? WHERE id = ?`,
 					source, now.Format(time.RFC3339), artifactID); err != nil {
-					return nil, false, fmt.Errorf("updating artifact source: %w", err)
+					return appendResult{}, fmt.Errorf("updating artifact source: %w", err)
 				}
 				changed = true
 			}
@@ -371,14 +412,10 @@ func (d *DB) appendConfigArtifactVersion(artifactID, content string, source mode
 				WHERE id = ?`,
 				content, checksum, models.ArtifactStateLive, now.Format(time.RFC3339), artifactID,
 			); err != nil {
-				return nil, false, fmt.Errorf("clearing drift on unchanged artifact: %w", err)
+				return appendResult{}, fmt.Errorf("clearing drift on unchanged artifact: %w", err)
 			}
 		}
-		if err := tx.Commit(); err != nil {
-			return nil, false, fmt.Errorf("committing unchanged artifact: %w", err)
-		}
-		ver, err := d.GetConfigArtifactVersion(artifactID, liveVersion)
-		return ver, changed, err
+		return appendResult{live: liveVersion, changed: changed}, nil
 	}
 
 	next := liveVersion + 1
@@ -394,7 +431,7 @@ func (d *DB) appendConfigArtifactVersion(artifactID, content string, source mode
 		artifactID, next, content, checksum, source, actor, note,
 		now.Format(time.RFC3339),
 	); err != nil {
-		return nil, false, fmt.Errorf("inserting artifact version: %w", err)
+		return appendResult{}, fmt.Errorf("inserting artifact version: %w", err)
 	}
 
 	if _, err := tx.Exec(`
@@ -405,14 +442,10 @@ func (d *DB) appendConfigArtifactVersion(artifactID, content string, source mode
 		content, checksum, next, source, state,
 		now.Format(time.RFC3339), artifactID,
 	); err != nil {
-		return nil, false, fmt.Errorf("promoting artifact version: %w", err)
+		return appendResult{}, fmt.Errorf("promoting artifact version: %w", err)
 	}
 
-	if err := tx.Commit(); err != nil {
-		return nil, false, fmt.Errorf("committing append version: %w", err)
-	}
-
-	return &models.ConfigArtifactVersion{
+	return appendResult{live: next, changed: true, appended: &models.ConfigArtifactVersion{
 		ArtifactID: artifactID,
 		Version:    next,
 		Content:    content,
@@ -421,7 +454,7 @@ func (d *DB) appendConfigArtifactVersion(artifactID, content string, source mode
 		Actor:      actor,
 		Note:       note,
 		CreatedAt:  now,
-	}, true, nil
+	}}, nil
 }
 
 // ListConfigArtifactVersions returns the full version history of an artifact,
@@ -651,8 +684,12 @@ func (d *DB) RollbackConfigArtifact(id string, toVersion int, actor, note string
 // artifact (e.g. apply_failed after a failed write/validate/reload). It also
 // keeps the drifted flag consistent with the drifted state.
 func (d *DB) SetConfigArtifactApplyState(id string, state models.ArtifactApplyState, lastError string) error {
+	return setConfigArtifactApplyState(d.sql, id, state, lastError)
+}
+
+func setConfigArtifactApplyState(x sqlExecer, id string, state models.ArtifactApplyState, lastError string) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := d.sql.Exec(`
+	res, err := x.Exec(`
 		UPDATE config_artifacts
 		SET apply_state = ?, drifted = ?, last_error = ?, updated_at = ?
 		WHERE id = ?`,

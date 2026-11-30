@@ -14,10 +14,20 @@ import (
 
 // InsertAuditLog records a new audit log entry.
 func (d *DB) InsertAuditLog(entry *models.AuditLogEntry) error {
+	if err := insertAuditLog(d.sql, entry); err != nil {
+		return err
+	}
+	if d.auditNotify != nil {
+		d.auditNotify(*entry)
+	}
+	return nil
+}
+
+func insertAuditLog(x sqlExecer, entry *models.AuditLogEntry) error {
 	now := time.Now().UTC()
 	entry.CreatedAt = now
 
-	res, err := d.sql.Exec(`
+	res, err := x.Exec(`
 		INSERT INTO audit_log (entity_type, entity_id, action, actor, source, details, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		entry.EntityType, entry.EntityID, entry.Action, entry.Actor, entry.Source, entry.Details,
@@ -32,10 +42,6 @@ func (d *DB) InsertAuditLog(entry *models.AuditLogEntry) error {
 		return fmt.Errorf("getting audit log id: %w", err)
 	}
 	entry.ID = id
-
-	if d.auditNotify != nil {
-		d.auditNotify(*entry)
-	}
 	return nil
 }
 

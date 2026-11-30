@@ -52,6 +52,12 @@ var flushInterval = 10 * time.Second
 // pragmas, and runs any pending schema migrations. cryptoKey is the AES-256
 // key used to encrypt/decrypt provider configurations at rest.
 func Open(dbPath string, cryptoKey []byte) (*DB, error) {
+	return open(dbPath, cryptoKey, func(dsn string) (*sql.DB, error) { return sql.Open("sqlite", dsn) })
+}
+
+// open is Open with the way a connection pool is opened left to the caller,
+// so OpenCounted can wrap the driver.
+func open(dbPath string, cryptoKey []byte, openPool func(dsn string) (*sql.DB, error)) (*DB, error) {
 	// Pragmas must ride the DSN so EVERY pooled connection gets them. busy_timeout
 	// and foreign_keys are per-connection settings: running them once via Exec only
 	// configures whichever connection happened to serve that statement, leaving the
@@ -63,7 +69,7 @@ func Open(dbPath string, cryptoKey []byte) (*DB, error) {
 	// database stays consistent; a power loss (not a process crash) can only lose
 	// the newest commits, which Flush and the flush loop bound to flushInterval.
 	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)", dbPath)
-	sqlDB, err := sql.Open("sqlite", dsn)
+	sqlDB, err := openPool(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
@@ -94,7 +100,7 @@ func Open(dbPath string, cryptoKey []byte) (*DB, error) {
 	// DB (only tests use it). So in that case the reader shares the writer pool.
 	readDB := sqlDB
 	if !isInMemory(dbPath) {
-		readDB, err = sql.Open("sqlite", dsn)
+		readDB, err = openPool(dsn)
 		if err != nil {
 			sqlDB.Close()
 			return nil, fmt.Errorf("opening reader pool: %w", err)
