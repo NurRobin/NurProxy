@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -543,55 +544,37 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		caddyRunning = *req.CaddyRunning
 	}
 
-	if err := s.db.UpdateAgentHealth(id, req.PublicIP, req.PublicIP6, req.LastError, caddyRunning, req.ProxyMode); err != nil {
+	// The beat's self-report, detection (§13.0), capability matrix (§8),
+	// permission self-test (§12) and recovery capability are stored together in
+	// one transaction, each only when it changed. Detection and capabilities
+	// left out (nil) keep the stored copy, so a transient probe failure doesn't
+	// erase a known-good value; permissions are stored as reported (nil clears
+	// them: built-in mode has no permission state). A heartbeat is proof of
+	// life: an agent marked offline is back. Adoption itself is owned by the
+	// operator, so only the offline<->adopted axis flips here.
+	update := db.HeartbeatUpdate{
+		PublicIP: req.PublicIP, PublicIP6: req.PublicIP6,
+		CaddyRunning: caddyRunning, LastError: req.LastError, ProxyMode: req.ProxyMode,
+		Capabilities: req.ProxyCapabilities, Permissions: req.ProxyPermissions,
+		RecoveryCapability: req.RecoveryCapability, Version: req.Version, SelfUpdate: req.SelfUpdate,
+	}
+	if req.ProxyDetection != nil && detectionTooLarge(req.ProxyDetection) {
+		log.Printf("agent %s reported a detection with too many entries; ignoring it", id)
+	} else {
+		update.Detection = req.ProxyDetection
+	}
+	agent, err := s.db.ApplyHeartbeat(prev, update)
+	if errors.Is(err, db.ErrInvalidRecoveryCapability) {
+		writeError(w, http.StatusBadRequest, "invalid recovery capability")
+		return
+	}
+	if err != nil {
+		log.Printf("heartbeat: agent %s: %v", id, err)
 		writeError(w, http.StatusNotFound, "agent not found")
 		return
 	}
-
-	// Persist the agent's read-only proxy detection (§13.0). It's a narrow update
-	// so it doesn't clobber operator-owned fields or the health self-report just
-	// written above. Only update when the agent actually reported detection.
-	if req.ProxyDetection != nil && detectionTooLarge(req.ProxyDetection) {
-		log.Printf("agent %s reported a detection with too many entries; ignoring it", id)
-	} else if req.ProxyDetection != nil {
-		if uerr := s.db.UpdateAgentDetection(id, req.ProxyDetection); uerr != nil {
-			log.Printf("failed to update agent %s detection: %v", id, uerr)
-		}
-	}
-
-	// Persist the agent's reported capability matrix (§8). Like detection, it's a
-	// narrow update that doesn't clobber the health self-report; only update when
-	// the agent actually reported capabilities (nil leaves the stored copy as-is).
-	if req.ProxyCapabilities != nil {
-		if uerr := s.db.UpdateAgentCapabilities(id, req.ProxyCapabilities); uerr != nil {
-			log.Printf("failed to update agent %s capabilities: %v", id, uerr)
-		}
-	}
-
-	// Persist the §12 permission self-test reported this beat. Unlike detection, we
-	// store it unconditionally (including nil → SQL NULL): an existing-mode agent
-	// always reports a result, and built-in mode reporting nil is the correct
-	// "no permission state" — so the stored value always tracks the agent's truth,
-	// and a granted permission clears the dashboard warning on the next beat.
-	if uerr := s.db.UpdateAgentPermissions(id, req.ProxyPermissions); uerr != nil {
-		log.Printf("failed to update agent %s permissions: %v", id, uerr)
-	}
-	if req.RecoveryCapability != nil {
-		if uerr := s.db.UpdateAgentRecoveryCapability(id, req.RecoveryCapability); uerr != nil {
-			writeError(w, http.StatusBadRequest, "invalid recovery capability")
-			return
-		}
-	}
-
-	// A heartbeat is proof of life: an agent the orchestrator had marked offline
-	// is back. Adoption state itself is owned by the operator, so we only flip
-	// the offline<->adopted axis here, never pending->adopted.
 	if prev.Status == models.AgentStatusOffline {
-		if uerr := s.db.UpdateAgentStatus(id, models.AgentStatusAdopted); uerr != nil {
-			log.Printf("failed to mark agent %s back online: %v", id, uerr)
-		} else {
-			s.audit(r, "agent", id, "status_change", "agent came back online (heartbeat)")
-		}
+		s.audit(r, "agent", id, "status_change", "agent came back online (heartbeat)")
 	}
 
 	// Audit the built-in proxy stopping and starting. An agent that runs an
@@ -617,28 +600,6 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		s.audit(r, "agent", id, "proxy_mode", fmt.Sprintf("proxy_mode=%s", req.ProxyMode))
 	}
 
-	// Re-read the fresh row (UpdateAgentHealth + the offline->adopted flip both
-	// wrote to it) before any further mutation, so we don't clobber them.
-	agent, err := s.db.GetAgent(id)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to get agent status")
-		return
-	}
-
-	// Update version if it changed. A narrow write: a full-row UpdateAgent from
-	// this snapshot could revert a rename made concurrently through the API.
-	if req.Version != "" && agent.Version != req.Version {
-		agent.Version = req.Version
-		if uerr := s.db.UpdateAgentVersion(id, req.Version); uerr != nil {
-			log.Printf("failed to update agent version: %v", uerr)
-		}
-	}
-
-	if req.SelfUpdate != nil {
-		if uerr := s.db.SetAgentSelfUpdateCapability(id, req.SelfUpdate); uerr != nil {
-			log.Printf("failed to store agent %s self-update capability: %v", id, uerr)
-		}
-	}
 	// An unfinished upgrade is complete once the agent runs the target version.
 	s.upgrades.observeVersion(id, req.Version, func(action, details string) {
 		s.audit(r, "agent", id, action, details)
@@ -722,8 +683,27 @@ func (s *Server) handleSetSafeAutoRepair(w http.ResponseWriter, r *http.Request)
 // manual/adopted artifact the orchestrator hasn't created yet) is skipped, not
 // fatal to the heartbeat.
 func (s *Server) reconcileArtifactChecksums(r *http.Request, agentID string, checksums []proxymodel.ArtifactChecksum) {
+	if len(checksums) == 0 {
+		return
+	}
+	// One read for all artifacts; only a report that would change the stored
+	// state goes through the per-artifact transaction.
+	states, err := s.db.ArtifactDriftStates(agentID)
+	if err != nil {
+		log.Printf("heartbeat: drift check for agent %s: %v", agentID, err)
+		return
+	}
 	for _, c := range checksums {
 		if c.ArtifactID == "" {
+			continue
+		}
+		st, known := states[c.ArtifactID]
+		if !known {
+			// Expected before the artifact's first apply-ACK lands.
+			log.Printf("heartbeat: drift check for artifact %s on agent %s: config artifact not found: %s", c.ArtifactID, agentID, c.ArtifactID)
+			continue
+		}
+		if !st.NeedsReconcile(c.Checksum, c.Content) {
 			continue
 		}
 		drifted, changed, err := s.db.ReconcileArtifactChecksum(c.ArtifactID, agentID, c.Checksum, c.Content)

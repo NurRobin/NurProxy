@@ -73,47 +73,19 @@ type StandbyDomain struct {
 // a backup. Domains being deleted are included; callers skip them like their
 // primary domains.
 func (d *DB) ListStandbyDomains(agentID string) ([]StandbyDomain, error) {
-	rows, err := d.read.Query(`
-		SELECT b.domain_id, b.server_id
-		FROM domain_backups b
-		JOIN servers s ON s.id = b.server_id
-		JOIN domains dm ON dm.id = b.domain_id
-		WHERE s.agent_id = ?
-		ORDER BY dm.created_at, dm.id`, agentID)
+	domains, serverIDs, err := d.listStandbyPairs(agentID)
 	if err != nil {
-		return nil, fmt.Errorf("listing standby domains of agent %s: %w", agentID, err)
-	}
-	type pair struct {
-		domainID int64
-		serverID string
-	}
-	var pairs []pair
-	for rows.Next() {
-		var p pair
-		if err := rows.Scan(&p.domainID, &p.serverID); err != nil {
-			_ = rows.Close()
-			return nil, fmt.Errorf("scanning standby domain: %w", err)
-		}
-		pairs = append(pairs, p)
-	}
-	_ = rows.Close()
-	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	out := make([]StandbyDomain, 0, len(pairs))
-	for _, p := range pairs {
-		dom, err := d.GetDomain(p.domainID)
-		if errors.Is(err, ErrDomainNotFound) {
-			continue
+	servers, err := d.serversByID(serverIDs)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]StandbyDomain, 0, len(domains))
+	for i := range domains {
+		if srv, ok := servers[serverIDs[i]]; ok {
+			out = append(out, StandbyDomain{Domain: domains[i], Server: srv})
 		}
-		if err != nil {
-			return nil, err
-		}
-		srv, err := d.GetServer(p.serverID)
-		if err != nil {
-			continue
-		}
-		out = append(out, StandbyDomain{Domain: *dom, Server: *srv})
 	}
 	return out, nil
 }
@@ -576,7 +548,11 @@ func (d *DB) standbyStatus(domainID int64) (map[string]standbyState, error) {
 // apply for a domain: ready, or the reason it is not (apply error, missing
 // certificate). Only a backup agent of the domain is recorded.
 func (d *DB) RecordStandbyApply(domainID int64, agentID string, ready bool, reason string) error {
-	_, err := d.sql.Exec(`
+	return recordStandbyApply(d.sql, domainID, agentID, ready, reason)
+}
+
+func recordStandbyApply(x sqlExecer, domainID int64, agentID string, ready bool, reason string) error {
+	_, err := x.Exec(`
 		INSERT INTO domain_standby_status (domain_id, agent_id, ready, reason, updated_at)
 		SELECT ?, ?, ?, ?, ? WHERE EXISTS (
 			SELECT 1 FROM domain_backups b JOIN servers s ON s.id = b.server_id

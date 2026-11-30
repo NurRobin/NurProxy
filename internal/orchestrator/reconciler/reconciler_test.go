@@ -36,7 +36,7 @@ type mockAgentClient struct {
 func TestBuildApplyIntentBindsDesiredRoutesToEnrolledHelper(t *testing.T) {
 	set := proxymodel.IntentSet{Intents: []proxymodel.RouteIntent{{ArtifactID: "dom-7", Backend: "nginx", Route: proxymodel.Route{Host: "app.example", Upstream: proxymodel.Upstream{Addr: "10.0.0.7", Port: 8080}}}}}
 	issued := time.Date(2026, 8, 29, 17, 0, 0, 0, time.UTC)
-	intent, err := buildApplyIntent("agent-1", "helper-1", set, issued)
+	intent, err := applyIntentFromSet("agent-1", "helper-1", set, issued)
 	if err != nil {
 		t.Fatal(err)
 	}

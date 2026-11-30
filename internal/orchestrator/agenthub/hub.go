@@ -76,6 +76,58 @@ const maxStreamsPerAgent = 2
 type subscriber struct {
 	ch  chan Event
 	seq uint64 // monotonic registration order; lower == older
+	// mu serializes publishers on this connection, so replacing a queued
+	// snapshot (offer) never interleaves with another publish.
+	mu sync.Mutex
+}
+
+// isSnapshot reports whether events of type t carry the agent's complete
+// desired state. Only the newest one matters, so a new one replaces any still
+// queued instead of queueing behind it.
+func isSnapshot(t string) bool {
+	return t == EventRoutes || t == EventManagedRoutes
+}
+
+// offer enqueues ev without blocking and reports whether it fit. A snapshot
+// first takes every older snapshot out of the queue; other events keep their
+// order. The connection's reader may take events meanwhile, which only means
+// it got them earlier.
+func (s *subscriber) offer(ev Event) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if isSnapshot(ev.Type) {
+		s.dropQueuedSnapshots()
+	}
+	select {
+	case s.ch <- ev:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *subscriber) dropQueuedSnapshots() {
+	queued := len(s.ch)
+	if queued == 0 {
+		return
+	}
+	kept := make([]Event, 0, queued)
+	for i := 0; i < queued; i++ {
+		var ev Event
+		select {
+		case ev = <-s.ch:
+		default:
+			i = queued // the reader took the rest
+			continue
+		}
+		if !isSnapshot(ev.Type) {
+			kept = append(kept, ev)
+		}
+	}
+	// Fits: only this publisher adds, and it took out at least as many.
+	for _, ev := range kept {
+		s.ch <- ev
+	}
 }
 
 func (h *Hub) PublishManagedIntentSet(agentID string, envelope helperprotocol.ManagedIntentSetEnvelope) bool {
@@ -107,9 +159,10 @@ func New() *Hub {
 
 // Subscribe registers a new connection for agentID and returns its event channel
 // plus an unsubscribe function that must be called when the connection ends. The
-// channel is buffered so a slow consumer doesn't block publishers; if it fills,
-// further events for that connection are dropped (the agent recovers via the
-// full-sync snapshot it receives on its next reconnect).
+// channel is buffered so a slow consumer doesn't block publishers. A desired-state
+// snapshot replaces an older one still queued, so snapshots cannot fill it; if
+// other events do, further events for that connection are dropped and the
+// reconciler's next periodic push restores the desired state.
 func (h *Hub) Subscribe(agentID string) (<-chan Event, func()) {
 	sub := &subscriber{ch: make(chan Event, 16)}
 
@@ -170,8 +223,9 @@ func (h *Hub) Connected(agentID string) bool {
 }
 
 // Publish sends ev to every live connection for agentID. It never blocks: a
-// connection whose buffer is full simply drops this event. Returns true only if
-// at least one live connection actually enqueued the event.
+// connection whose buffer is full simply drops this event, and a snapshot
+// replaces an older one still queued (offer). Returns true only if at least one
+// live connection actually enqueued the event.
 func (h *Hub) Publish(agentID string, ev Event) bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -182,11 +236,8 @@ func (h *Hub) Publish(agentID string, ev Event) bool {
 	}
 	delivered := false
 	for sub := range set {
-		select {
-		case sub.ch <- ev:
+		if sub.offer(ev) {
 			delivered = true
-		default:
-			// Buffer full — drop. The agent re-syncs fully on reconnect.
 		}
 	}
 	return delivered

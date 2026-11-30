@@ -4,6 +4,10 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -314,5 +318,114 @@ func TestPublishReportsWhetherAnySubscriberActuallyEnqueued(t *testing.T) {
 	<-second
 	if !h.Publish("a1", Event{Type: EventPing}) {
 		t.Fatal("publish with one available subscriber did not report delivery")
+	}
+}
+
+// A desired-state snapshot replaces an older one still queued; other events
+// keep their place and order.
+func TestPublishReplacesQueuedSnapshot(t *testing.T) {
+	ev := func(typ, data string) Event { return Event{Type: typ, Data: json.RawMessage(data)} }
+	cases := []struct {
+		name string
+		in   []Event
+		want []string // type:data in queue order
+	}{
+		{"single snapshot", []Event{ev(EventRoutes, `1`)}, []string{"routes:1"}},
+		{"last routes wins", []Event{ev(EventRoutes, `1`), ev(EventRoutes, `2`), ev(EventRoutes, `3`)}, []string{"routes:3"}},
+		{"managed replaces routes", []Event{ev(EventRoutes, `1`), ev(EventManagedRoutes, `2`)}, []string{"managed_routes:2"}},
+		{"other events keep order", []Event{ev(EventPing, `1`), ev(EventRoutes, `2`), ev(EventUpgrade, `3`), ev(EventRoutes, `4`), ev(EventPing, `5`)},
+			[]string{"ping:1", "upgrade:3", "routes:4", "ping:5"}},
+		{"non-snapshots are not coalesced", []Event{ev(EventPing, `1`), ev(EventPing, `2`)}, []string{"ping:1", "ping:2"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := New()
+			ch, unsub := h.Subscribe("a1")
+			defer unsub()
+			for _, e := range tc.in {
+				if !h.Publish("a1", e) {
+					t.Fatalf("publish %s not delivered", e.Type)
+				}
+			}
+			var got []string
+			for len(ch) > 0 {
+				e := <-ch
+				got = append(got, e.Type+":"+string(e.Data))
+			}
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Errorf("queue = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Snapshots never fill the buffer: a stream that is not read keeps exactly
+// the newest one, and later events still fit.
+func TestSnapshotsDoNotFillBuffer(t *testing.T) {
+	h := New()
+	ch, unsub := h.Subscribe("a1")
+	defer unsub()
+	for i := 0; i < 3*cap(ch); i++ {
+		if !h.PublishIntentSet("a1", proxymodel.IntentSet{Keep: []string{strconv.Itoa(i)}}) {
+			t.Fatalf("snapshot %d not delivered", i)
+		}
+	}
+	if len(ch) != 1 {
+		t.Fatalf("queue holds %d events, want 1", len(ch))
+	}
+	var set proxymodel.IntentSet
+	if err := json.Unmarshal((<-ch).Data, &set); err != nil {
+		t.Fatal(err)
+	}
+	if want := strconv.Itoa(3*cap(ch) - 1); len(set.Keep) != 1 || set.Keep[0] != want {
+		t.Errorf("queued snapshot keep = %v, want [%s]", set.Keep, want)
+	}
+}
+
+// Concurrent publishers and a reader: every non-snapshot arrives once, in
+// publish order per publisher, and the last snapshot is the newest.
+func TestConcurrentPublishWithReader(t *testing.T) {
+	h := New()
+	ch, unsub := h.Subscribe("a1")
+	done := make(chan struct{})
+	var pings int
+	var lastRoutes string
+	go func() {
+		defer close(done)
+		for e := range ch {
+			switch e.Type {
+			case EventPing:
+				pings++
+			case EventRoutes:
+				lastRoutes = string(e.Data)
+			}
+		}
+	}()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			for !h.Publish("a1", Event{Type: EventPing}) {
+				runtime.Gosched()
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			for !h.Publish("a1", Event{Type: EventRoutes, Data: json.RawMessage(strconv.Itoa(i))}) {
+				runtime.Gosched()
+			}
+		}
+	}()
+	wg.Wait()
+	unsub()
+	<-done
+	if pings != 500 {
+		t.Errorf("got %d pings, want 500", pings)
+	}
+	if lastRoutes != "499" {
+		t.Errorf("last routes = %q, want 499", lastRoutes)
 	}
 }

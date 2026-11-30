@@ -37,6 +37,14 @@ type RoutePusher interface {
 	PushAgentRoutes(agentID string) error
 }
 
+// routePushTracker is a RoutePusher that coalesces pushes per agent: a
+// (re)connected stream gets its push without the coalescing delay, and an
+// apply-ACK releases a change held back while the previous push was in flight.
+type routePushTracker interface {
+	PushAgentRoutesNow(agentID string) error
+	NoteRoutesAck(agentID string)
+}
+
 // DNSTakeover forcibly aligns a domain's public DNS record with NurProxy's desired
 // CNAME using the zone provider's stored credentials — the explicit admin override
 // of the default "never touch a record we didn't create" stance, used to migrate an

@@ -65,7 +65,7 @@ func (r *Reconciler) reconcileAgentAnchorCleanups(ctx context.Context) error {
 	if len(cleanups) == 0 {
 		return nil
 	}
-	agents, err := r.db.ListAgents()
+	agents, err := r.db.ListAgentsBrief()
 	if err != nil {
 		return fmt.Errorf("listing agents for anchor cleanup: %w", err)
 	}

@@ -301,12 +301,7 @@ func (d *DB) DeleteDomain(id int64) error {
 // or sync result read before the delete cannot pull the domain out of the
 // reconciler teardown.
 func (d *DB) UpdateDomainStatus(id int64, status models.DomainStatus, errMsg string) error {
-	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := d.sql.Exec(`
-		UPDATE domains SET status = ?, error_msg = ?, updated_at = ?
-		WHERE id = ? AND (? = 'deleting' OR status != 'deleting')`,
-		string(status), errMsg, now, id, string(status),
-	)
+	res, err := updateDomainStatus(d.sql, id, status, errMsg, time.Now().UTC())
 	if err != nil {
 		return fmt.Errorf("updating domain status: %w", err)
 	}
@@ -336,14 +331,7 @@ func (d *DB) domainStatusWritten(res sql.Result, id int64) error {
 // stays in error with that reason, since the route alone does not make it
 // reachable. A deleting domain is left unchanged.
 func (d *DB) MarkDomainSynced(id int64) error {
-	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := d.sql.Exec(`
-		UPDATE domains SET
-			status = CASE WHEN dns_error != '' THEN ? ELSE ? END,
-			error_msg = dns_error, last_synced = ?, updated_at = ?
-		WHERE id = ? AND status != 'deleting'`,
-		string(models.DomainStatusError), string(models.DomainStatusActive), now, now, id,
-	)
+	res, err := markDomainSynced(d.sql, id, time.Now().UTC())
 	if err != nil {
 		return fmt.Errorf("marking domain synced: %w", err)
 	}
@@ -373,17 +361,7 @@ func (d *DB) MarkDomainApplied(id int64, fqdn string, wantsCentralTLS bool, fall
 		).Scan(&dummy)
 		switch {
 		case err == sql.ErrNoRows:
-			now := time.Now().UTC().Format(time.RFC3339)
-			res, xErr := d.sql.Exec(`
-				UPDATE domains SET
-					status = CASE WHEN dns_error != '' THEN ? ELSE ? END,
-					error_msg = CASE WHEN dns_error != '' THEN dns_error ELSE ? END,
-					last_synced = ?, updated_at = ?
-				WHERE id = ? AND status != 'deleting'`,
-				string(models.DomainStatusError), string(models.DomainStatusDegraded),
-				"served over plaintext HTTP — no TLS certificate issued yet; force_https not enforced",
-				now, now, id,
-			)
+			res, xErr := markDomainDegraded(d.sql, id, time.Now().UTC())
 			if xErr != nil {
 				return fmt.Errorf("marking domain degraded: %w", xErr)
 			}
@@ -393,6 +371,42 @@ func (d *DB) MarkDomainApplied(id int64, fqdn string, wantsCentralTLS bool, fall
 		}
 	}
 	return d.MarkDomainSynced(id)
+}
+
+// DegradedPlaintextMessage is the error a central-TLS domain shows while its
+// route is applied without a certificate (MarkDomainApplied).
+const DegradedPlaintextMessage = "served over plaintext HTTP — no TLS certificate issued yet; force_https not enforced"
+
+func markDomainSynced(x sqlExecer, id int64, at time.Time) (sql.Result, error) {
+	now := at.Format(time.RFC3339)
+	return x.Exec(`
+		UPDATE domains SET
+			status = CASE WHEN dns_error != '' THEN ? ELSE ? END,
+			error_msg = dns_error, last_synced = ?, updated_at = ?
+		WHERE id = ? AND status != 'deleting'`,
+		string(models.DomainStatusError), string(models.DomainStatusActive), now, now, id,
+	)
+}
+
+func markDomainDegraded(x sqlExecer, id int64, at time.Time) (sql.Result, error) {
+	now := at.Format(time.RFC3339)
+	return x.Exec(`
+		UPDATE domains SET
+			status = CASE WHEN dns_error != '' THEN ? ELSE ? END,
+			error_msg = CASE WHEN dns_error != '' THEN dns_error ELSE ? END,
+			last_synced = ?, updated_at = ?
+		WHERE id = ? AND status != 'deleting'`,
+		string(models.DomainStatusError), string(models.DomainStatusDegraded),
+		DegradedPlaintextMessage, now, now, id,
+	)
+}
+
+func updateDomainStatus(x sqlExecer, id int64, status models.DomainStatus, errMsg string, at time.Time) (sql.Result, error) {
+	return x.Exec(`
+		UPDATE domains SET status = ?, error_msg = ?, updated_at = ?
+		WHERE id = ? AND (? = 'deleting' OR status != 'deleting')`,
+		string(status), errMsg, at.Format(time.RFC3339), id, string(status),
+	)
 }
 
 // ResetDomainPending sets the domain back to pending with no error, so the
@@ -468,16 +482,17 @@ func (d *DB) UpdateDomainDNSRecord(id int64, recordID string, managed bool) erro
 	return nil
 }
 
+// qualifiedDomainColumns is domainColumns for a query that joins domains as
+// "d" with tables that share column names.
+const qualifiedDomainColumns = `d.id, d.subdomain, d.zone_id, d.server_id, d.port, d.proxy_config,
+	d.manual_config, d.websocket, d.force_https, d.ssl_mode, d.dns_record_id, d.status,
+	d.error_msg, d.last_synced, d.created_at, d.updated_at, d.dns_managed, d.cert_only, d.proxied,
+	d.dns_error`
+
 // ListDomainsByAgent returns all domains whose server belongs to the given agent.
 func (d *DB) ListDomainsByAgent(agentID string) ([]models.Domain, error) {
-	// Qualify all column references with d. to avoid ambiguity with the servers join.
-	qualifiedColumns := `d.id, d.subdomain, d.zone_id, d.server_id, d.port, d.proxy_config,
-		d.manual_config, d.websocket, d.force_https, d.ssl_mode, d.dns_record_id, d.status,
-		d.error_msg, d.last_synced, d.created_at, d.updated_at, d.dns_managed, d.cert_only, d.proxied,
-		d.dns_error`
-
 	rows, err := d.read.Query(`
-		SELECT `+qualifiedColumns+`
+		SELECT `+qualifiedDomainColumns+`
 		FROM domains d
 		JOIN servers s ON d.server_id = s.id
 		WHERE s.agent_id = ?

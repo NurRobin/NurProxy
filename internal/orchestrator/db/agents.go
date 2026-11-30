@@ -386,12 +386,16 @@ func (d *DB) GetAgentByFQDN(fqdn string) (*models.Agent, error) {
 
 // ListAgents returns all agents ordered by creation time.
 func (d *DB) ListAgents() ([]models.Agent, error) {
+	return d.listAgents(agentColumns)
+}
+
+func (d *DB) listAgents(columns string) ([]models.Agent, error) {
 	global, err := d.safeAutoRepairSetting()
 	if err != nil {
 		return nil, err
 	}
 	rows, err := d.read.Query(
-		"SELECT " + agentColumns + " FROM agents ORDER BY created_at")
+		"SELECT " + columns + " FROM agents ORDER BY created_at")
 	if err != nil {
 		return nil, fmt.Errorf("listing agents: %w", err)
 	}
@@ -407,6 +411,31 @@ func (d *DB) ListAgents() ([]models.Agent, error) {
 		agents = append(agents, *a)
 	}
 	return agents, rows.Err()
+}
+
+// agentColumnsBrief is agentColumns with the detection lists (log paths, port
+// conflicts, upstreams, networks, certificates) read as empty, so scanning a
+// row does not decode them.
+const agentColumnsBrief = `id, name, fqdn, api_url, token_hash, dns_mode,
+	ddns_interval, public_ip, public_ip6, dns_record_id, dns_record_id6,
+	dns_record_owned, dns_record_owned6, dns_record_zone_id, dns_record_zone_id6,
+	status, last_seen, version,
+	caddy_running, last_error, dns_error,
+	detected_proxy_kind, detected_proxy_version, detected_binary_path,
+	detected_config_dir, '', '',
+	'', '', '',
+	detected_installed, detected_at, detected_capabilities,
+	auto_reconcile_config, safe_auto_repair_override, recovery_capability,
+	proxy_mode, proxy_permissions,
+	created_at, updated_at`
+
+// ListAgentsBrief is ListAgents without the detection lists
+// (ProxyDetection.LogPaths, PortConflicts, DiscoveredUpstreams, Networks and
+// DiscoveredCerts stay empty). The proxy kind, version and capabilities are
+// there, so it serves every caller that does not show or match discovered
+// host details.
+func (d *DB) ListAgentsBrief() ([]models.Agent, error) {
+	return d.listAgents(agentColumnsBrief)
 }
 
 // UpdateAgent updates all mutable fields of an existing agent.

@@ -118,10 +118,14 @@ func (d *DB) CheckDomainBackendOptions(dom *models.Domain) error {
 // domain's server: that agent proxies every path of the domain, so a server
 // of another agent would be dialed from the wrong host.
 func (d *DB) PathRouteAddrs(dom models.Domain) (map[string]string, error) {
+	return pathRouteAddrs(dom, d.GetServer)
+}
+
+func pathRouteAddrs(dom models.Domain, getServer func(id string) (*models.Server, error)) (map[string]string, error) {
 	if len(dom.ProxyConfig.Routes) == 0 {
 		return nil, nil
 	}
-	srv, err := d.GetServer(dom.ServerID)
+	srv, err := getServer(dom.ServerID)
 	if err != nil {
 		return nil, fmt.Errorf("path routes need the domain's server %q, which was not found", dom.ServerID)
 	}
@@ -133,7 +137,7 @@ func (d *DB) PathRouteAddrs(dom models.Domain) (map[string]string, error) {
 		if p.ServerID == "" {
 			return nil, fmt.Errorf("path route %q has no server_id", p.Path)
 		}
-		rs, err := d.GetServer(p.ServerID)
+		rs, err := getServer(p.ServerID)
 		if err != nil {
 			return nil, fmt.Errorf("path route %q: server %q not found", p.Path, p.ServerID)
 		}

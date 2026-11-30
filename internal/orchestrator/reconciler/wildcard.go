@@ -1,7 +1,6 @@
 package reconciler
 
 import (
-	"errors"
 	"log"
 	"strings"
 	"time"
@@ -12,35 +11,6 @@ import (
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 )
-
-// certForDomain returns the certificate a domain's host is served with, or nil
-// when none is stored yet. A domain without the wildcard opt-in uses the cert
-// stored under its FQDN. A wildcard domain uses its zone's "*.<zone>" cert,
-// see selectDomainCert for the precedence.
-func (r *Reconciler) certForDomain(dom *models.Domain, fqdn, zoneName string) *models.Certificate {
-	own := r.lookupCert(fqdn)
-	if dom == nil {
-		return own
-	}
-	wildHost := caddygen.WildcardCertHost(*dom, zoneName)
-	if wildHost == "" {
-		return own
-	}
-	return selectDomainCert(own, r.lookupCert(wildHost), time.Now())
-}
-
-// lookupCert reads the stored cert for host. A missing row is nil; any other
-// failure is logged and also nil, so one unreadable cert never fails a push.
-func (r *Reconciler) lookupCert(host string) *models.Certificate {
-	cert, err := r.db.GetCertificate(host)
-	if err != nil {
-		if !errors.Is(err, db.ErrCertNotFound) {
-			log.Printf("reconciler: cannot read certificate for %s: %v", host, err)
-		}
-		return nil
-	}
-	return cert
-}
 
 // selectDomainCert picks the cert for a wildcard domain from its own per-host
 // cert and the zone wildcard cert:

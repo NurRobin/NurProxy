@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/agenthub"
-	"github.com/NurRobin/NurProxy/internal/shared/caddygen"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 	"github.com/NurRobin/NurProxy/internal/shared/recoverymodel"
@@ -62,7 +61,11 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 
 	// Send the current desired routes immediately so a freshly (re)connected
 	// agent converges without waiting for the next reconcile tick.
-	if s.pusher != nil {
+	if t, ok := s.pusher.(routePushTracker); ok {
+		if err := t.PushAgentRoutesNow(id); err != nil {
+			log.Printf("stream: initial route push for agent %s failed: %v", id, err)
+		}
+	} else if s.pusher != nil {
 		if err := s.pusher.PushAgentRoutes(id); err != nil {
 			log.Printf("stream: initial route push for agent %s failed: %v", id, err)
 		}
@@ -172,162 +175,20 @@ func (s *Server) handleAgentRoutesAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// An ack is also a sign of life.
-	if err := s.db.UpdateAgentHeartbeat(id, ""); err != nil {
-		log.Printf("ack: failed to refresh last_seen for agent %s: %v", id, err)
+	// The agent answered either way, so a held-back change may go out. A
+	// result that could not be stored is not re-pushed here: with the
+	// database failing that would loop; the next reconcile tick converges it.
+	err := s.applyRoutesAck(r, id, req.Reports)
+	if t, ok := s.pusher.(routePushTracker); ok {
+		t.NoteRoutesAck(id)
 	}
-
-	// Index reports by host so domain status converges, and round-trip each
-	// rendered artifact into the central store keyed by its stable artifact ID.
-	applied := make(map[string]bool, len(req.Reports))
-	failed := make(map[string]string, len(req.Reports))
-	for i := range req.Reports {
-		rep := &req.Reports[i]
-		if rep.Host != "" {
-			if rep.Error != "" {
-				failed[rep.Host] = rep.Error
-			} else {
-				applied[rep.Host] = true
-			}
-		}
-		s.storeArtifactReport(r, id, rep)
-		s.recordStandbyReport(id, rep)
-	}
-
-	domains, err := s.db.ListDomainsByAgent(id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to list domains")
+		log.Printf("ack: agent %s: %v", id, err)
+		writeError(w, http.StatusInternalServerError, "failed to store apply result")
 		return
-	}
-	for i := range domains {
-		dom := &domains[i]
-		if dom.Status == models.DomainStatusDeleting {
-			continue
-		}
-		zone, zErr := s.db.GetZone(dom.ZoneID)
-		if zErr != nil {
-			continue
-		}
-		fqdn := dom.FQDN(zone.Name)
-
-		if msg, bad := failed[fqdn]; bad {
-			if err := s.db.UpdateDomainStatus(dom.ID, models.DomainStatusError, msg); err != nil {
-				log.Printf("ack: failed to set domain %d error: %v", dom.ID, err)
-			}
-			continue
-		}
-		if applied[fqdn] {
-			var fallback []string
-			if wildHost := caddygen.WildcardCertHost(*dom, zone.Name); wildHost != "" {
-				fallback = append(fallback, wildHost)
-			}
-			if err := s.db.MarkDomainApplied(dom.ID, fqdn, caddygen.TLSPolicyForDomain(*dom) == proxymodel.TLSPolicyCentral, fallback...); err != nil {
-				log.Printf("ack: failed to mark domain %d applied: %v", dom.ID, err)
-			}
-		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-}
-
-// storeArtifactReport round-trips one agent-rendered artifact into the central
-// versioned store (§3/B1). It creates the artifact on first sight (version 1) or
-// appends a new version on semantic change; phantom versions from re-serialized
-// content are gated out by the per-backend Equal in AppendConfigArtifactVersion.
-// A failed apply records the apply_failed state with the agent's error rather
-// than writing a (non-live) version. Every store write is audited with source +
-// actor (invariant #5). Best-effort: store failures are logged, not fatal to the
-// ACK (the agent already applied; status convergence above must still proceed).
-func (s *Server) storeArtifactReport(r *http.Request, agentID string, rep *proxymodel.ArtifactReport) {
-	if rep.ArtifactID == "" {
-		return
-	}
-
-	existing, err := s.db.GetConfigArtifact(rep.ArtifactID)
-	notFound := err != nil
-
-	// Ownership guard: artifact IDs are a global namespace, but an agent may only
-	// mutate its OWN artifacts. Refuse a cross-agent write (e.g. agent-2 ACKing
-	// agent-1's artifact ID) — log it and leave the stored artifact untouched. This
-	// is defense in depth alongside agent-scoped adopted IDs.
-	if !notFound && existing.AgentID != agentID {
-		log.Printf("ack: agent %s attempted to write artifact %s owned by agent %s; refusing", agentID, rep.ArtifactID, existing.AgentID)
-		return
-	}
-
-	// Invariant #4: record the options the backend silently dropped (e.g.
-	// force_https / TLS dropped because no certificate is available yet). Audit
-	// them ONLY when this is a new artifact or its content changed — never on an
-	// unchanged heartbeat re-ACK — so a route that stays persistently degraded (a
-	// cert still pending or rate-limited) does not spam the activity feed with an
-	// identical option_dropped line every few seconds. Gated on the content
-	// checksum, independent of the store write below, so the drop is still recorded
-	// even if persistence later fails.
-	if notFound || existing.Content != rep.Content {
-		s.auditDroppedOptions(r, rep)
-	}
-
-	// A per-artifact apply failure: flag the stored artifact (if any) as
-	// apply_failed; nothing to version (the rendered content never went live).
-	if rep.Error != "" {
-		if !notFound {
-			if sErr := s.db.SetConfigArtifactApplyState(rep.ArtifactID, models.ArtifactStateApplyFailed, rep.Error); sErr != nil {
-				log.Printf("ack: failed to flag artifact %s apply_failed: %v", rep.ArtifactID, sErr)
-			}
-		}
-		s.audit(r, "config_artifact", rep.ArtifactID, "apply_failed", rep.Error)
-		return
-	}
-
-	domainID := domainIDFromArtifactID(rep.ArtifactID)
-
-	if notFound {
-		art := &models.ConfigArtifact{
-			ID:      rep.ArtifactID,
-			AgentID: agentID,
-			Backend: rep.Backend,
-			Target: models.Target{
-				Kind: rep.TargetKind,
-				Path: rep.TargetPath,
-			},
-			Source:   models.ArtifactSourceGenerated,
-			DomainID: domainID,
-			Content:  rep.Content,
-			Enabled:  rep.Enabled,
-		}
-		var cErr error
-		occupant, lookupErr := s.db.GetConfigArtifactByTarget(agentID, rep.TargetKind, rep.TargetPath)
-		adoptedPrefix := "adopt-" + agentID + "-"
-		switch {
-		case lookupErr != nil:
-			cErr = lookupErr
-		case occupant != nil && strings.HasPrefix(occupant.ID, adoptedPrefix) &&
-			occupant.Source == models.ArtifactSourceGenerated && domainID != nil:
-			cErr = s.db.ReplaceConfigArtifactTarget(occupant.ID, art, "agent:"+agentID, "canonical apply after restart adoption")
-		default:
-			cErr = s.db.CreateConfigArtifact(art, "agent:"+agentID, "initial apply")
-		}
-		if cErr != nil {
-			log.Printf("ack: failed to create artifact %s: %v", rep.ArtifactID, cErr)
-			return
-		}
-		s.audit(r, "config_artifact", rep.ArtifactID, "apply", "initial apply ("+rep.Host+")")
-		return
-	}
-
-	prevVersion := existing.LiveVersion
-	// An ACK reports what the host now runs; it never changes who owns the
-	// artifact. A manual (pinned) artifact stays manual.
-	ver, aErr := s.db.AppendConfigArtifactVersion(rep.ArtifactID, rep.Content, existing.Source, "agent:"+agentID, "apply")
-	if aErr != nil {
-		log.Printf("ack: failed to append artifact %s version: %v", rep.ArtifactID, aErr)
-		return
-	}
-	// Only audit a genuine version bump; a no-op (semantic-equal re-serialization)
-	// is not a config change worth an audit line.
-	if ver != nil && ver.Version != prevVersion {
-		s.audit(r, "config_artifact", rep.ArtifactID, "apply", fmt.Sprintf("applied version %d (%s)", ver.Version, rep.Host))
-	}
 }
 
 // auditDroppedOptions records the backend's silently-dropped options (invariant

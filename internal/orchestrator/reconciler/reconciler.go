@@ -19,7 +19,6 @@ import (
 	"github.com/NurRobin/NurProxy/internal/orchestrator/failover"
 	"github.com/NurRobin/NurProxy/internal/provider"
 	"github.com/NurRobin/NurProxy/internal/provider/dryrun"
-	"github.com/NurRobin/NurProxy/internal/shared/caddygen"
 	"github.com/NurRobin/NurProxy/internal/shared/configeq/caddyeq"
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
@@ -96,6 +95,9 @@ type Reconciler struct {
 	// startedAt starts the failover settle period: right after a start no
 	// agent had a chance to heartbeat yet.
 	startedAt time.Time
+
+	// pushes coalesces stream pushes per agent while the loop runs.
+	pushes *pushScheduler
 }
 
 func (r *Reconciler) SetApplyAuthority(authority interface {
@@ -106,7 +108,7 @@ func (r *Reconciler) SetApplyAuthority(authority interface {
 
 // New creates a Reconciler.
 func New(database *db.DB, agentClient AgentClient, interval time.Duration) *Reconciler {
-	return &Reconciler{
+	r := &Reconciler{
 		db:                database,
 		agentClient:       agentClient,
 		interval:          interval,
@@ -116,6 +118,31 @@ func New(database *db.DB, agentClient AgentClient, interval time.Duration) *Reco
 		clock:                   time.Now,
 		startedAt:               time.Now().UTC(),
 	}
+	r.pushes = newPushScheduler(r.pushFromWorker)
+	return r
+}
+
+// pushFromWorker is the push a coalescing worker runs.
+func (r *Reconciler) pushFromWorker(agentID string) bool {
+	if r.hub == nil || !r.hub.Connected(agentID) {
+		return false
+	}
+	agent, err := r.db.GetAgent(agentID)
+	if err != nil {
+		log.Printf("reconciler: push to agent %s: %v", agentID, err)
+		return false
+	}
+	published, err := r.pushAgent(agent)
+	if err != nil {
+		log.Printf("reconciler: push to agent %s: %v", agentID, err)
+	}
+	return published
+}
+
+// NoteRoutesAck tells the agent's push worker that the agent acknowledged a
+// push, so a held-back change goes out now instead of after pushAckWait.
+func (r *Reconciler) NoteRoutesAck(agentID string) {
+	r.pushes.acked(agentID)
 }
 
 // SetDryRunDNS toggles DNS sandbox mode. When on, the reconciler wraps every
@@ -145,28 +172,58 @@ func (r *Reconciler) SetHub(hub RouteHub) {
 // live stream. It's the instant-push entry point: API handlers call it the
 // moment a domain changes, so connected agents apply config without waiting for
 // the next reconcile tick. A no-op if the agent isn't currently connected.
+//
+// While the reconciler runs (Start), the push is handed to the agent's push
+// worker, which coalesces bursts and returns nil at once; otherwise it is
+// built and published before returning.
 func (r *Reconciler) PushAgentRoutes(agentID string) error {
 	if r.hub == nil || !r.hub.Connected(agentID) {
 		return nil
 	}
+	if r.pushes.schedule(agentID, false) {
+		return nil
+	}
+	return r.pushAgentNow(agentID)
+}
+
+// PushAgentRoutesNow is PushAgentRoutes without the coalescing delay, for an
+// agent whose stream just (re)connected and has nothing applied from it yet.
+func (r *Reconciler) PushAgentRoutesNow(agentID string) error {
+	if r.hub == nil || !r.hub.Connected(agentID) {
+		return nil
+	}
+	if r.pushes.schedule(agentID, true) {
+		return nil
+	}
+	return r.pushAgentNow(agentID)
+}
+
+// pushAgentNow builds agentID's desired state and publishes it.
+func (r *Reconciler) pushAgentNow(agentID string) error {
 	agent, err := r.db.GetAgent(agentID)
 	if err != nil {
 		return fmt.Errorf("loading agent %s: %w", agentID, err)
 	}
-	desired, keepExtra, err := r.buildDesiredRoutes(agent)
-	if err != nil {
-		return err
-	}
-	r.publishIntentSet(agentID, r.intentSetFor(agent, desired, keepExtra))
-	return nil
+	_, err = r.pushAgent(agent)
+	return err
 }
 
-func (r *Reconciler) publishIntentSet(agentID string, set proxymodel.IntentSet) bool {
-	agent, err := r.db.GetAgent(agentID)
+// pushAgent builds agent's desired state from one snapshot, stores the status
+// changes the build found and publishes the intent set. It reports whether a
+// live stream took the set.
+func (r *Reconciler) pushAgent(agent *models.Agent) (bool, error) {
+	snap, err := r.db.LoadAgentPushSnapshot(agent.ID)
 	if err != nil {
-		log.Printf("reconciler: cannot resolve backend for agent %s: %v", agentID, err)
-		return false
+		return false, fmt.Errorf("loading desired state of agent %s: %w", agent.ID, err)
 	}
+	now := time.Now()
+	b := buildDesired(agent, snap, now)
+	r.applyDesiredWrites(b.writes)
+	return r.publishIntentSet(agent, r.intentSet(agent, snap, b.desired, b.keepExtra, now)), nil
+}
+
+func (r *Reconciler) publishIntentSet(agent *models.Agent, set proxymodel.IntentSet) bool {
+	agentID := agent.ID
 	backend := backendForAgent(agent)
 	if backend != "nginx" && backend != "apache" {
 		return r.hub.PublishIntentSet(agentID, set)
@@ -208,7 +265,7 @@ func (r *Reconciler) publishIntentSet(agentID string, set proxymodel.IntentSet) 
 			return managedHub.PublishManagedIntentSet(agentID, helperprotocol.ManagedIntentSetEnvelope{IntentSet: set, Intent: current.SignedIntent})
 		}
 	}
-	intent, err := buildApplyIntent(agentID, helper.HelperInstanceID, set, now)
+	intent, err := buildApplyIntent(agentID, helper.HelperInstanceID, set, revision, now)
 	if err != nil {
 		log.Printf("reconciler: cannot build managed apply intent for agent %s: %v", agentID, err)
 		return false
@@ -261,13 +318,11 @@ func deletionsOutsideDesired(deletions []helperprotocol.ManagedDeletion, intents
 	return kept
 }
 
-func buildApplyIntent(agentID, helperInstanceID string, set proxymodel.IntentSet, issued time.Time) (helperprotocol.ApplyIntent, error) {
-	set = helperprotocol.NormalizeManagedIntentSet(set)
+// buildApplyIntent binds a normalized intent set (NormalizeManagedIntentSet)
+// to the agent's helper. revision is the set's digest, computed once by the
+// caller.
+func buildApplyIntent(agentID, helperInstanceID string, set proxymodel.IntentSet, revision string, issued time.Time) (helperprotocol.ApplyIntent, error) {
 	if err := set.Validate(); err != nil {
-		return helperprotocol.ApplyIntent{}, err
-	}
-	revision, err := helperprotocol.Digest(set)
-	if err != nil {
 		return helperprotocol.ApplyIntent{}, err
 	}
 	resources := make([]string, 0, len(set.Intents))
@@ -312,115 +367,6 @@ func buildApplyIntent(agentID, helperInstanceID string, set proxymodel.IntentSet
 	return intent, nil
 }
 
-// intentSetFor assembles the complete stream push for an agent: the rendered
-// intents plus, under preflight ordering (§5/§7), every cert the agent needs
-// FIRST — the agent installs the certs (InstallCerts) before applying the
-// referencing config, so a generated config never validates against a missing
-// cert file. Cert-only domains have no intent but still need their cert
-// installed (§7). Because this is the agent's complete cert set, PruneCerts
-// lets the agent scrub any cert-store entry not in CertKeep — cleaning up a
-// deleted host's cert (notably a cert-only host with no vhost to drive
-// removal). Used by both the instant push and the periodic tick, so the two
-// paths cannot drift apart.
-func (r *Reconciler) intentSetFor(agent *models.Agent, desired map[string]desiredRoute, keepExtra []string) proxymodel.IntentSet {
-	certs := r.gatherCerts(desired)
-	certs = append(certs, r.gatherCertOnlyCerts(agent)...)
-	certKeepSet := make(map[string]struct{}, len(certs))
-	for i := range certs {
-		certKeepSet[certs[i].Host] = struct{}{}
-	}
-	for _, host := range r.liveCertificateKeep(agent) {
-		certKeepSet[host] = struct{}{}
-	}
-	certKeep := make([]string, 0, len(certKeepSet))
-	for host := range certKeepSet {
-		certKeep = append(certKeep, host)
-	}
-	sort.Strings(certKeep)
-	// desired is a map, so both slices come out in random order. The managed
-	// apply revision is a digest of this set; without a stable order an unchanged
-	// desired state gets a new revision, and a new signed intent, on every tick.
-	sort.SliceStable(certs, func(i, j int) bool { return certs[i].Host < certs[j].Host })
-	intents := intentsFromDesired(desired, backendForAgent(agent))
-	sort.Slice(intents, func(i, j int) bool {
-		if intents[i].ArtifactID != intents[j].ArtifactID {
-			return intents[i].ArtifactID < intents[j].ArtifactID
-		}
-		return intents[i].Route.Host < intents[j].Route.Host
-	})
-	return proxymodel.IntentSet{
-		Intents: intents,
-		Certs:   certs, Keep: keepExtra,
-		PruneCerts: true, CertKeep: certKeep,
-	}
-}
-
-func (r *Reconciler) liveCertificateKeep(agent *models.Agent) []string {
-	domains, err := r.db.ListDomainsByAgent(agent.ID)
-	if err != nil {
-		log.Printf("reconciler: cannot list live certificate consumers for agent %s: %v", agent.ID, err)
-		return nil
-	}
-	zoneNames := make(map[string]string)
-	hosts := make([]string, 0, len(domains))
-	for i := range domains {
-		domain := &domains[i]
-		if domain.Status == models.DomainStatusDeleting {
-			continue
-		}
-		zoneName, ok := zoneNames[domain.ZoneID]
-		if !ok {
-			zone, zoneErr := r.db.GetZone(domain.ZoneID)
-			if zoneErr != nil {
-				continue
-			}
-			zoneName = zone.Name
-			zoneNames[domain.ZoneID] = zoneName
-		}
-		hosts = append(hosts, domain.FQDN(zoneName))
-	}
-	hosts = append(hosts, r.standbyHosts(agent)...)
-	sort.Strings(hosts)
-	return hosts
-}
-
-// gatherCertOnlyCerts collects the cert bundles for an agent's cert-only domains
-// (§7): NurProxy issues + renews their certificate and installs it on the agent,
-// but renders no vhost, so they are excluded from the desired route set and their
-// certs must be gathered here to ride the push. A domain whose cert is not issued
-// yet is skipped (it installs on the next push after issuance); when its cert is
-// present the domain flips to active so the dashboard reflects "cert ready".
-func (r *Reconciler) gatherCertOnlyCerts(agent *models.Agent) []proxymodel.CertBundle {
-	domains, err := r.db.ListDomainsByAgent(agent.ID)
-	if err != nil {
-		log.Printf("reconciler: cannot list cert-only domains for agent %s: %v", agent.ID, err)
-		return nil
-	}
-	var bundles []proxymodel.CertBundle
-	for i := range domains {
-		dom := &domains[i]
-		if !dom.CertOnly || dom.Status == models.DomainStatusDeleting {
-			continue
-		}
-		zone, zErr := r.db.GetZone(dom.ZoneID)
-		if zErr != nil {
-			continue
-		}
-		fqdn := dom.FQDN(zone.Name)
-		cert := r.certForDomain(dom, fqdn, zone.Name)
-		if cert == nil {
-			continue // not issued yet; installs on a later push
-		}
-		bundles = append(bundles, proxymodel.CertBundle{Host: fqdn, CertPEM: cert.CertPEM, KeyPEM: cert.KeyPEM, MaterializeKey: true})
-		if dom.Status != models.DomainStatusActive {
-			if uErr := r.db.UpdateDomainStatus(dom.ID, models.DomainStatusActive, ""); uErr != nil {
-				log.Printf("reconciler: failed to mark cert-only domain %d active: %v", dom.ID, uErr)
-			}
-		}
-	}
-	return bundles
-}
-
 // RepushCertForHost re-pushes the config + cert bundle to every agent serving
 // host (an FQDN): the primary agent and, for a domain with failover backups,
 // each standby agent (#74), so a centrally-renewed certificate reaches all of
@@ -430,7 +376,10 @@ func (r *Reconciler) gatherCertOnlyCerts(agent *models.Agent) []proxymodel.CertB
 // down the agent-initiated stream ahead of the intents (preflight ordering). It
 // satisfies tls.Reloader. Best-effort by contract: if an agent is offline
 // PushAgentRoutes is a no-op and the agent re-syncs (with the fresh cert) on
-// reconnect; the first push error is returned after all agents were tried.
+// reconnect. While the loop runs, pushes go to the agents' push workers, so a
+// renewal run of many hosts costs one push per agent, and only a failure to
+// resolve the serving agents is returned; without workers the first push error
+// is returned after all agents were tried.
 func (r *Reconciler) RepushCertForHost(_ context.Context, host string) error {
 	if strings.HasPrefix(host, "*.") {
 		// A zone wildcard cert is installed on every agent serving one of its
@@ -460,45 +409,6 @@ func (r *Reconciler) RepushCertForHost(_ context.Context, host string) error {
 		}
 	}
 	return first
-}
-
-// gatherCerts collects the cert bundles for the FQDNs in the desired route set, so
-// they can ride the push and be installed before Apply (preflight ordering,
-// §5/§7). A host with no stored certificate is simply skipped (built-in Caddy
-// self-ACME fallback, §7); a lookup error is logged and skipped rather than failing
-// the whole push (invariant #4). The returned bundles carry the decrypted private
-// key only for the in-memory hop onto the TLS stream — the agent re-encrypts it at
-// rest on install.
-func (r *Reconciler) gatherCerts(desired map[string]desiredRoute) []proxymodel.CertBundle {
-	if len(desired) == 0 {
-		return nil
-	}
-	bundles := make([]proxymodel.CertBundle, 0, len(desired))
-	for fqdn, d := range desired {
-		cert := r.certForDomain(d.domain, fqdn, d.zoneName)
-		if cert == nil {
-			// No cert for this host yet (or lookup failed): skip — the host either
-			// has no central cert or falls back to self-ACME. Never fail the push.
-			continue
-		}
-		bundles = append(bundles, proxymodel.CertBundle{
-			// Keyed by the route's FQDN, not cert.Host: a shared zone wildcard
-			// cert is installed once per domain under that domain's name, so the
-			// agent's per-host install and prune paths see an ordinary host cert.
-			Host:    fqdn,
-			CertPEM: cert.CertPEM,
-			KeyPEM:  cert.KeyPEM,
-			// A raw vhost is rendered centrally and references the conventional
-			// <host>.key.plain directly; the backend skips CertPaths for raw routes,
-			// so the plaintext key must be (re)materialized on install or it drifts
-			// from the re-issued cert (cert/key mismatch blocking all applies).
-			MaterializeKey: d.intent.IsRaw(),
-		})
-	}
-	if len(bundles) == 0 {
-		return nil
-	}
-	return bundles
 }
 
 // intentsFromDesired flattens the desired route map into the intent snapshot
@@ -542,6 +452,7 @@ func (r *Reconciler) Start(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
 	r.running = true
+	r.pushes.start(ctx)
 
 	go r.loop(ctx)
 }
@@ -556,6 +467,7 @@ func (r *Reconciler) Stop() {
 		return
 	}
 
+	r.pushes.stop()
 	r.cancel()
 	r.running = false
 }
@@ -633,7 +545,7 @@ func (r *Reconciler) RunOnce(ctx context.Context) error {
 	r.pruneUnusedWildcardCerts()
 
 	// Reconcile routes for each adopted agent.
-	agents, err := r.db.ListAgents()
+	agents, err := r.db.ListAgentsBrief()
 	if err != nil {
 		return fmt.Errorf("listing agents for route reconciliation: %w", err)
 	}
@@ -679,7 +591,7 @@ func (r *Reconciler) RunOnce(ctx context.Context) error {
 // is alive by heartbeating out; if those stop arriving for longer than the
 // configured timeout, we mark it offline.
 func (r *Reconciler) reconcileAgents(_ context.Context) error {
-	agents, err := r.db.ListAgents()
+	agents, err := r.db.ListAgentsBrief()
 	if err != nil {
 		return fmt.Errorf("listing agents: %w", err)
 	}
@@ -755,186 +667,17 @@ func (r *Reconciler) offlineTimeout() time.Duration {
 // Routes
 // ---------------------------------------------------------------------------
 
-// buildDesiredRoutes computes the route set an agent should be serving, keyed by
-// FQDN, straight from the database. It is shared by the inbound reconcile path
-// and by PushAgentRoutes (which delivers the same set over the agent's stream),
-// so both paths always agree on desired state.
+// buildDesiredRoutes computes the route set an agent should be serving, keyed
+// by FQDN, from one snapshot, and stores the status changes it found. The
+// inbound fallback uses it; the stream push goes through pushAgent.
 func (r *Reconciler) buildDesiredRoutes(agent *models.Agent) (map[string]desiredRoute, []string, error) {
-	domains, err := r.db.ListDomainsByAgent(agent.ID)
+	snap, err := r.db.LoadAgentPushSnapshot(agent.ID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("listing domains for agent %s: %w", agent.ID, err)
+		return nil, nil, fmt.Errorf("loading desired state of agent %s: %w", agent.ID, err)
 	}
-
-	// Domains this agent holds as warm standby for failover (#74): the same
-	// route, proxied to the backup server on this agent, under its own
-	// artifact identity.
-	standby, err := r.db.ListStandbyDomains(agent.ID)
-	if err != nil {
-		return nil, nil, fmt.Errorf("listing standby domains for agent %s: %w", agent.ID, err)
-	}
-	sources := make([]desiredSource, 0, len(domains)+len(standby))
-	for i := range domains {
-		sources = append(sources, desiredSource{domain: &domains[i], serverID: domains[i].ServerID, artifactID: artifactIDForDomain(domains[i].ID)})
-	}
-	for i := range standby {
-		sd := &standby[i]
-		sources = append(sources, desiredSource{domain: &sd.Domain, serverID: sd.Server.ID, artifactID: db.StandbyArtifactID(sd.Domain.ID, agent.ID), standby: true})
-	}
-
-	zoneNames := make(map[string]string) // zoneID -> name
-
-	// keepExtra holds generated artifact paths the agent must RETAIN even though
-	// they are not in the pushed intents this round — currently the drifted ones we
-	// skip (awaiting review). The agent's prune keeps applied-targets ∪ keepExtra,
-	// so a drifted file is never mistaken for a deleted domain's orphan (invariant #3).
-	var keepExtra []string
-
-	desiredByFQDN := make(map[string]desiredRoute)
-	for _, src := range sources {
-		dom := src.domain
-
-		// Domains being deleted are handled by reconcileDeletions; do not
-		// (re-)push routes for them here.
-		if dom.Status == models.DomainStatusDeleting {
-			continue
-		}
-
-		// Cert-only domains get a certificate installed on the agent but NO vhost
-		// (§7): the operator hand-writes the config. Exclude them from the route
-		// set; their certs ride the push via gatherCertOnlyCerts.
-		if dom.CertOnly {
-			continue
-		}
-
-		// Resolve zone name from the domain's zone.
-		zoneName, ok := zoneNames[dom.ZoneID]
-		if !ok {
-			zone, zErr := r.db.GetZone(dom.ZoneID)
-			if zErr != nil {
-				log.Printf("reconciler: cannot resolve zone %s for domain %d: %v", dom.ZoneID, dom.ID, zErr)
-				continue
-			}
-			zoneName = zone.Name
-			zoneNames[dom.ZoneID] = zoneName
-		}
-		fqdn := dom.FQDN(zoneName)
-
-		// Resolve server address.
-		srv, sErr := r.db.GetServer(src.serverID)
-		if sErr != nil {
-			log.Printf("reconciler: cannot resolve server %s for domain %d: %v", src.serverID, dom.ID, sErr)
-			continue
-		}
-
-		// A standby copy cannot carry path routes: their servers sit on the
-		// primary agent (db.ErrRoutesWithBackups). The API refuses the
-		// combination; this covers rows stored before it did.
-		if src.standby && len(dom.ProxyConfig.Routes) > 0 {
-			log.Printf("reconciler: not pushing standby route for domain %d (%s) to agent %s: %v", dom.ID, fqdn, agent.ID, db.ErrRoutesWithBackups)
-			continue
-		}
-
-		artifactID := src.artifactID
-		storedArt, artErr := r.db.GetConfigArtifact(artifactID)
-
-		// Drift = review, not bulldoze (§11, invariant #3): if this domain's
-		// artifact is in an unresolved drifted state, do NOT push it — leave the
-		// operator's on-disk change in place until they Accept or Reject it. The
-		// opt-in per-agent auto-reconcile policy overrides this, restoring the old
-		// hands-off auto-correction (the artifact is pushed normally so the agent
-		// re-applies the generated content over the drift). DNS reconciliation is
-		// untouched by this gate — it stays automatic.
-		if !agent.AutoReconcileConfig && artErr == nil && storedArt.Drifted {
-			log.Printf("reconciler: skipping push for %s (artifact %s drifted, awaiting review)", fqdn, artifactID)
-			// Retain the drifted file: it is under review, not deleted. Without this
-			// the agent's prune would treat the skipped file as an orphan and remove
-			// it, clobbering the operator's edit (invariant #3).
-			if storedArt.Target.Path != "" {
-				keepExtra = append(keepExtra, storedArt.Target.Path)
-			}
-			continue
-		}
-
-		var intent proxymodel.Route
-		if artErr == nil && storedArt.Source == models.ArtifactSourceManual {
-			// The operator's accepted hand-edit (drift-accept / raw-edit / rollback to
-			// a manual version) is authoritative: push the stored content verbatim as a
-			// raw intent so the agent re-applies exactly those bytes (idempotent with
-			// on-disk) instead of re-rendering from the domain and clobbering the edit
-			// (§6/§11). The artifact stays in the desired set, so the Fix-1 prune never
-			// mistakes it for an orphan.
-			intent = proxymodel.Route{
-				Host: fqdn,
-				Raw:  proxymodel.RawConfig{Backend: backendForAgent(agent), Content: storedArt.Content},
-			}
-		} else {
-			routeAddrs, rErr := r.db.PathRouteAddrs(*dom)
-			intent = caddygen.ConfigFromDomain(*dom, fqdn, srv.Address, routeAddrs)
-			// The agent's helper refuses the whole apply batch when one route
-			// fails validation. Hold back only this route, keep its current
-			// file on the agent (like a drifted artifact) and show the reason
-			// on the domain, so one bad stored value neither blocks the other
-			// domains nor goes unnoticed. Path routes the agent's backend
-			// cannot render are held back the same way: an older agent would
-			// drop them without a word.
-			vErr := rErr
-			if vErr == nil {
-				vErr = intent.Validate()
-			}
-			if vErr == nil && len(intent.PathRoutes) > 0 {
-				vErr = dom.ProxyConfig.CheckRoutesSupported(agent.ProxyCapabilities, backendForAgent(agent))
-			}
-			if vErr != nil {
-				log.Printf("reconciler: not pushing domain %d (%s): stored proxy settings are invalid: %v", dom.ID, fqdn, vErr)
-				if dErr := r.db.UpdateDomainStatus(dom.ID, models.DomainStatusError, fmt.Sprintf("proxy settings are invalid, fix them to apply this domain again: %v", vErr)); dErr != nil {
-					log.Printf("reconciler: failed to update domain status: %v", dErr)
-				}
-				if artErr == nil && storedArt.Target.Path != "" {
-					keepExtra = append(keepExtra, storedArt.Target.Path)
-				}
-				// An operator change waiting for this route (e.g. reset to model)
-				// will not be applied while the settings are invalid; say so on the
-				// artifact instead of leaving it "applying" forever.
-				if artErr == nil && storedArt.ApplyState == models.ArtifactStateApplying {
-					if sErr := r.db.SetConfigArtifactApplyState(artifactID, models.ArtifactStateApplyFailed, fmt.Sprintf("not applied: the domain's proxy settings are invalid: %v", vErr)); sErr != nil {
-						log.Printf("reconciler: failed to flag artifact %s: %v", artifactID, sErr)
-					}
-				}
-				continue
-			}
-		}
-
-		// route (Caddy JSON) feeds only the inbound same-host fallback; the stream
-		// path uses intent. A raw intent for a file backend can't render to Caddy
-		// JSON, so fall back to the raw bytes there (the fallback never serves a
-		// file backend anyway). Read them from the intent, not storedArt: a raw
-		// intent can also come from the domain row's manual config before any
-		// artifact exists (ConfigFromDomain), where storedArt is nil.
-		route, gErr := caddygen.GenerateRoute(intent)
-		if gErr != nil {
-			if intent.IsRaw() {
-				route = json.RawMessage(intent.Raw.Content)
-			} else {
-				log.Printf("reconciler: cannot generate route for domain %d (%s): %v", dom.ID, fqdn, gErr)
-				if dErr := r.db.UpdateDomainStatus(dom.ID, models.DomainStatusError, fmt.Sprintf("route generation failed: %v", gErr)); dErr != nil {
-					log.Printf("reconciler: failed to update domain status: %v", dErr)
-				}
-				continue
-			}
-		}
-
-		desiredByFQDN[fqdn] = desiredRoute{
-			domain:     dom,
-			fqdn:       fqdn,
-			zoneName:   zoneName,
-			route:      route,
-			intent:     intent,
-			artifactID: artifactID,
-			standby:    src.standby,
-		}
-	}
-
-	return desiredByFQDN, keepExtra, nil
+	b := buildDesired(agent, snap, time.Now())
+	r.applyDesiredWrites(b.writes)
+	return b.desired, b.keepExtra, nil
 }
 
 // desiredSource is one route an agent should serve: a domain whose primary
@@ -948,11 +691,6 @@ type desiredSource struct {
 }
 
 func (r *Reconciler) reconcileRoutes(ctx context.Context, agent *models.Agent) error {
-	desiredByFQDN, keepExtra, err := r.buildDesiredRoutes(agent)
-	if err != nil {
-		return err
-	}
-
 	// Prefer the live stream: if the agent holds an open connection, push the
 	// desired set down it and stop. This is the path that works behind NAT (the
 	// agent dialed us) and the one to rely on in production; the agent applies
@@ -966,8 +704,16 @@ func (r *Reconciler) reconcileRoutes(ctx context.Context, agent *models.Agent) e
 		// agent that missed the instant push (or lost its cert store) keeps
 		// receiving TLS configs it can never validate — and deleted hosts' certs
 		// would never get scrubbed by the tick.
-		r.publishIntentSet(agent.ID, r.intentSetFor(agent, desiredByFQDN, keepExtra))
-		return nil
+		if r.pushes.schedule(agent.ID, false) {
+			return nil
+		}
+		_, err := r.pushAgent(agent)
+		return err
+	}
+
+	desiredByFQDN, _, err := r.buildDesiredRoutes(agent)
+	if err != nil {
+		return err
 	}
 
 	// The inbound fallback authenticates with the agent's plaintext token
@@ -1528,7 +1274,7 @@ func describeRecords(records []provider.Record) string {
 // the IP changes; in static mode it is created once and left untouched (an admin
 // can force an update through the API).
 func (r *Reconciler) reconcileAgentDNS(ctx context.Context) error {
-	agents, err := r.db.ListAgents()
+	agents, err := r.db.ListAgentsBrief()
 	if err != nil {
 		return fmt.Errorf("listing agents: %w", err)
 	}
