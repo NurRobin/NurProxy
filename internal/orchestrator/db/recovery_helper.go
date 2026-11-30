@@ -26,6 +26,7 @@ type RecoveryHelperInstance struct {
 }
 
 func (d *DB) EnrollRecoveryHelper(agentID string, hello helperprotocol.HelperHello, helloDigest string, at time.Time) error {
+	defer d.flushCritical("recovery helper enrollment")
 	if strings.TrimSpace(agentID) == "" || hello.Validate() != nil || !validRecoveryDigest(helloDigest) || at.IsZero() {
 		return fmt.Errorf("invalid recovery helper enrollment")
 	}

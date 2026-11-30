@@ -5,8 +5,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"runtime"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 
@@ -33,7 +36,17 @@ type DB struct {
 	// auditNotify, when set, is called after every successful audit insert (the
 	// notifier dispatcher's feed, #72). Must not block.
 	auditNotify func(models.AuditLogEntry)
+
+	flushStop chan struct{} // nil when no flush loop runs (in-memory databases)
+	flushDone chan struct{}
+	closeOnce sync.Once
+	closeErr  error
 }
+
+// flushInterval bounds what a power loss can take: commits under
+// synchronous=NORMAL reach the WAL without fsync, and the flush loop makes
+// them durable at most this long afterwards.
+var flushInterval = 10 * time.Second
 
 // Open opens (or creates) a SQLite database at dbPath, enables recommended
 // pragmas, and runs any pending schema migrations. cryptoKey is the AES-256
@@ -45,7 +58,11 @@ func Open(dbPath string, cryptoKey []byte) (*DB, error) {
 	// rest of the pool with busy_timeout=0 — so any concurrent writer that doesn't
 	// win the lock immediately returns SQLITE_BUSY ("database is locked") instead of
 	// waiting. That surfaced as spurious 500s on domain create under load.
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", dbPath)
+	//
+	// synchronous=NORMAL drops the fsync from every commit. In WAL mode the
+	// database stays consistent; a power loss (not a process crash) can only lose
+	// the newest commits, which Flush and the flush loop bound to flushInterval.
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)", dbPath)
 	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
@@ -97,8 +114,69 @@ func Open(dbPath string, cryptoKey []byte) (*DB, error) {
 		_ = d.Close() // best-effort cleanup; the migration error is what matters
 		return nil, fmt.Errorf("running migrations: %w", err)
 	}
+	if err := d.Flush(); err != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("flushing migrations: %w", err)
+	}
 
+	if !isInMemory(dbPath) {
+		d.flushStop = make(chan struct{})
+		d.flushDone = make(chan struct{})
+		go d.flushLoop()
+	}
 	return d, nil
+}
+
+// Flush makes every write committed so far durable. Under synchronous=NORMAL a
+// commit lands in the WAL without fsync; a checkpoint fsyncs the WAL and then
+// the database file, and one WAL fsync covers all earlier frames. A checkpoint
+// with nothing new to copy issues no fsync, so calling it idle is cheap.
+func (d *DB) Flush() error {
+	var busy, walFrames, copied int
+	if err := d.sql.QueryRow("PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &walFrames, &copied); err != nil {
+		return fmt.Errorf("checkpointing WAL: %w", err)
+	}
+	if copied >= walFrames {
+		return nil
+	}
+	// A reader on an older snapshot can stop PASSIVE from copying any frame, and
+	// then SQLite skips the WAL fsync as well. FULL waits for such readers
+	// (bounded by busy_timeout) and copies everything.
+	if err := d.sql.QueryRow("PRAGMA wal_checkpoint(FULL)").Scan(&busy, &walFrames, &copied); err != nil {
+		return fmt.Errorf("checkpointing WAL: %w", err)
+	}
+	if busy != 0 || copied < walFrames {
+		return fmt.Errorf("checkpointing WAL: %d of %d frames copied", copied, walFrames)
+	}
+	return nil
+}
+
+// flushCritical is deferred by writes that must survive a power loss right
+// away: secrets, credentials, issued certificates. A failure is only logged:
+// the write itself is committed, and the flush loop retries.
+//
+// It must be deferred before the function opens a transaction, so it runs after
+// the transaction released the single writer connection.
+func (d *DB) flushCritical(what string) {
+	if err := d.Flush(); err != nil {
+		log.Printf("db: flushing %s: %v", what, err)
+	}
+}
+
+func (d *DB) flushLoop() {
+	defer close(d.flushDone)
+	t := time.NewTicker(flushInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-d.flushStop:
+			return
+		case <-t.C:
+			if err := d.Flush(); err != nil {
+				log.Printf("db: periodic flush: %v", err)
+			}
+		}
+	}
 }
 
 // isInMemory reports whether dbPath addresses a SQLite in-memory database, which
@@ -124,18 +202,35 @@ func readPoolSize() int {
 	}
 }
 
-// Close closes the underlying database connection pools. For an in-memory
-// database the reader shares the writer pool, so it is closed only once.
+// Close stops the flush loop, checkpoints the WAL and closes the connection
+// pools. For an in-memory database the reader shares the writer pool, so it is
+// closed only once. Calling Close again returns the first result.
 func (d *DB) Close() error {
+	d.closeOnce.Do(func() { d.closeErr = d.close() })
+	return d.closeErr
+}
+
+func (d *DB) close() error {
+	if d.flushStop != nil {
+		close(d.flushStop)
+		<-d.flushDone
+	}
 	var rerr error
 	if d.read != nil && d.read != d.sql {
 		rerr = d.read.Close()
 	}
+	// With the readers closed, TRUNCATE copies the whole WAL and empties it.
+	_, cerr := d.sql.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 	werr := d.sql.Close()
-	if werr != nil {
+	switch {
+	case werr != nil:
 		return werr
+	case rerr != nil:
+		return rerr
+	case cerr != nil:
+		return fmt.Errorf("checkpointing WAL on close: %w", cerr)
 	}
-	return rerr
+	return nil
 }
 
 // Ping verifies the database is reachable and responsive by running a trivial
