@@ -93,7 +93,9 @@ func TestPushScheduler(t *testing.T) {
 		name string
 		// unpublished makes every push report that no stream took it.
 		unpublished bool
-		steps       []pushStep
+		// ackInPush makes the agent ACK before the push call returns.
+		ackInPush bool
+		steps     []pushStep
 		// want is the state each push saw, in order.
 		want []int
 	}{
@@ -168,6 +170,23 @@ func TestPushScheduler(t *testing.T) {
 			want:  []int{7},
 		},
 		{
+			name: "the ACK wait counts from the push, not from the next change",
+			steps: []pushStep{
+				setState(1), mark(), advance(200 * time.Millisecond), advance(14 * time.Second),
+				setState(2), mark(), advance(200 * time.Millisecond), advance(800 * time.Millisecond),
+			},
+			want: []int{1, 2},
+		},
+		{
+			name:      "an ACK that arrives before the push call returns is kept",
+			ackInPush: true,
+			steps: []pushStep{
+				setState(1), mark(), advance(200 * time.Millisecond),
+				setState(2), mark(), advance(200 * time.Millisecond),
+			},
+			want: []int{1, 2},
+		},
+		{
 			name:        "a push no stream took holds nothing back",
 			unpublished: true,
 			steps: []pushStep{
@@ -182,13 +201,17 @@ func TestPushScheduler(t *testing.T) {
 			var mu sync.Mutex
 			state := 0
 			var got []int
-			s := newPushScheduler(func(agentID string) bool {
+			var s *pushScheduler
+			s = newPushScheduler(func(agentID string) bool {
 				mu.Lock()
-				defer mu.Unlock()
 				if agentID != "agent-1" {
 					t.Errorf("push for %q", agentID)
 				}
 				got = append(got, state)
+				mu.Unlock()
+				if tc.ackInPush {
+					s.acked(agentID)
+				}
 				return !tc.unpublished
 			})
 			clk := &fakeClock{now: time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)}

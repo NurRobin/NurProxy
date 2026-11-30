@@ -61,24 +61,46 @@ func (a *AckTx) TouchAgent(id string) error {
 	return nil
 }
 
+// step runs a write of several statements under a savepoint, so a failure
+// leaves none of them behind while the rest of the ACK still commits.
+func (a *AckTx) step(fn func() error) error {
+	if _, err := a.tx.Exec(`SAVEPOINT ack_step`); err != nil {
+		return fmt.Errorf("ack savepoint: %w", err)
+	}
+	if err := fn(); err != nil {
+		_, _ = a.tx.Exec(`ROLLBACK TO ack_step`)
+		_, _ = a.tx.Exec(`RELEASE ack_step`)
+		return err
+	}
+	if _, err := a.tx.Exec(`RELEASE ack_step`); err != nil {
+		return fmt.Errorf("ack savepoint release: %w", err)
+	}
+	return nil
+}
+
 // CreateArtifact is CreateConfigArtifact inside the ACK.
 func (a *AckTx) CreateArtifact(art *models.ConfigArtifact, actor, note string) error {
-	return createConfigArtifact(a.tx, art, actor, note)
+	return a.step(func() error { return createConfigArtifact(a.tx, art, actor, note) })
 }
 
 // ReplaceArtifactTarget is ReplaceConfigArtifactTarget inside the ACK.
 func (a *AckTx) ReplaceArtifactTarget(existingID string, art *models.ConfigArtifact, actor, note string) error {
-	return replaceConfigArtifactTarget(a.tx, existingID, art, actor, note)
+	return a.step(func() error { return replaceConfigArtifactTarget(a.tx, existingID, art, actor, note) })
 }
 
 // AppendArtifactVersion is AppendConfigArtifactVersion inside the ACK. It
 // returns the artifact's live version afterwards.
 func (a *AckTx) AppendArtifactVersion(artifactID, content string, source models.ArtifactSource, actor, note string) (int, error) {
-	res, err := appendArtifactVersion(a.tx, artifactID, content, source, actor, note, false)
-	if err != nil {
-		return 0, err
-	}
-	return res.live, nil
+	var live int
+	err := a.step(func() error {
+		res, err := appendArtifactVersion(a.tx, artifactID, content, source, actor, note, false)
+		if err != nil {
+			return err
+		}
+		live = res.live
+		return nil
+	})
+	return live, err
 }
 
 // SetArtifactApplyState is SetConfigArtifactApplyState inside the ACK.

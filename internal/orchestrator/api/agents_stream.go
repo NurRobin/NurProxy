@@ -175,13 +175,17 @@ func (s *Server) handleAgentRoutesAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.applyRoutesAck(r, id, req.Reports); err != nil {
+	// The agent answered either way, so a held-back change may go out. A
+	// result that could not be stored is not re-pushed here: with the
+	// database failing that would loop; the next reconcile tick converges it.
+	err := s.applyRoutesAck(r, id, req.Reports)
+	if t, ok := s.pusher.(routePushTracker); ok {
+		t.NoteRoutesAck(id)
+	}
+	if err != nil {
 		log.Printf("ack: agent %s: %v", id, err)
 		writeError(w, http.StatusInternalServerError, "failed to store apply result")
 		return
-	}
-	if t, ok := s.pusher.(routePushTracker); ok {
-		t.NoteRoutesAck(id)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})

@@ -58,9 +58,11 @@ type pushWorker struct {
 	agentID string
 	wake    chan struct{} // cap 1: a request or an ACK arrived
 	// Guarded by pushScheduler.mu.
-	pending   bool // a push was requested since the last one
-	immediate bool // the next push skips the debounce and the in-flight wait
-	inflight  bool // the last push was not acknowledged yet
+	pending   bool      // a push was requested since the last one
+	immediate bool      // the next push skips the debounce and the in-flight wait
+	inflight  bool      // the last push was not acknowledged yet
+	sentAt    time.Time // when the push in flight went out
+	seq       uint64    // counts pushes, so a failed one only clears its own in-flight mark
 }
 
 func newPushScheduler(push func(agentID string) bool) *pushScheduler {
@@ -148,13 +150,22 @@ func (s *pushScheduler) run(ctx context.Context, w *pushWorker) {
 		if !s.coalesce(ctx, w) || !s.waitInflight(ctx, w) {
 			return
 		}
+		// Mark the push in flight before it goes out: the agent can apply it
+		// and ACK before pushSafely returns, and that ACK must not be lost.
 		s.mu.Lock()
 		w.pending, w.immediate = false, false
+		w.seq++
+		seq := w.seq
+		w.inflight, w.sentAt = true, s.clk.Now()
 		s.mu.Unlock()
 		published := s.pushSafely(w.agentID)
-		s.mu.Lock()
-		w.inflight = published
-		s.mu.Unlock()
+		if !published {
+			s.mu.Lock()
+			if w.seq == seq {
+				w.inflight = false
+			}
+			s.mu.Unlock()
+		}
 	}
 }
 
@@ -211,12 +222,12 @@ func (s *pushScheduler) coalesce(ctx context.Context, w *pushWorker) bool {
 }
 
 // waitInflight holds the next push while the previous one is unacknowledged,
-// at most ackWait.
+// at most ackWait after that push went out.
 func (s *pushScheduler) waitInflight(ctx context.Context, w *pushWorker) bool {
-	deadline := s.clk.Now().Add(s.ackWait)
 	for {
 		s.mu.Lock()
 		busy := w.inflight && !w.immediate
+		deadline := w.sentAt.Add(s.ackWait)
 		s.mu.Unlock()
 		left := deadline.Sub(s.clk.Now())
 		if !busy || left <= 0 {
