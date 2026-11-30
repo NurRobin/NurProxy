@@ -1,5 +1,6 @@
 import { createContext, createElement, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useBlocker, type BlockerFunction } from 'react-router-dom';
+import { leavesEdits } from './navigation-guard';
 
 interface GuardEntry { dirty: boolean }
 
@@ -20,9 +21,11 @@ const GuardContext = createContext<GuardContextValue | null>(null);
  * is dirty, and the most recently registered dirty guard shows its prompt.
  *
  * Held back: a move to another page (links, the palette's navigate(), browser
- * back/forward) and back/forward between query states of the same page (a
- * dialog's ?edit= going away). Not held back: a hash change (section anchors)
- * and a page rewriting its own query with a push (tabs, filters).
+ * back/forward), back/forward between query states of the same page (a
+ * dialog's ?edit= going away) and a link to another dialog of the same page
+ * (?edit=, ?new= from the palette). Not held back: a hash change (section
+ * anchors) and a page rewriting its own query (tabs, filters; a page closes
+ * its own dialog with a replace).
  *
  * Must render inside a data router (createBrowserRouter), see App.tsx.
  */
@@ -33,8 +36,7 @@ export function UnsavedGuardProvider({ children }: { children: ReactNode }) {
 
   const shouldBlock = useCallback<BlockerFunction>(({ currentLocation, nextLocation, historyAction }) => {
     if (![...entries.values()].some((e) => e.dirty)) return false;
-    if (currentLocation.pathname !== nextLocation.pathname) return true;
-    return historyAction === 'POP' && currentLocation.search !== nextLocation.search;
+    return leavesEdits(currentLocation, nextLocation, historyAction);
   }, [entries]);
   const blocker = useBlocker(shouldBlock);
 

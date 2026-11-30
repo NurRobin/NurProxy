@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import i18n from '../lib/i18n';
 import { Check, ChevronDown, ChevronRight, Loader2 } from 'lucide-react';
 import Modal from '../components/Modal';
 import Button from '../components/Button';
@@ -92,7 +93,7 @@ function buildYaml(kind: ProxyKind, v: { configDir: string; logPaths: string[]; 
 function localTime(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  return d.toLocaleTimeString(i18n.resolvedLanguage, { hour: '2-digit', minute: '2-digit' });
 }
 
 interface Props {
@@ -136,8 +137,13 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
   // Re-seed every field from detection (falling back to OS defaults) whenever the
   // dialog opens or the chosen proxy kind changes. Detection wins so the operator
   // confirms reality, not a guess. Re-opening also clears any prior prepared op.
+  // Detection is read through a ref: the agent list is polled, and a fresh copy
+  // of the same detection must not overwrite what was typed or prepared.
+  const detRef = useRef(det);
+  useEffect(() => { detRef.current = det; }, [det]);
   useEffect(() => {
     if (!open) return;
+    const det = detRef.current;
     const def = DEFAULTS[kind];
     const detKindMatches = asKind(det?.kind) === kind;
     setConfigDir((detKindMatches && det?.config_dir) || def.configDir);
@@ -146,7 +152,7 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
     setReloadCmd(`${bin} ${def.reloadArgs}`);
     setTestCmd(`${bin} ${def.testArgs}`);
     setService(def.service);
-  }, [open, kind, det]);
+  }, [open, kind]);
 
   // Clearing a prepared op when the dialog closes keeps the next open clean
   // (the code is single-use and short-lived anyway).

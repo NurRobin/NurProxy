@@ -53,7 +53,7 @@ export function useRenewCertificate(onDone: () => void) {
           : t('certs.renewNothing', { host }), 'info');
       } else {
         const msg = errMessage(err, '');
-        if (msg) toast.error(`${t('certs.renewFailed', { host })}: ${describeReason(t, msg).text}`);
+        if (msg) toast.error(`${t('certs.renewFailed', { host })}: ${describeReason(t, msg, 'cert').text}`);
       }
     } finally {
       setBusy('');
@@ -124,7 +124,7 @@ export function useCertificateDownload() {
       saveBlob(blob, filename);
     } catch (err) {
       const msg = errMessage(err, '');
-      if (msg) toast.error(`${t('certs.downloadFailed')}: ${describeReason(t, msg).text}`);
+      if (msg) toast.error(`${t('certs.downloadFailed')}: ${describeReason(t, msg, 'cert').text}`);
     }
   }, [t, toast]);
 

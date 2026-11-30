@@ -13,6 +13,7 @@ import WallboardShell from './shells/Wallboard';
 import SpreadsheetShell from './shells/Spreadsheet';
 import DryRunBanner from './components/DryRunBanner';
 import { UnsavedGuardProvider } from './lib/useUnsavedGuard';
+import { flushPendingDeletes } from './lib/undo';
 
 const SHELLS = {
   classic: ClassicShell,
@@ -102,6 +103,8 @@ function App() {
   }, []);
 
   const handleLogout = useCallback(async () => {
+    // "Deleted" was already said: send what still waits in its undo window while the session is valid.
+    flushPendingDeletes();
     try { await api.logout(); } catch { /* ignore */ }
     setAuthState('unauthenticated');
   }, []);

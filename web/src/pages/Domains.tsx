@@ -15,7 +15,7 @@ import type { Domain, Agent, Server, Zone, Provider, ProxyCapabilities, DNSTakeo
 import { formatRelativeTime, domainFqdn } from '../lib/utils';
 import { cn } from '../lib/cn';
 import { domainServing, effectiveDomainStatus } from '../lib/status';
-import { describeReason } from '../lib/reasons';
+import { describeReason, type ReasonKind } from '../lib/reasons';
 import { refreshAttention } from '../lib/attention';
 import StatusBadge from '../components/StatusBadge';
 import Modal from '../components/Modal';
@@ -134,6 +134,11 @@ function siteUrl(d: Domain, fqdn: string): string {
 }
 
 type ErrorCause ='dns_conflict' | 'dns_auth' | 'apply' | 'other';
+
+// A domain's dns_error is known to be about its DNS record; error_msg can be anything (undefined: read it from the text).
+function domainReasonKind(d: Pick<Domain, 'dns_error'>, raw: string): ReasonKind | undefined {
+  return d.dns_error && d.dns_error === raw ? 'dns' : undefined;
+}
 
 // Sorts a domain's error into the fix the dialog offers next to "Try again".
 function errorCause(msg: string): ErrorCause {
@@ -505,7 +510,7 @@ export default function Domains() {
     let status: string = effectiveDomainStatus(d, serving);
     // Backend reasons go through describeReason; our own are already worded.
     const backendReason = status === 'error' || status === 'degraded' ? d.error_msg || d.dns_error : undefined;
-    let reason = backendReason ? describeReason(t, backendReason).text : undefined;
+    let reason = backendReason ? describeReason(t, backendReason, domainReasonKind(d, backendReason)).text : undefined;
     // Central TLS without a certificate serves plain HTTP only: limited, not active.
     const noCert = status === 'active' && usesCentralTLS(d) && (cert?.state === 'missing' || cert?.state === 'pending');
     // An expired certificate makes browsers refuse the site: limited as well.
@@ -678,6 +683,10 @@ export default function Domains() {
     return `/servers?${p.toString()}`;
   })();
   const addServerLoses = createCertOnly || createWebsocket || createWildcard;
+  // Going to "+ Add server" hands the form over on purpose (it asks itself when something would be lost).
+  const [toAddServer, setToAddServer] = useState(false);
+  // The palette and links can leave a filled create form too.
+  const createGuard = useUnsavedGuard(createDirty && !toAddServer);
   function closeCreate() {
     setCreateDiscard(false);
     setShowCreate(false);
@@ -803,7 +812,8 @@ export default function Domains() {
   // dialog is open, so reload and Back behave.
   const wantTab = searchParams.get('tab');
   useEffect(() => {
-    if (loading) return;
+    // Not before the list is there: a failed first load is not "domain not found".
+    if (loading || !hasData.current) return;
     if (wantNew) {
       openCreate({
         server: searchParams.get('server') ?? undefined,
@@ -1675,7 +1685,7 @@ export default function Domains() {
               <p className="flex flex-wrap items-center gap-x-2 text-sm text-fg-muted">
                 {t('domains.noServersYet')}
                 <Link to={addServerHref} className="inline-flex items-center gap-1 font-medium text-accent hover:underline"
-                  onClick={(e) => { if (addServerLoses) { e.preventDefault(); setAddServerConfirm(true); } }}>
+                  onClick={(e) => { if (addServerLoses) { e.preventDefault(); setAddServerConfirm(true); } else setToAddServer(true); }}>
                   <Plus className="h-3.5 w-3.5" aria-hidden="true" />{t('domains.addServer')}
                 </Link>
               </p>
@@ -1684,7 +1694,7 @@ export default function Domains() {
                 if (e.target.value !== NEW_SERVER) { setCreateServer(e.target.value); return; }
                 // Same hand-off as "+ Add server" with no servers yet.
                 if (addServerLoses) setAddServerConfirm(true);
-                else navigate(addServerHref);
+                else { setToAddServer(true); navigate(addServerHref); }
               }}>
                 <option value="">{t('domains.selectServer')}</option>
                 {serverOptions.map((s) => <option key={s.id} value={s.id}>{serverLabel(s)}</option>)}
@@ -1743,7 +1753,7 @@ export default function Domains() {
       <ConfirmDialog
         open={addServerConfirm}
         onClose={() => setAddServerConfirm(false)}
-        onConfirm={() => { setAddServerConfirm(false); navigate(addServerHref); }}
+        onConfirm={() => { setAddServerConfirm(false); setToAddServer(true); navigate(addServerHref); }}
         title={t('domains.discardTitle')}
         message={t('domains.addServerLoses')}
         confirmLabel={t('domains.addServerContinue')}
@@ -1753,6 +1763,16 @@ export default function Domains() {
         open={createDiscard}
         onClose={() => setCreateDiscard(false)}
         onConfirm={closeCreate}
+        title={t('domains.discardTitle')}
+        message={t('domains.discardCreateMsg')}
+        confirmLabel={t('domains.discardConfirm')}
+        danger
+      />
+
+      <ConfirmDialog
+        open={createGuard.pending}
+        onClose={createGuard.stay}
+        onConfirm={() => { closeCreate(); createGuard.proceed(); }}
         title={t('domains.discardTitle')}
         message={t('domains.discardCreateMsg')}
         confirmLabel={t('domains.discardConfirm')}
@@ -1814,7 +1834,7 @@ export default function Domains() {
           const info = detailInfo;
           const rawProblem = d.error_msg || d.dns_error || '';
           const problem = info.status === 'not_served' || ((info.status === 'error' || info.status === 'degraded') && !!(info.reason || rawProblem));
-          const described = info.reasonRaw ? describeReason(t, info.reasonRaw) : { text: info.reason ?? describeReason(t, rawProblem).text, hint: undefined, helpHref: undefined };
+          const described = info.reasonRaw ? describeReason(t, info.reasonRaw, domainReasonKind(d, info.reasonRaw)) : { text: info.reason ?? describeReason(t, rawProblem, domainReasonKind(d, rawProblem)).text, hint: undefined, helpHref: undefined };
           const cause = errorCause(rawProblem);
           // A refused DNS token already links to the provider settings; Learn
           // more goes to the docs on what the token needs instead.
@@ -2023,7 +2043,7 @@ export default function Domains() {
             )}
 
             {editTab === 'certificate' && (
-              <CertificateSection domainId={d.id} onChanged={() => { fetchData(); void refreshAttention(); }} />
+              <CertificateSection key={d.id} domainId={d.id} onChanged={() => { fetchData(); void refreshAttention(); }} />
             )}
 
             {editTab === 'advanced' && (
@@ -2142,11 +2162,11 @@ export default function Domains() {
             )}
 
             {editTab === 'failover' && (
-              <DomainFailoverPanel domain={d} servers={allServers} agents={agents} value={editBackups} onChange={setEditBackups} reloadKey={failoverReload} />
+              <DomainFailoverPanel key={d.id} domain={d} servers={allServers} agents={agents} value={editBackups} onChange={setEditBackups} reloadKey={failoverReload} />
             )}
 
             {editTab === 'access' && accessDraft && (
-              <DomainAccessPanel value={accessDraft} errors={accessShown} disabled={editLoading} caps={caps}
+              <DomainAccessPanel key={d.id} value={accessDraft} errors={accessShown} disabled={editLoading} caps={caps}
                 onTouch={touchAccess} onChange={changeAccess}
                 copyOptions={copyOptions} onCopyFrom={copyAccess} />
             )}
@@ -2253,7 +2273,7 @@ export default function Domains() {
                 hint={renameTaken ? <span className="text-danger-fg">{t('domains.duplicate', { fqdn: domainFqdn(rename.sub.trim(), getZoneName(rename.zone)) })}</span> : undefined}>
                 <Input id="rename-subdomain" value={rename.sub} autoFocus aria-invalid={!!renameTaken}
                   onChange={(e) => setRename({ ...rename, sub: e.target.value })}
-                  onKeyDown={(e) => { if (e.key === 'Enter' && !renameUnchanged && !renameTaken && rename.sub.trim()) void handleRename(); }} />
+                  onKeyDown={(e) => { if (e.key === 'Enter' && !renaming && !renameUnchanged && !renameTaken && rename.sub.trim()) void handleRename(); }} />
               </Field>
               <Field label={t('domains.zone')} htmlFor="rename-zone">
                 <Select id="rename-zone" value={rename.zone} onChange={(e) => setRename({ ...rename, zone: e.target.value })}>

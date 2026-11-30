@@ -2,7 +2,7 @@ import { useState, useCallback, useMemo } from 'react';
 import i18n from '../lib/i18n';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { BellOff, CircleCheck, CloudOff, Plug, TriangleAlert } from 'lucide-react';
+import { BellOff, CircleCheck, CircleHelp, CloudOff, Plug, TriangleAlert } from 'lucide-react';
 import { api } from '../lib/api';
 import { usePolling, useTick } from '../lib/usePolling';
 import { useAttention, refreshAttention, openProblemRefs } from '../lib/attention';
@@ -166,12 +166,15 @@ export function HealthSummary({ hideWhenEmpty = false }: { hideWhenEmpty?: boole
   }
 
   const pendingOne = a.pendingAgentId ? agents.find((x) => x.id === a.pendingAgentId) : undefined;
-  const healthy = !failing && a.total === 0;
+  const quiet = !failing && a.total === 0;
+  // A source that did not load may hide a problem: no open problem is then not "all normal".
+  const incomplete = quiet && a.missing.length > 0;
   // Only acknowledged problems left: quiet, but not "all normal".
-  const onlyAcked = healthy && a.acknowledged > 0;
+  const onlyAcked = quiet && !incomplete && a.acknowledged > 0;
+  const healthy = quiet && !incomplete;
   // Acknowledged is amber, not neutral: the problem is still there.
-  const tone = failing ? 'bg-surface-2 text-fg-muted' : onlyAcked ? 'bg-warning-soft text-warning-fg' : healthy ? 'bg-success-soft text-success-fg' : a.severe ? 'bg-danger-soft text-danger-fg' : 'bg-warning-soft text-warning-fg';
-  const Icon = failing ? CloudOff : onlyAcked ? BellOff : healthy ? CircleCheck : TriangleAlert;
+  const tone = failing || incomplete ? 'bg-surface-2 text-fg-muted' : onlyAcked ? 'bg-warning-soft text-warning-fg' : healthy ? 'bg-success-soft text-success-fg' : a.severe ? 'bg-danger-soft text-danger-fg' : 'bg-warning-soft text-warning-fg';
+  const Icon = failing ? CloudOff : incomplete ? CircleHelp : onlyAcked ? BellOff : healthy ? CircleCheck : TriangleAlert;
 
   return (
     <section className="rounded-xl border border-border bg-surface p-4 shadow-card">
@@ -182,7 +185,7 @@ export function HealthSummary({ hideWhenEmpty = false }: { hideWhenEmpty?: boole
           </span>
           <div className="min-w-0">
             <p className="font-medium text-fg">
-              {failing ? t('attention.statusUnknown') : onlyAcked ? t('overview.onlyAcked', { count: a.acknowledged }) : healthy ? t('overview.allNormal') : t('overview.attention', { count: a.total })}
+              {failing ? t('attention.statusUnknown') : incomplete ? t('attention.incomplete') : onlyAcked ? t('overview.onlyAcked', { count: a.acknowledged }) : healthy ? t('overview.allNormal') : t('overview.attention', { count: a.total })}
             </p>
             <p className="text-sm text-fg-muted">
               {failing

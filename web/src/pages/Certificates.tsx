@@ -79,7 +79,7 @@ function Domains({ cert }: { cert: CertificateView }) {
 function ErrorLine({ cert }: { cert: CertificateView }) {
   const { t, i18n } = useTranslation();
   if (!cert.last_error) return null;
-  const reason = describeReason(t, cert.last_error);
+  const reason = describeReason(t, cert.last_error, 'cert');
   return (
     <p className={cn('text-xs', cert.state === 'missing' || cert.state === 'pending' ? 'text-warning-fg' : 'text-danger-fg')}>
       {reason.text}

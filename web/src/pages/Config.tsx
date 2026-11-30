@@ -5,7 +5,7 @@ import { ChevronLeft, ChevronDown, ChevronRight, FileCode, RotateCcw, History, L
 import { api, ApiError } from '../lib/api';
 import type { TFunction } from 'i18next';
 import type { Agent, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, Domain, Server, Zone } from '../lib/types';
-import { formatRelativeTime, domainFqdn } from '../lib/utils';
+import { formatDateTime, formatRelativeTime, domainFqdn } from '../lib/utils';
 import { refreshAttention } from '../lib/attention';
 import { usePolling } from '../lib/usePolling';
 import { useUnsavedGuard } from '../lib/useUnsavedGuard';
@@ -457,6 +457,8 @@ export default function Config() {
               </div>
             ) : (
               <ArtifactDetail
+                // Per artifact: history, draft and open dialogs never carry over to the next one.
+                key={selected.id}
                 artifact={selected}
                 label={labelFor(selected)}
                 agent={agents.find((a) => a.id === selected.agent_id)}
@@ -661,14 +663,18 @@ function ArtifactDetail({
   const [draft, setDraft] = useState('');
   const [saveError, setSaveError] = useState<string | null>(null);
 
+  // Only the newest request may write: an older answer would put a stale history under the restore buttons.
+  const versionsRequest = useRef(0);
   const loadVersions = useCallback(async () => {
+    const request = ++versionsRequest.current;
     setLoadingVersions(true);
     try {
-      setVersions(await api.listArtifactVersions(artifact.id));
+      const list = await api.listArtifactVersions(artifact.id);
+      if (request === versionsRequest.current) setVersions(list);
     } catch (err) {
-      toast.error(errMessage(err, t('config.versionsFailed')));
+      if (request === versionsRequest.current) toast.error(errMessage(err, t('config.versionsFailed')));
     } finally {
-      setLoadingVersions(false);
+      if (request === versionsRequest.current) setLoadingVersions(false);
     }
   }, [artifact.id, toast, t]);
 
@@ -830,7 +836,8 @@ function ArtifactDetail({
       diff: { before: liveContent, after: onDiskContent, beforeLabel: curLabel, afterLabel: t('config.onHost') },
       run: async () => {
         try {
-          const ver = await api.acceptArtifact(artifact.id);
+          // Exactly what the dialog showed, also when the host file changed again meanwhile.
+          const ver = await api.acceptArtifact(artifact.id, onDiskCaptured ? onDiskContent : undefined);
           toast.success(t('config.kept', { v: ver.version }));
           // Keeping what the host runs needs no apply.
           waitForApply(artifact.id, ver.version, { timeoutMs: 0 }).catch(() => {});
@@ -882,7 +889,6 @@ function ArtifactDetail({
     : undefined;
   const agentOffline = agent?.status === 'offline';
 
-  const updated = new Date(artifact.updated_at);
   const segment = (on: boolean) =>
     cn(
       'inline-flex h-full items-center gap-1.5 rounded-md px-3 text-sm font-medium transition-colors',
@@ -1097,7 +1103,7 @@ function ArtifactDetail({
         </dd>
         <dt className="text-fg-muted">{t('config.updated')}</dt>
         <dd className="text-fg">
-          <time dateTime={artifact.updated_at} title={updated.toLocaleString()}>{formatRelativeTime(artifact.updated_at)}</time>
+          <time dateTime={artifact.updated_at} title={formatDateTime(artifact.updated_at)}>{formatRelativeTime(artifact.updated_at)}</time>
         </dd>
       </dl>
 
@@ -1484,7 +1490,7 @@ function VersionHistory({
                 <p className="flex items-center gap-2 text-sm font-medium text-fg">
                   {t('config.versionN', { n: v.version })}
                   {isLive && <span className="rounded-full bg-surface-2 px-2 py-0.5 text-xs font-medium text-fg-muted">{t('config.current')}</span>}
-                  <time dateTime={v.created_at} title={new Date(v.created_at).toLocaleString()} className="ml-auto shrink-0 text-xs font-normal text-fg-muted sm:ml-0">
+                  <time dateTime={v.created_at} title={formatDateTime(v.created_at)} className="ml-auto shrink-0 text-xs font-normal text-fg-muted sm:ml-0">
                     {formatRelativeTime(v.created_at)}
                   </time>
                 </p>

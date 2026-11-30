@@ -108,7 +108,8 @@ export default function DomainAccessPanel({ value, onChange, errors, disabled = 
   const rateOk = supported('rate_limit', value.rateLimit.trim() !== '');
 
   const hasStoredPassword = value.passwordSet || !!value.passwordFrom;
-  const showPasswordInput = !hasStoredPassword || changingPassword;
+  // A typed password keeps the field open across a tab switch (the panel remounts, the draft does not).
+  const showPasswordInput = !hasStoredPassword || changingPassword || value.authPassword !== '';
   const userErr = msg('authUser');
   const pwErr = msg('authPassword');
   const allowErr = msg('allowlist', invalidIpEntries(value.allowlist).join(', '));

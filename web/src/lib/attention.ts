@@ -88,7 +88,17 @@ export interface Attention {
   severe: boolean;
   /** The last poll failed: the counts are from an older snapshot and may be wrong. */
   unknown: boolean;
+  /**
+   * Sources whose last fetch failed. Their problems are not counted (or are
+   * counted from an older copy), so zero problems is not "all normal".
+   */
+  missing: AttentionSource[];
 }
+
+/** The extra sources behind the counts; each can fail on its own. */
+export type AttentionSource = 'health' | 'certificates' | 'servers' | 'diagnostics' | 'settings' | 'discovery';
+
+export const ATTENTION_SOURCES: readonly AttentionSource[] = ['health', 'certificates', 'servers', 'diagnostics', 'settings', 'discovery'];
 
 export interface AttentionInput {
   agents: Agent[];
@@ -111,6 +121,8 @@ export interface AttentionInput {
   /** agent id → number of open error/critical recovery diagnostics. */
   diagnostics?: Record<string, number>;
   failing?: boolean;
+  /** Sources whose last fetch failed (see Attention.missing). */
+  missing?: readonly AttentionSource[];
 }
 
 /** The server a domain is served from right now (a failover may have moved it). */
@@ -206,7 +218,7 @@ export function downBackends(servers: Pick<Server, 'id' | 'probes'>[]): { server
 }
 
 export function computeAttention({
-  agents, domains, artifacts, serverAgent = {}, health, acmeEmailSet, certificates = [], servers = [], discoverySources = [], diagnostics = {}, acked, failing = false,
+  agents, domains, artifacts, serverAgent = {}, health, acmeEmailSet, certificates = [], servers = [], discoverySources = [], diagnostics = {}, acked, failing = false, missing = [],
 }: AttentionInput): Attention {
   const live = domains.filter((d) => d.status !== 'deleting');
   const health_ = agents.map(agentHealth);
@@ -293,6 +305,7 @@ export function computeAttention({
     },
     severe: false,
     unknown: failing,
+    missing: ATTENTION_SOURCES.filter((src) => missing.includes(src)),
   };
   const pending = agents.filter((ag) => ag.status === 'pending');
   if (pending.length === 1) a.pendingAgentId = pending[0].id;
@@ -395,10 +408,17 @@ export function openProblemRefs({
   return refs;
 }
 
-/** "(3) NurProxy" while something needs a look, "(?) NurProxy" while the status is unknown. */
-export function attentionTitle(a: Pick<Attention, 'total' | 'unknown'>, base = 'NurProxy'): string {
+/** "certificates, servers": the sources whose last fetch failed, in words. */
+export function missingSources(a: Pick<Attention, 'missing'>, t: TFunction): string {
+  return a.missing.map((src) => t(`attention.source.${src}`)).join(', ');
+}
+
+/** "(3) NurProxy" while something needs a look, "(?) NurProxy" while the status is unknown or incomplete. */
+export function attentionTitle(a: { total: number; unknown: boolean; incomplete?: boolean }, base = 'NurProxy'): string {
   if (a.unknown) return `(?) ${base}`;
-  return a.total > 0 ? `(${a.total}) ${base}` : base;
+  if (a.total > 0) return `(${a.total}) ${base}`;
+  // No known problem, but a source did not load: not "all normal" either.
+  return a.incomplete ? `(?) ${base}` : base;
 }
 
 // ---- shared store: one poll for every consumer ----
@@ -418,6 +438,8 @@ export interface AttentionSnapshot {
   diagnostics: Record<string, number>;
   /** What this viewer acknowledged (see acknowledge()). */
   acked: Acks;
+  /** Sources whose last fetch failed; what they held before is kept but may be stale. */
+  missing: AttentionSource[];
   attention: Attention;
   /** At least one poll has finished (successfully or not). */
   loaded: boolean;
@@ -433,7 +455,7 @@ const VISIBLE_MS = 30_000;
 const HIDDEN_MS = 60_000;
 
 let snapshot: AttentionSnapshot = {
-  agents: [], domains: [], artifacts: [], serverAgent: {}, servers: [], discoverySources: [], health: null, diagnostics: {}, acked: {},
+  agents: [], domains: [], artifacts: [], serverAgent: {}, servers: [], discoverySources: [], health: null, diagnostics: {}, acked: {}, missing: [],
   attention: computeAttention({ agents: [], domains: [], artifacts: [] }),
   loaded: false, lastOk: null, failing: false, error: null,
 };
@@ -452,30 +474,39 @@ function publish(next: Partial<AttentionSnapshot>) {
  * Servers of every approved agent: which agent serves a domain (down, can't
  * apply) and the backend probes. A list that fails keeps its last copy.
  */
-async function loadServers(agents: Agent[]): Promise<{ serverAgent: Record<string, string>; servers: Server[] }> {
+async function loadServers(agents: Agent[]): Promise<{ serverAgent: Record<string, string>; servers: Server[]; failed: boolean }> {
   const approved = agents.filter((a) => a.status !== 'pending');
+  let failed = false;
   const lists = await Promise.all(approved.map(async (a) => {
     try { return await api.listServers(a.id); }
-    catch { return snapshot.servers.filter((s) => s.agent_id === a.id); }
+    catch { failed = true; return snapshot.servers.filter((s) => s.agent_id === a.id); }
   }));
   const servers = lists.flat();
   const serverAgent: Record<string, string> = {};
   for (const s of servers) serverAgent[s.id] = s.agent_id;
-  return { serverAgent, servers };
+  return { serverAgent, servers, failed };
 }
 
-async function loadDiagnostics(agents: Agent[]): Promise<Record<string, number>> {
+async function loadDiagnostics(agents: Agent[]): Promise<{ counts: Record<string, number>; failed: boolean }> {
   const reachable = agents.filter((a) => a.status === 'adopted');
+  let failed = false;
   const counts = await Promise.all(reachable.map(async (a) => {
     try {
       const open = await api.listRecoveryDiagnostics(a.id, false);
       return [a.id, open.filter((d) => !d.resolved_at && (d.severity === 'error' || d.severity === 'critical')).length] as const;
-    } catch { return [a.id, snapshot.diagnostics[a.id] ?? 0] as const; }
+    } catch { failed = true; return [a.id, snapshot.diagnostics[a.id] ?? 0] as const; }
   }));
-  return Object.fromEntries(counts);
+  return { counts: Object.fromEntries(counts), failed };
 }
 
-/** Best effort: an extra source that fails keeps its last value instead of failing the whole status. */
+/** An endpoint this orchestrator does not have: nothing to report, and nothing missing. */
+const absent = (reason: unknown) => reason instanceof ApiError && reason.status === 404;
+
+/**
+ * Best effort: an extra source that fails keeps its last value instead of
+ * failing the whole status, and is named in `missing` so nobody reads the
+ * result as complete.
+ */
 async function extras(agents: Agent[]): Promise<Partial<AttentionSnapshot>> {
   const [health, settings, certs, diagnostics, sources] = await Promise.allSettled([
     api.health(),
@@ -485,29 +516,42 @@ async function extras(agents: Agent[]): Promise<Partial<AttentionSnapshot>> {
     api.listDiscoverySources(),
   ]);
   const out: Partial<AttentionSnapshot> = {};
+  const missing: AttentionSource[] = [];
   if (health.status === 'fulfilled') out.health = health.value;
+  else missing.push('health');
   if (settings.status === 'fulfilled') out.acmeEmailSet = !!settings.value.find((s) => s.key === 'acme_email')?.value?.trim();
+  else missing.push('settings');
   if (certs.status === 'fulfilled') out.certificates = Array.isArray(certs.value) ? certs.value : [];
-  // An orchestrator without the certificates endpoint has nothing to report there.
-  else if (certs.reason instanceof ApiError && certs.reason.status === 404) out.certificates = undefined;
-  if (diagnostics.status === 'fulfilled') out.diagnostics = diagnostics.value;
-  if (sources.status === 'fulfilled' && Array.isArray(sources.value)) out.discoverySources = sources.value;
+  else if (absent(certs.reason)) out.certificates = undefined;
+  else missing.push('certificates');
+  if (diagnostics.status === 'fulfilled') {
+    out.diagnostics = diagnostics.value.counts;
+    if (diagnostics.value.failed) missing.push('diagnostics');
+  } else missing.push('diagnostics');
+  if (sources.status === 'fulfilled') { if (Array.isArray(sources.value)) out.discoverySources = sources.value; }
+  else if (!absent(sources.reason)) missing.push('discovery');
+  out.missing = missing;
   return out;
 }
+
+// A refresh asked for while a poll is running: that poll may have read the old state.
+let again = false;
 
 function poll(): Promise<void> {
   if (inflight) return inflight;
   inflight = (async () => {
     try {
       const [agents, domains, artifacts] = await Promise.all([api.listAgents(), api.listDomains(), api.listArtifacts()]);
-      const [srv, more] = await Promise.all([loadServers(agents), extras(agents)]);
-      publish({ agents, domains, artifacts, ...srv, ...more, acked: currentAcks(), loaded: true, lastOk: new Date().toISOString(), failing: false, error: null });
+      const [{ failed: serversFailed, ...srv }, more] = await Promise.all([loadServers(agents), extras(agents)]);
+      const missing = [...(more.missing ?? []), ...(serversFailed ? ['servers' as const] : [])];
+      publish({ agents, domains, artifacts, ...srv, ...more, missing, acked: currentAcks(), loaded: true, lastOk: new Date().toISOString(), failing: false, error: null });
     } catch (error) {
       // Keep the last data but mark it: consumers show "status unknown", never stale green.
       publish({ loaded: true, failing: true, error });
     } finally {
       inflight = null;
-      schedule();
+      if (again) { again = false; void poll(); }
+      else schedule();
     }
   })();
   return inflight;
@@ -592,6 +636,7 @@ export function unacknowledge(key: string) {
 
 /** Polls now (e.g. after a change on a page) instead of waiting for the next tick. */
 export function refreshAttention(): Promise<void> {
+  if (inflight) again = true;
   return poll();
 }
 
@@ -609,12 +654,13 @@ function alertFavicon(base: string): string {
 export function useAttentionTitle() {
   const { attention, loaded } = useAttention();
   const { total, unknown, severe } = attention;
+  const incomplete = attention.missing.length > 0;
   useEffect(() => {
     if (!loaded) return;
     const previous = document.title;
-    document.title = attentionTitle({ total, unknown });
+    document.title = attentionTitle({ total, unknown, incomplete });
     return () => { document.title = previous; };
-  }, [total, unknown, loaded]);
+  }, [total, unknown, incomplete, loaded]);
   useEffect(() => {
     if (!loaded || !severe || unknown) return;
     const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');

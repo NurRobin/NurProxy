@@ -155,12 +155,18 @@ export default function Agents() {
     }, { replace: true });
   }, [setSearchParams]);
 
+  // The ?agent value "Back" just left. The URL follows a render later; until
+  // then the selection effect must not read it as a request to open that agent again.
+  const dismissed = useRef<string | null>(null);
+
   function select(agent: Agent) {
+    dismissed.current = null;
     setSelectedId(agent.id);
     setParam('agent', agentRef(agent, agents));
   }
 
   function clearSelection() {
+    dismissed.current = wantAgent;
     setSelectedId(null);
     setParam('agent', null);
   }
@@ -182,6 +188,10 @@ export default function Agents() {
   // no selection means "show the list", so only a single match is opened.
   useEffect(() => {
     if (agents.length === 0) return;
+    if (dismissed.current !== null) {
+      if (wantAgent === dismissed.current) return;
+      dismissed.current = null;
+    }
     const ids = visibleKey ? visibleKey.split(',') : [];
     const fromUrl = resolveAgentRef(agents, wantAgent);
     let target: Agent | undefined;

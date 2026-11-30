@@ -1,8 +1,8 @@
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { Link } from 'react-router-dom';
-import { Bell, BellOff } from 'lucide-react';
-import { acknowledge as acknowledgeProblem, unacknowledge, type Attention } from '../lib/attention';
+import { Bell, BellOff, RotateCw } from 'lucide-react';
+import { acknowledge as acknowledgeProblem, missingSources, refreshAttention, unacknowledge, type Attention } from '../lib/attention';
 import { cn } from '../lib/cn';
 import { statusMeta, agentHealth, healthMeta, isKnownStatus } from '../lib/status';
 import type { Agent } from '../lib/types';
@@ -119,9 +119,25 @@ function attentionChipList(a: Attention, t: TFunction): Chip[] {
 export function AttentionChips({ attention: a, dim = false, size = 'md', acknowledge = false }: { attention: Attention; dim?: boolean; size?: keyof typeof CHIP_SIZE; acknowledge?: boolean }) {
   const { t } = useTranslation();
   const chips = attentionChipList(a, t);
-  if (chips.length === 0) return null;
+  // While the whole poll fails the surface already says "status unknown" and offers the retry.
+  const notLoaded = a.unknown ? '' : missingSources(a, t);
+  if (chips.length === 0 && !notLoaded) return null;
   return (
     <ul className={cn('flex flex-wrap gap-2', dim && 'opacity-60')}>
+      {notLoaded && (
+        <li className="inline-flex">
+          <button
+            type="button"
+            onClick={() => void refreshAttention()}
+            title={t('common.retry')}
+            className={cn('inline-flex items-center gap-2 rounded-lg border text-left font-medium hover:brightness-105', CHIP_SIZE[size], CHIP_TONE.acked)}
+          >
+            <span>{t('attention.notLoaded', { what: notLoaded })}</span>
+            <RotateCw className="h-3.5 w-3.5 flex-shrink-0" aria-hidden="true" />
+            <span className="sr-only">{t('common.retry')}</span>
+          </button>
+        </li>
+      )}
       {chips.map((c) => {
         const isAcked = a.ackedKeys.includes(c.key);
         return (

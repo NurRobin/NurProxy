@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useRef, useState, type ReactNode } from 'react';
 import { TriangleAlert, CircleCheck, Info, X, type LucideIcon } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
 import { ToastContext, ToastHistoryContext, type ToastVariant, type ToastRecord, type ToastAction, type ToastOptions } from './toast-context';
 
 interface Toast {
@@ -31,9 +32,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const push = useCallback((message: string, variant: ToastVariant = 'info', opts?: ToastOptions) => {
     // Empty messages mark errors handled elsewhere (see errMessage) — drop them.
     if (!message) return;
-    const key = `${variant}:${message}`;
+    const id = counter.current + 1;
+    // A toast with an action (Undo) is never folded into an identical one: its action would be lost.
+    const key = opts?.action ? `action:${id}` : `${variant}:${message}`;
     if (activeKeys.current.has(key)) return;
-    const id = ++counter.current;
+    counter.current = id;
     activeKeys.current.set(key, id);
     const duration = opts?.duration ?? (variant === 'error' ? 7000 : 4000);
     setToasts((prev) => [...prev, { id, message, variant, action: opts?.action, duration }]);
@@ -80,6 +83,7 @@ const styles: Record<ToastVariant, { box: string; Icon: LucideIcon }> = {
 };
 
 function ToastItem({ toast, onClose }: { toast: Toast; onClose: () => void }) {
+  const { t } = useTranslation();
   const s = styles[toast.variant];
   return (
     <div
@@ -96,7 +100,7 @@ function ToastItem({ toast, onClose }: { toast: Toast; onClose: () => void }) {
           {toast.action.label}
         </button>
       )}
-      <button onClick={onClose} aria-label="Dismiss" className="-mr-1 -mt-0.5 rounded p-1 opacity-70 hover:opacity-100">
+      <button onClick={onClose} aria-label={t('common.close')} className="-mr-1 -mt-0.5 rounded p-1 opacity-70 hover:opacity-100">
         <X className="h-4 w-4" />
       </button>
       {toast.action && (

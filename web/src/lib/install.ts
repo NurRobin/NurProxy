@@ -11,6 +11,14 @@ export const INSTALL_URL =
 export const ORCHESTRATOR_URL_PLACEHOLDER = '<ORCHESTRATOR_URL>';
 export const AGENT_FQDN_PLACEHOLDER = '<EDGE_FQDN>';
 
+// shellQuote renders a value as one shell word. Plain values stay as they are;
+// anything else is single-quoted, so spaces, quotes, `;` or `$(...)` in a typed
+// or pasted value can never become shell syntax in a command run as root.
+export function shellQuote(value: string): string {
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value)) return value;
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
 // agentInstallCommand renders the one-shot agent install command. The bare
 // `agent` subcommand plus passthrough flags is handled by scripts/install.sh.
 // The pipe sits on its own line so no line is wider than the URL itself.
@@ -19,9 +27,26 @@ export function agentInstallCommand(orchestratorUrl: string, fqdn: string): stri
   return (
     `curl -fsSL ${INSTALL_URL} \\\n` +
     `  | sh -s -- agent \\\n` +
-    `  --orchestrator ${orchestratorUrl.trim() || ORCHESTRATOR_URL_PLACEHOLDER} \\\n` +
-    `  --fqdn ${fqdn.trim() || AGENT_FQDN_PLACEHOLDER}`
+    `  --orchestrator ${orchestratorUrl.trim() ? shellQuote(orchestratorUrl.trim()) : ORCHESTRATOR_URL_PLACEHOLDER} \\\n` +
+    `  --fqdn ${fqdn.trim() ? shellQuote(fqdn.trim()) : AGENT_FQDN_PLACEHOLDER}`
   );
+}
+
+const HOSTNAME = /^(?=.{1,253}$)[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?)*$/;
+
+// agentInstallInvalid names the first input that cannot be what it should be
+// (an http(s) URL, a hostname), or null. Empty inputs are not invalid, they are
+// missing (see agentInstallPlaceholders).
+export function agentInstallInvalid(orchestratorUrl: string, fqdn: string): 'url' | 'fqdn' | null {
+  const url = orchestratorUrl.trim();
+  if (url) {
+    let ok = false;
+    try { ok = /^https?:$/.test(new URL(url).protocol) && !/[\s'"`$;|&<>\\]/.test(url); } catch { /* not a URL */ }
+    if (!ok) return 'url';
+  }
+  const host = normalizeFqdn(fqdn);
+  if (host && !HOSTNAME.test(host)) return 'fqdn';
+  return null;
 }
 
 // agentInstallPlaceholders lists the placeholders agentInstallCommand put in
@@ -72,13 +97,34 @@ export function existingManagedDirs(kind: string, configDir: string): string[] {
 // only matches absolute paths, and the agent runs a bare binary name resolved
 // through PATH, so a bare name is resolved on the host when the block runs. A
 // leading "sudo" is dropped: the agent adds `sudo -n` itself when it is not root.
-function sudoersCommand(cmd: string): string {
+// The result is a list of pieces: literal sudoers text and bare binary names
+// the host shell still has to resolve.
+type Piece = { text: string } | { resolve: string };
+
+function sudoersCommand(cmd: string): Piece[] {
   const fields = cmd.trim().split(/\s+/).filter(Boolean);
   if (fields[0] === 'sudo') fields.shift();
-  if (fields.length === 0) return '';
+  if (fields.length === 0) return [];
   const [bin, ...args] = fields;
-  const path = bin.startsWith('/') ? bin : `$(command -v ${bin})`;
-  return [path, ...args].join(' ');
+  // sudoers reads , : = and \\ in arguments as its own syntax unless escaped.
+  const rest = args.map((a) => ` ${a.replace(/[\\,:=]/g, '\\$&')}`).join('');
+  return [bin.startsWith('/') ? { text: bin } : { resolve: bin }, { text: rest }];
+}
+
+// One shell word that prints the pieces: literal text single-quoted, a bare
+// binary as "$(command -v name)". Nothing the operator typed is left for the
+// shell to interpret.
+function shellWord(pieces: Piece[]): string {
+  let out = '';
+  let literal = '';
+  const flush = () => { if (literal) out += `'${literal.replace(/'/g, `'\\''`)}'`; literal = ''; };
+  for (const p of pieces) {
+    if ('text' in p) { literal += p.text; continue; }
+    flush();
+    out += `"$(command -v ${shellQuote(p.resolve)})"`;
+  }
+  flush();
+  return out;
 }
 
 // existingPermBlock builds the shell commands that let an unprivileged agent
@@ -87,23 +133,22 @@ function sudoersCommand(cmd: string): string {
 // `visudo -cf` accepts it, so a bad line can never break sudo on the host.
 export function existingPermBlock(opts: { kind: string; configDir: string; testCmd: string; reloadCmd: string; user?: string }): string {
   const user = opts.user?.trim() || DEFAULT_AGENT_USER;
-  const dirs = existingManagedDirs(opts.kind, opts.configDir).join(' ');
-  const cmds = [opts.testCmd, opts.reloadCmd].map(sudoersCommand).filter(Boolean);
+  const dirs = existingManagedDirs(opts.kind, opts.configDir).map(shellQuote).join(' ');
+  const cmds = [opts.testCmd, opts.reloadCmd].map(sudoersCommand).filter((c) => c.length > 0);
   const lines = [
     'sudo groupadd -f nurproxy',
-    `sudo usermod -aG nurproxy ${user}`,
+    `sudo usermod -aG nurproxy ${shellQuote(user)}`,
     `sudo mkdir -p ${dirs}`,
     `sudo chgrp nurproxy ${dirs}`,
     `sudo chmod g+ws ${dirs}`,
   ];
   if (cmds.length > 0) {
-    const line = `${user} ALL=(root) NOPASSWD: ${cmds.join(', ')}`;
-    // Double quotes only when a path is resolved on the host; the line holds
-    // no other shell syntax.
-    const quoted = line.includes('$(') ? `"${line}"` : `'${line}'`;
+    const line: Piece[] = [{ text: `${user} ALL=(root) NOPASSWD: ` }];
+    cmds.forEach((c, i) => line.push(...(i > 0 ? [{ text: ', ' }] : []), ...c));
     lines.push(
       'f=$(mktemp)',
-      `echo ${quoted} > "$f"`,
+      // printf, not echo: some shells' echo rewrites backslashes.
+      `printf '%s\\n' ${shellWord(line)} > "$f"`,
       `sudo visudo -cf "$f" && sudo install -m 0440 -o root -g root "$f" ${SUDOERS_FILE}`,
       'rm -f "$f"',
     );

@@ -72,7 +72,7 @@ export function CertErrorCallout({ cert }: { cert: CertificateView }) {
   const { t, i18n } = useTranslation();
   const [open, setOpen] = useState(false);
   if (!cert.last_error) return null;
-  const reason = describeReason(t, cert.last_error);
+  const reason = describeReason(t, cert.last_error, 'cert');
   const when = [
     cert.last_error_at ? t('certs.since', { time: formatWhen(cert.last_error_at, i18n.language) }) : '',
     cert.next_attempt_at ? t('certs.nextTry', { time: formatWhen(cert.next_attempt_at, i18n.language) }) : '',
@@ -119,10 +119,10 @@ function UploadForm({ domainId, initialKeep, onDone, onCancel }: { domainId: num
         date: formatDay(done.expires, i18n.language),
         replace: done.replace ? formatDay(done.replace, i18n.language) : '',
       }));
-      if (res.warning) toast.push(describeReason(t, res.warning).text, 'info');
+      if (res.warning) toast.push(describeReason(t, res.warning, 'cert').text, 'info');
       onDone();
     } catch (err) {
-      setError(describeReason(t, errMessage(err, '').replace(/^certificate rejected:\s*/i, '')).text);
+      setError(describeReason(t, errMessage(err, '').replace(/^certificate rejected:\s*/i, ''), 'cert').text);
     } finally {
       setSaving(false);
     }
@@ -198,7 +198,7 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
       changed();
     } catch (err) {
       setCert(before);
-      toast.error(`${t('certs.keepFailed')}: ${describeReason(t, errMessage(err, '')).text}`);
+      toast.error(`${t('certs.keepFailed')}: ${describeReason(t, errMessage(err, ''), 'cert').text}`);
     } finally {
       setKeepSaving(false);
     }

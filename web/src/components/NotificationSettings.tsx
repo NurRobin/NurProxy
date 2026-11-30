@@ -25,7 +25,7 @@ const PLACEHOLDERS: Record<Format, string> = {
 const EVENT_GROUPS: { id: string; events: string[] }[] = [
   { id: 'agents', events: ['status_change', 'upgrade_failed'] },
   { id: 'failover', events: ['failover', 'failover_all_down'] },
-  { id: 'certs', events: ['issue_failed', 'renew_failed', 'cert_rate_limited', 'cert_ca_unreachable', 'renewed'] },
+  { id: 'certs', events: ['issue_failed', 'renew_failed', 'cert_rate_limited', 'cert_ca_unreachable', 'cert_issued', 'renewed'] },
   { id: 'dns', events: ['dns_create_failed', 'dns_update_failed', 'dns_takeover'] },
   { id: 'config', events: ['apply_failed', 'route_push_failed', 'drifted', 'drift_detected'] },
   { id: 'changes', events: ['adopt', 'delete'] },

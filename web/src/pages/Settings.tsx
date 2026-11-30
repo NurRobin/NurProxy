@@ -501,7 +501,8 @@ export default function Settings() {
       // Empty directory = Let's Encrypt production (the default); the staging
       // toggle writes the LE staging URL so operators can test issuance
       // without burning production rate limits.
-      await api.updateSetting('acme_directory', acmeStaging ? LE_STAGING_URL : '');
+      // Only when the toggle moved: a directory set through the API (another CA) survives an email change.
+      if (acmeStaging !== savedAcme.staging) await api.updateSetting('acme_directory', acmeStaging ? LE_STAGING_URL : '');
       setAcmeEmail(email);
       setSavedAcme({ email, staging: acmeStaging });
       toast.success(t('settings.acmeSaved'));

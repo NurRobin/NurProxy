@@ -4,7 +4,7 @@ import { api } from '../lib/api';
 import { refreshAttention } from '../lib/attention';
 import type { Agent, Zone } from '../lib/types';
 import {
-  adoptZonePreselection, agentInstallCommand, agentInstallPlaceholders, firstLabel, fqdnInZone, fqdnTaken,
+  adoptZonePreselection, agentInstallCommand, agentInstallInvalid, agentInstallPlaceholders, firstLabel, fqdnInZone, fqdnTaken,
   localHostname, normalizeFqdn, ORCHESTRATOR_URL_PLACEHOLDER,
 } from '../lib/install';
 import { usePolling } from '../lib/usePolling';
@@ -62,8 +62,11 @@ export function AddAgentBody({ agents, zones, onRefresh, onApprove }: AddAgentBo
   const outsideZones = host !== '' && zones.length > 0 && !zones.some((z) => fqdnInZone(host, z.name));
   const command = agentInstallCommand(orchestratorUrl, fqdn);
   const missing = agentInstallPlaceholders(orchestratorUrl, fqdn);
+  // A typo in either field would end up in a command that runs as root.
+  const invalid = agentInstallInvalid(orchestratorUrl, fqdn);
   const copyBlockedReason = taken
     ? t('agents.add.copyTaken')
+    : invalid ? t(invalid === 'url' ? 'setup.copyBadUrl' : 'setup.copyBadFqdn')
     : missing.length === 2 ? t('setup.copyNeedsBoth')
       : missing.length === 1
         ? missing[0] === ORCHESTRATOR_URL_PLACEHOLDER ? t('setup.copyNeedsUrl') : t('setup.copyNeedsFqdn')
@@ -87,6 +90,7 @@ export function AddAgentBody({ agents, zones, onRefresh, onApprove }: AddAgentBo
             onChange={(e) => setOrchestratorUrl(e.target.value)}
             className="font-mono placeholder:font-sans"
             placeholder="https://nurproxy.example.com"
+            aria-invalid={invalid === 'url' || undefined}
           />
         </Field>
         {localHost && (
@@ -103,11 +107,12 @@ export function AddAgentBody({ agents, zones, onRefresh, onApprove }: AddAgentBo
             className="font-mono placeholder:font-sans"
             placeholder={t('setup.fqdnPlaceholder')}
             autoComplete="off"
-            aria-invalid={taken || undefined}
+            aria-invalid={taken || invalid === 'fqdn' || undefined}
             aria-describedby={taken || outsideZones ? 'add-agent-fqdn-note' : undefined}
           />
         </Field>
-        {(taken || outsideZones) && (
+        {/* A malformed value is explained once, at the command it blocks. */}
+        {(taken || outsideZones) && invalid !== 'fqdn' && (
           <p id="add-agent-fqdn-note" className={cn('mt-1.5 text-xs', taken ? 'text-danger-fg' : 'text-warning-fg')}>
             {taken ? t('agents.add.fqdnTaken') : t('agents.add.fqdnOutsideZones')}
           </p>

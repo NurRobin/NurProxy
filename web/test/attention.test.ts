@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { attentionParts, clockTime, computeAttention, attentionTitle, caCause, dnsCleanupFailures, openProblemRefs } from '../src/lib/attention.ts';
+import { attentionParts, clockTime, computeAttention, attentionTitle, caCause, dnsCleanupFailures, missingSources, openProblemRefs } from '../src/lib/attention.ts';
 import type { Agent, ConfigArtifact, Domain } from '../src/lib/types.ts';
 
 const agent = (id: string, status: Agent['status'], extra: Partial<Agent> = {}) =>
@@ -274,4 +274,24 @@ test('clock time follows the given locale, not the browser', () => {
   const now = new Date('2026-11-30T23:00:00');
   assert.equal(clockTime(iso, now, 'de'), '22:42');
   assert.match(clockTime(iso, now, 'en'), /10:42\s?PM/);
+});
+
+test('a source that did not load is named, in a fixed order, and never reads as all normal', () => {
+  const a = computeAttention({ ...healthy, missing: ['servers', 'certificates', 'health'] });
+  assert.equal(a.total, 0);
+  assert.deepEqual(a.missing, ['health', 'certificates', 'servers']);
+  assert.equal(attentionTitle({ ...a, incomplete: a.missing.length > 0 }), '(?) NurProxy');
+  assert.equal(missingSources(a, ((key: string) => key) as never), 'attention.source.health, attention.source.certificates, attention.source.servers');
+});
+
+test('known problems keep their count while a source is missing', () => {
+  const a = computeAttention({ ...healthy, agents: [agent('a1', 'offline')], missing: ['certificates'] });
+  assert.equal(a.total, 1);
+  assert.equal(attentionTitle({ ...a, incomplete: true }), '(1) NurProxy');
+  assert.deepEqual(a.missing, ['certificates']);
+});
+
+test('everything loaded is complete', () => {
+  const a = computeAttention(healthy);
+  assert.deepEqual(a.missing, []);
 });

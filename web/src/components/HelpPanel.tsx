@@ -47,13 +47,27 @@ export function HelpProvider({ children }: { children: ReactNode }) {
   const openHelp = useCallback((s?: string) => { setSlug(s ?? DEFAULT_SLUG); setOpen(true); }, []);
   const closeHelp = useCallback(() => setOpen(false), []);
 
-  // Escape closes the panel.
+  // Escape closes the panel, and only the panel: it is the top layer, so a
+  // dialog underneath must not see the same key and close with it.
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [open]);
+
+  // Dialogs centre themselves in what the panel leaves free (see Modal).
+  useEffect(() => {
+    if (!open) return;
+    const root = document.documentElement;
+    root.style.setProperty('--help-open-w', `${width}px`);
+    return () => { root.style.removeProperty('--help-open-w'); };
+  }, [open, width]);
 
   // Drag-to-resize.
   useEffect(() => {
@@ -92,11 +106,13 @@ export function HelpProvider({ children }: { children: ReactNode }) {
               aria-orientation="vertical"
               aria-label={tr('help.resizePanel')}
               onPointerDown={(e) => { e.preventDefault(); setDragging(true); }}
-              className={`hidden w-1.5 shrink-0 cursor-col-resize transition-colors sm:block ${dragging ? 'bg-accent' : 'bg-border hover:bg-accent'}`}
+              className={`relative z-[60] hidden w-1.5 shrink-0 cursor-col-resize transition-colors sm:block ${dragging ? 'bg-accent' : 'bg-border hover:bg-accent'}`}
             />
             <aside
+              data-help-panel
               style={{ '--help-w': `${width}px` } as CSSProperties}
-              className="fixed inset-0 z-40 flex flex-col border-border bg-surface shadow-pop sm:static sm:inset-auto sm:z-auto sm:h-[calc(100dvh-var(--banner-h))] sm:w-[var(--help-w)] sm:shrink-0 sm:border-l sm:shadow-none sm:sticky sm:top-0"
+              // Above dialogs (z-50): help is opened from inside them too.
+              className="fixed inset-0 z-[60] flex flex-col border-border bg-surface shadow-pop sm:inset-auto sm:h-[calc(100dvh-var(--banner-h))] sm:w-[var(--help-w)] sm:shrink-0 sm:border-l sm:shadow-none sm:sticky sm:top-0"
             >
               <header className="flex items-center justify-between gap-3 border-b border-border py-2 pl-4 pr-2">
                 <div ref={menuRef} className="relative flex items-center gap-2">

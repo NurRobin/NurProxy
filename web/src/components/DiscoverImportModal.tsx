@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { api, ApiError } from '../lib/api';
@@ -67,6 +67,8 @@ export default function DiscoverImportModal({ open, onClose, agent, agents, sour
   useEffect(() => {
     if (!open || !sourceId) return;
     let cancelled = false;
+    // The other source's candidates must not stay selectable under this one.
+    setView(null); setRows([]);
     setLoading(true); setError('');
     api.getDiscoveryCandidates(sourceId)
       .then((v) => { if (!cancelled) show(v); })
@@ -75,11 +77,18 @@ export default function DiscoverImportModal({ open, onClose, agent, agents, sour
     return () => { cancelled = true; };
   }, [open, sourceId, show, t]);
 
+  // The source the dialog shows now; a run answers for the source it was started on.
+  const shownSource = useRef(sourceId);
+  useEffect(() => { shownSource.current = sourceId; }, [sourceId]);
   async function handleRun() {
+    const asked = sourceId;
     setRunning(true); setError('');
-    try { show(await api.runDiscovery(sourceId)); }
-    catch (err) { setError(errMessage(err, t('discovery.runFailed'))); }
-    finally { setRunning(false); }
+    try {
+      const v = await api.runDiscovery(asked);
+      if (shownSource.current === asked) show(v);
+    } catch (err) {
+      if (shownSource.current === asked) setError(errMessage(err, t('discovery.runFailed')));
+    } finally { setRunning(false); }
   }
 
   async function handleImport() {

@@ -25,7 +25,10 @@ export default function Wallboard() {
 
   const health = agents.map(agentHealth);
   const online = health.filter((h) => h === 'online' || h === 'degraded').length;
-  const healthy = a.total === 0 && !a.notSetUp;
+  // A missing source or an acknowledged problem is not "all normal", even with nothing else open.
+  const incomplete = a.total === 0 && a.missing.length > 0;
+  const onlyAcked = a.total === 0 && !incomplete && a.acknowledged > 0;
+  const healthy = a.total === 0 && !a.notSetUp && !incomplete && !onlyAcked;
   const pendingAgent = a.pendingAgentId ? agents.find((x) => x.id === a.pendingAgentId) : undefined;
   // What each domain shows: a domain on a down agent is "not served", however its own status reads.
   const byId = new Map(agents.map((x) => [x.id, x]));
@@ -49,6 +52,10 @@ export default function Wallboard() {
     banner = { tone: 'border-border-strong bg-surface-2', dot: 'bg-fg-faint', title: t('attention.statusUnknown') };
   } else if (a.notSetUp) {
     banner = { tone: 'border-border bg-surface', dot: 'bg-fg-faint', title: t('attention.notSetUp') };
+  } else if (incomplete) {
+    banner = { tone: 'border-border-strong bg-surface-2', dot: 'bg-fg-faint', title: t('attention.incomplete') };
+  } else if (onlyAcked) {
+    banner = { tone: 'border-warning-border bg-warning-soft', dot: 'bg-warning', title: t('overview.onlyAcked', { count: a.acknowledged }) };
   } else if (healthy) {
     banner = { tone: 'border-success-border bg-success-soft', dot: 'bg-success', title: t('wallboard.allNormal') };
   } else if (severe) {
@@ -79,7 +86,9 @@ export default function Wallboard() {
         {lastOk && !failing && !a.notSetUp && (
           <p className="text-xs text-fg-muted">{t('wallboard.updated', { time: formatRelativeTime(lastOk) })}</p>
         )}
-        {a.total > 0 && <div className="basis-full sm:pl-8"><AttentionChips attention={a} dim={failing} size="lg" /></div>}
+        {(a.total > 0 || a.acknowledged > 0 || (!failing && a.missing.length > 0)) && (
+          <div className="basis-full sm:pl-8"><AttentionChips attention={a} dim={failing} size="lg" acknowledge={!failing} /></div>
+        )}
       </div>
 
       {/* Dimmed while the data is stale, so nobody reads old tiles as live; hidden if nothing ever loaded. */}

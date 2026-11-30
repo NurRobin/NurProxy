@@ -23,7 +23,7 @@ interface ModalProps {
 // dialog closes just the confirmation.
 const openStack: symbol[] = [];
 
-const FOCUSABLE = 'a[href], button:not([disabled]), textarea, input, select, [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = 'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export default function Modal({ open, onClose, title, description, children, wide, footer }: ModalProps) {
   const { t } = useTranslation();
@@ -58,10 +58,15 @@ export default function Modal({ open, onClose, title, description, children, wid
         if (nodes.length === 0) return;
         const first = nodes[0];
         const last = nodes[nodes.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
+        const active = document.activeElement;
+        // Also from the panel itself (dialogs without a field focus it) or from outside it.
+        const outside = !panelRef.current.contains(active) || active === panelRef.current;
+        // The help panel lies above the dialog and keeps its own tab order.
+        if (outside && active instanceof Element && active.closest('[data-help-panel]')) return;
+        if (e.shiftKey && (active === first || outside)) {
           e.preventDefault();
           last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
+        } else if (!e.shiftKey && (active === last || (outside && active !== panelRef.current))) {
           e.preventDefault();
           first.focus();
         }
@@ -93,11 +98,12 @@ export default function Modal({ open, onClose, title, description, children, wid
   // dialogs jump up and down whenever their height changes (tab switches,
   // wizard steps, validation messages).
   // Portalled to <body> so a dialog opened inside a sticky or transformed
-  // container is not trapped under the app header.
+  // container is not trapped under the app header. An open help panel lies
+  // above the overlay on the right; the padding keeps the dialog clear of it.
   return createPortal(
     <div
       ref={overlayRef}
-      className="animate-fade-in fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-[oklch(0.15_0.01_60_/_0.55)] px-4 pb-4 pt-[8vh] backdrop-blur-[2px]"
+      className="animate-fade-in fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-[oklch(0.15_0.01_60_/_0.55)] px-4 pb-4 pt-[8vh] backdrop-blur-[2px] sm:pr-[calc(1rem+var(--help-open-w,0px))]"
       onClick={(e) => { if (e.target === overlayRef.current) onClose(); }}
     >
       <div

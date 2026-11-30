@@ -51,11 +51,11 @@ export default function DiskCertificates({ domainId, adoptedFrom, holdUntil, rel
     try {
       const res = await api.adoptCertificate(domainId, c.fingerprint ?? '', c.agent_id);
       toast.success(t('domains.diskCertAdopted', { date: formatDay(res.expires_at, i18n.language) }));
-      if (res.warning) toast.push(describeReason(t, res.warning).text, 'info');
+      if (res.warning) toast.push(describeReason(t, res.warning, 'cert').text, 'info');
       load();
       onChanged();
     } catch (err) {
-      toast.error(`${t('domains.diskCertAdoptFailed')}: ${describeReason(t, errMessage(err, '')).text}`);
+      toast.error(`${t('domains.diskCertAdoptFailed')}: ${describeReason(t, errMessage(err, ''), 'cert').text}`);
     } finally {
       setAdopting('');
     }
@@ -97,7 +97,7 @@ export default function DiskCertificates({ domainId, adoptedFrom, holdUntil, rel
                   {c.issuer ? ` · ${c.issuer}` : ''}
                 </p>
                 <p className="truncate font-mono text-fg-faint" title={c.cert_path}>{c.cert_path}</p>
-                {!c.adoptable && !used && c.reason && <p className="text-warning-fg">{describeReason(t, c.reason).text}</p>}
+                {!c.adoptable && !used && c.reason && <p className="text-warning-fg">{describeReason(t, c.reason, 'cert').text}</p>}
               </div>
               {used ? (
                 <span className="inline-flex h-8 items-center gap-1.5 text-sm font-medium text-success-fg">
@@ -106,7 +106,7 @@ export default function DiskCertificates({ domainId, adoptedFrom, holdUntil, rel
               ) : (
                 <Button size="sm" variant={c.serving && c.adoptable ? 'primary' : 'secondary'}
                   disabled={!c.adoptable || (adopting !== '' && adopting !== c.fingerprint)}
-                  title={!c.adoptable && c.reason ? describeReason(t, c.reason).text : undefined}
+                  title={!c.adoptable && c.reason ? describeReason(t, c.reason, 'cert').text : undefined}
                   loading={adopting === c.fingerprint} onClick={() => adopt(c)}>
                   {t('certs.disk.use')}
                 </Button>

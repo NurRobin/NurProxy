@@ -5,6 +5,7 @@ import type { TFunction } from 'i18next';
 import { ChevronRight, CircleAlert, Search, TriangleAlert, X } from 'lucide-react';
 import { api } from '../lib/api';
 import { effectiveAction, groupActivity, isAccess, severityOf, sinceFor, type ActivityGroup, type Severity } from '../lib/activity';
+import { latestOnly } from '../lib/latest';
 import type { AuditLogEntry } from '../lib/types';
 import { usePolling, useTick } from '../lib/usePolling';
 import { formatDateTime, formatRelativeTime } from '../lib/utils';
@@ -341,15 +342,22 @@ export default function Activity() {
   const [lastOk, setLastOk] = useState<string | null>(null);
   // How many entries the list shows; "Load more" raises it and the poll refetches that many.
   const [wanted, setWanted] = useState(PAGE);
+  // Only the newest request may fill the list: a slow answer to an older filter is dropped.
+  const [latest] = useState(latestOnly);
   useTick(30000);
 
-  const setParam = useCallback((key: string, value: string) => {
+  // One navigation per change: two setParams calls in a row both start from the
+  // same URL, so the second would bring back what the first removed.
+  const patchParams = useCallback((patch: Record<string, string>) => {
     setParams((prev) => {
       const next = new URLSearchParams(prev);
-      if (value) next.set(key, value); else next.delete(key);
+      for (const [key, value] of Object.entries(patch)) {
+        if (value) next.set(key, value); else next.delete(key);
+      }
       return next;
     }, { replace: true });
   }, [setParams]);
+  const setParam = useCallback((key: string, value: string) => patchParams({ [key]: value }), [patchParams]);
 
   // Typing filters after a short pause, so each keystroke is not a request.
   useEffect(() => {
@@ -366,13 +374,11 @@ export default function Activity() {
     else if (TYPES[type]) p.entity_type = TYPES[type].join(',');
     if (entityId) p.entity_id = entityId;
     if (q) p.q = q;
-    const since = sinceFor(range);
-    if (since) p.since = since;
     return p;
-  }, [problems, type, range, entityType, entityId, q]);
+  }, [problems, type, entityType, entityId, q]);
 
   // A new filter starts from the first page again.
-  const queryKey = JSON.stringify(query);
+  const queryKey = `${JSON.stringify(query)} ${range}`;
   const [shownKey, setShownKey] = useState(queryKey);
   if (shownKey !== queryKey) {
     setShownKey(queryKey);
@@ -382,7 +388,9 @@ export default function Activity() {
 
   const fetchLog = useCallback(async () => {
     try {
-      const res = await api.getAuditLog({ ...query, limit: String(wanted), offset: '0' });
+      // "Last hour" counts from now on every fetch, not from when the filter was chosen.
+      const since = sinceFor(range);
+      const res = await latest(api.getAuditLog({ ...query, ...(since ? { since } : {}), limit: String(wanted), offset: '0' }));
       // An older orchestrator ignores ?access, so the filter is applied here as well.
       const list = res.entries ?? [];
       // Under "Only problems" a line shows and counts only problem entries,
@@ -397,7 +405,7 @@ export default function Activity() {
     } finally {
       setLoaded(true);
     }
-  }, [query, wanted, type, problems]);
+  }, [latest, query, range, wanted, type, problems]);
   usePolling(fetchLog, 30000);
 
   const loadingMore = loaded && entries.length < Math.min(wanted, total);
@@ -441,7 +449,7 @@ export default function Activity() {
         <p className="flex items-center gap-2 text-sm text-fg-muted">
           <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft px-2.5 py-0.5 font-medium text-accent">
             {t('activity.only', { name: objectName })}
-            <button type="button" onClick={() => { setParam('entity_id', ''); setParam('entity_type', ''); }} aria-label={t('activity.clearObject')} className="-mr-1 rounded-full p-0.5 hover:bg-accent/10">
+            <button type="button" onClick={() => patchParams({ entity_id: '', entity_type: '' })} aria-label={t('activity.clearObject')} className="-mr-1 rounded-full p-0.5 hover:bg-accent/10">
               <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           </span>

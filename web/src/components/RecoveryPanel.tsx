@@ -530,7 +530,7 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
         <p className="mt-4 text-sm text-fg-muted">{t('common.loading')}</p>
       ) : (
         <>
-          {activeDiagnostics.length === 0 && !managedBreaker?.open && !managedLeftovers && !quiet && (
+          {activeDiagnostics.length === 0 && !managedBreaker?.open && !managedLeftovers && !quiet && !loadError && (
             <div className="mt-4 flex gap-2.5 text-sm">
               <CircleCheck className="mt-0.5 h-4 w-4 flex-shrink-0 text-success-fg" aria-hidden="true" />
               <p className="min-w-0 font-medium text-fg">{t('recovery.noProblems')}</p>

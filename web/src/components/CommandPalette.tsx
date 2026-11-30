@@ -7,6 +7,7 @@ import { useTheme } from '../lib/theme-context';
 import { useUIVariant, UI_VARIANTS } from '../lib/ui-variant-context';
 import { NAV } from '../shells/nav';
 import { TOPICS } from '../lib/wiki';
+import { flushPendingDeletes } from '../lib/undo';
 import { cn } from '../lib/cn';
 import { api } from '../lib/api';
 import { domainFqdn } from '../lib/utils';
@@ -109,7 +110,7 @@ export default function CommandPalette() {
     { id: 'set:sync', label: t('palette.syncInterval'), group: 'settings', icon: <RefreshCw className={iconCls} />, run: () => navigate('/settings#sync'), keys: ['sync', 'reconcile', 'reconciler', 'abgleich', 'interval', 'intervall'] },
     { id: 'set:repair', label: t('settings.safeAutoRepair'), group: 'settings', icon: <Wrench className={iconCls} />, run: () => navigate('/settings#repair'), keys: ['repair', 'reparatur', 'auto repair', 'automatisch', 'self-heal'] },
     { id: 'set:backup', label: t('palette.backup'), group: 'settings', icon: <ServerCog className={iconCls} />, run: () => navigate('/settings#system'), keys: ['backup', 'sicherung', 'datensicherung', 'version', 'system', 'health', 'status'] },
-    { id: 'sign-out', label: t('palette.signOut'), group: 'settings', icon: <LogOut className={iconCls} />, run: () => { api.logout().catch(() => undefined).finally(() => window.location.assign('/')); }, keys: ['logout', 'sign out', 'abmelden'] },
+    { id: 'sign-out', label: t('palette.signOut'), group: 'settings', icon: <LogOut className={iconCls} />, run: () => { flushPendingDeletes(); api.logout().catch(() => undefined).finally(() => window.location.assign('/')); }, keys: ['logout', 'sign out', 'abmelden'] },
     { id: 'theme', label: t('palette.toggleTheme'), group: 'appearance', icon: <SunMoon className={iconCls} />, run: toggleTheme },
     ...UI_VARIANTS.filter((v) => v.id !== variant).map((v): Cmd => ({
       id: `variant:${v.id}`, label: t('palette.switchTo', { name: t(`appearanceVariants.${v.id}.name`) }), group: 'appearance',

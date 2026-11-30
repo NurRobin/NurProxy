@@ -14,6 +14,7 @@ import BrandMark from '../components/BrandMark';
 import MultiSelect from '../components/MultiSelect';
 import { AddAgentBody, ApproveAgentDialog } from '../components/AddAgentPanel';
 import { useHelp } from '../components/help-context';
+import { errMessage } from '../components/toast-context';
 
 interface SetupWizardProps {
   onComplete: () => void;
@@ -86,6 +87,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
   const [selectedZones, setSelectedZones] = useState<Set<string>>(new Set());
   const [provSaveLoading, setProvSaveLoading] = useState(false);
   const [provError, setProvError] = useState('');
+  const [createdProvider, setCreatedProvider] = useState<{ id: string; token: string } | null>(null);
   const [zonesCreated, setZonesCreated] = useState<string[]>([]);
   const [provStep, setProvStep] = useState<'token' | 'zones' | 'saved'>('token');
   const provType = 'cloudflare';
@@ -211,7 +213,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
         setProvTestError(t('setup.noZones'));
       }
     } catch (err) {
-      setProvTestError(err instanceof Error ? err.message.replace(/^API error \d+:\s*/, '') : t('setup.connFailed'));
+      setProvTestError(errMessage(err, t('setup.connFailed')));
     } finally {
       setProvTestLoading(false);
     }
@@ -228,13 +230,17 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
       const known = new Set((await api.listAllZones()).map((z) => z.external_id));
       const fresh = chosen.filter((z) => !known.has(z.external_id));
       if (fresh.length > 0) {
-        const provider = await api.createProvider({ type: provType, name: provType, config: { api_token: provApiToken } });
+        // A retry after the zones failed reuses the provider the first attempt created.
+        const provider = createdProvider?.token === provApiToken
+          ? createdProvider
+          : { id: (await api.createProvider({ type: provType, name: provType, config: { api_token: provApiToken } })).id, token: provApiToken };
+        setCreatedProvider(provider);
         await api.createZonesBatch({ provider_id: provider.id, zones: fresh });
       }
       setZonesCreated(chosen.map((z) => z.name));
       setProvStep('saved');
     } catch (err) {
-      setProvError(err instanceof Error ? err.message.replace(/^API error \d+:\s*/, '') : t('setup.saveFailed'));
+      setProvError(errMessage(err, t('setup.saveFailed')));
     } finally {
       setProvSaveLoading(false);
     }
@@ -255,7 +261,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
       setAcmeSaved(email);
       goNext();
     } catch (err) {
-      setAcmeError(err instanceof Error ? err.message.replace(/^API error \d+:\s*/, '') : t('setup.saveFailed'));
+      setAcmeError(errMessage(err, t('setup.saveFailed')));
     } finally {
       setAcmeSaving(false);
     }

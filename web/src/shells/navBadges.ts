@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { attentionParts, useAttention } from '../lib/attention';
+import { attentionParts, missingSources, useAttention } from '../lib/attention';
 
 export interface NavBadgeInfo {
   count: number | '?';
@@ -24,6 +24,7 @@ export function useNavBadges(): Record<string, NavBadgeInfo> {
   const join = (parts: (string | false)[]) => parts.filter(Boolean).join(', ');
 
   if (a.unknown) badges['/'] = { count: '?', tone: 'neutral', label: t('attention.statusUnknown') };
+  else if (a.missing.length > 0) badges['/'] = { count: '?', tone: 'neutral', label: `${t('attention.incomplete')} · ${t('attention.notLoaded', { what: missingSources(a, t) })}` };
 
   const agentKeys = ['agents-offline', 'proxy-down', 'agent-errors', 'agent-problems', 'cant-apply', 'agents-limited'];
   const agentCount = agentKeys.reduce((sum, k) => sum + n(k), 0) + a.pendingAgents;
