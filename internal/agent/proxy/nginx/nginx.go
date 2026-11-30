@@ -570,16 +570,22 @@ func (b *Backend) InstallCerts(ctx context.Context, certs []proxy.CertBundle) er
 			slog.Int("bundles", len(certs)))
 		return nil
 	}
+	changed := 0
 	for _, c := range certs {
 		paths, err := b.certs.Install(certstore.Bundle{Host: c.Host, CertPEM: c.CertPEM, KeyPEM: c.KeyPEM, MaterializePlain: c.MaterializeKey})
 		if err != nil {
 			return proxy.NewFailure(proxy.KindNginx, proxy.FailurePhaseCertInstall, err.Error(), err)
 		}
+		if !paths.Changed {
+			continue
+		}
+		changed++
 		slog.InfoContext(ctx, "nginx: installed central cert bundle",
 			slog.String("host", c.Host),
 			slog.String("cert_path", paths.CertPath),
 			slog.Bool("key_encrypted_at_rest", paths.Encrypted))
 	}
+	slog.InfoContext(ctx, "nginx: central cert bundles checked", slog.Int("bundles", len(certs)), slog.Int("changed", changed))
 	return nil
 }
 

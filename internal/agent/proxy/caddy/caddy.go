@@ -455,6 +455,7 @@ func (b *Backend) InstallCerts(ctx context.Context, certs []proxy.CertBundle) er
 			slog.Int("bundles", len(certs)))
 		return nil
 	}
+	changed := 0
 	for _, c := range certs {
 		paths, err := b.certs.Install(certstore.Bundle{
 			Host:             c.Host,
@@ -465,11 +466,16 @@ func (b *Backend) InstallCerts(ctx context.Context, certs []proxy.CertBundle) er
 		if err != nil {
 			return fmt.Errorf("installing cert for %q: %w", c.Host, err)
 		}
+		if !paths.Changed {
+			continue
+		}
+		changed++
 		slog.InfoContext(ctx, "caddy: installed central cert bundle",
 			slog.String("host", c.Host),
 			slog.String("cert_path", paths.CertPath),
 			slog.Bool("key_encrypted_at_rest", paths.Encrypted))
 	}
+	slog.InfoContext(ctx, "caddy: central cert bundles checked", slog.Int("bundles", len(certs)), slog.Int("changed", changed))
 	return nil
 }
 

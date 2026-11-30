@@ -17,13 +17,17 @@
 package certstore
 
 import (
+	"bytes"
+	"crypto/subtle"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/NurRobin/NurProxy/internal/shared/crypto"
 )
@@ -101,6 +105,9 @@ type InstalledPaths struct {
 	// Encrypted reports whether the key on disk is AES-256-GCM ciphertext (true) or
 	// plaintext PEM (false, when no at-rest key was configured).
 	Encrypted bool
+	// Changed reports whether Install wrote anything. An identical bundle
+	// already on disk is left alone.
+	Changed bool
 }
 
 // Store writes cert bundles into a directory, encrypting private keys at rest with
@@ -110,6 +117,27 @@ type InstalledPaths struct {
 type Store struct {
 	dir        string
 	encryptKey []byte
+
+	// stampsMu guards stamps: per installed host, what its cert and key files
+	// looked like right after Install, for Verify.
+	stampsMu sync.Mutex
+	stamps   map[string]hostStamp
+}
+
+// fileStamp is what stat says about a file: enough to notice that it was
+// replaced, rewritten or removed without reading it.
+type fileStamp struct {
+	info os.FileInfo
+}
+
+func (a fileStamp) same(b fileStamp) bool {
+	return os.SameFile(a.info, b.info) && a.info.Size() == b.info.Size() && a.info.ModTime().Equal(b.info.ModTime())
+}
+
+type hostStamp struct {
+	cert, key fileStamp
+	certPath  string
+	keyPath   string
 }
 
 // New constructs a Store rooted at dir. encryptKey is the agent-local AES-256 key
@@ -148,22 +176,34 @@ func (s *Store) Install(b Bundle) (InstalledPaths, error) {
 
 	encrypted := len(s.encryptKey) > 0
 	keyName := base + keyPlainSuffix
-	keyBytes := b.KeyPEM
 	if encrypted {
 		keyName = base + keySuffix
-		ct, err := crypto.Encrypt(s.encryptKey, b.KeyPEM)
-		if err != nil {
-			return InstalledPaths{}, fmt.Errorf("certstore: encrypting key for %q: %w", b.Host, err)
-		}
-		keyBytes = ct
 	}
 	keyPath := filepath.Join(s.dir, keyName)
+	changed := false
 
-	if err := writeAtomic(certPath, b.CertPEM, certMode); err != nil {
-		return InstalledPaths{}, fmt.Errorf("certstore: writing cert for %q: %w", b.Host, err)
+	// The cert is public: compare bytes. The key is encrypted with a fresh
+	// nonce each time, so the stored one is decrypted and compared in
+	// constant time; nothing derived from the plaintext is kept on disk.
+	if !sameFile(certPath, b.CertPEM, certMode, false) {
+		if err := writeAtomic(certPath, b.CertPEM, certMode); err != nil {
+			return InstalledPaths{}, fmt.Errorf("certstore: writing cert for %q: %w", b.Host, err)
+		}
+		changed = true
 	}
-	if err := writeAtomic(keyPath, keyBytes, keyMode); err != nil {
-		return InstalledPaths{}, fmt.Errorf("certstore: writing key for %q: %w", b.Host, err)
+	if !s.sameKey(keyPath, b.KeyPEM) {
+		keyBytes := b.KeyPEM
+		if encrypted {
+			ct, err := crypto.Encrypt(s.encryptKey, b.KeyPEM)
+			if err != nil {
+				return InstalledPaths{}, fmt.Errorf("certstore: encrypting key for %q: %w", b.Host, err)
+			}
+			keyBytes = ct
+		}
+		if err := writeAtomic(keyPath, keyBytes, keyMode); err != nil {
+			return InstalledPaths{}, fmt.Errorf("certstore: writing key for %q: %w", b.Host, err)
+		}
+		changed = true
 	}
 
 	// Cert-only hosts (§7) have no rendered vhost to materialize the plaintext key,
@@ -180,13 +220,126 @@ func (s *Store) Install(b Bundle) (InstalledPaths, error) {
 			refresh = true
 		}
 	}
-	if refresh {
+	if refresh && !sameFile(plainPath, b.KeyPEM, keyMode, true) {
 		if err := writeAtomic(plainPath, b.KeyPEM, keyMode); err != nil {
 			return InstalledPaths{}, fmt.Errorf("certstore: materializing plaintext key for %q: %w", b.Host, err)
 		}
+		changed = true
 	}
 
-	return InstalledPaths{CertPath: certPath, KeyPath: keyPath, Encrypted: encrypted}, nil
+	s.stamp(b.Host, certPath, keyPath)
+	return InstalledPaths{CertPath: certPath, KeyPath: keyPath, Encrypted: encrypted, Changed: changed}, nil
+}
+
+// sameKey reports whether the key stored at path is keyPEM.
+func (s *Store) sameKey(path string, keyPEM []byte) bool {
+	if len(s.encryptKey) == 0 {
+		return sameFile(path, keyPEM, keyMode, true)
+	}
+	if !modeIs(path, keyMode) {
+		return false
+	}
+	ct, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	pt, err := crypto.Decrypt(s.encryptKey, ct)
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare(pt, keyPEM) == 1
+}
+
+// sameFile reports whether path is a regular file with mode holding exactly
+// want. secret compares in constant time.
+func sameFile(path string, want []byte, mode os.FileMode, secret bool) bool {
+	if !modeIs(path, mode) {
+		return false
+	}
+	have, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	if secret {
+		return subtle.ConstantTimeCompare(have, want) == 1
+	}
+	return bytes.Equal(have, want)
+}
+
+func modeIs(path string, mode os.FileMode) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular() && info.Mode().Perm() == mode
+}
+
+func statFile(path string) (fileStamp, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return fileStamp{}, false
+	}
+	return fileStamp{info: info}, true
+}
+
+// stamp records what host's files look like now, for Verify.
+func (s *Store) stamp(host, certPath, keyPath string) {
+	cert, okCert := statFile(certPath)
+	key, okKey := statFile(keyPath)
+	s.stampsMu.Lock()
+	defer s.stampsMu.Unlock()
+	if !okCert || !okKey {
+		delete(s.stamps, host)
+		return
+	}
+	if s.stamps == nil {
+		s.stamps = map[string]hostStamp{}
+	}
+	s.stamps[host] = hostStamp{cert: cert, key: key, certPath: certPath, keyPath: keyPath}
+}
+
+// Stamp records what the cert and key files of hosts look like now, for
+// Verify. Another Store on the same directory may have written them (each
+// file backend holds its own Store). A host whose files cannot be stat'ed is
+// not stamped and so never reported.
+func (s *Store) Stamp(hosts []string) {
+	encrypted := len(s.encryptKey) > 0
+	for _, h := range hosts {
+		base := SanitizeHost(h)
+		keyName := base + keyPlainSuffix
+		if encrypted {
+			keyName = base + keySuffix
+		}
+		s.stamp(h, filepath.Join(s.dir, base+certSuffix), filepath.Join(s.dir, keyName))
+	}
+}
+
+// Verify reports, sorted, the hosts among hosts whose cert or key file is
+// missing or changed since this store last installed it. It only stats the
+// files. A host not installed or stamped through this Store is not checked.
+func (s *Store) Verify(hosts []string) []string {
+	s.stampsMu.Lock()
+	want := make(map[string]hostStamp, len(hosts))
+	for _, h := range hosts {
+		if st, ok := s.stamps[h]; ok {
+			want[h] = st
+		}
+	}
+	s.stampsMu.Unlock()
+	var bad []string
+	for h, st := range want {
+		cert, okCert := statFile(st.certPath)
+		key, okKey := statFile(st.keyPath)
+		if !okCert || !okKey || !cert.same(st.cert) || !key.same(st.key) {
+			bad = append(bad, h)
+		}
+	}
+	slices.Sort(bad)
+	return bad
+}
+
+// forget drops host's stamp after its files were removed.
+func (s *Store) forget(host string) {
+	s.stampsMu.Lock()
+	delete(s.stamps, host)
+	s.stampsMu.Unlock()
 }
 
 func (s *Store) InstallRecoveryBundle(b Bundle, write RecoveryWriteFunc) error {
@@ -287,8 +440,10 @@ func (s *Store) CertPaths(host string) (ProxyPaths, error) {
 		return ProxyPaths{}, err
 	}
 	plainPath := filepath.Join(s.dir, base+keyMaterializedSuffix)
-	if err := writeAtomic(plainPath, plain, keyMode); err != nil {
-		return ProxyPaths{}, fmt.Errorf("certstore: materializing plaintext key for %q: %w", host, err)
+	if !sameFile(plainPath, plain, keyMode, true) {
+		if err := writeAtomic(plainPath, plain, keyMode); err != nil {
+			return ProxyPaths{}, fmt.Errorf("certstore: materializing plaintext key for %q: %w", host, err)
+		}
 	}
 	return ProxyPaths{CertPath: certPath, KeyPath: plainPath}, nil
 }
@@ -467,6 +622,7 @@ func (s *Store) Remove(host string) error {
 	if s.dir == "" {
 		return nil
 	}
+	s.forget(host)
 	base := SanitizeHost(host)
 	var firstErr error
 	for _, suffix := range []string{certSuffix, keySuffix, keyPlainSuffix, keyMaterializedSuffix} {
@@ -491,6 +647,13 @@ func (s *Store) Prune(keepHosts []string) (int, error) {
 	for _, h := range keepHosts {
 		keep[SanitizeHost(h)] = struct{}{}
 	}
+	s.stampsMu.Lock()
+	for h := range s.stamps {
+		if _, ok := keep[SanitizeHost(h)]; !ok {
+			delete(s.stamps, h)
+		}
+	}
+	s.stampsMu.Unlock()
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		if os.IsNotExist(err) {
