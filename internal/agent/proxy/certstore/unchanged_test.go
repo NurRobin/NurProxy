@@ -191,3 +191,51 @@ func TestStampFromAnotherStore(t *testing.T) {
 		t.Fatalf("Verify after key removal = %v", got)
 	}
 }
+
+// With an at-rest key the proxy loads the materialized <host>.key.plain, not
+// the stored ciphertext: Stamp and Verify cover it when it exists.
+func TestVerifyMaterializedKey(t *testing.T) {
+	cases := []struct {
+		name        string
+		materialize bool
+		damage      func(t *testing.T, plain string)
+		want        []string
+	}{
+		{"untouched", true, func(*testing.T, string) {}, nil},
+		{"materialized key deleted", true, func(t *testing.T, plain string) { mustRemove(t, plain) }, []string{"a.example.com"}},
+		{"materialized key edited", true, func(t *testing.T, plain string) {
+			if err := os.WriteFile(plain, []byte("edited-longer-key-material"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{"a.example.com"}},
+		{"never materialized", false, func(*testing.T, string) {}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			k, err := crypto.GenerateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := New(t.TempDir(), k)
+			if _, err := s.Install(Bundle{Host: "a.example.com", CertPEM: []byte("cert-a"), KeyPEM: []byte("key-a")}); err != nil {
+				t.Fatal(err)
+			}
+			plain := filepath.Join(s.Dir(), "a.example.com.key.plain")
+			if tc.materialize {
+				// The renderer materializes the key after the install.
+				pp, err := s.CertPaths("a.example.com")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if pp.KeyPath != plain {
+					t.Fatalf("proxy key path %s, want %s", pp.KeyPath, plain)
+				}
+			}
+			s.Stamp([]string{"a.example.com"})
+			tc.damage(t, plain)
+			if got := s.Verify([]string{"a.example.com"}); !slices.Equal(got, tc.want) {
+				t.Fatalf("Verify = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

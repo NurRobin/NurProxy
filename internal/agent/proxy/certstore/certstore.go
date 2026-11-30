@@ -138,6 +138,10 @@ type hostStamp struct {
 	cert, key fileStamp
 	certPath  string
 	keyPath   string
+	// plain is the materialized key the proxy reads (<host>.key.plain),
+	// stamped when it existed; plainPath is empty otherwise.
+	plain     fileStamp
+	plainPath string
 }
 
 // New constructs a Store rooted at dir. encryptKey is the agent-local AES-256 key
@@ -279,10 +283,17 @@ func statFile(path string) (fileStamp, bool) {
 	return fileStamp{info: info}, true
 }
 
-// stamp records what host's files look like now, for Verify.
+// stamp records what host's files look like now, for Verify: the cert, the
+// stored key and, when it exists, the materialized key a proxy loads.
 func (s *Store) stamp(host, certPath, keyPath string) {
 	cert, okCert := statFile(certPath)
 	key, okKey := statFile(keyPath)
+	st := hostStamp{cert: cert, key: key, certPath: certPath, keyPath: keyPath}
+	if plainPath := filepath.Join(s.dir, SanitizeHost(host)+keyMaterializedSuffix); plainPath != keyPath {
+		if plain, ok := statFile(plainPath); ok {
+			st.plain, st.plainPath = plain, plainPath
+		}
+	}
 	s.stampsMu.Lock()
 	defer s.stampsMu.Unlock()
 	if !okCert || !okKey {
@@ -292,7 +303,7 @@ func (s *Store) stamp(host, certPath, keyPath string) {
 	if s.stamps == nil {
 		s.stamps = map[string]hostStamp{}
 	}
-	s.stamps[host] = hostStamp{cert: cert, key: key, certPath: certPath, keyPath: keyPath}
+	s.stamps[host] = st
 }
 
 // Stamp records what the cert and key files of hosts look like now, for
@@ -311,8 +322,9 @@ func (s *Store) Stamp(hosts []string) {
 	}
 }
 
-// Verify reports, sorted, the hosts among hosts whose cert or key file is
-// missing or changed since this store last installed it. It only stats the
+// Verify reports, sorted, the hosts among hosts whose cert or key file, or
+// the materialized key a proxy loads when it was there at the stamp, is
+// missing or changed since this store last installed or stamped it. It only stats the
 // files. A host not installed or stamped through this Store is not checked.
 func (s *Store) Verify(hosts []string) []string {
 	s.stampsMu.Lock()
@@ -329,6 +341,12 @@ func (s *Store) Verify(hosts []string) []string {
 		key, okKey := statFile(st.keyPath)
 		if !okCert || !okKey || !cert.same(st.cert) || !key.same(st.key) {
 			bad = append(bad, h)
+			continue
+		}
+		if st.plainPath != "" {
+			if plain, ok := statFile(st.plainPath); !ok || !plain.same(st.plain) {
+				bad = append(bad, h)
+			}
 		}
 	}
 	slices.Sort(bad)
