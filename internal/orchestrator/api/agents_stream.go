@@ -186,6 +186,9 @@ func (s *Server) handleAgentRoutesAck(w http.ResponseWriter, r *http.Request) {
 	// The agent answered either way, so a held-back change may go out. A
 	// result that could not be stored is not re-pushed here: with the
 	// database failing that would loop; the next reconcile tick converges it.
+	if req.ApplyError != "" {
+		log.Printf("ack: agent %s: apply not clean: %s", id, req.ApplyError)
+	}
 	err := s.applyRoutesAck(r, id, req.Reports)
 	if t, ok := s.pusher.(routePushTracker); ok {
 		t.NoteRoutesAck(id, req)

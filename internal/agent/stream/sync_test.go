@@ -70,6 +70,42 @@ func TestRevisionReachesAckAndHeartbeat(t *testing.T) {
 	}
 }
 
+// An apply whose agent-level step failed while every artifact report is
+// clean says so in the ACK, so the orchestrator backs off instead of taking
+// it for a clean apply; with a report error the ACK needs no extra field.
+func TestAckCarriesStepFailure(t *testing.T) {
+	cases := []struct {
+		name      string
+		pruneErr  error
+		applyErr  error
+		wantError string
+	}{
+		{"clean", nil, nil, ""},
+		{"prune failed, reports clean", errors.New("permission denied"), nil, "proxy apply step failed: prune"},
+		{"report error", nil, errors.New("nginx -t failed"), ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, acks := ackSink(t)
+			be := &fileBackend{path: filepath.Join(t.TempDir(), "app.conf"), content: "server {}", pruneErr: tc.pruneErr, applyErr: tc.applyErr}
+			c := New(ts.URL, "agent-1", "tok", be, health.New()).WithRevisions(true)
+			data, _ := json.Marshal(proxymodel.IntentSet{Intents: []proxymodel.RouteIntent{nginxIntent("app.example.com")}})
+			c.handleEventID(context.Background(), "routes", string(data), "rev-1")
+			ack := <-acks
+			if ack.ApplyError != tc.wantError {
+				t.Fatalf("ApplyError = %q, want %q", ack.ApplyError, tc.wantError)
+			}
+			wantApplied := "rev-1"
+			if tc.pruneErr != nil || tc.applyErr != nil {
+				wantApplied = ""
+			}
+			if got := c.SyncState().AppliedRevision; got != wantApplied {
+				t.Fatalf("applied revision = %q, want %q", got, wantApplied)
+			}
+		})
+	}
+}
+
 // The parser takes the "id:" line of an event and does not carry it over to
 // the next event.
 func TestStreamReadsEventID(t *testing.T) {

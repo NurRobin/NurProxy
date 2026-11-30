@@ -1207,6 +1207,13 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 	// included); only a clean apply may seed the suppression gate (a failed one
 	// must retry on the next push, even an identical one).
 	clean := certsOK
+	// failedSteps names the agent-level steps that failed. Their errors are
+	// in no artifact report, so the ACK carries them as ApplyError: the
+	// orchestrator must not take this apply for a clean one.
+	var failedSteps []string
+	if !certsOK {
+		failedSteps = append(failedSteps, "certificate install")
+	}
 
 	// Ensure the server exists first (creates the config path), then clear, then
 	// add — so clearing doesn't hit a not-yet-created path on a fresh Caddy. These
@@ -1216,6 +1223,7 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 		log.Printf("Stream: failed to ensure server: %v", err)
 		c.observeRecovery(ctx, err)
 		clean = false
+		failedSteps = append(failedSteps, "ensure server")
 		if c.health != nil {
 			c.health.SetCaddyRunning(false)
 			c.health.SetError(fmt.Sprintf("Caddy could not start its HTTP server (ports 80/443 in use?): %v", err))
@@ -1229,6 +1237,7 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 		log.Printf("Stream: failed to clear routes: %v", err)
 		c.observeRecovery(ctx, err)
 		clean = false
+		failedSteps = append(failedSteps, "clear routes")
 	}
 
 	// Configure the server's TLS strategy from each host's policy (§7): central
@@ -1240,6 +1249,7 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 	// covers TLS).
 	if !c.applyServerTLS(ctx, intents) {
 		clean = false
+		failedSteps = append(failedSteps, "server TLS")
 	}
 
 	// caddyKept collects the targets of successfully-applied built-in-Caddy routes so
@@ -1286,6 +1296,7 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 			log.Printf("Stream: prune of orphaned vhosts failed: %v", err)
 			c.observeRecovery(ctx, err)
 			clean = false
+			failedSteps = append(failedSteps, "prune")
 		} else if n > 0 {
 			log.Printf("Stream: pruned %d orphaned vhost(s)", n)
 		}
@@ -1342,6 +1353,7 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 			log.Printf("Stream: prune of orphaned vhosts failed: %v", err)
 			c.observeRecovery(ctx, err)
 			clean = false
+			failedSteps = append(failedSteps, "prune")
 		} else if n > 0 {
 			log.Printf("Stream: pruned %d orphaned vhost(s)", n)
 		}
@@ -1374,7 +1386,18 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 	c.setApplied(rev, certHosts, clean && reportsClean(reports))
 
 	log.Printf("Stream: applied %d/%d intents", applied, len(intents))
-	c.sendAckRev(ctx, reports, rev)
+	c.sendAckErr(ctx, reports, rev, stepsError(failedSteps, reports))
+}
+
+// stepsError is the ApplyError of an apply whose agent-level steps failed
+// while every artifact report is clean; empty otherwise (a report error
+// already marks the apply failed). It names only the steps, so the same
+// failure always gives the same text.
+func stepsError(steps []string, reports []proxymodel.ArtifactReport) string {
+	if len(steps) == 0 || !reportsClean(reports) {
+		return ""
+	}
+	return "proxy apply step failed: " + strings.Join(steps, ", ")
 }
 
 func desiredTarget(info proxy.Info, host string) proxy.Target {
@@ -1552,7 +1575,13 @@ func checksum(content string) string {
 // per-artifact errors of the push with revision rev to the orchestrator in
 // one atomic apply-ACK (§3/B1).
 func (c *Client) sendAckRev(ctx context.Context, reports []proxymodel.ArtifactReport, rev string) {
-	body, err := json.Marshal(proxymodel.ApplyAck{Reports: reports, Revision: rev})
+	c.sendAckErr(ctx, reports, rev, "")
+}
+
+// sendAckErr is sendAckRev with an apply-level error outside the reports
+// (proxymodel.ApplyAck.ApplyError).
+func (c *Client) sendAckErr(ctx context.Context, reports []proxymodel.ArtifactReport, rev, applyErr string) {
+	body, err := json.Marshal(proxymodel.ApplyAck{Reports: reports, Revision: rev, ApplyError: applyErr})
 	if err != nil {
 		return
 	}
