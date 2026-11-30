@@ -63,6 +63,7 @@ type pushWorker struct {
 	inflight  bool      // the last push was not acknowledged yet
 	sentAt    time.Time // when the push in flight went out
 	seq       uint64    // counts pushes, so a failed one only clears its own in-flight mark
+	requests  uint64    // counts schedule calls; a wake without a new one changes no timer
 }
 
 func newPushScheduler(push func(agentID string) bool) *pushScheduler {
@@ -110,6 +111,7 @@ func (s *pushScheduler) schedule(agentID string, immediate bool) bool {
 		go s.run(s.ctx, w)
 	}
 	w.pending = true
+	w.requests++
 	if immediate {
 		w.immediate = true
 		w.inflight = false
@@ -172,6 +174,7 @@ func (s *pushScheduler) run(ctx context.Context, w *pushWorker) {
 // waitPending blocks until a push is requested. It returns false when the
 // worker should end: the context is done, or it idled out and was removed.
 func (s *pushScheduler) waitPending(ctx context.Context, w *pushWorker) bool {
+	var idle <-chan time.Time
 	for {
 		s.mu.Lock()
 		pending := w.pending
@@ -179,11 +182,15 @@ func (s *pushScheduler) waitPending(ctx context.Context, w *pushWorker) bool {
 		if pending {
 			return true
 		}
+		if idle == nil {
+			idle = s.clk.After(s.idle)
+		}
 		select {
 		case <-ctx.Done():
 			return false
 		case <-w.wake:
-		case <-s.clk.After(s.idle):
+		case <-idle:
+			idle = nil
 			s.mu.Lock()
 			if !w.pending && s.workers[w.agentID] == w {
 				delete(s.workers, w.agentID)
@@ -196,26 +203,32 @@ func (s *pushScheduler) waitPending(ctx context.Context, w *pushWorker) bool {
 }
 
 // coalesce waits until no request came for debounce, at most maxDelay from
-// its start. An immediate request ends the wait.
+// its start. An immediate request ends the wait; a wake without a new request
+// (an ACK, a leftover signal) keeps the current timer.
 func (s *pushScheduler) coalesce(ctx context.Context, w *pushWorker) bool {
 	start := s.clk.Now()
+	var timer <-chan time.Time
+	var seen uint64
 	for {
 		s.mu.Lock()
-		immediate := w.immediate
+		immediate, requests := w.immediate, w.requests
 		s.mu.Unlock()
 		if immediate {
 			return true
 		}
-		wait := min(s.debounce, s.maxDelay-s.clk.Now().Sub(start))
-		if wait <= 0 {
-			return true
+		if timer == nil || requests != seen {
+			seen = requests
+			wait := min(s.debounce, s.maxDelay-s.clk.Now().Sub(start))
+			if wait <= 0 {
+				return true
+			}
+			timer = s.clk.After(wait)
 		}
 		select {
 		case <-ctx.Done():
 			return false
 		case <-w.wake:
-			// Another request (or an ACK): restart the debounce.
-		case <-s.clk.After(wait):
+		case <-timer:
 			return true
 		}
 	}
@@ -224,20 +237,29 @@ func (s *pushScheduler) coalesce(ctx context.Context, w *pushWorker) bool {
 // waitInflight holds the next push while the previous one is unacknowledged,
 // at most ackWait after that push went out.
 func (s *pushScheduler) waitInflight(ctx context.Context, w *pushWorker) bool {
+	var timer <-chan time.Time
+	var seen uint64
 	for {
 		s.mu.Lock()
 		busy := w.inflight && !w.immediate
 		deadline := w.sentAt.Add(s.ackWait)
+		requests := w.requests
 		s.mu.Unlock()
 		left := deadline.Sub(s.clk.Now())
 		if !busy || left <= 0 {
 			return true
 		}
+		// Same rule as coalesce: only a new request re-arms the timer.
+		if timer == nil || requests != seen {
+			seen = requests
+			timer = s.clk.After(left)
+		}
 		select {
 		case <-ctx.Done():
 			return false
 		case <-w.wake:
-		case <-s.clk.After(left):
+		case <-timer:
+			return true
 		}
 	}
 }
