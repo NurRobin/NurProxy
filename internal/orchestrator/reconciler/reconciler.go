@@ -98,6 +98,8 @@ type Reconciler struct {
 
 	// pushes coalesces stream pushes per agent while the loop runs.
 	pushes *pushScheduler
+	// sync tracks which desired state each agent runs (pushgate.go).
+	sync syncTracker
 }
 
 func (r *Reconciler) SetApplyAuthority(authority interface {
@@ -122,27 +124,22 @@ func New(database *db.DB, agentClient AgentClient, interval time.Duration) *Reco
 	return r
 }
 
-// pushFromWorker is the push a coalescing worker runs.
-func (r *Reconciler) pushFromWorker(agentID string) bool {
+// pushFromWorker is the push a coalescing worker runs. It reports whether a
+// stream took it and the revision it carried.
+func (r *Reconciler) pushFromWorker(agentID string) (bool, string) {
 	if r.hub == nil || !r.hub.Connected(agentID) {
-		return false
+		return false, ""
 	}
 	agent, err := r.db.GetAgent(agentID)
 	if err != nil {
 		log.Printf("reconciler: push to agent %s: %v", agentID, err)
-		return false
+		return false, ""
 	}
-	published, err := r.pushAgent(agent)
+	published, rev, err := r.pushAgent(agent)
 	if err != nil {
 		log.Printf("reconciler: push to agent %s: %v", agentID, err)
 	}
-	return published
-}
-
-// NoteRoutesAck tells the agent's push worker that the agent acknowledged a
-// push, so a held-back change goes out now instead of after pushAckWait.
-func (r *Reconciler) NoteRoutesAck(agentID string) {
-	r.pushes.acked(agentID)
+	return published, rev
 }
 
 // SetDryRunDNS toggles DNS sandbox mode. When on, the reconciler wraps every
@@ -177,6 +174,7 @@ func (r *Reconciler) SetHub(hub RouteHub) {
 // worker, which coalesces bursts and returns nil at once; otherwise it is
 // built and published before returning.
 func (r *Reconciler) PushAgentRoutes(agentID string) error {
+	r.markDirty(agentID)
 	if r.hub == nil || !r.hub.Connected(agentID) {
 		return nil
 	}
@@ -189,6 +187,7 @@ func (r *Reconciler) PushAgentRoutes(agentID string) error {
 // PushAgentRoutesNow is PushAgentRoutes without the coalescing delay, for an
 // agent whose stream just (re)connected and has nothing applied from it yet.
 func (r *Reconciler) PushAgentRoutesNow(agentID string) error {
+	r.markDirty(agentID)
 	if r.hub == nil || !r.hub.Connected(agentID) {
 		return nil
 	}
@@ -204,45 +203,83 @@ func (r *Reconciler) pushAgentNow(agentID string) error {
 	if err != nil {
 		return fmt.Errorf("loading agent %s: %w", agentID, err)
 	}
-	_, err = r.pushAgent(agent)
+	_, _, err = r.pushAgent(agent)
 	return err
 }
 
 // pushAgent builds agent's desired state from one snapshot, stores the status
-// changes the build found and publishes the intent set. It reports whether a
-// live stream took the set.
-func (r *Reconciler) pushAgent(agent *models.Agent) (bool, error) {
+// changes the build found and publishes the intent set with its revision. It
+// reports whether a live stream took the set, and the revision.
+func (r *Reconciler) pushAgent(agent *models.Agent) (bool, string, error) {
 	snap, err := r.db.LoadAgentPushSnapshot(agent.ID)
 	if err != nil {
-		return false, fmt.Errorf("loading desired state of agent %s: %w", agent.ID, err)
+		return false, "", fmt.Errorf("loading desired state of agent %s: %w", agent.ID, err)
 	}
 	now := time.Now()
 	b := buildDesired(agent, snap, now)
 	r.applyDesiredWrites(b.writes)
-	return r.publishIntentSet(agent, r.intentSet(agent, snap, b.desired, b.keepExtra, now)), nil
+	needs, keep := certPlan(snap, b.desired, now)
+	bundles, digests, err := r.db.LoadCertBundlesDigests(storeHosts(needs))
+	if err != nil {
+		// Like a missing cert: never fail the push over a cert read.
+		log.Printf("reconciler: cannot read certificates for agent %s: %v", agent.ID, err)
+	}
+	rev, err := r.revisionOf(agent, b, needs, keep, digests)
+	if err != nil {
+		// Push without one: the agent then reports no revision and is
+		// pushed again on the next cycle.
+		log.Printf("reconciler: revision of agent %s: %v", agent.ID, err)
+		rev = ""
+	}
+	set := assembleIntentSet(agent, b.desired, b.keepExtra, needs, keep, bundles)
+	published := r.publishIntentSet(agent, set, rev)
+	if published {
+		r.notePushed(agent.ID, rev)
+	}
+	return published, rev, nil
 }
 
-func (r *Reconciler) publishIntentSet(agent *models.Agent, set proxymodel.IntentSet) bool {
+// revisionHub is a RouteHub that sends a desired state's revision along (the
+// SSE "id:" line).
+type revisionHub interface {
+	PublishIntentSetRev(agentID string, set proxymodel.IntentSet, rev string) bool
+	PublishManagedIntentSetRev(agentID string, envelope helperprotocol.ManagedIntentSetEnvelope, rev string) bool
+}
+
+func (r *Reconciler) publishPlain(agentID string, set proxymodel.IntentSet, rev string) bool {
+	if h, ok := r.hub.(revisionHub); ok {
+		return h.PublishIntentSetRev(agentID, set, rev)
+	}
+	return r.hub.PublishIntentSet(agentID, set)
+}
+
+func (r *Reconciler) publishIntentSet(agent *models.Agent, set proxymodel.IntentSet, rev string) bool {
 	agentID := agent.ID
 	backend := backendForAgent(agent)
 	if backend != "nginx" && backend != "apache" {
-		return r.hub.PublishIntentSet(agentID, set)
+		return r.publishPlain(agentID, set, rev)
 	}
 	for _, intent := range set.Intents {
 		if intent.Backend != backend {
-			return r.hub.PublishIntentSet(agentID, set)
+			return r.publishPlain(agentID, set, rev)
 		}
 	}
 	managedHub, managed := r.hub.(interface {
 		PublishManagedIntentSet(string, helperprotocol.ManagedIntentSetEnvelope) bool
 	})
 	if !managed || r.applyAuthority == nil {
-		return r.hub.PublishIntentSet(agentID, set)
+		return r.publishPlain(agentID, set, rev)
+	}
+	publishManaged := func(envelope helperprotocol.ManagedIntentSetEnvelope) bool {
+		if h, ok := r.hub.(revisionHub); ok {
+			return h.PublishManagedIntentSetRev(agentID, envelope, rev)
+		}
+		return managedHub.PublishManagedIntentSet(agentID, envelope)
 	}
 	set = helperprotocol.NormalizeManagedIntentSet(set)
 	helper, err := r.db.GetRecoveryHelper(agentID)
 	if err != nil {
-		return r.hub.PublishIntentSet(agentID, set)
+		return r.publishPlain(agentID, set, rev)
 	}
 	deletions, err := r.db.ListManagedRouteTombstones(agentID)
 	if err != nil {
@@ -262,7 +299,7 @@ func (r *Reconciler) publishIntentSet(agent *models.Agent, set proxymodel.Intent
 		currentDeletionDigest, currentDigestErr := helperprotocol.Digest(current.SignedIntent.Envelope.Payload.DeletionSet)
 		deletionDigest, deletionDigestErr := helperprotocol.Digest(deletions)
 		if currentDigestErr == nil && deletionDigestErr == nil && currentDeletionDigest == deletionDigest {
-			return managedHub.PublishManagedIntentSet(agentID, helperprotocol.ManagedIntentSetEnvelope{IntentSet: set, Intent: current.SignedIntent})
+			return publishManaged(helperprotocol.ManagedIntentSetEnvelope{IntentSet: set, Intent: current.SignedIntent})
 		}
 	}
 	intent, err := buildApplyIntent(agentID, helper.HelperInstanceID, set, revision, now)
@@ -284,7 +321,7 @@ func (r *Reconciler) publishIntentSet(agent *models.Agent, set proxymodel.Intent
 		log.Printf("reconciler: cannot persist managed apply intent for agent %s: %v", agentID, err)
 		return false
 	}
-	return managedHub.PublishManagedIntentSet(agentID, helperprotocol.ManagedIntentSetEnvelope{IntentSet: set, Intent: signed})
+	return publishManaged(helperprotocol.ManagedIntentSetEnvelope{IntentSet: set, Intent: signed})
 }
 
 // deletionsOutsideDesired drops tombstones that collide with the agent's
@@ -699,6 +736,11 @@ func (r *Reconciler) reconcileRoutes(ctx context.Context, agent *models.Agent) e
 	// orchestrator can reach the agent directly. Keep carries the drifted-but-retained
 	// paths so the agent's prune doesn't mistake them for orphans (invariant #3).
 	if r.hub != nil && r.hub.Connected(agent.ID) {
+		// An agent that reports its applied revision is pushed only when
+		// needPush says so (pushgate.go); any other agent every cycle.
+		if !r.cycleWantsPush(agent) {
+			return nil
+		}
 		// Same push as PushAgentRoutes (§5/§7): the periodic tick must also carry
 		// the cert bundles (incl. cert-only hosts) and the prune/keep set, or an
 		// agent that missed the instant push (or lost its cert store) keeps
@@ -707,7 +749,7 @@ func (r *Reconciler) reconcileRoutes(ctx context.Context, agent *models.Agent) e
 		if r.pushes.schedule(agent.ID, false) {
 			return nil
 		}
-		_, err := r.pushAgent(agent)
+		_, _, err := r.pushAgent(agent)
 		return err
 	}
 

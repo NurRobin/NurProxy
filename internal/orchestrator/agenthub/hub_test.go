@@ -429,3 +429,28 @@ func TestConcurrentPublishWithReader(t *testing.T) {
 		t.Errorf("last routes = %q, want 499", lastRoutes)
 	}
 }
+
+func TestPublishWithRevisionSetsEventID(t *testing.T) {
+	h := New()
+	ch, unsubscribe := h.Subscribe("agent-1")
+	defer unsubscribe()
+	cases := []struct {
+		name    string
+		publish func() bool
+		typ, id string
+	}{
+		{"intent set", func() bool { return h.PublishIntentSetRev("agent-1", proxymodel.IntentSet{}, "rev-1") }, EventRoutes, "rev-1"},
+		{"intent set without revision", func() bool { return h.PublishIntentSet("agent-1", proxymodel.IntentSet{}) }, EventRoutes, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.publish() {
+				t.Fatal("not delivered")
+			}
+			ev := <-ch
+			if ev.Type != tc.typ || ev.ID != tc.id {
+				t.Fatalf("event %s id %q, want %s id %q", ev.Type, ev.ID, tc.typ, tc.id)
+			}
+		})
+	}
+}

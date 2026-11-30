@@ -132,7 +132,15 @@ func writeSSEEvent(w http.ResponseWriter, ev agenthub.Event) {
 	if len(data) == 0 {
 		data = json.RawMessage("{}")
 	}
+	if id := sseLine(ev.ID); id != "" {
+		_, _ = fmt.Fprintf(w, "id: %s\n", id)
+	}
 	_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, data)
+}
+
+// sseLine drops line breaks, which would end the field early.
+func sseLine(s string) string {
+	return strings.NewReplacer("\r", "", "\n", "").Replace(s)
 }
 
 // markAgentOnline refreshes last_seen and flips an offline agent back to adopted.
@@ -180,7 +188,7 @@ func (s *Server) handleAgentRoutesAck(w http.ResponseWriter, r *http.Request) {
 	// database failing that would loop; the next reconcile tick converges it.
 	err := s.applyRoutesAck(r, id, req.Reports)
 	if t, ok := s.pusher.(routePushTracker); ok {
-		t.NoteRoutesAck(id)
+		t.NoteRoutesAck(id, req)
 	}
 	if err != nil {
 		log.Printf("ack: agent %s: %v", id, err)

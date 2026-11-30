@@ -39,17 +39,18 @@ func (realClock) After(d time.Duration) <-chan time.Time { return time.After(d) 
 // most pushAckWait), and then publishes the state current at that moment, so
 // the last change always wins and nothing in between is sent.
 //
-// Without revisions on the wire (yet), any ACK counts as the answer to the
-// push in flight. A late ACK of an older push can therefore release the next
-// push early; that costs one extra push, never a missed one.
+// An ACK carrying the revision of the push in flight answers it; an ACK of an
+// older push does not. An agent that predates revisions sends none, and then
+// any ACK counts: a late ACK of an older push can release the next push
+// early, which costs one extra push, never a missed one.
 type pushScheduler struct {
 	mu      sync.Mutex
 	ctx     context.Context // nil while stopped: schedule refuses
 	workers map[string]*pushWorker
 	clk     clock
 	// push builds and publishes an agent's desired state and reports whether
-	// a live stream took it.
-	push func(agentID string) bool
+	// a live stream took it, and the revision it carried.
+	push func(agentID string) (bool, string)
 
 	debounce, maxDelay, ackWait, idle time.Duration
 }
@@ -61,12 +62,15 @@ type pushWorker struct {
 	pending   bool      // a push was requested since the last one
 	immediate bool      // the next push skips the debounce and the in-flight wait
 	inflight  bool      // the last push was not acknowledged yet
+	rev       string    // revision of the push in flight, once published
+	sending   bool      // the push in flight is being built and published
+	earlyAck  string    // revision of an ACK that came while sending
 	sentAt    time.Time // when the push in flight went out
 	seq       uint64    // counts pushes, so a failed one only clears its own in-flight mark
 	requests  uint64    // counts schedule calls; a wake without a new one changes no timer
 }
 
-func newPushScheduler(push func(agentID string) bool) *pushScheduler {
+func newPushScheduler(push func(agentID string) (bool, string)) *pushScheduler {
 	return &pushScheduler{
 		workers:  map[string]*pushWorker{},
 		clk:      realClock{},
@@ -121,18 +125,25 @@ func (s *pushScheduler) schedule(agentID string, immediate bool) bool {
 	return true
 }
 
-// acked records that agentID acknowledged a push.
-func (s *pushScheduler) acked(agentID string) {
+// acked records that agentID acknowledged the push with revision rev. It
+// releases the push in flight when rev is that push's revision, or empty (an
+// agent that predates revisions).
+func (s *pushScheduler) acked(agentID, rev string) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	w := s.workers[agentID]
-	if w != nil {
+	release := w != nil && (rev == "" || (!w.sending && rev == w.rev))
+	if release {
 		w.inflight = false
+	} else if w != nil && w.sending {
+		// The agent may apply and ACK before the push call returns, so its
+		// revision is not known yet; the run loop checks it afterwards.
+		w.earlyAck = rev
 	}
 	s.mu.Unlock()
-	if w != nil {
+	if release {
 		w.signal()
 	}
 }
@@ -158,16 +169,20 @@ func (s *pushScheduler) run(ctx context.Context, w *pushWorker) {
 		w.pending, w.immediate = false, false
 		w.seq++
 		seq := w.seq
-		w.inflight, w.sentAt = true, s.clk.Now()
+		w.inflight, w.sentAt, w.rev = true, s.clk.Now(), ""
+		w.sending, w.earlyAck = true, ""
 		s.mu.Unlock()
-		published := s.pushSafely(w.agentID)
-		if !published {
-			s.mu.Lock()
-			if w.seq == seq {
+		published, rev := s.pushSafely(w.agentID)
+		s.mu.Lock()
+		w.sending = false
+		if w.seq == seq {
+			w.rev = rev
+			if !published || (w.earlyAck != "" && w.earlyAck == rev) {
 				w.inflight = false
 			}
-			s.mu.Unlock()
 		}
+		w.earlyAck = ""
+		s.mu.Unlock()
 	}
 }
 
@@ -265,11 +280,11 @@ func (s *pushScheduler) waitInflight(ctx context.Context, w *pushWorker) bool {
 }
 
 // pushSafely runs one push; a panic in it must not kill the worker for good.
-func (s *pushScheduler) pushSafely(agentID string) (published bool) {
+func (s *pushScheduler) pushSafely(agentID string) (published bool, rev string) {
 	defer func() {
 		if p := recover(); p != nil {
 			log.Printf("reconciler: push to agent %s panicked: %v", agentID, p)
-			published = false
+			published, rev = false, ""
 		}
 	}()
 	return s.push(agentID)

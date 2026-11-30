@@ -211,7 +211,9 @@ func (p *trackingPusher) PushAgentRoutesNow(agentID string) error {
 	return nil
 }
 
-func (p *trackingPusher) NoteRoutesAck(agentID string) { p.record("ack " + agentID) }
+func (p *trackingPusher) NoteRoutesAck(agentID string, ack proxymodel.ApplyAck) {
+	p.record("ack " + agentID + " " + ack.Revision)
+}
 
 func (p *trackingPusher) calls() []string {
 	p.mu.Lock()
@@ -246,12 +248,12 @@ func TestStreamAndAckDriveCoalescingPusher(t *testing.T) {
 	for scanner.Scan() && !strings.HasPrefix(scanner.Text(), "event: "+agenthub.EventRoutes) {
 	}
 
-	w := doRequestWithAuth(t, srv.Handler(), "POST", "/api/v1/agents/agent-1/routes/ack", proxymodel.ApplyAck{}, token)
+	w := doRequestWithAuth(t, srv.Handler(), "POST", "/api/v1/agents/agent-1/routes/ack", proxymodel.ApplyAck{Revision: "rev-1"}, token)
 	if w.Code != http.StatusOK {
 		t.Fatalf("ack status = %d", w.Code)
 	}
 	got := strings.Join(p.calls(), ",")
-	if got != "now agent-1,ack agent-1" {
+	if got != "now agent-1,ack agent-1 rev-1" {
 		t.Errorf("pusher calls = %q, want an immediate push on connect, then the ACK", got)
 	}
 }

@@ -47,7 +47,41 @@ func (s *Server) handleListDomains(w http.ResponseWriter, r *http.Request) {
 	}
 	s.fillFailover(domains)
 	s.fillManualArtifacts(domains)
+	s.fillConfirmedSync(domains)
 	writeJSON(w, http.StatusOK, redactDomains(domains))
+}
+
+// fillConfirmedSync moves an active domain's last_synced up to when its agent
+// last confirmed it runs its desired state. Such an agent is no longer pushed
+// (and so no longer ACKs) while nothing changes; its heartbeat confirms it
+// instead, and that is not written to the database.
+func (s *Server) fillConfirmedSync(doms []models.Domain) {
+	t, ok := s.pusher.(routeSyncTracker)
+	if !ok || len(doms) == 0 {
+		return
+	}
+	agents, err := s.db.ServerAgentIDs()
+	if err != nil {
+		log.Printf("domains: cannot map servers to agents: %v", err)
+		return
+	}
+	confirmed := map[string]time.Time{}
+	for i := range doms {
+		d := &doms[i]
+		if d.Status != models.DomainStatusActive || d.LastSynced == nil {
+			continue
+		}
+		agentID := agents[d.ServerID]
+		at, seen := confirmed[agentID]
+		if !seen {
+			at = t.RoutesConfirmedAt(agentID)
+			confirmed[agentID] = at
+		}
+		if at.After(*d.LastSynced) {
+			v := at.UTC()
+			d.LastSynced = &v
+		}
+	}
 }
 
 // fillManualArtifacts marks domains whose config artifact is pinned manual, so
@@ -427,6 +461,7 @@ func (s *Server) handleGetDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	one := []models.Domain{*dom}
 	s.fillFailover(one)
+	s.fillConfirmedSync(one)
 
 	writeJSON(w, http.StatusOK, redactDomain(one[0]))
 }
