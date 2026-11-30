@@ -141,7 +141,10 @@ func (d *DB) LoadCertBundles(hosts []string) (map[string]*models.Certificate, er
 }
 
 // LoadCertBundlesDigests is LoadCertBundles that also returns each row's
-// CertDigests value, from the same query.
+// CertDigests value, from the same query. A certificate whose key does not
+// decrypt is left out of the bundles but keeps its digest, so the digests
+// cover the same hosts as CertDigests and a push carries the revision the
+// reconcile cycle computes.
 func (d *DB) LoadCertBundlesDigests(hosts []string) (map[string]*models.Certificate, map[string]string, error) {
 	out := make(map[string]*models.Certificate, len(hosts))
 	digests := make(map[string]string, len(hosts))
@@ -158,6 +161,9 @@ func (d *DB) LoadCertBundlesDigests(hosts []string) (map[string]*models.Certific
 			c, err := d.scanCertificate(raw)
 			if err != nil {
 				log.Printf("db: skipping unreadable certificate: %v", err)
+				if raw.scanned {
+					digests[raw.host] = certDigest(raw.cert, raw.key)
+				}
 				continue
 			}
 			out[c.Host] = c
@@ -168,11 +174,12 @@ func (d *DB) LoadCertBundlesDigests(hosts []string) (map[string]*models.Certific
 	return out, digests, err
 }
 
-// digestScan keeps the stored cert and encrypted key scanCertificate reads
-// (columns 5 and 6 of LoadCertBundles' query).
+// digestScan keeps the host, stored cert and encrypted key scanCertificate
+// reads (columns 2, 5 and 6 of LoadCertBundles' query).
 type digestScan struct {
-	rows      *sql.Rows
-	cert, key string
+	rows            *sql.Rows
+	scanned         bool
+	host, cert, key string
 }
 
 func (s *digestScan) Scan(dest ...any) error {
@@ -180,6 +187,10 @@ func (s *digestScan) Scan(dest ...any) error {
 		return err
 	}
 	if len(dest) > 5 {
+		s.scanned = true
+		if v, ok := dest[1].(*string); ok {
+			s.host = *v
+		}
 		if v, ok := dest[4].(*string); ok {
 			s.cert = *v
 		}
