@@ -219,6 +219,42 @@ func (s *Service) lastResult(sourceID string) (*discovery.Result, error) {
 	return &res, nil
 }
 
+// Snapshot is a source's stored result for looking up single machines,
+// parsed once.
+type Snapshot struct {
+	d   discovery.Discoverer
+	res *discovery.Result
+	// SeenAt is when the result was stored: the last successful run.
+	SeenAt *time.Time
+}
+
+// Snapshot loads the source's last stored result without contacting it. It
+// returns nil without an error when the source never ran successfully.
+func (s *Service) Snapshot(sourceID string) (*Snapshot, error) {
+	src, err := s.db.GetDiscoverySource(sourceID)
+	if err != nil {
+		return nil, err
+	}
+	d, err := s.Discoverer(src.Type)
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.lastResult(src.ID)
+	if err != nil || res == nil {
+		return nil, err
+	}
+	return &Snapshot{d: d, res: res, SeenAt: src.LastResultAt}, nil
+}
+
+// Machine returns the machine an imported server's external ID names, or nil
+// when the stored result does not contain it.
+func (sn *Snapshot) Machine(externalID string) *discovery.Candidate {
+	if sn == nil || externalID == "" {
+		return nil
+	}
+	return findCandidate(sn.d, sn.res.Candidates, externalID)
+}
+
 // View returns the source's last stored result without contacting it.
 func (s *Service) View(sourceID string) (*View, error) {
 	src, err := s.db.GetDiscoverySource(sourceID)

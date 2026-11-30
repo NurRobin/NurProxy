@@ -24,6 +24,9 @@ const (
 	// fails over, so a slow heartbeat or a short orchestrator hiccup does not
 	// move DNS.
 	DefaultGrace = 30 * time.Second
+	// DefaultFailback is whether a domain returns to a more preferred server
+	// once it is healthy again (failover_failback).
+	DefaultFailback = true
 	// DefaultFailbackDelay is how long a more preferred candidate must stay
 	// healthy before the record moves back to it.
 	DefaultFailbackDelay = 5 * time.Minute
@@ -84,7 +87,7 @@ func OfflineTimeout(s SettingsReader) time.Duration {
 func LoadPolicy(s SettingsReader) Policy {
 	return Policy{
 		DownAfter:     OfflineTimeout(s) + seconds(s, "failover_grace", DefaultGrace),
-		Failback:      boolSetting(s, "failover_failback", true),
+		Failback:      boolSetting(s, "failover_failback", DefaultFailback),
 		FailbackAfter: seconds(s, "failover_failback_delay", DefaultFailbackDelay),
 		Settle:        seconds(s, "failover_settle", DefaultSettle),
 	}

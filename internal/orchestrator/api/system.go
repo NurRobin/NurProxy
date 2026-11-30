@@ -51,10 +51,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// Old agent anchor records queued for deletion (#152). Counts only: the
-	// endpoint is unauthenticated, so the provider errors stay in the log.
+	// endpoint is unauthenticated; GET /dns/cleanups lists the records and
+	// their provider errors to a signed-in operator.
 	if pending, failing, err := s.db.AgentAnchorCleanupCounts(ctx); err == nil && pending > 0 {
 		if failing > 0 {
-			checks["agent_dns_cleanup"] = fmt.Sprintf("%d old agent DNS record(s) queued for deletion, %d failing (see orchestrator log)", pending, failing)
+			checks["agent_dns_cleanup"] = fmt.Sprintf("%d old agent DNS record(s) queued for deletion, %d failing", pending, failing)
 		} else {
 			checks["agent_dns_cleanup"] = fmt.Sprintf("ok (%d old agent DNS record(s) queued for deletion)", pending)
 		}
@@ -62,9 +63,17 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// Old domain records released by renames / zone moves (#151), same rules.
 	if pending, failing, err := s.db.DomainDNSCleanupCounts(ctx); err == nil && pending > 0 {
 		if failing > 0 {
-			checks["domain_dns_cleanup"] = fmt.Sprintf("%d old domain DNS record(s) queued for deletion, %d failing (see orchestrator log)", pending, failing)
+			checks["domain_dns_cleanup"] = fmt.Sprintf("%d old domain DNS record(s) queued for deletion, %d failing", pending, failing)
 		} else {
 			checks["domain_dns_cleanup"] = fmt.Sprintf("ok (%d old domain DNS record(s) queued for deletion)", pending)
+		}
+	}
+	// Notifications that do not get through. Only the fact: the endpoint is
+	// unauthenticated, the error text is in GET /notifications/webhook.
+	if d := lastWebhookDelivery(s.db); d != nil && !d.OK {
+		checks["notifications"] = "last delivery failed"
+		if d.FailingSince != nil {
+			since["notifications"] = d.FailingSince.UTC().Format(time.RFC3339)
 		}
 	}
 	resp := map[string]any{
@@ -232,7 +241,7 @@ func (s *Server) handleUpdateSetting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if key == "admin_api_key" {
-		writeError(w, http.StatusForbidden, "use the /api/v1/api-key endpoint to manage the API key")
+		writeError(w, http.StatusForbidden, "use the /api/v1/api-keys endpoints to manage API keys")
 		return
 	}
 	if key == sessionSecretSetting {
@@ -263,6 +272,10 @@ func (s *Server) handleUpdateSetting(w http.ResponseWriter, r *http.Request) {
 	// Saving an unchanged value is not a change worth a line in the activity log.
 	if before != req.Value {
 		s.audit(r, "setting", key, "update", settingChange(key, before, req.Value))
+		// What was observed about deliveries belongs to the old destination.
+		if key == "webhook_url" || key == "webhook_format" || key == "webhook_secret" {
+			clearWebhookDelivery(s.db)
+		}
 	}
 	if key == "safe_auto_repair" {
 		agents, err := s.db.ListAgents()
@@ -332,6 +345,9 @@ var hiddenSettings = map[string]bool{
 	apiKeyHintSetting:     true,
 	sessionSecretSetting:  true,
 	revokedSessionsKey:    true,
+	// Whether the last notification got through; shown as last_delivery by
+	// GET /notifications/webhook.
+	webhookDeliveryStateSetting: true,
 }
 
 // writeOnlySettings can be set through PUT /settings/{key} but are listed

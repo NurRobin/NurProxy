@@ -49,7 +49,7 @@ const RANK: Record<Severity, number> = { info: 0, warn: 1, error: 2 };
 
 // State reports: they only fold into an identical neighbour, so "went offline"
 // is never hidden inside a later "came back online".
-const STANDALONE = new Set(['status_change', 'caddy_state', 'cert_ca_unreachable', 'safe_auto_repair', 'log_tail_start', 'log_tail_stop', 'auto_upgrade']);
+const STANDALONE = new Set(['status_change', 'caddy_state', 'cert_ca_unreachable', 'safe_auto_repair', 'log_tail_start', 'log_tail_stop', 'auto_upgrade', 'backend_down', 'backend_recovered']);
 
 // What a person (or a script) did to an object; preferred as the headline.
 const LIFECYCLE: Set<string> = new Set(['create', 'update', 'delete', 'adopt', 'reject', 'register', 'edit', 'rollback', 'reset', 'reset_to_model', 'accept', 'update_config', 'reset_config', 'tls_wildcard_set', 'delete_cascade_requested', 'cert_renew_requested']);
@@ -75,6 +75,10 @@ function hidden(e: AuditLogEntry): boolean {
 const RESOLVED_BY: Record<string, string[]> = {
   went_offline: ['back_online'],
   proxy_stopped: ['proxy_running'],
+  backend_down: ['backend_recovered'],
+  // Not webhook_test: a test is audited for an unsaved URL too and says nothing
+  // about the stored webhook.
+  webhook_delivery_failed: ['webhook_delivered'],
   issue_failed: ['cert_issued', 'renewed', 'cert_imported', 'cert_adopted'],
   renew_failed: ['cert_issued', 'renewed', 'cert_imported', 'cert_adopted'],
   cert_rate_limited: ['cert_issued', 'renewed', 'cert_imported', 'cert_adopted'],
@@ -187,8 +191,58 @@ export function linkFor(e: AuditLogEntry, entries: AuditLogEntry[] = [e]): strin
       return '/settings#discovery';
     case 'setting':
       return '/settings';
+    case 'system':
+      return e.entity_id === 'webhook' ? '/settings#notifications' : undefined;
   }
   return undefined;
+}
+
+/** What a backend_down / backend_recovered entry says, read from its details. */
+export interface BackendEvent {
+  address: string;
+  port: number;
+  /** The agent that checked. */
+  agent: string;
+  /** backend_down: why the connection failed. */
+  error?: string;
+  /** backend_recovered: how long it was down, as written ("4m30s"). */
+  downFor?: string;
+}
+
+const BACKEND_DOWN_RE = /^(.+):(\d+) unreachable from (.+?): (.*)$/s;
+const BACKEND_UP_RE = /^(.+):(\d+) reachable again from (.+?)(?: \(down for ([^)]+)\))?$/;
+
+/** Reads the details of a backend event; undefined when they are not in the known form. */
+export function backendEvent(e: Pick<AuditLogEntry, 'action' | 'details'>): BackendEvent | undefined {
+  const d = (e.details ?? '').trim();
+  if (e.action === 'backend_down') {
+    const m = BACKEND_DOWN_RE.exec(d);
+    return m ? { address: m[1], port: Number(m[2]), agent: m[3], error: m[4] } : undefined;
+  }
+  if (e.action === 'backend_recovered') {
+    const m = BACKEND_UP_RE.exec(d);
+    return m ? { address: m[1], port: Number(m[2]), agent: m[3], downFor: m[4] } : undefined;
+  }
+  return undefined;
+}
+
+/** The name of the API key behind an entry made through the API ("api_key:ci" → "ci"). */
+export function apiKeyName(e: Pick<AuditLogEntry, 'actor' | 'source'>): string | undefined {
+  if (e.source !== 'api') return undefined;
+  return /^api_key:(.+)$/.exec(e.actor ?? '')?.[1];
+}
+
+/** From how many trips offline within the window an agent counts as flapping. */
+export const FLAP_THRESHOLD = 3;
+
+/** How often an agent went offline in the given audit entries (its own, of the last day). */
+export function offlineCount(entries: Pick<AuditLogEntry, 'entity_type' | 'action' | 'details'>[]): number {
+  return entries.filter((e) => e.entity_type === 'agent' && effectiveAction(e) === 'went_offline').length;
+}
+
+/** The history page filtered to one object, as the audit log names it. */
+export function activityLink(entityType: string, entityId: string): string {
+  return `/activity?entity_type=${encodeURIComponent(entityType)}&entity_id=${encodeURIComponent(entityId)}`;
 }
 
 /**

@@ -214,6 +214,34 @@ test('unreachable backends count per server port', () => {
   assert.equal(a.severe, true);
 });
 
+test('domains behind an unreachable backend explain it without counting twice', () => {
+  const now = new Date().toISOString();
+  const servers = [
+    { id: 's1', agent_id: 'a1', name: 'x', address: '10.0.0.5', created_at: now, probes: [{ port: 9000, ok: false, checked_at: now }] },
+  ];
+  const input = {
+    agents: [agent('a1', 'adopted')], artifacts: [], serverAgent: { s1: 'a1' }, servers,
+    domains: [
+      domain(1, 'active', 's1', { port: 9000 }),
+      domain(2, 'active', 's1', { port: 80 }),
+      domain(3, 'active', 's1', { port: 9000, cert_only: true }),
+      domain(4, 'error', 's1', { port: 9000 }),
+    ],
+  };
+  const a = computeAttention(input);
+  assert.equal(a.backendsDown, 1);
+  assert.equal(a.backendDownDomains, 1);
+  assert.equal(a.total, 2, 'the backend and the domain error, not the affected domain');
+  assert.deepEqual(a.refs['backends-down'], ['s1:9000', 'domain:1']);
+  const refs = openProblemRefs(input);
+  assert.ok(refs.has('domain:1') && refs.has('server:s1'));
+  assert.ok(!refs.has('domain:2') && !refs.has('domain:3'));
+  // On an offline agent the agent is the reason, not the backend.
+  const off = computeAttention({ ...input, agents: [agent('a1', 'offline')] });
+  assert.equal(off.backendDownDomains, 0);
+  assert.equal(off.affectedDomains, 4);
+});
+
 test('an acknowledged problem leaves total and severe, and comes back when another object joins', () => {
   const offline = { ...healthy, agents: [agent('a1', 'offline'), agent('a2', 'adopted')] };
   const parts = attentionParts(computeAttention(offline));
@@ -294,4 +322,19 @@ test('known problems keep their count while a source is missing', () => {
 test('everything loaded is complete', () => {
   const a = computeAttention(healthy);
   assert.deepEqual(a.missing, []);
+});
+
+test('a failing webhook delivery is one warning, per outage', () => {
+  const failing = { status: 'ok', version: 'v', checks: { database: 'ok', notifications: 'last delivery failed' }, since: { notifications: '2026-11-30T09:02:11Z' } };
+  const a = computeAttention({ ...healthy, health: failing });
+  assert.equal(a.notifyFailing, true);
+  assert.equal(a.total, 1);
+  assert.equal(a.severe, false);
+  const part = attentionParts(a).find((p) => p.key === 'notifications');
+  assert.deepEqual(part?.ids, ['since#2026-11-30T09:02:11Z']);
+  // Acknowledged for this outage only.
+  const acked = { notifications: part!.ids };
+  assert.equal(computeAttention({ ...healthy, health: failing, acked }).total, 0);
+  assert.equal(computeAttention({ ...healthy, health: { ...failing, since: { notifications: '2026-12-01T00:00:00Z' } }, acked }).total, 1);
+  assert.equal(computeAttention({ ...healthy, health: { status: 'ok', version: 'v', checks: { database: 'ok' } } }).notifyFailing, false);
 });

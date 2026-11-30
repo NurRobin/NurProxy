@@ -1,6 +1,8 @@
 package db
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"path"
 	"regexp"
@@ -64,7 +66,7 @@ const (
 // SQL so the result filter and the pagination total agree.
 const auditSeveritySQL = `(CASE
 	WHEN action LIKE '%\_failed' ESCAPE '\' OR action LIKE '%\_error' ESCAPE '\'
-		OR action IN ('failover_all_down', 'cert_ca_unreachable', 'cert_rate_limited')
+		OR action IN ('failover_all_down', 'cert_ca_unreachable', 'cert_rate_limited', 'backend_down')
 		THEN 'error'
 	WHEN action IN ('drifted', 'drift_detected', 'failover', 'option_dropped', 'unmanaged_route',
 			'renew_repush_deferred', 'dns_left_changed')
@@ -86,8 +88,8 @@ type AuditFilter struct {
 	// EntityTypes keeps entries about these kinds of objects.
 	EntityTypes []string
 	// EntityID keeps entries about one object. With EntityTypes = [domain] it
-	// also keeps the domain's config artifact and certificate entries, so one
-	// filter shows the domain's whole history.
+	// also keeps the domain's config artifact and certificate entries and the
+	// outages of its backend, so one filter shows the domain's whole history.
 	EntityID string
 	// Result "error" keeps everything that went wrong or needs a look
 	// (severity error or warn); "ok" keeps the rest.
@@ -121,13 +123,22 @@ func (d *DB) QueryAuditLog(f AuditFilter) ([]models.AuditLogEntry, int, error) {
 	if f.EntityID != "" {
 		if len(f.EntityTypes) == 1 && f.EntityTypes[0] == "domain" {
 			// The domain's artifact and its certificate (keyed by host) belong
-			// to its history too.
+			// to its history too, and so do the outages of the backend it is
+			// served from: backend_down / backend_recovered of that server
+			// whose details start with "<address>:<the domain's port> ".
 			add(`((entity_type = 'domain' AND entity_id = ?)
 				OR (entity_type = 'config_artifact' AND entity_id = 'dom-' || ?)
 				OR (entity_type = 'certificate' AND entity_id IN (
 					SELECT CASE WHEN dm.subdomain = '@' THEN z.name ELSE dm.subdomain || '.' || z.name END
-					FROM domains dm JOIN zones z ON z.id = dm.zone_id WHERE CAST(dm.id AS TEXT) = ?)))`,
-				f.EntityID, f.EntityID, f.EntityID)
+					FROM domains dm JOIN zones z ON z.id = dm.zone_id WHERE CAST(dm.id AS TEXT) = ?))
+				OR (entity_type = 'server' AND action IN ('backend_down', 'backend_recovered') AND EXISTS (
+					SELECT 1 FROM domains dm
+					LEFT JOIN domain_failover df ON df.domain_id = dm.id
+					JOIN servers sv ON sv.id = COALESCE(NULLIF(df.active_server_id, ''), dm.server_id)
+					WHERE CAST(dm.id AS TEXT) = ? AND sv.id = audit_log.entity_id
+						AND substr(audit_log.details, 1, length(sv.address) + length(dm.port) + 2)
+							= sv.address || ':' || dm.port || ' ')))`,
+				f.EntityID, f.EntityID, f.EntityID, f.EntityID)
 		} else {
 			add("entity_id = ?", f.EntityID)
 			if len(f.EntityTypes) > 0 {
@@ -209,6 +220,25 @@ func (d *DB) QueryAuditLog(f AuditFilter) ([]models.AuditLogEntry, int, error) {
 	}
 
 	return entries, total, rows.Err()
+}
+
+// LastBackendEvent returns the action and time of the newest backend_down or
+// backend_recovered entry of a server whose details start with prefix
+// ("<address>:<port> "). The action is empty when there is none.
+func (d *DB) LastBackendEvent(serverID, prefix string) (action string, at time.Time, err error) {
+	var createdAt string
+	err = d.read.QueryRow(`SELECT action, created_at FROM audit_log
+		WHERE entity_type = 'server' AND entity_id = ? AND action IN ('backend_down', 'backend_recovered')
+			AND substr(details, 1, ?) = ?
+		ORDER BY id DESC LIMIT 1`, serverID, len([]rune(prefix)), prefix).Scan(&action, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", time.Time{}, nil
+	}
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("reading last backend event: %w", err)
+	}
+	at, _ = time.Parse(time.RFC3339, createdAt)
+	return action, at, nil
 }
 
 func placeholders(n int) string {

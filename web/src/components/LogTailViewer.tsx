@@ -17,6 +17,8 @@ interface Props {
   onClose: () => void;
   /** Dialog title, e.g. "Agent log · edge1"; defaults to "Log tail". */
   title?: string;
+  /** Text the line filter starts with (a host name); the viewer then shows only lines containing it. */
+  initialFilter?: string;
 }
 
 const POLL_MS = 1000;
@@ -62,13 +64,14 @@ function logTailErrorText(t: TFunction, err: unknown): string {
 // new lines while open, and stopping the session on close/unmount. There is never
 // a continuous firehose — the agent only tails while a viewer is mounted, and the
 // agent dials out for every hop (the orchestrator never reaches the agent).
-export default function LogTailViewer({ agentId, path, open, onClose, title }: Props) {
+export default function LogTailViewer({ agentId, path, open, onClose, title, initialFilter = '' }: Props) {
   const { t } = useTranslation();
   const [lines, setLines] = useState<LogTailLine[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState(false);
   const [starting, setStarting] = useState(true);
   const [problemsOnly, setProblemsOnly] = useState(false);
+  const [filter, setFilter] = useState(initialFilter);
   const scrollRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef(true);
 
@@ -138,14 +141,16 @@ export default function LogTailViewer({ agentId, path, open, onClose, title }: P
   }, [open, agentId, path, t]);
 
   const levelled = lines.map((l) => ({ ...l, level: lineLevel(l.text) }));
-  const problemCount = levelled.filter((l) => l.level !== 'info').length;
-  const shown = problemsOnly ? levelled.filter((l) => l.level !== 'info') : levelled;
+  const needle = filter.trim().toLowerCase();
+  const matching = needle ? levelled.filter((l) => l.text.toLowerCase().includes(needle)) : levelled;
+  const problemCount = matching.filter((l) => l.level !== 'info').length;
+  const shown = problemsOnly ? matching.filter((l) => l.level !== 'info') : matching;
 
   // Keep the view pinned to the newest line unless the operator scrolled up.
   useEffect(() => {
     const el = scrollRef.current;
     if (el && atBottomRef.current) el.scrollTop = el.scrollHeight;
-  }, [lines, problemsOnly]);
+  }, [lines, problemsOnly, needle]);
 
   return (
     <Modal open={open} onClose={onClose} title={title ?? t('logtail.title')} description={path} wide>
@@ -156,7 +161,15 @@ export default function LogTailViewer({ agentId, path, open, onClose, title }: P
       )}
       {starting && !error && <p className="text-sm text-fg-muted">{t('logtail.starting')}</p>}
       {lines.length > 0 && (
-        <div className="flex justify-end">
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <input
+            type="search"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder={t('logtail.filter.placeholder')}
+            aria-label={t('logtail.filter.placeholder')}
+            className="h-8 min-w-0 basis-full rounded-full border border-border bg-surface px-3 text-xs text-fg placeholder:text-fg-faint focus:border-accent focus:outline-none sm:max-w-64 sm:flex-1 sm:basis-auto"
+          />
           <button
             type="button"
             aria-pressed={problemsOnly}
@@ -181,6 +194,12 @@ export default function LogTailViewer({ agentId, path, open, onClose, title }: P
       >
         {lines.length === 0 && !starting ? (
           <p className="text-[oklch(0.72_0.01_70)]">{t('logtail.empty')}</p>
+        ) : matching.length === 0 ? (
+          <p className="text-[oklch(0.72_0.01_70)]">
+            {t('logtail.filter.none', { text: filter.trim() })}
+            {' · '}
+            <button type="button" onClick={() => setFilter('')} className="underline underline-offset-2 hover:no-underline">{t('logtail.filter.clear')}</button>
+          </p>
         ) : shown.length === 0 ? (
           <p className="text-[oklch(0.72_0.01_70)]">{t('logtail.noProblems')}</p>
         ) : (

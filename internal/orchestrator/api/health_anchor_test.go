@@ -20,7 +20,8 @@ func TestHealth_agentDNSCleanup(t *testing.T) {
 	}{
 		{name: "nothing queued", wantNone: true},
 		{name: "queued", queue: true, wantSub: "ok (1 old agent DNS record(s) queued"},
-		{name: "failing", queue: true, fail: true, wantSub: "1 failing"},
+		// The dashboard reads the second number from this exact wording.
+		{name: "failing", queue: true, fail: true, wantSub: "1 old agent DNS record(s) queued for deletion, 1 failing"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -60,6 +61,9 @@ func TestHealth_agentDNSCleanup(t *testing.T) {
 			}
 			if !strings.Contains(got, tc.wantSub) {
 				t.Errorf("agent_dns_cleanup = %q, want it to contain %q", got, tc.wantSub)
+			}
+			if strings.Contains(got, "orchestrator log") {
+				t.Errorf("agent_dns_cleanup = %q still points at the log; GET /dns/cleanups lists the records", got)
 			}
 			if strings.Contains(w.Body.String(), "secret provider detail") {
 				t.Error("health leaked the provider error text")

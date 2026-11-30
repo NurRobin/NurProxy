@@ -201,7 +201,10 @@ func main() {
 			return nil // dispatcher falls back to its curated defaults
 		}
 		return strings.Split(raw, ",")
-	}, nil).WithEnrich(api.NotificationEnricher(database))
+	}, nil).WithEnrich(api.NotificationEnricher(database)).
+		// Remember whether deliveries get through, so the dashboard can say
+		// when they stop.
+		WithResult(api.WebhookDeliveryRecorder(database))
 	dispatcher.Start(rootCtx)
 	database.SetAuditNotify(func(e models.AuditLogEntry) {
 		dispatcher.Publish(notifier.Event{
@@ -390,7 +393,7 @@ Talk to a running orchestrator (--url, --key or --password; each supports -h):
   provider   DNS providers; zone: their zones
   discovery  server discovery sources
   audit      what happened, who did it (filters: --problems, --entity, --since)
-  apikey     show, create, revoke the admin API key
+  apikey     list, create, revoke admin API keys
   auth       setup, status
 
 Running nurproxy without a command starts the orchestrator

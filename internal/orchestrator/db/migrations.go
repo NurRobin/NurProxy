@@ -1013,6 +1013,21 @@ var migrations = []string{
 	// Migration 45: named admin API keys. Creates api_keys and moves the single
 	// admin_api_key setting into it as "default" (Go step, see api_keys.go).
 	migrationNamedAPIKeys,
+
+	// Migration 46: the notifiers table was created by the first migration for a
+	// per-channel notification model that was never built; notifications are
+	// one webhook stored in settings. Nothing ever read or wrote it.
+	`
+	DROP TABLE IF EXISTS notifiers;
+	`,
+
+	// Migration 47: discovery_sources.last_result_at is when last_result was stored,
+	// i.e. the last successful run. last_run_at also moves on a failed run,
+	// so it cannot say how old the stored view of the source is.
+	`
+	ALTER TABLE discovery_sources ADD COLUMN last_result_at TEXT NOT NULL DEFAULT '';
+	UPDATE discovery_sources SET last_result_at = last_run_at WHERE last_error = '' AND last_result <> '';
+	`,
 }
 
 // migrationRestrictParentFKs is the placeholder text of the migration that

@@ -224,3 +224,43 @@ export function serverOrigin(notes?: string): ServerOrigin | null {
   if (n.startsWith(NGINX_NOTE) && n.length > NGINX_NOTE.length) return { kind: 'nginx', names: n.slice(NGINX_NOTE.length) };
   return null;
 }
+
+/** What the discovery source says about an imported server that the server row has to show. */
+export interface DiscoveryNotice {
+  /** The guest is not running although domains send traffic to it: its status as reported ("stopped", "paused"). */
+  notRunning?: string;
+  /** The address the source reports now, when the server's own is no longer one of the guest's. */
+  newAddress?: string;
+  /** When the source last saw the guest; undefined when it did not say. */
+  seenAt?: string;
+  /** That view is older than an hour or of unknown age, so its age is worth a visible word. */
+  stale: boolean;
+}
+
+const STALE_VIEW_MS = 3600_000;
+const IP_RE = /^(\d{1,3}(\.\d{1,3}){3}|[0-9a-f:]*:[0-9a-f:.]*)$/i;
+
+/**
+ * Compares an imported server with what its source last saw. Reports a guest
+ * that is not running only while the server is in use, and another address
+ * only for a running guest whose server address is an IP the guest no longer
+ * has (a host name may resolve to it, so it is left alone). A view without a
+ * time (the last run failed, the result is an older one) counts as stale. null
+ * when there is nothing to say.
+ */
+export function discoveryNotice(
+  server: { address: string; discovery?: { status: string; addresses?: string[] | null; suggested_address?: string; seen_at?: string } },
+  inUse: boolean,
+  now = Date.now(),
+): DiscoveryNotice | null {
+  const view = server.discovery;
+  if (!view) return null;
+  const addresses = view.addresses ?? [];
+  const host = parseAddr(server.address).host;
+  const notRunning = inUse && view.status && view.status !== 'running' ? view.status : undefined;
+  const moved = view.status === 'running' && addresses.length > 0 && IP_RE.test(host) && !addresses.includes(host);
+  const newAddress = moved ? (view.suggested_address && addresses.includes(view.suggested_address) ? view.suggested_address : addresses[0]) : undefined;
+  if (!notRunning && !newAddress) return null;
+  const seen = view.seen_at ? Date.parse(view.seen_at) : NaN;
+  return { notRunning, newAddress, seenAt: view.seen_at, stale: !Number.isFinite(seen) || now - seen > STALE_VIEW_MS };
+}

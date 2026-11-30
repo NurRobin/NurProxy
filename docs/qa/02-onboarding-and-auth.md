@@ -26,7 +26,7 @@
 - [ ] Session cookie scheme: `nurproxy_session`, HttpOnly, SameSite=Lax, HMAC-signed, lifetime from `session_expiry_hours`.
 - [ ] Admin API key auth (`Bearer np_ak_…`) and which endpoints accept it.
 - [ ] Agent token auth (`Bearer np_ag_…`) and the admin/agent route separation.
-- [ ] API key management: `GET`/`POST`/`DELETE /api/v1/api-key` (plaintext shown once, masked otherwise).
+- [ ] API key management: `GET`/`POST /api/v1/api-keys`, `DELETE /api/v1/api-keys/{id}` (named keys, plaintext shown once, preview otherwise). The single-key `GET`/`POST`/`DELETE /api/v1/api-key` is deprecated and answers with `Deprecation: true`.
 - [ ] CLI `nurproxy apikey show|create|revoke`.
 - [ ] CLI `nurproxy auth setup|status`.
 - [ ] CLI auth flags `-url`/`-key`/`-password`/`-json` and env `NP_API_URL`/`NP_API_KEY`/`NP_API_PASSWORD`.
@@ -174,7 +174,12 @@
 - **Coverage:** D (multi-agent dry stack provides real tokens).
 - **Pitfalls:** note an **agent token also passes `requireAuth`** (step 3 of `middleware.go`), so an agent token is accepted on admin-read routes too — the separation that is strictly enforced is the reverse: admin/cookie creds are **rejected** on `requireAgentAuth` routes. RELEASE-QA §2.8's "agent bearer on an admin route → 401" claim is **inconsistent with this code path** — verify on the candidate and report the actual status code.
 
-### API key management — `GET`/`POST`/`DELETE /api/v1/api-key` + `nurproxy apikey`
+### API key management — `/api/v1/api-keys` + `nurproxy apikey`
+
+- **Must (named keys):** `GET /api/v1/api-keys` lists `{id, name, hint, created_at, last_used_at}`; `POST /api/v1/api-keys {"name":"ci"}` returns `201` with `api_key` once (409 `name_taken` for a duplicate, unless `"replace": true`, which rotates that key); `DELETE /api/v1/api-keys/{id}` revokes one key. CLI: `nurproxy apikey list | create [--name ci] | revoke [<name>]` (`show` = `list`; without a name the key is `default`).
+
+The items below describe the deprecated single-key endpoints, which act on the key named `default` and must keep answering as before, with the headers `Deprecation: true` and `Link: </api/v1/api-keys>; rel="successor-version"`.
+
 - **Must:**
   - `GET /api/v1/api-key`: never returns the key; `{"exists":false}` if unset, else `{"exists":true,"masked":"np_a…XXXX"}` (first 4 + `…` + last 4 when `len>8`) (`system.go:69-82`).
   - `POST /api/v1/api-key`: generates/regenerates and returns plaintext **once**: `201 {"api_key":"np_ak_..."}` (`system.go:86-98`); audit `generate_api_key`.

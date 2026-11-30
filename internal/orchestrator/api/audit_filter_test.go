@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -112,5 +113,81 @@ func TestHealth_CAFailingSince(t *testing.T) {
 	st = tls.CAStatus{OK: false, Detail: "x", CheckedAt: first.Add(15 * time.Minute)}
 	if got := since(); got != "2026-11-29T14:35:00Z" {
 		t.Fatalf("new outage: since = %q", got)
+	}
+}
+
+// A domain's history includes the outages of the backend it is served from,
+// matched by server and port, and the total agrees with the page.
+func TestAuditLog_DomainHistoryIncludesItsBackend(t *testing.T) {
+	srv, database := testServer(t)
+	h := srv.Handler()
+	cookie := setupAdmin(t, h)
+	seedLiveTopology(t, srv) // domain 1: srv-1 (10.0.0.5), port 8080
+	if err := database.CreateDomain(&models.Domain{Subdomain: "other", ZoneID: "zone-1", ServerID: "srv-idle", Port: 9000, SSLMode: models.SSLModeAuto, Status: models.DomainStatusActive}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, e := range []models.AuditLogEntry{
+		{EntityType: "domain", EntityID: "1", Action: "create", Source: "ui", Details: "app"},
+		{EntityType: "server", EntityID: "srv-1", Action: "backend_down", Source: "agent", Details: "10.0.0.5:8080 unreachable from edge1: connection refused"},
+		{EntityType: "server", EntityID: "srv-1", Action: "backend_recovered", Source: "agent", Details: "10.0.0.5:8080 reachable again from edge1 (down for 4m30s)"},
+		// Same server, a port this domain does not use (and one it is a prefix of).
+		{EntityType: "server", EntityID: "srv-1", Action: "backend_down", Source: "agent", Details: "10.0.0.5:9000 unreachable from edge1: connection refused"},
+		{EntityType: "server", EntityID: "srv-1", Action: "backend_down", Source: "agent", Details: "10.0.0.5:80800 unreachable from edge1: connection refused"},
+		// Another server on the domain's port.
+		{EntityType: "server", EntityID: "srv-idle", Action: "backend_down", Source: "agent", Details: "10.0.0.6:8080 unreachable from edge1: connection refused"},
+		// Other events of the server are the server's history, not the domain's.
+		{EntityType: "server", EntityID: "srv-1", Action: "update", Source: "ui", Details: "app (on edge1)"},
+	} {
+		if err := database.InsertAuditLog(&e); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tests := []struct {
+		name        string
+		query       string
+		wantActions []string // newest first
+	}{
+		{"domain on srv-1:8080", "?entity_type=domain&entity_id=1", []string{"backend_recovered", "backend_down", "create"}},
+		{"domain on srv-idle:9000", "?entity_type=domain&entity_id=2", nil},
+		{"only its problems", "?entity_type=domain&entity_id=1&severity=error", []string{"backend_down"}},
+		{"server history is unchanged", "?entity_type=server&entity_id=srv-idle", []string{"backend_down"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := doRequest(t, h, "GET", "/api/v1/audit-log"+tt.query, nil, cookie)
+			var got struct {
+				Entries []models.AuditLogEntry `json:"entries"`
+				Total   int                    `json:"total"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			var actions []string
+			for _, e := range got.Entries {
+				actions = append(actions, e.Action)
+			}
+			if !slices.Equal(actions, tt.wantActions) {
+				t.Errorf("actions = %v, want %v", actions, tt.wantActions)
+			}
+			if got.Total != len(tt.wantActions) {
+				t.Errorf("total = %d, want %d", got.Total, len(tt.wantActions))
+			}
+		})
+	}
+
+	// After a failover the domain is served from another server: its history
+	// follows the active one.
+	if err := database.SaveDomainFailover(models.DomainFailoverState{DomainID: 1, ActiveServerID: "srv-idle"}); err != nil {
+		t.Fatal(err)
+	}
+	w := doRequest(t, h, "GET", "/api/v1/audit-log?entity_type=domain&entity_id=1&severity=error", nil, cookie)
+	var got struct {
+		Entries []models.AuditLogEntry `json:"entries"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &got)
+	if len(got.Entries) != 1 || got.Entries[0].EntityID != "srv-idle" {
+		t.Errorf("after failover to srv-idle: entries = %+v, want its 10.0.0.6:8080 outage", got.Entries)
 	}
 }

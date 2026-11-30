@@ -81,6 +81,9 @@ type Server struct {
 
 	// apiKeyTouched throttles last_used_at writes per API key id.
 	apiKeyTouched sync.Map
+	// legacyAPIKeyLogged limits the deprecation log line of the single-key
+	// endpoints to the first call.
+	legacyAPIKeyLogged sync.Once
 
 	// setupToken guards first-run setup; every setup request must carry it.
 	setupToken *setupTokenState
@@ -114,6 +117,8 @@ type Server struct {
 	// live holds what agents last reported about their backends and their
 	// built-in proxy's restart attempts (memory only).
 	live liveStore
+	// backends follows the agents' backend checks to audit outages.
+	backends backendWatch
 }
 
 // lifetimeContext is the server's lifetime context (set by StartUpgradeLoop).
@@ -430,6 +435,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/api-keys", s.requireAuth(s.handleCreateAPIKey))
 	s.mux.HandleFunc("DELETE /api/v1/api-keys/{id}", s.requireAuth(s.handleDeleteAPIKey))
 	s.mux.HandleFunc("GET /api/v1/system", s.requireAuth(s.handleSystemInfo))
+	s.mux.HandleFunc("GET /api/v1/dns/cleanups", s.requireAuth(s.handleListDNSCleanups))
 }
 
 // audit inserts an audit log entry, deriving the actor and source channel from

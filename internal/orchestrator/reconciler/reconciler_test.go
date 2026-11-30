@@ -732,20 +732,47 @@ func TestReconcileRoutes_IgnoreUnmanaged(t *testing.T) {
 		t.Error("unmanaged route was deleted — it should have been left intact")
 	}
 
-	// Should have an audit log warning about the unmanaged route.
-	entries, _, err := d.ListAuditLog(10, 0)
-	if err != nil {
-		t.Fatalf("ListAuditLog: %v", err)
+	// The audit log warns about the unmanaged route: once while it stays,
+	// and again when it went away and came back.
+	reported := func() int {
+		t.Helper()
+		entries, _, err := d.ListAuditLog(50, 0)
+		if err != nil {
+			t.Fatalf("ListAuditLog: %v", err)
+		}
+		n := 0
+		for _, e := range entries {
+			if e.Action == "unmanaged_route" {
+				n++
+			}
+		}
+		return n
 	}
-	found := false
-	for _, e := range entries {
-		if e.Action == "unmanaged_route" {
-			found = true
-			break
+	pass := func() {
+		t.Helper()
+		if err := r.reconcileRoutes(context.Background(), agent); err != nil {
+			t.Fatalf("reconcileRoutes: %v", err)
 		}
 	}
-	if !found {
-		t.Error("expected audit entry with action unmanaged_route")
+	steps := []struct {
+		name   string
+		routes []json.RawMessage
+		want   int
+	}{
+		{"first pass", nil, 1}, // the pass above
+		{"still there", []json.RawMessage{unmanagedRoute}, 1},
+		{"gone", []json.RawMessage{}, 1},
+		{"back", []json.RawMessage{unmanagedRoute}, 2},
+		{"still back", []json.RawMessage{unmanagedRoute}, 2},
+	}
+	for _, st := range steps {
+		if st.routes != nil {
+			mc.setRoutes(agent.APIURL, st.routes)
+			pass()
+		}
+		if got := reported(); got != st.want {
+			t.Fatalf("%s: %d unmanaged_route entries, want %d", st.name, got, st.want)
+		}
 	}
 }
 

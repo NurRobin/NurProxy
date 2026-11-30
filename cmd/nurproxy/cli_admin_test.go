@@ -126,8 +126,8 @@ func TestAuthStatusLogsIn(t *testing.T) {
 			}
 			http.SetCookie(w, &http.Cookie{Name: "nurproxy_session", Value: "s"})
 			_, _ = w.Write([]byte(`{}`))
-		case "/api/v1/api-key":
-			_, _ = w.Write([]byte(`{"exists":true}`))
+		case "/api/v1/api-keys":
+			_, _ = w.Write([]byte(`[]`))
 		}
 	})
 	tests := []struct {

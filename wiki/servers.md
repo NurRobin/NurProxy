@@ -33,6 +33,14 @@ Every agent opens a TCP connection to each of its servers on every port in use (
 
 `GET /api/v1/agents/{id}/servers` returns the result per server as `probes`: a list of `{ "port", "ok", "since", "checked_at", "error" }`. The field is absent while the state is unknown and an empty list when nothing uses the server. The results travel in the agent's heartbeat (`backend_probes`); the heartbeat answer names what to check (`probe_targets`). An agent without the check sends no results and ignores the targets.
 
+### Backend outages in the activity log
+
+A backend that stays unreachable becomes an event on its server: `backend_down` after 60 seconds without a successful connection, `backend_recovered` once it has answered for 60 seconds again. Shorter interruptions (a container restart, a deploy) and a backend that flaps every few seconds write nothing. The entries read `10.0.0.5:9000 unreachable from edge1: dial tcp 10.0.0.5:9000: connect: connection refused` and `10.0.0.5:9000 reachable again from edge1 (down for 4m30s)`; `backend_down` counts as an error. Two servers with the same address each get their own entry.
+
+They show up under **Activity** filtered to the server (the red backend badge and **History** in the edit dialog link there) and in the history of every domain served from that server and port (`GET /api/v1/audit-log?entity_type=domain&entity_id=<id>` includes them). Both are sent as [notifications](notifications) by default.
+
+When a port is no longer in use (the domain was deleted or moved to another port) or the agent goes offline, an open outage is dropped without a "reachable again": nobody is checking it any more. After an orchestrator restart an outage that is still going on is not reported a second time.
+
 In [dry-run](getting-started) the backends are made-up addresses, so the agent reports them as reachable instead of painting the sandbox red. Loopback addresses are really checked (start and stop a listener on `127.0.0.1` to see a server turn red and back), and `NP_DRY_RUN_PROBE_DOWN=10.0.0.5:9000,10.0.0.9` makes the agent report those targets as down.
 
 ## Which domains use a server
@@ -72,6 +80,8 @@ The scan resolves both direct `proxy_pass http://host:port` targets and named `u
 ## Importing from Proxmox VE
 
 If your backends run as Proxmox VMs or containers, add the cluster under **Settings → Server discovery**, then use **Discover from Proxmox VE** at the top of **Servers**: pick the agent and the source, run the discovery and tick the machines to import (nothing is ticked at first). Each address is checked like in the add form before you import: a row with a port or URL turns red and Import stays off until it is fixed. Names are checked the same way: a name that a server on the agent already has, or that is used twice in the selection, marks its row red. The API enforces it too: `POST /api/v1/agents/{id}/servers/import` answers 409 with `reason: "name_taken"` and `conflicts` (one `{ "external_id", "name", "in_selection" }` per row), and imports nothing. A machine can be imported once per agent, so a failover agent gets its own server for the same VM. After the import, **Create domain** continues with the new server. See [Server discovery](server-discovery).
+
+An imported server also shows what Proxmox last said about its machine: **VM stopped** (or **Container stopped**) next to the source badge when domains use the server, and, when the machine runs under another address than the server has, **in Proxmox: 192.168.10.30 · Apply**. `GET /api/v1/agents/{id}/servers` carries this as `discovery`: `{ "status", "addresses", "suggested_address", "seen_at" }`, see [Server discovery](server-discovery#what-an-imported-server-shows).
 
 When a discovery source's last run failed, or its periodic run is long overdue, the Servers page says so above the list with **Run now** and a link to the source; the Overview counts it as **1 discovery source failing**.
 

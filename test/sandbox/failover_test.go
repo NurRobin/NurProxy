@@ -33,7 +33,7 @@ func TestSandboxFailover(t *testing.T) {
 	var keyResp struct {
 		APIKey string `json:"api_key"`
 	}
-	postJSON(t, cli, base+"/api/v1/api-key", map[string]string{}, &keyResp)
+	postJSON(t, cli, base+"/api/v1/api-keys", map[string]string{"name": "sandbox"}, &keyResp)
 	api := &apiClient{base: base, key: keyResp.APIKey, t: t}
 
 	// Short timings. The reconcile interval is read when the orchestrator

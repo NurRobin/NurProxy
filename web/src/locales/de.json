@@ -350,6 +350,10 @@
       "upgrade_restarting": "Neustart für das Update",
       "upgrade_rolled_back": "Update zurückgerollt",
       "webhook_test": "Testbenachrichtigung gesendet",
+      "backend_down": "Backend nicht erreichbar",
+      "backend_recovered": "Backend wieder erreichbar",
+      "webhook_delivery_failed": "Benachrichtigung nicht zugestellt",
+      "webhook_delivered": "Benachrichtigungen wieder zugestellt",
       "discovery_found": "Wieder von der Erkennung gemeldet",
       "discovery_missing": "Nicht mehr von der Erkennung gemeldet",
       "went_offline": "Offline gegangen",
@@ -591,6 +595,12 @@
     "deleteScheduled_one": "{{name}} wird entfernt: erst die Domain, dann der Agent.",
     "deleteScheduled_other": "{{name}} wird entfernt: erst die {{count}} Domains, dann der Agent.",
     "history": "Verlauf",
+    "ip6": {
+      "adopted": "{{type}}-Record übernommen, nicht von NurProxy angelegt"
+    },
+    "flap": {
+      "count": "{{count}}× offline in 24 h"
+    },
     "deleteFailed": "Agent konnte nicht gelöscht werden.",
     "loadFailed": "Agents konnten nicht geladen werden.",
     "loadServersFailed": "Server konnten nicht geladen werden.",
@@ -874,7 +884,12 @@
     "empty": "Noch keine Log-Ausgabe.",
     "error": "Dieses Log konnte nicht verfolgt werden",
     "problemsOnly": "Nur Warnungen und Fehler ({{count}})",
-    "noProblems": "Keine Warnungen oder Fehler."
+    "noProblems": "Keine Warnungen oder Fehler.",
+    "filter": {
+      "placeholder": "Zeilen filtern",
+      "none": "Keine Zeile mit {{text}}",
+      "clear": "Filter entfernen"
+    }
   },
   "servers": {
     "title": "Server",
@@ -934,6 +949,16 @@
     "removeBlockedBody": "Pfad-Routen dieser Domains leiten hierher. Ändere oder entferne diese Routen zuerst:",
     "removeStarted": "{{name}} wird entfernt: zuerst werden seine Domains abgebaut.",
     "savedNamed": "{{name}} gespeichert.",
+    "history": "Verlauf",
+    "discovery": {
+      "stopped": { "vm": "VM gestoppt", "container": "Container gestoppt", "machine": "Maschine gestoppt" },
+      "state": { "vm": "VM: {{status}}", "container": "Container: {{status}}", "machine": "Maschine: {{status}}" },
+      "asOf": "Stand {{time}}",
+      "ageUnknown": "Stand unbekannt",
+      "addressIn": "in {{source}}:",
+      "adopt": "Übernehmen",
+      "adopted": "{{name}} zeigt jetzt auf {{address}}."
+    },
     "addedNamed": "{{name}} hinzugefügt.",
     "removedNamed": "{{name}} entfernt.",
     "addressDuplicate": "{{name}} auf diesem Agent nutzt diese Adresse schon.",
@@ -1254,7 +1279,22 @@
     "certOnlyPath": "Der Agent legt das Zertifikat ab unter",
     "checkProvider": "DNS-Anbieter prüfen",
     "colHttps": "HTTPS",
-    "configHistory": "Konfiguration & Verlauf",
+    "configHistory": "Konfiguration",
+    "history": "Verlauf",
+    "backend": {
+      "down": "Backend {{target}} antwortet nicht",
+      "routeDown": "{{path}}: Backend {{target}} antwortet nicht",
+      "short": "Backend antwortet nicht",
+      "openServer": "Server {{server}} öffnen"
+    },
+    "pathRewrite": {
+      "set": "Pfad wird umgeschrieben (per API gesetzt):",
+      "strip": "{{path}} entfernen",
+      "rewrite": "umschreiben auf {{path}}",
+      "removeTitle": "Pfad-Umschreibung entfernen?",
+      "removeMsg": "Anfragen erreichen das Backend danach mit unverändertem Pfad. Für einen Teilpfad nimm stattdessen eine Pfad-Route mit „Präfix entfernen“.",
+      "removed": "Pfad-Umschreibung entfernt"
+    },
     "deleteMsgCertOnly": "{{fqdn}} wird entfernt: NurProxy erneuert das Zertifikat nicht mehr und entfernt es vom Agent. Deine eigene Proxy-Konfiguration bleibt.",
     "deleteMsgWildcard": "{{fqdn}} wird mit seiner Proxy-Konfiguration vom Agent entfernt. Das gemeinsame Zertifikat *.{{zone}} bleibt.",
     "discardCreateMsg": "Die Domain wird nicht angelegt, deine Eingaben gehen verloren.",
@@ -1315,7 +1355,6 @@
   },
   "settings": {
     "statusFailing": "Fehler",
-    "problemCleanupHint": "siehe Orchestrator-Log",
     "title": "Einstellungen",
     "appearance": "Darstellung",
     "appearanceSub": "Layout, Sprache und Farbschema gelten sofort und werden in diesem Browser gespeichert.",
@@ -1349,8 +1388,8 @@
     "checkDbDown": "Nicht verfügbar",
     "checkCleanupQueued_one": "{{count}} alter Eintrag wartet auf Löschung",
     "checkCleanupQueued_other": "{{count}} alte Einträge warten auf Löschung",
-    "checkCleanupFailing_one": "{{count}} alter Eintrag wartet auf Löschung, {{failing}} schlagen fehl (siehe Orchestrator-Log)",
-    "checkCleanupFailing_other": "{{count}} alte Einträge warten auf Löschung, {{failing}} schlagen fehl (siehe Orchestrator-Log)",
+    "checkCleanupFailing_one": "{{count}} alter Eintrag wartet auf Löschung, {{failing}} schlagen fehl",
+    "checkCleanupFailing_other": "{{count}} alte Einträge warten auf Löschung, {{failing}} schlagen fehl",
     "backupLabel": "Sichern (auf dem Orchestrator-Host)",
     "backupLink": "Sichern & Wiederherstellen, auch mit Docker →",
     "deleteProviderAndZones": "Provider und Zonen löschen",
@@ -1383,7 +1422,8 @@
       "database": "Datenbank",
       "acme_ca": "Let’s Encrypt",
       "agent_dns_cleanup": "Alte Agent-DNS-Einträge",
-      "domain_dns_cleanup": "Alte Domain-DNS-Einträge"
+      "domain_dns_cleanup": "Alte Domain-DNS-Einträge",
+      "notifications": "Benachrichtigungen"
     },
     "unknown": "Unbekannt",
     "statusOk": "OK",
@@ -1395,6 +1435,11 @@
     "notifTitle": "Benachrichtigungen",
     "notifOn": "An",
     "notifOff": "Aus",
+    "notifDelivery": {
+      "failed": "Zustellung fehlgeschlagen",
+      "missed_one": "{{count}} Ereignis nicht zugestellt",
+      "missed_other": "{{count}} Ereignisse nicht zugestellt"
+    },
     "notifService": "Dienst",
     "notifFormat": {
       "generic": "Webhook (JSON)",
@@ -1419,6 +1464,7 @@
     "notifNoEvents": "Keine Ereignisse gewählt, es wird nichts gesendet.",
     "notifGroup": {
       "agents": "Agents",
+      "servers": "Server",
       "failover": "Failover",
       "certs": "Zertifikate",
       "dns": "DNS",
@@ -1427,6 +1473,8 @@
     },
     "notifEvent": {
       "status_change": "Agent offline oder wieder online",
+      "caddy_state": "Proxy gestoppt oder läuft wieder",
+      "backend_down": "Backend nicht erreichbar oder wieder da",
       "upgrade_failed": "Agent-Update fehlgeschlagen",
       "failover": "Domain auf Backup-Server umgeschaltet",
       "failover_all_down": "Alle Server einer Domain ausgefallen",
@@ -1487,6 +1535,36 @@
     "acmeEmailHelp": "Solange dies nicht gesetzt ist, werden keine automatischen HTTPS-Zertifikate ausgestellt. Änderungen wirken ohne Neustart.",
     "acmeSaved": "TLS-Einstellungen gespeichert.",
     "intervalSeconds": "Intervall (Sekunden)",
+    "offlineTimeout": {
+      "label": "Agent offline nach (Sekunden)",
+      "range": "Ganze Zahl von {{min}} bis {{max}} Sekunden.",
+      "saved": "Abgleich gespeichert."
+    },
+    "failover": {
+      "title": "Failover-Zeiten",
+      "after": "Umschalten nach {{seconds}} s",
+      "grace": "Karenz nach „offline“ (Sekunden)",
+      "graceHint": "Kommt zur Offline-Zeit dazu, bevor DNS auf ein Backup zeigt.",
+      "settle": "Beruhigungszeit (Sekunden)",
+      "settleHint": "Nach einem Neustart des Orchestrators wird so lange nicht umgeschaltet.",
+      "failback": "Automatisch zurückschalten, wenn der bevorzugte Server wieder da ist",
+      "failbackDelay": "Zurückschalten nach (Sekunden)"
+    },
+    "session": {
+      "label": "Angemeldet bleiben für",
+      "hours_one": "{{count}} Stunde",
+      "hours_other": "{{count}} Stunden",
+      "days_one": "{{count}} Tag",
+      "days_other": "{{count}} Tage",
+      "saved": "Sitzungsdauer gespeichert. Gilt ab der nächsten Anmeldung."
+    },
+    "cleanup": {
+      "attempts_one": "{{count}} Versuch",
+      "attempts_other": "{{count}} Versuche",
+      "more_one": "und {{count}} weiterer",
+      "more_other": "und {{count}} weitere",
+      "checkProvider": "DNS-Anbieter prüfen"
+    },
     "authentication": "Authentifizierung",
     "currentPassword": "Aktuelles Passwort",
     "newPassword": "Neues Passwort",
@@ -2021,6 +2099,7 @@
     "backendsDown_other": "{{count}} Backends nicht erreichbar",
     "discoveryFailing_one": "{{count}} Erkennungsquelle fehlgeschlagen",
     "discoveryFailing_other": "{{count}} Erkennungsquellen fehlgeschlagen",
+    "notifyFailing": "Benachrichtigungen werden nicht zugestellt",
     "cantApply_one": "{{count}} Agent kann Änderungen nicht anwenden",
     "cantApply_other": "{{count}} Agents können Änderungen nicht anwenden",
     "cantApplyShort": "Änderungen nicht angewendet",
@@ -2142,6 +2221,7 @@
     "downloadKeyConfirm": "Schlüssel herunterladen",
     "downloadFailed": "Download fehlgeschlagen",
     "actions": "Aktionen für {{host}}",
+    "history": "Verlauf",
     "loadFailed": "Das Zertifikat",
     "disk": {
       "title": "Auf Agents gefunden",
@@ -2239,6 +2319,10 @@
     "lastRunShort": "Letzter Lauf {{when}}",
     "neverRun": "Noch nicht gelaufen",
     "lastError": "Letzter Lauf fehlgeschlagen: {{error}}",
+    "warnings": {
+      "count_one": "{{count}} Hinweis",
+      "count_other": "{{count}} Hinweise"
+    },
     "missingCount_one": "{{count}} importierter Server verschwunden",
     "missingCount_other": "{{count}} importierte Server verschwunden",
     "deleteTitle": "Erkennungsquelle löschen",
@@ -2386,6 +2470,11 @@
     "search": "Name oder Ereignis suchen",
     "only": "Nur {{name}}",
     "clearObject": "Alle Objekte zeigen",
+    "bySource": {
+      "chip": "Ausgelöst über: {{source}}",
+      "filter": "Nur Ereignisse aus dieser Quelle zeigen",
+      "clear": "Alle Quellen zeigen"
+    },
     "details": "Details",
     "loadMore": "Mehr laden",
     "noMatch": "Keine Aktivität zu diesen Filtern.",
@@ -2531,7 +2620,14 @@
       },
       "server": {
         "delete_cascade_requested": "{{name}} samt Domains gelöscht",
-        "imported": "{{name}} aus {{source}} importiert"
+        "imported": "{{name}} aus {{source}} importiert",
+        "backend_down": "{{name}}: Port {{port}} von {{agent}} aus nicht erreichbar",
+        "backend_recovered": "{{name}}: Port {{port}} von {{agent}} aus wieder erreichbar",
+        "downFor": "nach {{duration}}"
+      },
+      "system": {
+        "webhook_delivery_failed": "Benachrichtigung nicht zugestellt",
+        "webhook_delivered": "Benachrichtigungen werden wieder zugestellt"
       },
       "setting": {
         "update": "Einstellung geändert: {{name}}",

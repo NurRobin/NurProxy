@@ -350,6 +350,10 @@
       "upgrade_restarting": "Restarting for the upgrade",
       "upgrade_rolled_back": "Upgrade rolled back",
       "webhook_test": "Test notification sent",
+      "backend_down": "Backend not reachable",
+      "backend_recovered": "Backend reachable again",
+      "webhook_delivery_failed": "Notification not delivered",
+      "webhook_delivered": "Notifications delivered again",
       "discovery_found": "Reported again by discovery",
       "discovery_missing": "No longer reported by discovery",
       "went_offline": "Went offline",
@@ -591,6 +595,12 @@
     "deleteScheduled_one": "Removing {{name}}: first its domain, then the agent.",
     "deleteScheduled_other": "Removing {{name}}: first its {{count}} domains, then the agent.",
     "history": "History",
+    "ip6": {
+      "adopted": "{{type}} record taken over, not created by NurProxy"
+    },
+    "flap": {
+      "count": "{{count}}× offline in 24 h"
+    },
     "deleteFailed": "Failed to delete agent.",
     "loadFailed": "Couldn’t load agents.",
     "loadServersFailed": "Couldn’t load servers.",
@@ -874,7 +884,12 @@
     "empty": "No log output yet.",
     "error": "Could not tail this log",
     "problemsOnly": "Warnings and errors only ({{count}})",
-    "noProblems": "No warnings or errors."
+    "noProblems": "No warnings or errors.",
+    "filter": {
+      "placeholder": "Filter lines",
+      "none": "No line with {{text}}",
+      "clear": "Remove filter"
+    }
   },
   "servers": {
     "title": "Servers",
@@ -934,6 +949,16 @@
     "removeBlockedBody": "Path routes on these domains send traffic here. Change or remove those routes first:",
     "removeStarted": "Removing {{name}}: its domains are torn down first.",
     "savedNamed": "Saved {{name}}.",
+    "history": "History",
+    "discovery": {
+      "stopped": { "vm": "VM stopped", "container": "Container stopped", "machine": "Machine stopped" },
+      "state": { "vm": "VM: {{status}}", "container": "Container: {{status}}", "machine": "Machine: {{status}}" },
+      "asOf": "as of {{time}}",
+      "ageUnknown": "age unknown",
+      "addressIn": "in {{source}}:",
+      "adopt": "Use it",
+      "adopted": "{{name}} now points at {{address}}."
+    },
     "addedNamed": "Added {{name}}.",
     "removedNamed": "Removed {{name}}.",
     "addressDuplicate": "{{name}} on this agent already uses this address.",
@@ -1254,7 +1279,22 @@
     "certOnlyPath": "The agent installs the certificate at",
     "checkProvider": "Check DNS provider",
     "colHttps": "HTTPS",
-    "configHistory": "Config & history",
+    "configHistory": "Config",
+    "history": "History",
+    "backend": {
+      "down": "Backend {{target}} does not answer",
+      "routeDown": "{{path}}: backend {{target}} does not answer",
+      "short": "Backend does not answer",
+      "openServer": "Open server {{server}}"
+    },
+    "pathRewrite": {
+      "set": "Path is rewritten (set through the API):",
+      "strip": "strip {{path}}",
+      "rewrite": "rewrite to {{path}}",
+      "removeTitle": "Remove the path rewrite?",
+      "removeMsg": "Requests then reach the backend with their path unchanged. For a sub-path, use a path route with “Strip prefix” instead.",
+      "removed": "Path rewrite removed"
+    },
     "deleteMsgCertOnly": "{{fqdn}} is removed: NurProxy stops renewing its certificate and removes it from the agent. Your own proxy config stays.",
     "deleteMsgWildcard": "{{fqdn}} is removed from its agent with its proxy config. The shared *.{{zone}} certificate stays.",
     "discardCreateMsg": "The new domain is not created and your input is lost.",
@@ -1315,7 +1355,6 @@
   },
   "settings": {
     "statusFailing": "Failing",
-    "problemCleanupHint": "see the orchestrator log",
     "title": "Settings",
     "appearance": "Appearance",
     "appearanceSub": "Layout, language and theme apply right away and are remembered in this browser.",
@@ -1349,8 +1388,8 @@
     "checkDbDown": "Not available",
     "checkCleanupQueued_one": "{{count}} old record waits for deletion",
     "checkCleanupQueued_other": "{{count}} old records wait for deletion",
-    "checkCleanupFailing_one": "{{count}} old record waits for deletion, {{failing}} failing (see the orchestrator log)",
-    "checkCleanupFailing_other": "{{count}} old records wait for deletion, {{failing}} failing (see the orchestrator log)",
+    "checkCleanupFailing_one": "{{count}} old record waits for deletion, {{failing}} failing",
+    "checkCleanupFailing_other": "{{count}} old records wait for deletion, {{failing}} failing",
     "backupLabel": "Back up (on the orchestrator host)",
     "backupLink": "Backup & restore, also for Docker →",
     "deleteProviderAndZones": "Delete provider and zones",
@@ -1383,7 +1422,8 @@
       "database": "Database",
       "acme_ca": "Let’s Encrypt",
       "agent_dns_cleanup": "Old agent DNS records",
-      "domain_dns_cleanup": "Old domain DNS records"
+      "domain_dns_cleanup": "Old domain DNS records",
+      "notifications": "Notifications"
     },
     "unknown": "Unknown",
     "statusOk": "OK",
@@ -1395,6 +1435,11 @@
     "notifTitle": "Notifications",
     "notifOn": "On",
     "notifOff": "Off",
+    "notifDelivery": {
+      "failed": "Delivery failed",
+      "missed_one": "{{count}} event not delivered",
+      "missed_other": "{{count}} events not delivered"
+    },
     "notifService": "Service",
     "notifFormat": {
       "generic": "Webhook (JSON)",
@@ -1419,6 +1464,7 @@
     "notifNoEvents": "No events selected, nothing will be sent.",
     "notifGroup": {
       "agents": "Agents",
+      "servers": "Servers",
       "failover": "Failover",
       "certs": "Certificates",
       "dns": "DNS",
@@ -1427,6 +1473,8 @@
     },
     "notifEvent": {
       "status_change": "Agent offline or back online",
+      "caddy_state": "Proxy stopped or running again",
+      "backend_down": "Backend not reachable or back",
       "upgrade_failed": "Agent upgrade failed",
       "failover": "Domain moved to a backup server",
       "failover_all_down": "All servers of a domain down",
@@ -1487,6 +1535,36 @@
     "acmeEmailHelp": "Until this is set, automatic HTTPS certificates are not issued. Changes take effect without a restart.",
     "acmeSaved": "TLS settings saved.",
     "intervalSeconds": "Interval (seconds)",
+    "offlineTimeout": {
+      "label": "Agent offline after (seconds)",
+      "range": "A whole number of seconds from {{min}} to {{max}}.",
+      "saved": "Reconcile settings saved."
+    },
+    "failover": {
+      "title": "Failover timings",
+      "after": "Switch after {{seconds}} s",
+      "grace": "Grace after “offline” (seconds)",
+      "graceHint": "Added to the offline time before DNS points at a backup.",
+      "settle": "Settle time (seconds)",
+      "settleHint": "After the orchestrator restarts, nothing switches for this long.",
+      "failback": "Switch back by itself once the preferred server is back",
+      "failbackDelay": "Switch back after (seconds)"
+    },
+    "session": {
+      "label": "Stay signed in for",
+      "hours_one": "{{count}} hour",
+      "hours_other": "{{count}} hours",
+      "days_one": "{{count}} day",
+      "days_other": "{{count}} days",
+      "saved": "Session length saved. Applies from the next sign-in."
+    },
+    "cleanup": {
+      "attempts_one": "{{count}} attempt",
+      "attempts_other": "{{count}} attempts",
+      "more_one": "and {{count}} more",
+      "more_other": "and {{count}} more",
+      "checkProvider": "Check DNS provider"
+    },
     "authentication": "Authentication",
     "currentPassword": "Current password",
     "newPassword": "New password",
@@ -2021,6 +2099,7 @@
     "backendsDown_other": "{{count}} backends unreachable",
     "discoveryFailing_one": "{{count}} discovery source failing",
     "discoveryFailing_other": "{{count}} discovery sources failing",
+    "notifyFailing": "Notifications are not delivered",
     "cantApply_one": "{{count}} agent can’t apply changes",
     "cantApply_other": "{{count}} agents can’t apply changes",
     "cantApplyShort": "Changes not applied",
@@ -2142,6 +2221,7 @@
     "downloadKeyConfirm": "Download key",
     "downloadFailed": "Download failed",
     "actions": "Actions for {{host}}",
+    "history": "History",
     "loadFailed": "The certificate",
     "disk": {
       "title": "Found on agents",
@@ -2239,6 +2319,10 @@
     "lastRunShort": "Last run {{when}}",
     "neverRun": "Not run yet",
     "lastError": "Last run failed: {{error}}",
+    "warnings": {
+      "count_one": "{{count}} note",
+      "count_other": "{{count}} notes"
+    },
     "missingCount_one": "{{count}} imported server gone",
     "missingCount_other": "{{count}} imported servers gone",
     "deleteTitle": "Delete discovery source",
@@ -2386,6 +2470,11 @@
     "search": "Search name or event",
     "only": "Only {{name}}",
     "clearObject": "Show all objects",
+    "bySource": {
+      "chip": "Triggered through: {{source}}",
+      "filter": "Show only events from this source",
+      "clear": "Show all sources"
+    },
     "details": "Details",
     "loadMore": "Load more",
     "noMatch": "No activity matches these filters.",
@@ -2531,7 +2620,14 @@
       },
       "server": {
         "delete_cascade_requested": "{{name}} deleted with its domains",
-        "imported": "{{name}} imported from {{source}}"
+        "imported": "{{name}} imported from {{source}}",
+        "backend_down": "{{name}}: port {{port}} not reachable from {{agent}}",
+        "backend_recovered": "{{name}}: port {{port}} reachable again from {{agent}}",
+        "downFor": "after {{duration}}"
+      },
+      "system": {
+        "webhook_delivery_failed": "Notification not delivered",
+        "webhook_delivered": "Notifications are delivered again"
       },
       "setting": {
         "update": "Setting changed: {{name}}",

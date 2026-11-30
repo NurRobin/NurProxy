@@ -251,3 +251,62 @@ func TestBuildPayload_link(t *testing.T) {
 		t.Error("Click header without a link")
 	}
 }
+
+// The built-in proxy stopping and a backend outage read as sentences, and
+// only the bad news is urgent.
+func TestProxyAndBackendEvents(t *testing.T) {
+	const backendDetails = "10.0.0.5:9000 unreachable from edge1: dial tcp 10.0.0.5:9000: connect: connection refused"
+	tests := []struct {
+		name      string
+		ev        notifier.Event
+		wantTitle string
+		wantText  string
+		wantHigh  bool
+	}{
+		{"proxy stopped",
+			notifier.Event{Action: "caddy_state", EntityType: "agent", EntityID: "1f63", EntityName: "edge2", Details: "caddy_running=false"},
+			"Proxy on edge2 stopped", "The built-in proxy is not running. Domains on this agent are not served.", true},
+		{"proxy running again",
+			notifier.Event{Action: "caddy_state", EntityType: "agent", EntityID: "1f63", EntityName: "edge2", Details: "caddy_running=true"},
+			"Proxy on edge2 is running again", "The built-in proxy is running again.", false},
+		{"backend down",
+			notifier.Event{Action: "backend_down", EntityType: "server", EntityID: "srv_9f2", EntityName: "app-vm", Details: backendDetails},
+			"app-vm: backend not reachable", backendDetails, true},
+		{"backend recovered",
+			notifier.Event{Action: "backend_recovered", EntityType: "server", EntityID: "srv_9f2", EntityName: "app-vm", Details: "10.0.0.5:9000 reachable again from edge1 (down for 4m30s)"},
+			"app-vm: backend reachable again", "10.0.0.5:9000 reachable again from edge1 (down for 4m30s)", false},
+		{"backend outage closed because the target is no longer in use",
+			notifier.Event{Action: "backend_recovered", EntityType: "server", EntityID: "srv_9f2", EntityName: "app-vm", Details: "10.0.0.5:9000 no longer checked from edge1 (was down for 4m30s)"},
+			"app-vm: backend no longer checked", "10.0.0.5:9000 no longer checked from edge1 (was down for 4m30s)", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Title(tt.ev); got != tt.wantTitle {
+				t.Errorf("Title = %q, want %q", got, tt.wantTitle)
+			}
+			if got := Body(tt.ev); got != tt.wantText {
+				t.Errorf("Body = %q, want %q", got, tt.wantText)
+			}
+			p, err := buildPayload(FormatNtfy, tt.ev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if high := p.headers["Priority"] == "high"; high != tt.wantHigh {
+				t.Errorf("ntfy Priority = %q, want high = %v", p.headers["Priority"], tt.wantHigh)
+			}
+			if p.headers["Title"] != tt.wantTitle || string(p.body) != tt.wantText {
+				t.Errorf("ntfy = %q / %q", p.headers["Title"], p.body)
+			}
+			// The generic format keeps the raw details and adds the title.
+			g, err := buildPayload(FormatGeneric, tt.ev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m map[string]any
+			_ = json.Unmarshal(g.body, &m)
+			if m["details"] != tt.ev.Details || m["title"] != tt.wantTitle || m["action"] != tt.ev.Action {
+				t.Errorf("generic body = %s", g.body)
+			}
+		})
+	}
+}

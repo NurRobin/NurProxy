@@ -49,8 +49,8 @@ The complete field set, enumerated from `models.ProxyConfig` (models.go:339-364)
 - [ ] `max_body_size` — request-body cap
 - [ ] `custom_request_headers` — headers to upstream
 - [ ] `custom_response_headers` — headers to client
-- [ ] `path_strip` — strip leading prefix
-- [ ] `path_rewrite` — rewrite request URI
+- [ ] `path_strip` — strip leading prefix (deprecated, REST only)
+- [ ] `path_rewrite` — rewrite request URI (deprecated, REST only)
 - [ ] `upstream_scheme` — http/https to backend
 - [ ] `timeout_read` / `timeout_write` / `timeout_idle`
 - [ ] `basic_auth` — bcrypt-hash credentials
@@ -171,7 +171,8 @@ curl --resolve $HOST:443:$AGENT_IP https://$HOST/ -i -w "\nhttp=%{http_code}\n"
 ### path_strip
 
 - **Must:** removes a leading prefix from the request path before the upstream sees it (e.g. `/api` so `/api/users` → `/users`).
-- **Access:** Dashboard Advanced tab / `proxy_config.path_strip:"/api"`.
+- **Status:** deprecated. Rendering is unchanged; the replacement is a path route with `strip_prefix` (Paths tab).
+- **Access:** REST only: `proxy_config.path_strip:"/api"`. The dashboard has no input for it; the Advanced tab only shows a set value with **Remove**.
 - **Renders to:**
   - **Caddy:** a `rewrite` handler with `strip_path_prefix: "<prefix>"`, placed **before** `reverse_proxy` (caddygen/generate.go:156-161). Test asserts `"strip_path_prefix":"/api"` and that it precedes reverse_proxy.
   - **nginx:** `rewrite ^<escaped-prefix>/?(.*)$ /$1 break;` inside `location /`, regex-escaped prefix (nginxgen/generate.go:221-224).
@@ -185,7 +186,8 @@ curl --resolve $HOST:443:$AGENT_IP https://$HOST/ -i -w "\nhttp=%{http_code}\n"
 ### path_rewrite
 
 - **Must:** replaces the entire request URI with a fixed value.
-- **Access:** Dashboard Advanced tab / `proxy_config.path_rewrite:"/newpath"`.
+- **Status:** deprecated. Rendering is unchanged; there is no dashboard input.
+- **Access:** REST only: `proxy_config.path_rewrite:"/newpath"`. The Advanced tab only shows a set value with **Remove**.
 - **Renders to:**
   - **Caddy:** a `rewrite` handler with `uri: "<value>"`, before reverse_proxy (caddygen/generate.go:162-167). Both strip and rewrite can be present; strip is emitted first.
   - **nginx:** `rewrite ^.*$ <value> break;` inside `location /` (nginxgen/generate.go:225-227).

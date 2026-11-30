@@ -11,7 +11,9 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/NurRobin/NurProxy/internal/discovery"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/discoverysvc"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
@@ -49,11 +51,64 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 	}
 	live, known := s.live.get(agentID, time.Now())
 	known = known && err == nil
+	discovered := s.discoveryLookup()
 	out := make([]serverResponse, 0, len(servers))
 	for _, srv := range servers {
-		out = append(out, serverResponse{Server: srv, Removing: pending[srv.ID], Probes: serverProbes(live, known, srv, ports[srv.ID])})
+		out = append(out, serverResponse{
+			Server:    srv,
+			Removing:  pending[srv.ID],
+			Probes:    serverProbes(live, known, srv, ports[srv.ID]),
+			Discovery: discovered(srv),
+		})
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// serverDiscovery is what a discovery source last said about the machine a
+// server was imported from.
+type serverDiscovery struct {
+	// Status is the run state as the source names it ("running", "stopped",
+	// ...), empty when it did not say.
+	Status string `json:"status"`
+	// Addresses are the machine's addresses a backend can be reached on,
+	// best first. Empty for a machine that is not running.
+	Addresses        []string `json:"addresses"`
+	SuggestedAddress string   `json:"suggested_address,omitempty"`
+	// SeenAt is the source's last successful run.
+	SeenAt *time.Time `json:"seen_at,omitempty"`
+}
+
+// discoveryLookup returns a function that answers serverDiscovery for an
+// imported server from the stored results, reading each source at most once.
+// It answers nil for a server that was not imported or whose machine the
+// stored result does not contain.
+func (s *Server) discoveryLookup() func(models.Server) *serverDiscovery {
+	snapshots := map[string]*discoverysvc.Snapshot{}
+	return func(srv models.Server) *serverDiscovery {
+		if s.discovery == nil || srv.DiscoverySourceID == "" || srv.ExternalID == "" {
+			return nil
+		}
+		sn, loaded := snapshots[srv.DiscoverySourceID]
+		if !loaded {
+			var err error
+			if sn, err = s.discovery.Snapshot(srv.DiscoverySourceID); err != nil {
+				log.Printf("listing servers: stored discovery result of source %s: %v", srv.DiscoverySourceID, err)
+				sn = nil
+			}
+			snapshots[srv.DiscoverySourceID] = sn
+		}
+		m := sn.Machine(srv.ExternalID)
+		if m == nil {
+			return nil
+		}
+		out := &serverDiscovery{Status: m.Status, Addresses: []string{}, SuggestedAddress: m.SuggestedAddress, SeenAt: sn.SeenAt}
+		for _, a := range discovery.SortAddresses(m.Addresses) {
+			if a.Usable() {
+				out.Addresses = append(out.Addresses, a.IP)
+			}
+		}
+		return out
+	}
 }
 
 // serverResponse is a server as the list endpoint returns it.
@@ -66,6 +121,10 @@ type serverResponse struct {
 	// too old to check, has not reported in the last two minutes, or has not
 	// checked this server yet); an empty list when nothing uses the server.
 	Probes *[]models.ServerProbe `json:"probes,omitempty"`
+	// Discovery is the machine's state in the stored result of the source
+	// the server was imported from. Absent for servers that were not
+	// imported and for machines the source no longer reports.
+	Discovery *serverDiscovery `json:"discovery,omitempty"`
 }
 
 // POST /api/v1/agents/{id}/servers

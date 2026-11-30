@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { effectiveAction, groupActivity, overviewGroups, pinProblems, sinceFor, severityOf } from '../src/lib/activity.ts';
+import { activityLink, apiKeyName, backendEvent, effectiveAction, groupActivity, linkFor, overviewGroups, pinProblems, sinceFor, severityOf } from '../src/lib/activity.ts';
 import type { AuditLogEntry } from '../src/lib/types.ts';
 
 let nextId = 1000;
@@ -265,4 +265,53 @@ test('the same upload again is one line with a count', () => {
   ]);
   assert.equal(g.length, 1);
   assert.equal(g[0].repeats, true);
+});
+
+test('backend events are read from their details', () => {
+  assert.deepEqual(
+    backendEvent({ action: 'backend_down', details: '10.0.0.5:9000 unreachable from edge1: dial tcp 10.0.0.5:9000: connect: connection refused' }),
+    { address: '10.0.0.5', port: 9000, agent: 'edge1', error: 'dial tcp 10.0.0.5:9000: connect: connection refused' },
+  );
+  assert.deepEqual(
+    backendEvent({ action: 'backend_recovered', details: '10.0.0.5:9000 reachable again from edge1 (down for 4m30s)' }),
+    { address: '10.0.0.5', port: 9000, agent: 'edge1', downFor: '4m30s' },
+  );
+  assert.equal(backendEvent({ action: 'backend_down', details: '[fd00::5]:9000 unreachable from edge 1: timeout' })?.address, '[fd00::5]');
+  assert.equal(backendEvent({ action: 'backend_down', details: 'something else' }), undefined);
+  assert.equal(backendEvent({ action: 'update', details: '10.0.0.5:9000 unreachable from edge1: x' }), undefined);
+});
+
+test('a backend outage stays a problem until the same server recovers', () => {
+  const now = new Date(at(600)).getTime();
+  const down = e(10, 'server', 's1', 'backend_down', { severity: 'error', source: 'agent', details: '10.0.0.5:9000 unreachable from edge1: refused' });
+  const other = e(200, 'server', 's1', 'update', { source: 'ui' });
+  const up = e(300, 'server', 's1', 'backend_recovered', { source: 'agent', details: '10.0.0.5:9000 reachable again from edge1 (down for 4m50s)' });
+  const noise = [1, 2, 3].map((i) => e(400 + i, 'domain', String(i), 'create', { source: 'ui' }));
+  // Still down: the outage is kept although newer events would fill the preview.
+  const open = overviewGroups(groupActivity([...noise, other, down]), 2, now);
+  assert.ok(open.some((g) => g.primary.action === 'backend_down'));
+  // Recovered: it is history like anything else.
+  const groups = groupActivity([...noise, up, other, down]);
+  assert.equal(groups.filter((g) => g.object === 'server:s1').length, 3, 'down, update and recovered are three lines');
+  assert.ok(!overviewGroups(groups, 2, now).some((g) => g.primary.action === 'backend_down'));
+});
+
+test('a failed webhook delivery is over once one arrives, not when a test passes', () => {
+  const now = new Date(at(600)).getTime();
+  const failed = e(10, 'system', 'webhook', 'webhook_delivery_failed', { severity: 'error', details: '401 Unauthorized (event: status_change)' });
+  const noise = [1, 2, 3].map((i) => e(400 + i, 'domain', String(i), 'create', { source: 'ui' }));
+  assert.ok(overviewGroups(groupActivity([...noise, failed]), 2, now).some((g) => g.primary === failed));
+  const after = (action: string) => overviewGroups(groupActivity([...noise, e(300, 'system', 'webhook', action), failed]), 2, now);
+  assert.ok(!after('webhook_delivered').some((g) => g.primary === failed));
+  // A test is audited for an unsaved URL too: the stored webhook may still fail.
+  assert.ok(after('webhook_test').some((g) => g.primary === failed));
+  assert.equal(linkFor(failed), '/settings#notifications');
+});
+
+test('object links and API key names', () => {
+  assert.equal(activityLink('certificate', '*.example.com'), '/activity?entity_type=certificate&entity_id=*.example.com');
+  assert.equal(activityLink('domain', '7'), '/activity?entity_type=domain&entity_id=7');
+  assert.equal(apiKeyName({ source: 'api', actor: 'api_key:ci' }), 'ci');
+  assert.equal(apiKeyName({ source: 'ui', actor: 'api_key:ci' }), undefined);
+  assert.equal(apiKeyName({ source: 'api', actor: 'admin' }), undefined);
 });

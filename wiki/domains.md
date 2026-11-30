@@ -132,7 +132,8 @@ sends some request paths to other servers instead, for example
 - Each route has its own server, port, upstream scheme (http/https) and
   WebSocket switch. Request headers, timeouts, basic auth, IP lists, rate
   limit, body size and logging of the domain apply to every route. The
-  domain's path rewrite and strip settings only apply to its own server.
+  domain's path rewrite and strip settings (deprecated, see below) only apply
+  to its own server.
 - The server must belong to the same agent as the domain's server, because
   that agent proxies every path of the domain.
 - Paths may only use letters, digits, `-`, `.`, `_` and `/`. Regular
@@ -140,6 +141,20 @@ sends some request paths to other servers instead, for example
   regex differently.
 - The built-in Caddy compares paths case-insensitively (`/API` matches
   `/api`), nginx and Apache do not.
+
+### Deprecated: `path_strip` and `path_rewrite`
+
+`proxy_config.path_strip` and `proxy_config.path_rewrite` are older, API-only
+settings that change the path for the whole domain. They are deprecated: the
+dashboard has no input for them, and new setups should use a path route with
+**Strip path before forwarding** (`strip_prefix`) instead, which does the
+same for one prefix and can be edited in the **Paths** tab.
+
+Stored values keep working and are rendered as before, so no running route
+changes. A domain that has one of them set says so in the **Advanced** tab
+("Path is rewritten (set through the API)") with **Remove**. Through the API,
+clear them with `PUT /api/v1/domains/{id}` and
+`{"proxy_config": {"path_strip": null}}` (or `path_rewrite`).
 
 nginx, Apache and the built-in Caddy all support path routes. A custom engine
 only does when its template declares `path_routes`. Agents that do not report

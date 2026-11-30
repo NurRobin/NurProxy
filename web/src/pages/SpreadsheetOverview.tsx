@@ -7,7 +7,8 @@ import type { Agent, Domain, Server, Zone } from '../lib/types';
 import { formatRelativeTime, domainFqdn } from '../lib/utils';
 import { usePolling, useTick } from '../lib/usePolling';
 import { useAttention } from '../lib/attention';
-import { domainServing, domainUrgency, effectiveDomainStatus } from '../lib/status';
+import { cn } from '../lib/cn';
+import { backendApplies, domainBackend, domainServing, domainUrgency, effectiveDomainStatus } from '../lib/status';
 import StatusBadge, { AttentionChips } from '../components/StatusBadge';
 import { buttonClass } from '../components/button-styles';
 import LoadError, { LoadErrorText } from '../components/LoadError';
@@ -92,7 +93,7 @@ export default function SpreadsheetOverview() {
   const target = (d: Domain) => (d.cert_only ? t('domains.modeCertOnly') : formatTarget(srvOf(d.server_id)?.address, d.port));
   const agentOfServer = (sid: string) => agents.find((a) => a.id === srvOf(sid)?.agentId);
   const serving = (d: Domain) => domainServing(d, agentOfServer);
-  const shown = (d: Domain) => effectiveDomainStatus(d, serving(d));
+  const shown = (d: Domain) => effectiveDomainStatus(d, serving(d), domainBackend(d, srvOf));
 
   const val = (d: Domain, k: SortKey): string => {
     switch (k) {
@@ -182,7 +183,12 @@ export default function SpreadsheetOverview() {
                   <td className="hidden truncate px-4 py-2 text-fg-muted sm:table-cell">{srvOf(d.server_id)?.agentName ?? '—'}</td>
                   <td className="px-4 py-2">
                     <StatusBadge status={shown(d)} />
-                    {serving(d) !== 'served' && <span className="mt-0.5 block text-xs font-medium text-danger-fg">{t(serving(d) === 'proxy_down' ? 'attention.proxyStopped' : 'attention.agentDown')}</span>}
+                    {(serving(d) === 'proxy_down' || serving(d) === 'agent_offline') && <span className="mt-0.5 block text-xs font-medium text-danger-fg">{t(serving(d) === 'proxy_down' ? 'attention.proxyStopped' : 'attention.agentDown')}</span>}
+                    {backendApplies(d, serving(d), domainBackend(d, srvOf)) && (
+                      <span className={cn('mt-0.5 block text-xs font-medium', shown(d) === 'degraded' ? 'text-warning-fg' : 'text-danger-fg')}>
+                        {domainBackend(d, srvOf)?.path !== undefined && `${domainBackend(d, srvOf)?.path}: `}{t('domains.backend.short')}
+                      </span>
+                    )}
                   </td>
                   <td className="hidden px-4 py-2 text-right text-xs text-fg-muted sm:table-cell">{d.last_synced ? formatRelativeTime(d.last_synced) : t('time.neverLower')}</td>
                 </tr>

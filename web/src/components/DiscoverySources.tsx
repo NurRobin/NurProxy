@@ -52,6 +52,8 @@ export default function DiscoverySources({ id }: { id?: string }) {
   const toast = useToast();
   const [sources, setSources] = useState<DiscoverySource[]>([]);
   const [loadError, setLoadError] = useState<unknown>(null);
+  // The source whose warnings are unfolded under its meta line.
+  const [warningsOpen, setWarningsOpen] = useState<string | null>(null);
   const [editing, setEditing] = useState<DiscoverySource | null>(null);
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState<Form>(EMPTY);
@@ -211,7 +213,21 @@ export default function DiscoverySources({ id }: { id?: string }) {
                       : t('discovery.neverRun')}
                     {' · '}{intervalLabel(s.sync_interval)}
                     {s.missing > 0 && <span className="text-warning-fg">{' · '}{t('discovery.missingCount', { count: s.missing })}</span>}
+                    {(s.warnings?.length ?? 0) > 0 && (
+                      <>
+                        {' · '}
+                        <button type="button" aria-expanded={warningsOpen === s.id} onClick={() => setWarningsOpen(warningsOpen === s.id ? null : s.id)}
+                          className="font-medium text-warning-fg underline decoration-dotted underline-offset-2 hover:no-underline">
+                          {t('discovery.warnings.count', { count: s.warnings!.length })}
+                        </button>
+                      </>
+                    )}
                   </p>
+                  {warningsOpen === s.id && (s.warnings?.length ?? 0) > 0 && (
+                    <ul className="mt-1 space-y-0.5 text-xs text-warning-fg">
+                      {s.warnings!.map((w) => <li key={w} className="break-words">{w}</li>)}
+                    </ul>
+                  )}
                   {s.last_error && <p className="mt-1 break-words text-xs text-danger-fg">{t('discovery.lastError', { error: s.last_error })}</p>}
                 </div>
                 <div className="flex flex-shrink-0 flex-wrap gap-2">

@@ -9,9 +9,10 @@ import { refreshAttention } from '../lib/attention';
 import type { Agent, Zone, Server, Domain, ProxyPermissions, RuntimeEnv, RemediationStep, UpgradeRollout } from '../lib/types';
 import { CommandBlock } from '../components/CommandBlock';
 import { domainFqdn, formatDateTime, formatRelativeTime } from '../lib/utils';
-import { cannotApply, effectiveDomainStatus } from '../lib/status';
+import { cannotApply, domainBackend, effectiveDomainStatus } from '../lib/status';
 import { copyText } from '../lib/clipboard';
 import { cn } from '../lib/cn';
+import { activityLink, FLAP_THRESHOLD, offlineCount, sinceFor } from '../lib/activity';
 import StatusBadge from '../components/StatusBadge';
 import { AgentStateBadge } from '../components/AgentStateBadge';
 import LoadError, { LoadErrorText } from '../components/LoadError';
@@ -172,7 +173,7 @@ export default function Agents() {
   }
 
   const q = query.trim().toLowerCase();
-  const matches = (a: Agent) => (!q || [a.name, a.fqdn, a.public_ip ?? ''].some((v) => v.toLowerCase().includes(q)))
+  const matches = (a: Agent) => (!q || [a.name, a.fqdn, a.public_ip ?? '', a.public_ip6 ?? ''].some((v) => v.toLowerCase().includes(q)))
     && (!problemFilter || agentProblem(a) === problemFilter);
   const pendingAgents = agents.filter((a) => a.status === 'pending' && matches(a));
   const otherAgents = agents
@@ -204,6 +205,21 @@ export default function Agents() {
   }, [agents, wantAgent, visibleKey, problemFilter, q, selectedId, setParam]);
 
   const selected = agents.find((a) => a.id === selectedId) ?? null;
+
+  // How often the open agent went offline in the last 24 h, asked once per
+  // agent opened: from three times on the history link says so.
+  const [offlineRuns, setOfflineRuns] = useState<{ id: string; count: number } | null>(null);
+  const flapId = selected && selected.status !== 'pending' ? selected.id : '';
+  useEffect(() => {
+    if (!flapId) return;
+    let cancelled = false;
+    api.getAuditLog({ entity_type: 'agent', entity_id: flapId, since: sinceFor('24h') ?? '', limit: '200' })
+      .then((res) => { if (!cancelled) setOfflineRuns({ id: flapId, count: offlineCount(res.entries ?? []) }); })
+      .catch(() => { /* the plain link stays */ });
+    return () => { cancelled = true; };
+  }, [flapId]);
+  const offlines = offlineRuns && offlineRuns.id === flapId ? offlineRuns.count : 0;
+  const flapping = offlines >= FLAP_THRESHOLD;
 
   // "Approve edge9" on the Overview links here with &approve=1: open the dialog
   // right away, then drop the flag so a reload does not open it again.
@@ -304,6 +320,8 @@ export default function Agents() {
     const agentServers = servers[agent.id] ?? [];
     return domains.filter((d) => agentServers.some((srv) => srv.id === d.server_id) && d.status !== 'deleting');
   };
+  // Among the servers loaded so far; an unknown one says nothing about its backend.
+  const serverById = (id: string) => Object.values(servers).flat().find((srv) => srv.id === id);
   const domainName = (d: Domain) => domainFqdn(d.subdomain, zones.find((z) => z.id === d.zone_id)?.name ?? '');
 
   // One step: the dialog already lists what goes with the agent, so the
@@ -555,10 +573,14 @@ export default function Agents() {
                     // Delete lives in the edit dialog's footer, away from the everyday actions.
                     <div className="flex items-center gap-1">
                       <Link
-                        to={`/activity?entity_type=agent&entity_id=${encodeURIComponent(selected.id)}`}
-                        className="inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2 text-sm font-medium text-fg-muted hover:bg-surface-2 hover:text-fg"
+                        to={activityLink('agent', selected.id)}
+                        className={cn(
+                          'inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2 text-sm font-medium hover:bg-surface-2',
+                          flapping ? 'text-warning-fg' : 'text-fg-muted hover:text-fg',
+                        )}
                       >
-                        <History className="h-4 w-4" aria-hidden="true" /> {t('agents.history')}
+                        <History className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
+                        {flapping ? `${t('agents.history')} · ${t('agents.flap.count', { count: offlines })}` : t('agents.history')}
                       </Link>
                       <Button variant="secondary" size="sm" onClick={() => startEdit(selected)}>{t('agents.edit')}</Button>
                     </div>
@@ -585,7 +607,7 @@ export default function Agents() {
                     </Callout>
                     {/* What identifies the host, so an unknown one can be rejected. */}
                     <dl className="space-y-2 text-sm">
-                      <Row label={t('agents.ip')} value={selected.public_ip ? <span className="font-mono text-xs">{selected.public_ip}</span> : '—'} />
+                      <Row label={t('agents.ip')} value={<AgentIps agent={selected} />} />
                       <Row label={t('agents.version')} value={selected.version ? <span className="font-mono text-xs">{selected.version}</span> : '—'} />
                       <Row label={t('agents.registered')} value={<span title={formatDateTime(selected.created_at)}>{seen(selected.created_at)}</span>} />
                       <Row label={t('agents.lastSeen')} value={seen(selected.last_seen)} />
@@ -604,7 +626,7 @@ export default function Agents() {
                         <Row label={<span className="flex items-center gap-1">{t('agents.dnsMode')} <HelpTip term="dns-mode" /></span>} value={selected.dns_mode === 'ddns' ? t('setup.ddns') : t('setup.static')} />
                         {selected.dns_mode === 'ddns' && <Row label={t('agents.ddnsInterval')} value={`${selected.ddns_interval}s`} />}
                         {selected.zones && selected.zones.length > 0 && <Row label={t('agents.zones')} value={selected.zones.map((z) => z.name).join(', ')} />}
-                        {selected.public_ip && <Row label={t('agents.ip')} value={<span className="font-mono text-xs">{selected.public_ip}</span>} />}
+                        {(selected.public_ip || selected.public_ip6) && <Row label={t('agents.ip')} value={<AgentIps agent={selected} />} />}
                         {selected.version && (
                           <Row
                             label={t('agents.version')}
@@ -712,7 +734,7 @@ export default function Agents() {
                                     {domainName(d)}
                                   </Link>
                                   {!notServing ? (
-                                    <StatusBadge status={effectiveDomainStatus(d, cannotApply(selected) ? 'not_applied' : 'served')} />
+                                    <StatusBadge status={effectiveDomainStatus(d, cannotApply(selected) ? 'not_applied' : 'served', domainBackend(d, serverById))} />
                                   ) : d.active_server_id && d.active_server_id !== d.server_id ? (
                                     <span className="whitespace-nowrap rounded-full bg-info-soft px-2.5 py-0.5 text-xs font-medium text-info-fg">{t('agents.offline.onBackup')}</span>
                                   ) : (
@@ -1508,6 +1530,31 @@ function EnvLine({ env }: { env: RuntimeEnv }) {
       <span className="font-medium">{t('agents.permEnvLabel')}:</span> {parts.join(' · ')}
       {env.unit ? ` (${env.unit})` : ''}
     </p>
+  );
+}
+
+/**
+ * An agent's public addresses on one line (wrapping on narrow screens). An
+ * address whose DNS record existed before and is only used by NurProxy says so
+ * on hover; that is a detail, not a state.
+ */
+function AgentIps({ agent }: { agent: Agent }) {
+  const { t } = useTranslation();
+  const ips = [
+    { ip: agent.public_ip, adopted: agent.dns_record_owned === false, type: 'A' },
+    { ip: agent.public_ip6, adopted: agent.dns_record_owned6 === false, type: 'AAAA' },
+  ].filter((x) => !!x.ip);
+  if (ips.length === 0) return <>—</>;
+  return (
+    <span className="flex flex-wrap gap-x-3 gap-y-0.5 whitespace-normal font-mono text-xs">
+      {ips.map((x) => (
+        <span key={x.type} title={x.adopted ? t('agents.ip6.adopted', { type: x.type }) : undefined}
+          className={cn('break-all', x.adopted && 'underline decoration-dotted underline-offset-2')}>
+          {x.ip}
+          {x.adopted && <span className="sr-only"> ({t('agents.ip6.adopted', { type: x.type })})</span>}
+        </span>
+      ))}
+    </span>
   );
 }
 

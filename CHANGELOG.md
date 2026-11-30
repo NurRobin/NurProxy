@@ -7,6 +7,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- The orchestrator runs migrations 46 and 47 on its first start: the unused
+  `notifiers` table is dropped, and discovery sources get `last_result_at`.
+- Webhooks with the default event selection now also get "proxy stopped /
+  running again" and "backend not reachable / reachable again". A selection
+  you chose yourself is not changed; tick the new events there if you want
+  them.
+
+### Added
+
+- A backend that stays unreachable for 60 seconds is an event on its server
+  (`backend_down`, an error in the activity log), and `backend_recovered`
+  follows once it has answered for 60 seconds. Short interruptions write
+  nothing. Both are in the history of the domains served from that backend
+  and are sent as notifications by default, as is the built-in proxy
+  stopping (`caddy_state`).
+- Notifications that do not arrive are noticed: `GET
+  /api/v1/notifications/webhook` returns `last_delivery` (time, the receiver's
+  answer, how many events were lost), `/api/v1/health` gets
+  `checks.notifications`, and the activity log one entry when delivery starts
+  failing and one when it works again.
+- `GET /api/v1/dns/cleanups` lists the old DNS records queued for deletion
+  with type, name, attempts and the provider's error.
+- Servers imported from Proxmox carry `discovery` in `GET
+  /api/v1/agents/{id}/servers`: the machine's run state and addresses from
+  the last successful run. Discovery sources return the `warnings` of that
+  run and `last_result_at`.
+- `GET /api/v1/system` returns `setting_defaults`, the built-in defaults of
+  the offline timeout, session lifetime and failover timings.
+- `nurproxy apikey list`, `apikey create --name <name>` and `apikey revoke
+  <name>` manage named API keys. `POST /api/v1/api-keys` accepts
+  `"replace": true` to give an existing key a new secret in one step.
+
+### Changed
+
+- `caddy_state` is no longer written for agents that manage an existing
+  nginx or Apache, where the built-in proxy is off on purpose.
+- An unmanaged route on an agent is written to the activity log once, not on
+  every reconcile cycle.
+- The health texts for queued DNS deletions no longer point at the
+  orchestrator log; the records are in `GET /api/v1/dns/cleanups`.
+- Errors of webhook deliveries no longer contain the webhook URL, in the log
+  and in the answer of the test endpoint.
+
+### Deprecated
+
+- `GET/POST/DELETE /api/v1/api-key` (the single-key endpoints). They still
+  work on the key named `default`, answer with `Deprecation: true` and a
+  `Link` to `/api/v1/api-keys`, and will be removed in a later release. The
+  CLI uses `/api/v1/api-keys` and falls back to the old endpoints against an
+  orchestrator of 0.6 or older.
+- `proxy_config.path_strip` and `path_rewrite`. Stored values keep working;
+  use a path route with `strip_prefix` for new setups.
+
+### Removed
+
+- The `notifiers` table and its model type, which nothing read or wrote.
+
 ### Security
 
 - Dependency updates for known vulnerabilities: `go-jose/v4` 4.1.9,

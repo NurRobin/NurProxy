@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/NurRobin/NurProxy/internal/orchestrator/failover"
 	"github.com/NurRobin/NurProxy/internal/shared/auth"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
@@ -411,10 +412,14 @@ func requestIsHTTPS(r *http.Request) bool {
 	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
 
+// defaultSessionDuration is the session lifetime while session_expiry_hours
+// is not set.
+const defaultSessionDuration = 7 * 24 * time.Hour
+
 // sessionDuration returns the configured session lifetime, read from the
 // session_expiry_hours setting (default 168h = 7 days).
 func (s *Server) sessionDuration() time.Duration {
-	const def = 7 * 24 * time.Hour
+	const def = defaultSessionDuration
 	v, err := s.db.GetSetting("session_expiry_hours")
 	if err != nil || v == "" {
 		return def
@@ -565,8 +570,25 @@ func (s *Server) setupTokenRequired() bool {
 	return s.setupToken.active()
 }
 
+// settingDefaults is what the orchestrator uses for each setting that has a
+// built-in default while nothing is stored for it, in the form PUT
+// /settings/{key} takes. The values are the constants the code itself falls
+// back to, so the dashboard's placeholders cannot drift from the behavior.
+func settingDefaults() map[string]string {
+	secs := func(d time.Duration) string { return strconv.Itoa(int(d / time.Second)) }
+	return map[string]string{
+		"agent_offline_timeout":   secs(failover.DefaultOfflineTimeout),
+		"session_expiry_hours":    strconv.Itoa(int(defaultSessionDuration / time.Hour)),
+		"failover_grace":          secs(failover.DefaultGrace),
+		"failover_failback":       strconv.FormatBool(failover.DefaultFailback),
+		"failover_failback_delay": secs(failover.DefaultFailbackDelay),
+		"failover_settle":         secs(failover.DefaultSettle),
+	}
+}
+
 // GET /api/v1/system — facts about this orchestrator an operator needs for
-// commands run on its host (the backup command's data dir).
+// commands run on its host (the backup command's data dir), and the built-in
+// defaults of the settings (setting_defaults).
 func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 	dir := s.db.DataDir()
 	if dir != "" {
@@ -574,8 +596,9 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 			dir = abs
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]string{
-		"version":  s.version,
-		"data_dir": dir,
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":          s.version,
+		"data_dir":         dir,
+		"setting_defaults": settingDefaults(),
 	})
 }

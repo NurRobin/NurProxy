@@ -583,7 +583,13 @@ func authStatus(c *client) (map[string]any, error) {
 		return out, nil
 	}
 	out["method"] = method
-	if _, err := c.get("/api/v1/api-key"); err != nil {
+	// Any endpoint behind the login proves the credential. An orchestrator
+	// without named keys (0.6 and older) only has the single-key endpoint.
+	_, err = c.get("/api/v1/api-keys")
+	if isHTTPStatus(err, http.StatusNotFound) {
+		_, err = c.get(legacyAPIKeyPath)
+	}
+	if err != nil {
 		out["error"] = err.Error()
 		return out, nil
 	}

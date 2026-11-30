@@ -375,6 +375,7 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.live.forget(id)
+	s.backends.forget(id)
 	s.audit(r, "agent", id, "delete", "")
 
 	writeJSON(w, http.StatusOK, map[string]string{"message": "agent deleted"})
@@ -593,8 +594,14 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Audit health-state changes so operators can see, e.g., Caddy going down.
-	if req.CaddyRunning != nil && prev.CaddyRunning != caddyRunning {
+	// Audit the built-in proxy stopping and starting. An agent that runs an
+	// existing proxy has its built-in one off on purpose (and reports that
+	// when it switches over), so there the flag is not a health state.
+	proxyMode := req.ProxyMode
+	if proxyMode == "" {
+		proxyMode = prev.ProxyMode
+	}
+	if req.CaddyRunning != nil && prev.CaddyRunning != caddyRunning && proxyMode != "existing" {
 		s.audit(r, "agent", id, "caddy_state", fmt.Sprintf("caddy_running=%t", caddyRunning))
 	}
 	// NOTE: a recurring agent health error (e.g. an existing-mode reload-permission
@@ -646,13 +653,24 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// describe the last minute and mean nothing after a restart.
 	s.live.record(id, time.Now(), req.BackendProbes, req.ProxyRetry, req.Features)
 
+	// The backends this agent should check from its host, and what its
+	// checks of them say about outages.
+	pairs, err := s.backendPairs(id)
+	if err != nil {
+		log.Printf("heartbeat: backend checks for agent %s: %v", id, err)
+	} else {
+		if prev.Status == models.AgentStatusOffline {
+			s.backends.forget(id)
+		}
+		s.watchBackends(r, agent, pairs, req.BackendProbes)
+	}
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":                     agent.Status,
 		"last_seen":                  agent.LastSeen,
 		"safe_auto_repair_effective": agent.SafeAutoRepairEffective,
-		// The backends this agent should check from its host. An agent that
-		// predates backend checks ignores the field.
-		"probe_targets": s.probeTargets(id),
+		// An agent that predates backend checks ignores the field.
+		"probe_targets": probeTargets(pairs),
 	})
 }
 

@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -38,10 +39,14 @@ func (s *Server) handleListAPIKeys(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, keys)
 }
 
-// POST /api/v1/api-keys {name} — creates a named key and returns it once.
+// POST /api/v1/api-keys {name, replace} — creates a named key and returns it
+// once. A name in use is refused with 409 unless replace is set: then the
+// key of that name gets a new secret in one step (rotation), so a client
+// that authenticates with the old secret can rotate its own key.
 func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name string `json:"name"`
+		Name    string `json:"name"`
+		Replace bool   `json:"replace"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -61,7 +66,15 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to generate API key")
 		return
 	}
-	created, err := s.db.CreateAPIKey(name, auth.HashToken(key), hint)
+	var created *db.APIKey
+	if req.Replace {
+		if created, err = s.db.ReplaceAPIKey(name, auth.HashToken(key), hint); err == nil {
+			// The new secret starts unused; forget the throttle so its first use shows.
+			s.apiKeyTouched.Delete(created.ID)
+		}
+	} else {
+		created, err = s.db.CreateAPIKey(name, auth.HashToken(key), hint)
+	}
 	if errors.Is(err, db.ErrAPIKeyNameTaken) {
 		writeJSON(w, http.StatusConflict, map[string]string{
 			"error": "an API key with this name already exists",
@@ -103,9 +116,21 @@ func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"message": "API key revoked"})
 }
 
+// deprecatedAPIKeyEndpoint marks an answer of the single-key endpoints
+// (/api/v1/api-key) as deprecated in favor of /api/v1/api-keys, and logs the
+// first such call so an operator learns that a script still uses them.
+func (s *Server) deprecatedAPIKeyEndpoint(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Deprecation", "true")
+	w.Header().Set("Link", `</api/v1/api-keys>; rel="successor-version"`)
+	s.legacyAPIKeyLogged.Do(func() {
+		log.Printf("deprecated: %s /api/v1/api-key was called; it will be removed in a later release, use /api/v1/api-keys (nurproxy apikey of this version does)", r.Method)
+	})
+}
+
 // GET /api/v1/api-key — the single-key view older clients use: whether the
-// "default" key exists, with its preview.
+// "default" key exists, with its preview. Deprecated: GET /api/v1/api-keys.
 func (s *Server) handleGetAPIKey(w http.ResponseWriter, r *http.Request) {
+	s.deprecatedAPIKeyEndpoint(w, r)
 	k, err := s.db.GetAPIKeyByName(db.DefaultAPIKeyName)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"exists": false})
@@ -115,8 +140,10 @@ func (s *Server) handleGetAPIKey(w http.ResponseWriter, r *http.Request) {
 }
 
 // POST /api/v1/api-key — creates or rotates the "default" key and returns it
-// once. Other named keys are untouched.
+// once. Other named keys are untouched. Deprecated: POST /api/v1/api-keys
+// with {"name":"default","replace":true}.
 func (s *Server) handleGenerateAPIKey(w http.ResponseWriter, r *http.Request) {
+	s.deprecatedAPIKeyEndpoint(w, r)
 	key, hint, err := newAPIKey()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to generate API key")
@@ -133,8 +160,10 @@ func (s *Server) handleGenerateAPIKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]string{"api_key": key})
 }
 
-// DELETE /api/v1/api-key — revokes the "default" key.
+// DELETE /api/v1/api-key — revokes the "default" key. Deprecated: DELETE
+// /api/v1/api-keys/{id}.
 func (s *Server) handleRevokeAPIKey(w http.ResponseWriter, r *http.Request) {
+	s.deprecatedAPIKeyEndpoint(w, r)
 	k, err := s.db.GetAPIKeyByName(db.DefaultAPIKeyName)
 	if err == nil {
 		if _, err := s.db.DeleteAPIKey(k.ID); err != nil && !errors.Is(err, db.ErrAPIKeyNotFound) {

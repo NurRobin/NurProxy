@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -40,6 +41,16 @@ func TestSandboxBackendChecksAndProxyRestart(t *testing.T) {
 		"NP_DRY_RUN_PROBE_INTERVAL=2s",
 	)
 	defer agent.stop()
+
+	// Notifications go to a port nothing listens on, so every delivery fails.
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	webhookURL := fmt.Sprintf("http://%s/hook-path-is-the-secret", closed.Addr())
+	closed.Close()
+	stack.api.put("/api/v1/settings/webhook_url", map[string]string{"value": webhookURL}, nil)
+
 	agentID := stack.adoptAgent(t, "edge1.sandbox.test", "edge1")
 
 	type agentView struct {
@@ -173,4 +184,72 @@ func TestSandboxBackendChecksAndProxyRestart(t *testing.T) {
 		t.Skipf("could not listen on port %d again: %v", localPort, err)
 	}
 	waitState(local, "ok")
+
+	// --- a backend that stays down is an event, on the server -----------------
+	type auditEntry struct {
+		Action   string `json:"action"`
+		Severity string `json:"severity"`
+		Source   string `json:"source"`
+		Details  string `json:"details"`
+	}
+	auditOf := func(query string) []auditEntry {
+		var page struct {
+			Entries []auditEntry `json:"entries"`
+		}
+		stack.api.get("/api/v1/audit-log?"+query, &page)
+		return page.Entries
+	}
+	backendEvents := func(serverID string) []auditEntry {
+		var out []auditEntry
+		for _, e := range auditOf("entity_type=server&entity_id=" + serverID) {
+			if e.Action == "backend_down" || e.Action == "backend_recovered" {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	var down []auditEntry
+	waitFor(t, 120*time.Second, func() bool {
+		down = backendEvents(refusing)
+		return len(down) > 0
+	})
+	if len(down) != 1 || down[0].Action != "backend_down" || down[0].Severity != "error" || down[0].Source != "agent" ||
+		!strings.HasPrefix(down[0].Details, "10.0.0.6:9000 unreachable from edge1: ") {
+		t.Fatalf("audit of the refusing server = %+v, want one backend_down error from the agent", down)
+	}
+	// The loopback backend was down for seconds: no event.
+	if got := backendEvents(local); len(got) != 0 {
+		t.Fatalf("a backend that was down for a moment was audited: %+v", got)
+	}
+
+	// --- notifications that do not arrive are noticed --------------------------
+	var hook struct {
+		DefaultEvents []string `json:"default_events"`
+		LastDelivery  *struct {
+			OK           bool   `json:"ok"`
+			Error        string `json:"error"`
+			FailingSince string `json:"failing_since"`
+			FailedCount  int    `json:"failed_count"`
+		} `json:"last_delivery"`
+	}
+	waitFor(t, 60*time.Second, func() bool {
+		stack.api.get("/api/v1/notifications/webhook", &hook)
+		return hook.LastDelivery != nil
+	})
+	if d := hook.LastDelivery; d.OK || d.Error != "connection refused" || d.FailingSince == "" || d.FailedCount < 1 {
+		t.Fatalf("last_delivery = %+v, want a failed delivery with its cause", *d)
+	}
+	var health struct {
+		Status string            `json:"status"`
+		Checks map[string]string `json:"checks"`
+		Since  map[string]string `json:"since"`
+	}
+	mustGetJSON(t, &http.Client{}, stack.base+"/api/v1/health", &health)
+	if health.Status != "ok" || health.Checks["notifications"] != "last delivery failed" || health.Since["notifications"] != hook.LastDelivery.FailingSince {
+		t.Fatalf("health = %+v, want checks.notifications with the same since as last_delivery", health)
+	}
+	failed := auditOf("entity_type=system&entity_id=webhook")
+	if len(failed) != 1 || failed[0].Action != "webhook_delivery_failed" || strings.Contains(failed[0].Details, "hook-path-is-the-secret") {
+		t.Fatalf("webhook audit = %+v, want exactly one webhook_delivery_failed without the URL", failed)
+	}
 }

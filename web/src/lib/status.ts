@@ -120,16 +120,66 @@ export function domainServing(
   return 'served';
 }
 
+/** An upstream of a domain that its agent cannot reach right now. */
+export interface BackendProblem {
+  serverId: string;
+  port: number;
+  /** Since when the port is unreachable, when the agent says. */
+  since?: string;
+  /** Set when it is the upstream of a path route, not the domain's own. */
+  path?: string;
+}
+
+type ProbedServer = { probes?: { port: number; ok: boolean; since?: string }[] };
+
+/**
+ * The unreachable upstream of a domain, from its servers' probes: the domain's
+ * own (active server and port) first, else the first path route's. Only what is
+ * known to be down; no probe says nothing. A cert-only domain has no upstream,
+ * and a pinned config sends traffic where its text says, not where the model does.
+ */
+export function domainBackend(
+  d: {
+    server_id: string; active_server_id?: string; port: number; cert_only?: boolean;
+    manual_config?: boolean; manual_artifact?: boolean;
+    proxy_config?: { routes?: { path: string; server_id: string; port: number }[] };
+  },
+  serverById: (serverId: string) => ProbedServer | undefined,
+): BackendProblem | undefined {
+  if (d.cert_only || d.manual_config || d.manual_artifact) return undefined;
+  const down = (serverId: string, port: number) => serverById(serverId)?.probes?.find((p) => p.port === port && !p.ok);
+  const main = d.active_server_id || d.server_id;
+  const own = down(main, d.port);
+  if (own) return { serverId: main, port: d.port, since: own.since };
+  for (const r of d.proxy_config?.routes ?? []) {
+    const probe = down(r.server_id, r.port);
+    if (probe) return { serverId: r.server_id, port: r.port, since: probe.since, path: r.path };
+  }
+  return undefined;
+}
+
 /**
  * The status to show for a domain: its stored status, unless its agent cannot
  * serve it, then 'not_served'. Error and deleting stay as they are (they say
  * more than "not served"). An active domain whose agent cannot apply changes
  * is 'not_applied': still served, but edits do not reach it.
+ *
+ * With `backend` (see domainBackend) an unreachable upstream shows as well:
+ * the domain's own makes it 'not_served' (visitors get 502), a path route's
+ * 'degraded'. An offline agent or a stopped proxy stays the reason, and so do
+ * error, pending and deleting.
  */
-export function effectiveDomainStatus(d: { status: string }, serving: DomainServing): string {
+export function effectiveDomainStatus(d: { status: string }, serving: DomainServing, backend?: BackendProblem): string {
+  if (backendApplies(d, serving, backend)) return backend!.path === undefined ? 'not_served' : 'degraded';
   if (serving === 'served') return d.status;
   if (serving === 'not_applied') return d.status === 'active' ? 'not_applied' : d.status;
   return d.status === 'error' || d.status === 'deleting' ? d.status : 'not_served';
+}
+
+/** Whether an unreachable upstream is what the domain's status shows (see effectiveDomainStatus). */
+export function backendApplies(d: { status: string }, serving: DomainServing, backend?: BackendProblem): boolean {
+  if (!backend || serving === 'agent_offline' || serving === 'proxy_down') return false;
+  return d.status === 'active' || d.status === 'degraded';
 }
 
 /** Sort rank for a domain status: most urgent first. */

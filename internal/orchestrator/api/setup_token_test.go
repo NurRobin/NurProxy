@@ -7,10 +7,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/failover"
 	"github.com/NurRobin/NurProxy/internal/shared/crypto"
 )
 
@@ -194,10 +196,37 @@ func TestSystemInfo_ReportsDataDir(t *testing.T) {
 	}
 	cookie := loginCookie(t, h)
 	w := doRequest(t, h, http.MethodGet, "/api/v1/system", nil, cookie)
-	var info map[string]string
+	var info struct {
+		DataDir         string            `json:"data_dir"`
+		SettingDefaults map[string]string `json:"setting_defaults"`
+	}
 	_ = json.Unmarshal(w.Body.Bytes(), &info)
-	if w.Code != http.StatusOK || info["data_dir"] != dir {
+	if w.Code != http.StatusOK || info.DataDir != dir {
 		t.Fatalf("system = %d %v, want data_dir %s", w.Code, info, dir)
+	}
+	// The defaults are what the code falls back to, in the units the
+	// settings are stored in.
+	want := map[string]string{
+		"agent_offline_timeout":   strconv.Itoa(int(failover.DefaultOfflineTimeout.Seconds())),
+		"session_expiry_hours":    strconv.Itoa(int(srv.sessionDuration().Hours())),
+		"failover_grace":          strconv.Itoa(int(failover.DefaultGrace.Seconds())),
+		"failover_failback":       strconv.FormatBool(failover.LoadPolicy(emptySettings{}).Failback),
+		"failover_failback_delay": strconv.Itoa(int(failover.LoadPolicy(emptySettings{}).FailbackAfter.Seconds())),
+		"failover_settle":         strconv.Itoa(int(failover.LoadPolicy(emptySettings{}).Settle.Seconds())),
+	}
+	if len(info.SettingDefaults) != len(want) {
+		t.Errorf("setting_defaults = %v, want %v", info.SettingDefaults, want)
+	}
+	for k, v := range want {
+		if info.SettingDefaults[k] != v {
+			t.Errorf("setting_defaults[%s] = %q, want %q", k, info.SettingDefaults[k], v)
+		}
+	}
+	for k, v := range map[string]string{"agent_offline_timeout": "90", "session_expiry_hours": "168", "failover_grace": "30",
+		"failover_failback": "true", "failover_failback_delay": "300", "failover_settle": "90"} {
+		if info.SettingDefaults[k] != v {
+			t.Errorf("setting_defaults[%s] = %q, documented default is %q", k, info.SettingDefaults[k], v)
+		}
 	}
 	if w := doRequest(t, h, http.MethodGet, "/api/v1/system", nil); w.Code != http.StatusUnauthorized {
 		t.Fatalf("system without auth = %d, want 401", w.Code)
@@ -213,3 +242,9 @@ func loginCookie(t *testing.T, h http.Handler) *http.Cookie {
 	}
 	return c
 }
+
+// emptySettings is a settings store with nothing in it, so every read falls
+// back to the built-in default.
+type emptySettings struct{}
+
+func (emptySettings) GetSetting(string) (string, error) { return "", nil }

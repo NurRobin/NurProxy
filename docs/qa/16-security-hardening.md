@@ -71,7 +71,7 @@
   - Auth uses `subtle.ConstantTimeCompare` against `admin_api_key` (`mcp/server.go:67`); empty/missing key ⇒ unauthorized (`:57-60`).
 - **Access:**
   - REST/JSON-RPC: `POST /mcp` (and `/mcp/`), `Authorization: Bearer <admin_api_key>`, body is JSON-RPC 2.0 (`mcp/server.go:30,79`).
-  - Enable: `PUT /api/v1/settings/mcp_enabled` value `true`; generate the key via `POST /api/v1/api-key`.
+  - Enable: `PUT /api/v1/settings/mcp_enabled` value `true`; generate a key via `POST /api/v1/api-keys` with `{"name":"qa"}`.
 - **Prerequisites:** `mcp_enabled=true`; an admin API key generated (otherwise every request is `401` regardless of token, `mcp/server.go:57-60`).
 - **Steps:**
   ```bash
@@ -80,7 +80,7 @@
   COOKIE=$(curl -s -i -X POST $base/api/v1/auth/login -d '{"password":"correcthorse"}' \
     | awk -F'[=;]' '/nurproxy_session/{print $2}')
   curl -s -X PUT  $base/api/v1/settings/mcp_enabled -b "nurproxy_session=$COOKIE" -d '{"value":"true"}'
-  curl -s -X POST $base/api/v1/api-key             -b "nurproxy_session=$COOKIE"
+  curl -s -X POST $base/api/v1/api-keys -d '{"name":"qa"}' -b "nurproxy_session=$COOKIE"
   # hammer with a WRONG bearer 10x, then look for 429:
   for i in $(seq 1 10); do
     curl -s -o /dev/null -w "fail $i -> %{http_code}\n" \
@@ -253,21 +253,21 @@
   - **Token prefixes:** agent tokens `np_ag_`, admin API keys `np_ak_`, both 32 random bytes hex; session tokens 32 random bytes hex, no prefix (`auth/token.go:11-27`). Tokens are stored only as SHA-256 hex digests (`HashToken`, `auth/token.go:37-41`); the plaintext is shown once at generation.
   - **Sessions:** HMAC-SHA256 over the token, `token.signature` format, base64url signature, compared with `hmac.Equal` (constant-time) (`auth/session.go:23-51`).
   - **Constant-time compares:** admin API key (`middleware.go:40` `subtle.ConstantTimeCompare`), MCP key (`mcp/server.go:67`), session signature (`hmac.Equal`).
-  - **Credential-store write guard:** the generic `PUT /api/v1/settings/{key}` refuses the three sensitive keys with `403` — `admin_password_hash` ("cannot update password via settings endpoint"), `admin_api_key` ("use the /api/v1/api-key endpoint"), and `session_secret` ("managed internally") (`system.go:143-154`). The password is changeable only via `change-password`, the API key only via the `/api-key` endpoints.
+  - **Credential-store write guard:** the generic `PUT /api/v1/settings/{key}` refuses the three sensitive keys with `403` — `admin_password_hash` ("cannot update password via settings endpoint"), `admin_api_key` ("use the /api/v1/api-keys endpoints to manage API keys"), and `session_secret` ("managed internally") (`system.go:143-154`). The password is changeable only via `change-password`, API keys only via the `/api-keys` endpoints (the single-key `/api-key` endpoints are deprecated).
 - **Access:** Internal; partly observable.
 - **Steps:**
   ```bash
   base=localhost:8080
   # token prefixes — agent token starts np_ag_ (from a register payload you control),
   # admin API key starts np_ak_:
-  curl -s -X POST $base/api/v1/api-key -b "nurproxy_session=$C" | jq -r '.key // .api_key' | head -c 6; echo
+  curl -s -X POST $base/api/v1/api-keys -d '{"name":"qa"}' -b "nurproxy_session=$C" | jq -r '.api_key' | head -c 6; echo
   # password is bcrypt cost 12 — inspect the stored hash prefix ($2a$12$ / $2b$12$):
   # (read it from settings if exposed, or from the DB on a dry instance)
   ```
   Source-level verification (no run needed): open the files above and confirm the constants.
 - **Pass:** Generated admin API key begins `np_ak_`; agent tokens begin `np_ag_`; stored password hash uses `$2?$12$` (cost 12); these match the constants in source. Unit coverage exists in `internal/shared/auth/auth_test.go` and `internal/shared/crypto/crypto_test.go` — `make test` passes.
 - **Coverage:** D.
-- **Pitfalls:** The plaintext admin API key is returned **only once**, by `POST /api/v1/api-key` (`{"api_key":"np_ak_..."}`, `201`, `system.go:86-98`). `GET /api/v1/api-key` does **NOT** return the key — only `{"exists":true,"masked":"np_a…last4"}` (`system.go:69-82`); the full key is never re-derivable from the stored value. `DELETE /api/v1/api-key` revokes it (sets the setting to `""`, `system.go:100-108`). Never log plaintext tokens.
+- **Pitfalls:** A key's plaintext is returned **only once**, by `POST /api/v1/api-keys` (`{"api_key":"np_ak_...", "name": …, "hint": …}`, `201`, `api_keys.go`). `GET /api/v1/api-keys` does **NOT** return keys — only name, preview (`hint`), creation and last use; only the SHA-256 is stored. `DELETE /api/v1/api-keys/{id}` revokes one key. The deprecated single-key endpoints (`GET/POST/DELETE /api/v1/api-key`) act on the key named `default` and carry `Deprecation: true`. Never log plaintext tokens.
 
 ## Acceptance checklist
 

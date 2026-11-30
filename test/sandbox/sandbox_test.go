@@ -120,7 +120,8 @@ func TestSandboxEndToEnd(t *testing.T) {
 	api.post("/api/v1/agents/"+agentID+"/servers", map[string]string{
 		"name": "app", "address": "10.0.0.5",
 	}, &server)
-	assertDiscoveryImport(t, api, agentID)
+	assertDiscoveryImport(t, api, agentID, server.ID)
+	assertQuietQueuesAndLegacyKeyEndpoint(t, api)
 
 	var domain struct {
 		ID int `json:"id"`
@@ -813,10 +814,12 @@ func TestSandboxEndToEnd(t *testing.T) {
 
 // assertDiscoveryImport drives server discovery (#25) through the dry stack:
 // a Proxmox source with dummy credentials (the connection test is simulated),
-// a run that returns the dry-run fixture, an import of two machines (one with
-// a detected address, one with an operator-supplied address), and a re-run
-// plus re-import that must not duplicate anything.
-func assertDiscoveryImport(t *testing.T, api *apiClient, agentID string) {
+// a run that returns the dry-run fixture, an import of three machines (one
+// with a detected address, two with an operator-supplied address), and a
+// re-run plus re-import that must not duplicate anything. The server list
+// then says what the source knows about each imported machine, and nothing
+// about manualServerID, which was added by hand.
+func assertDiscoveryImport(t *testing.T, api *apiClient, agentID, manualServerID string) {
 	t.Helper()
 	var src struct {
 		ID string `json:"id"`
@@ -850,9 +853,11 @@ func assertDiscoveryImport(t *testing.T, api *apiClient, agentID string) {
 	items := []map[string]string{
 		{"external_id": "pve/pve1/qemu/101"},
 		{"external_id": "pve/pve1/qemu/103", "address": "192.168.10.23"},
+		// An address the container no longer has.
+		{"external_id": "pve/pve1/lxc/200", "address": "192.168.10.99"},
 	}
 	api.post("/api/v1/agents/"+agentID+"/servers/import", map[string]any{"source_id": src.ID, "items": items}, &imp)
-	if len(imp.Created) != 2 || imp.Created[0].Address != "192.168.10.21" || imp.Created[1].Address != "192.168.10.23" {
+	if len(imp.Created) != 3 || imp.Created[0].Address != "192.168.10.21" || imp.Created[1].Address != "192.168.10.23" {
 		t.Fatalf("discovery import = %+v", imp)
 	}
 	api.post("/api/v1/discovery/sources/"+src.ID+"/run", nil, &v)
@@ -862,13 +867,86 @@ func assertDiscoveryImport(t *testing.T, api *apiClient, agentID string) {
 			imported++
 		}
 	}
-	if imported != 2 || len(v.Missing) != 0 {
-		t.Fatalf("re-run after import = %+v, want 2 imported and none missing", v)
+	if imported != 3 || len(v.Missing) != 0 {
+		t.Fatalf("re-run after import = %+v, want 3 imported and none missing", v)
 	}
 	imp.Created, imp.Skipped = nil, nil
 	api.post("/api/v1/agents/"+agentID+"/servers/import", map[string]any{"source_id": src.ID, "items": items}, &imp)
-	if len(imp.Created) != 0 || len(imp.Skipped) != 2 {
-		t.Fatalf("re-import = %+v, want both skipped", imp)
+	if len(imp.Created) != 0 || len(imp.Skipped) != 3 {
+		t.Fatalf("re-import = %+v, want all three skipped", imp)
+	}
+
+	// What the source last said about each imported machine, from the stored
+	// result.
+	type discovered struct {
+		Status           string   `json:"status"`
+		Addresses        []string `json:"addresses"`
+		SuggestedAddress string   `json:"suggested_address"`
+		SeenAt           string   `json:"seen_at"`
+	}
+	var servers []struct {
+		ID         string      `json:"id"`
+		ExternalID string      `json:"external_id"`
+		Discovery  *discovered `json:"discovery"`
+	}
+	api.get("/api/v1/agents/"+agentID+"/servers", &servers)
+	state := map[string]*discovered{}
+	for _, srv := range servers {
+		if srv.ID == manualServerID {
+			if srv.Discovery != nil {
+				t.Fatalf("a server added by hand has discovery = %+v", srv.Discovery)
+			}
+			continue
+		}
+		state[srv.ExternalID] = srv.Discovery
+	}
+	if d := state["pve/pve1/qemu/103"]; d == nil || d.Status != "stopped" || d.Addresses == nil || len(d.Addresses) != 0 || d.SeenAt == "" {
+		t.Fatalf("stopped VM win-desktop: discovery = %+v, want status stopped, no addresses and a seen_at", d)
+	}
+	if d := state["pve/pve1/lxc/200"]; d == nil || d.Status != "running" || d.SuggestedAddress != "192.168.10.30" ||
+		len(d.Addresses) != 1 || d.Addresses[0] != "192.168.10.30" {
+		t.Fatalf("jellyfin imported with an old address: discovery = %+v, want 192.168.10.30 suggested", d)
+	}
+	var sources []struct {
+		ID       string   `json:"id"`
+		Warnings []string `json:"warnings"`
+	}
+	api.get("/api/v1/discovery/sources", &sources)
+	if len(sources) != 1 || len(sources[0].Warnings) != 1 || !strings.Contains(sources[0].Warnings[0], "pve2") {
+		t.Fatalf("discovery sources = %+v, want the offline-node warning on pve-dry", sources)
+	}
+}
+
+// assertQuietQueuesAndLegacyKeyEndpoint checks two things that hold on a
+// fresh stack: no DNS record waits for deletion, and the single-key endpoint
+// of older releases still answers, marked as deprecated.
+func assertQuietQueuesAndLegacyKeyEndpoint(t *testing.T, api *apiClient) {
+	t.Helper()
+	var cleanups struct {
+		Pending  *int  `json:"pending"`
+		Failing  *int  `json:"failing"`
+		Cleanups []any `json:"cleanups"`
+	}
+	api.get("/api/v1/dns/cleanups", &cleanups)
+	if cleanups.Pending == nil || *cleanups.Pending != 0 || cleanups.Failing == nil || *cleanups.Failing != 0 ||
+		cleanups.Cleanups == nil || len(cleanups.Cleanups) != 0 {
+		t.Fatalf("GET /dns/cleanups on a fresh stack = %+v, want an empty list with pending 0", cleanups)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, api.base+"/api/v1/api-key", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+api.key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/v1/api-key: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Deprecation") != "true" ||
+		!strings.Contains(resp.Header.Get("Link"), "/api/v1/api-keys") {
+		t.Fatalf("GET /api/v1/api-key = %d, Deprecation %q, Link %q; want 200 marked deprecated with its successor",
+			resp.StatusCode, resp.Header.Get("Deprecation"), resp.Header.Get("Link"))
 	}
 }
 
@@ -921,7 +999,7 @@ func startDryOrchestrator(t *testing.T, bin binaries, dataRoot string) *sandboxS
 	var keyResp struct {
 		APIKey string `json:"api_key"`
 	}
-	postJSON(t, cli, base+"/api/v1/api-key", map[string]string{}, &keyResp)
+	postJSON(t, cli, base+"/api/v1/api-keys", map[string]string{"name": "sandbox"}, &keyResp)
 	if keyResp.APIKey == "" {
 		t.Fatal("no API key returned")
 	}

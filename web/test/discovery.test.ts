@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { importItems, initialRows, rowsMissingAddress, rowsWithTakenName, sourceProblem } from '../src/lib/discovery.ts';
+import { discoveryNotice, importItems, initialRows, rowsMissingAddress, rowsWithTakenName, sourceProblem } from '../src/lib/discovery.ts';
 import type { DiscoveryCandidate } from '../src/lib/types.ts';
 
 const candidates: DiscoveryCandidate[] = [
@@ -136,4 +136,25 @@ test('a discovery source is a problem when its run failed or is long overdue', (
   assert.equal(sourceProblem(src({ sync_interval: 300, last_run_at: ago(14) }), now), null, 'short intervals get ten minutes of grace');
   assert.equal(sourceProblem(src({ sync_interval: 300, last_run_at: ago(16) }), now), 'overdue');
   assert.equal(sourceProblem(src({ sync_interval: 900, created_at: ago(5) }), now), null, 'a new source has not had its turn yet');
+});
+
+test('a discovery notice only speaks up on a deviation', () => {
+  const now = Date.parse('2026-11-30T13:00:00Z');
+  const seen_at = '2026-11-30T12:30:00Z';
+  const running = { status: 'running', addresses: ['192.168.10.30', '10.8.0.3'], suggested_address: '192.168.10.30', seen_at };
+  const cases: [string, Parameters<typeof discoveryNotice>[0], boolean, ReturnType<typeof discoveryNotice>][] = [
+    ['not imported', { address: '10.0.0.5' }, true, null],
+    ['running at its address', { address: '10.8.0.3', discovery: running }, true, null],
+    ['running elsewhere', { address: '192.168.10.99', discovery: running }, false, { notRunning: undefined, newAddress: '192.168.10.30', seenAt: seen_at, stale: false }],
+    ['a host name is left alone', { address: 'jellyfin.lan', discovery: running }, true, null],
+    ['IPv6 address moved', { address: 'fd00::9', discovery: { ...running, addresses: ['fd00::1'], suggested_address: undefined } }, true, { notRunning: undefined, newAddress: 'fd00::1', seenAt: seen_at, stale: false }],
+    ['stopped and in use', { address: '10.0.0.9', discovery: { status: 'stopped', addresses: [], seen_at } }, true, { notRunning: 'stopped', newAddress: undefined, seenAt: seen_at, stale: false }],
+    ['stopped, nothing uses it', { address: '10.0.0.9', discovery: { status: 'stopped', addresses: [], seen_at } }, false, null],
+    ['unknown status says nothing', { address: '10.0.0.9', discovery: { status: '', addresses: [] } }, true, null],
+    ['addresses missing in the answer', { address: '10.0.0.9', discovery: { status: 'running', addresses: null } }, true, null],
+    ['view without a time', { address: '10.0.0.9', discovery: { status: 'stopped', addresses: [] } }, true, { notRunning: 'stopped', newAddress: undefined, seenAt: undefined, stale: true }],
+    ['moved, view without a time', { address: '192.168.10.99', discovery: { ...running, seen_at: undefined } }, true, { notRunning: undefined, newAddress: '192.168.10.30', seenAt: undefined, stale: true }],
+    ['old view', { address: '10.0.0.9', discovery: { status: 'paused', addresses: [], seen_at: '2026-11-27T12:00:00Z' } }, true, { notRunning: 'paused', newAddress: undefined, seenAt: '2026-11-27T12:00:00Z', stale: true }],
+  ];
+  for (const [name, server, inUse, want] of cases) assert.deepEqual(discoveryNotice(server, inUse, now), want, name);
 });
