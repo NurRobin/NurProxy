@@ -101,7 +101,7 @@ func (c *collector) Describe(ch chan<- *prometheus.Desc) {
 func (c *collector) Collect(ch chan<- prometheus.Metric) {
 	scrapeErrs := 0
 
-	if agents, err := c.db.ListAgents(); err == nil {
+	if agents, err := c.db.ListAgentsBrief(); err == nil {
 		counts := map[string]int{}
 		for i := range agents {
 			counts[string(agents[i].Status)]++

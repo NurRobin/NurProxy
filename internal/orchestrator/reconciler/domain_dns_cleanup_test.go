@@ -393,7 +393,7 @@ func TestDomainRenameWithPortChangeManagedApply(t *testing.T) {
 			t.Fatalf("old host still retained on the agent: %v", set.CertKeep)
 		}
 	}
-	intent, err := buildApplyIntent(agent.ID, "helper-1", set, time.Now().UTC())
+	intent, err := applyIntentFromSet(agent.ID, "helper-1", set, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}

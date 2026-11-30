@@ -127,30 +127,6 @@ func (r *Reconciler) markInboundError(d desiredRoute, msg string) error {
 	return r.db.UpdateDomainStatus(d.domain.ID, models.DomainStatusError, msg)
 }
 
-// standbyHosts returns the hosts agent holds as warm standby, for the cert
-// keep list: a standby certificate must survive pruning (#148) like the
-// primary's.
-func (r *Reconciler) standbyHosts(agent *models.Agent) []string {
-	standby, err := r.db.ListStandbyDomains(agent.ID)
-	if err != nil {
-		log.Printf("reconciler: cannot list standby domains for agent %s: %v", agent.ID, err)
-		return nil
-	}
-	hosts := make([]string, 0, len(standby))
-	for i := range standby {
-		dom := &standby[i].Domain
-		if dom.Status == models.DomainStatusDeleting {
-			continue
-		}
-		zone, err := r.db.GetZone(dom.ZoneID)
-		if err != nil {
-			continue
-		}
-		hosts = append(hosts, dom.FQDN(zone.Name))
-	}
-	return hosts
-}
-
 // tearDownStandby removes a deleted domain's standby routes: a tombstone on
 // each nginx/apache backup agent and the standby artifact rows. It returns the
 // backup agents, which must be pushed.

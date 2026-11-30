@@ -195,7 +195,7 @@ func TestImportedCertReachesManagedApplyIntent(t *testing.T) {
 				t.Fatalf("imported cert not protected from prune: prune=%v keep=%v", set.PruneCerts, set.CertKeep)
 			}
 
-			intent, err := buildApplyIntent(agent.ID, "helper-1", set, time.Now().UTC())
+			intent, err := applyIntentFromSet(agent.ID, "helper-1", set, time.Now().UTC())
 			if err != nil {
 				t.Fatalf("buildApplyIntent: %v", err)
 			}
