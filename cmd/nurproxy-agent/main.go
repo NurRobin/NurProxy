@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -256,7 +257,9 @@ func main() {
 		log.Printf("WARNING: could not write runtime.json: %v (the apply CLI will need explicit flags)", err)
 	}
 
-	if err := mgr.Register(ctx); err != nil {
+	if err := mgr.Register(ctx); errors.Is(err, adoption.ErrAlreadyRegistered) {
+		log.Printf("Agent already registered with the orchestrator")
+	} else if err != nil {
 		log.Printf("Registration failed (orchestrator may be unavailable): %v", err)
 		log.Printf("Continuing anyway — will retry via heartbeat")
 	}

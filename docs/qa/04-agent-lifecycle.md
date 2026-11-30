@@ -149,7 +149,9 @@ The agent token + agent ID are persisted in the agent's data dir (`token`, `agen
 - **Steps (dry):**
   ```bash
   make dev-sandbox
-  # watch the orchestrator log for recurring "heartbeat 200" and the agent log for "Heartbeat sent (IP: ...)"
+  # successful heartbeats are not logged per beat: the orchestrator logs a heartbeat request only when it
+  # fails or takes > 1 s (NP_LOG_REQUESTS=all logs every one), the agent logs "Heartbeat sent (IP: ...)"
+  # on the first beat, after a failure and when its address changes
   tail -f /tmp/nurproxy-sandbox*/orch.log   # path printed by dev-sandbox; or the WORKDIR it reports
   # confirm fields land:
   curl -s $BASE/api/v1/agents/<id>/status | jq '{last_seen,version,caddy_running,proxy_mode,public_ip}'

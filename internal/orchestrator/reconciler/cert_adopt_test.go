@@ -216,3 +216,38 @@ func TestAwaitingAdoption_graceEnds(t *testing.T) {
 		t.Error("a domain without a serving agent has nothing to adopt from")
 	}
 }
+
+// TestHeldHosts covers the early return without disk certificates and the
+// key-free check for a certificate already on file.
+func TestHeldHosts(t *testing.T) {
+	tests := []struct {
+		name   string
+		onDisk bool
+		onFile bool
+		want   bool
+	}{
+		{name: "no agent reports a disk certificate", want: false},
+		{name: "adoptable certificate on disk", onDisk: true, want: true},
+		{name: "certificate already on file", onDisk: true, onFile: true, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			registerMockProvider(t)
+			d := testDB(t)
+			setupScenario(t, d)
+			if tc.onDisk {
+				adoptableOnDisk(t, d, "agent-1", "app.example.com")
+			}
+			if tc.onFile {
+				upsertCert(t, d, models.Certificate{ID: "app.example.com", Host: "app.example.com", Names: []string{"app.example.com"}, CertPEM: "C", KeyPEM: "K"})
+			}
+			held := NewCertRenewalStore(d).heldHosts(time.Now().UTC())
+			if held == nil {
+				t.Fatal("heldHosts = nil, want a map")
+			}
+			if held["app.example.com"] != tc.want || len(held) > 1 {
+				t.Errorf("heldHosts = %v, want app.example.com held=%v", held, tc.want)
+			}
+		})
+	}
+}

@@ -279,8 +279,28 @@ func (s *CertRenewalStore) awaitingAdoption(dom *models.Domain, host string, now
 }
 
 // heldHosts returns the hosts of central-TLS domains without a certificate
-// whose first issuance is currently held for adoption.
+// whose first issuance is currently held for adoption. It runs every 30 s, so
+// it returns early when no agent reports a certificate on disk and reads only
+// certificate hosts, never the (encrypted) keys.
 func (s *CertRenewalStore) heldHosts(now time.Time) map[string]bool {
+	agents, err := s.db.ListAgents()
+	if err != nil {
+		return nil
+	}
+	anyOnDisk := false
+	for i := range agents {
+		if agents[i].ProxyDetection != nil && len(agents[i].ProxyDetection.DiscoveredCerts) > 0 {
+			anyOnDisk = true
+			break
+		}
+	}
+	if !anyOnDisk {
+		return map[string]bool{}
+	}
+	onFile, err := s.db.CertificateHosts()
+	if err != nil {
+		return nil
+	}
 	zones, err := s.db.ListZones()
 	if err != nil {
 		return nil
@@ -304,7 +324,7 @@ func (s *CertRenewalStore) heldHosts(now time.Time) map[string]bool {
 		if strings.HasPrefix(host, "*.") || caddygen.WildcardCertHost(*dom, zoneName) != "" {
 			continue // served from the zone wildcard cert, never held
 		}
-		if _, err := s.db.GetCertificate(host); err == nil {
+		if onFile[host] {
 			continue
 		}
 		if _, _, _, ok := s.db.CertAdoptionHold(dom, host, now); ok {

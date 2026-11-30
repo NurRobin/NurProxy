@@ -1,10 +1,15 @@
 package ddns
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -261,6 +266,55 @@ func TestHeartbeatBackendProbes(t *testing.T) {
 			}
 			if called != tc.wantCalled || len(got) != len(tc.wantTargets) || (len(got) > 0 && got[0] != tc.wantTargets[0]) {
 				t.Errorf("targets callback: called=%v got=%v, want called=%v %v", called, got, tc.wantCalled, tc.wantTargets)
+			}
+		})
+	}
+}
+
+// TestHeartbeatLogsOnlyChanges: a steady heartbeat logs "Heartbeat sent" once;
+// a changed address or the first success after a failure logs again.
+func TestHeartbeatLogsOnlyChanges(t *testing.T) {
+	type beat struct {
+		ip      string
+		status  int
+		wantLog bool
+	}
+	tests := []struct {
+		name  string
+		beats []beat
+	}{
+		{name: "steady", beats: []beat{{"203.0.113.4", 200, true}, {"203.0.113.4", 200, false}, {"203.0.113.4", 200, false}}},
+		{name: "address change", beats: []beat{{"203.0.113.4", 200, true}, {"203.0.113.5", 200, true}, {"203.0.113.5", 200, false}}},
+		{name: "after failure", beats: []beat{{"203.0.113.4", 200, true}, {"203.0.113.4", 500, false}, {"203.0.113.4", 200, true}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var ip atomic.Value
+			var status atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/ip" {
+					_, _ = w.Write([]byte(ip.Load().(string)))
+					return
+				}
+				w.WriteHeader(int(status.Load()))
+			}))
+			defer server.Close()
+			old4, old6 := defaultServices, defaultServices6
+			defaultServices, defaultServices6 = []string{server.URL + "/ip"}, nil
+			defer func() { defaultServices, defaultServices6 = old4, old6 }()
+			var buf bytes.Buffer
+			log.SetOutput(&buf)
+			defer log.SetOutput(os.Stderr)
+
+			h := New(server.URL, "agent-1", "token", "v1", time.Hour, nil)
+			for i, b := range tc.beats {
+				ip.Store(b.ip)
+				status.Store(int32(b.status))
+				buf.Reset()
+				h.sendHeartbeat(context.Background())
+				if got := strings.Contains(buf.String(), "Heartbeat sent"); got != b.wantLog {
+					t.Errorf("beat %d: logged %v, want %v (log %q)", i, got, b.wantLog, buf.String())
+				}
 			}
 		})
 	}

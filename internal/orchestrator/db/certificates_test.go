@@ -406,3 +406,48 @@ func TestSetCertKeepImported_release(t *testing.T) {
 		t.Error("host still kept after release")
 	}
 }
+
+// TestCertificateHosts checks that hosts are listed without decrypting keys:
+// a row whose key no longer decrypts still counts as on file.
+func TestCertificateHosts(t *testing.T) {
+	tests := []struct {
+		name    string
+		hosts   []string
+		corrupt string
+		want    []string
+	}{
+		{name: "empty"},
+		{name: "two hosts", hosts: []string{"a.example.com", "b.example.com"}, want: []string{"a.example.com", "b.example.com"}},
+		{name: "undecryptable key", hosts: []string{"a.example.com"}, corrupt: "a.example.com", want: []string{"a.example.com"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDB(t)
+			for _, h := range tc.hosts {
+				if err := d.UpsertCertificate(&models.Certificate{ID: h, Host: h, CertPEM: "C", KeyPEM: "K"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.corrupt != "" {
+				if _, err := d.sql.Exec(`UPDATE certificates SET key_pem_enc = 'not-ciphertext' WHERE host = ?`, tc.corrupt); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := d.GetCertificate(tc.corrupt); err == nil {
+					t.Fatal("corrupted key still decrypts; test proves nothing")
+				}
+			}
+			got, err := d.CertificateHosts()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("CertificateHosts = %v, want %v", got, tc.want)
+			}
+			for _, h := range tc.want {
+				if !got[h] {
+					t.Errorf("missing %s in %v", h, got)
+				}
+			}
+		})
+	}
+}
