@@ -41,6 +41,7 @@ type Heartbeat struct {
 	probesFn             func() []models.BackendProbe
 	probeTargetsFn       func([]models.ProbeTarget)
 	proxyRetryFn         func() *models.ProxyRetry
+	syncStateFn          func() SyncReport
 	features             []string
 	onSuccess            func()
 	kick                 chan struct{}
@@ -150,6 +151,19 @@ type heartbeatPayload struct {
 	ProxyRetry *models.ProxyRetry `json:"proxy_retry,omitempty"`
 	// Features lists the models.AgentFeature* this agent supports.
 	Features []string `json:"features,omitempty"`
+	// AppliedRevision is the revision of the desired state last applied
+	// cleanly; Resync asks for a full push because the agent saw local
+	// divergence, ResyncReason says which (models.AgentFeatureDesiredRevision).
+	AppliedRevision string `json:"applied_revision,omitempty"`
+	Resync          bool   `json:"resync,omitempty"`
+	ResyncReason    string `json:"resync_reason,omitempty"`
+}
+
+// SyncReport is the agent's desired-state revision report for one beat.
+type SyncReport struct {
+	AppliedRevision string
+	Resync          bool
+	ResyncReason    string
 }
 
 // New creates a new Heartbeat sender. healthFn supplies the agent's current
@@ -282,6 +296,11 @@ func (h *Heartbeat) SetBackendProbes(results func() []models.BackendProbe, targe
 // (nil while the proxy runs).
 func (h *Heartbeat) SetProxyRetryFn(fn func() *models.ProxyRetry) {
 	h.proxyRetryFn = fn
+}
+
+// SetSyncStateFn supplies the desired-state revision report for each beat.
+func (h *Heartbeat) SetSyncStateFn(fn func() SyncReport) {
+	h.syncStateFn = fn
 }
 
 // SetFeatures sets the models.AgentFeature* announced on every beat.
@@ -425,6 +444,10 @@ func (h *Heartbeat) sendHeartbeat(ctx context.Context) {
 	}
 	if h.proxyRetryFn != nil {
 		payload.ProxyRetry = h.proxyRetryFn()
+	}
+	if h.syncStateFn != nil {
+		st := h.syncStateFn()
+		payload.AppliedRevision, payload.Resync, payload.ResyncReason = st.AppliedRevision, st.Resync, st.ResyncReason
 	}
 
 	data, err := json.Marshal(payload)

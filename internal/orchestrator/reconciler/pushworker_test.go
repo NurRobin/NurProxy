@@ -202,7 +202,7 @@ func TestPushScheduler(t *testing.T) {
 			state := 0
 			var got []int
 			var s *pushScheduler
-			s = newPushScheduler(func(agentID string) bool {
+			s = newPushScheduler(func(agentID string) (bool, string) {
 				mu.Lock()
 				if agentID != "agent-1" {
 					t.Errorf("push for %q", agentID)
@@ -210,9 +210,9 @@ func TestPushScheduler(t *testing.T) {
 				got = append(got, state)
 				mu.Unlock()
 				if tc.ackInPush {
-					s.acked(agentID)
+					s.acked(agentID, "")
 				}
-				return !tc.unpublished
+				return !tc.unpublished, ""
 			})
 			clk := &fakeClock{now: time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)}
 			s.clk = clk
@@ -245,7 +245,7 @@ func TestPushScheduler(t *testing.T) {
 					}
 					settled(before)
 				case "ack":
-					s.acked("agent-1")
+					s.acked("agent-1", "")
 					settled(before)
 				case "advance":
 					if clk.advance(st.d) {
@@ -264,7 +264,7 @@ func TestPushScheduler(t *testing.T) {
 
 // Before Start and after Stop the caller pushes itself.
 func TestPushSchedulerRefusesWhenStopped(t *testing.T) {
-	s := newPushScheduler(func(string) bool { return true })
+	s := newPushScheduler(func(string) (bool, string) { return true, "" })
 	if s.schedule("agent-1", false) {
 		t.Fatal("schedule accepted before start")
 	}
@@ -332,4 +332,89 @@ func (h *countingHub) count() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.n
+}
+
+// Only an ACK of the push in flight (or one without a revision, from an older
+// agent) releases the next push; an ACK sent while the push call is still
+// running counts once its revision is known.
+func TestPushSchedulerAckRevision(t *testing.T) {
+	cases := []struct {
+		name      string
+		ackInPush bool   // ACK the push before its call returns
+		ack       string // revision ACKed after the first push; "-" for none
+		want      int    // pushes before the ACK wait runs out
+	}{
+		{"ack of the push in flight releases", false, "rev-1", 2},
+		{"ack of an older push holds", false, "rev-0", 1},
+		{"ack without revision releases", false, "", 2},
+		{"no ack holds", false, "-", 1},
+		{"early ack of the push in flight releases", true, "-", 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			n := 0
+			var s *pushScheduler
+			s = newPushScheduler(func(agentID string) (bool, string) {
+				mu.Lock()
+				n++
+				rev := "rev-" + string(rune('0'+n))
+				mu.Unlock()
+				if tc.ackInPush {
+					s.acked(agentID, rev)
+				}
+				return true, rev
+			})
+			clk := &fakeClock{now: time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)}
+			s.clk = clk
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			s.start(ctx)
+			settled := func(before int) {
+				t.Helper()
+				deadline := time.Now().Add(5 * time.Second)
+				for clk.timersCreated() <= before {
+					if time.Now().After(deadline) {
+						t.Fatal("push worker did not settle")
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+			step := func(f func() bool) {
+				t.Helper()
+				before := clk.timersCreated()
+				if f() {
+					settled(before)
+				}
+			}
+			step(func() bool { s.schedule("agent-1", false); return true })
+			step(func() bool { return clk.advance(200 * time.Millisecond) })
+			step(func() bool { s.schedule("agent-1", false); return true })
+			step(func() bool { return clk.advance(200 * time.Millisecond) })
+			if tc.ack != "-" {
+				step(func() bool { s.acked("agent-1", tc.ack); return tc.ack == "" || tc.ack == "rev-1" })
+			}
+			// Well inside pushAckWait.
+			step(func() bool { return clk.advance(time.Second) })
+			deadline := time.Now().Add(time.Second)
+			for {
+				mu.Lock()
+				got := n
+				mu.Unlock()
+				if got == tc.want || time.Now().After(deadline) {
+					if got != tc.want {
+						t.Fatalf("%d pushes, want %d", got, tc.want)
+					}
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			time.Sleep(20 * time.Millisecond)
+			mu.Lock()
+			defer mu.Unlock()
+			if n != tc.want {
+				t.Fatalf("%d pushes, want %d", n, tc.want)
+			}
+		})
+	}
 }

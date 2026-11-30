@@ -111,3 +111,15 @@ func backendDialer(dryRun bool) backendprobe.Dialer {
 	}
 	return backendprobe.DryRunDialer(strings.Split(os.Getenv("NP_DRY_RUN_PROBE_DOWN"), ","))
 }
+
+// beatInterval is how often the agent heartbeats. A dry-run agent takes
+// NP_DRY_RUN_HEARTBEAT_INTERVAL (a duration of at least one second) so sandbox
+// tests see a revision report within seconds.
+func beatInterval(dryRun bool) time.Duration {
+	if dryRun {
+		if d, err := time.ParseDuration(strings.TrimSpace(os.Getenv("NP_DRY_RUN_HEARTBEAT_INTERVAL"))); err == nil && d >= time.Second {
+			return d
+		}
+	}
+	return heartbeatInterval
+}

@@ -17,6 +17,7 @@ import (
 	"github.com/NurRobin/NurProxy/internal/shared/auth"
 	"github.com/NurRobin/NurProxy/internal/shared/crypto"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
+	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 	"github.com/NurRobin/NurProxy/internal/shared/ratelimit"
 )
 
@@ -42,7 +43,17 @@ type RoutePusher interface {
 // apply-ACK releases a change held back while the previous push was in flight.
 type routePushTracker interface {
 	PushAgentRoutesNow(agentID string) error
-	NoteRoutesAck(agentID string)
+	NoteRoutesAck(agentID string, ack proxymodel.ApplyAck)
+}
+
+// routeSyncTracker is a RoutePusher that pushes an agent only when its
+// desired state changed (models.AgentFeatureDesiredRevision): it takes the
+// agent's revision reports, wants to hear when an artifact's drift state
+// flips, and knows when the agent last confirmed its routes.
+type routeSyncTracker interface {
+	NoteAgentSync(agentID string, rep models.AgentSyncReport)
+	MarkAgentDirty(agentID string)
+	RoutesConfirmedAt(agentID string) time.Time
 }
 
 // DNSTakeover forcibly aligns a domain's public DNS record with NurProxy's desired

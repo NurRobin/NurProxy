@@ -642,6 +642,7 @@ type fileBackend struct {
 	prunedPaths     []string
 	pruneKeep       []proxy.Target // records the keep set Prune was last called with
 	pruneHit        bool
+	pruneErr        error
 }
 
 func (f *fileBackend) Info() proxy.Info                       { return proxy.Info{Kind: proxy.KindNginx} }
@@ -715,6 +716,9 @@ func (f *fileBackend) EnsureServerTLS(ctx context.Context, intents []proxy.TLSIn
 func (f *fileBackend) Prune(ctx context.Context, keep []proxy.Target) (int, error) {
 	f.pruneHit = true
 	f.pruneKeep = keep
+	if f.pruneErr != nil {
+		return 0, f.pruneErr
+	}
 	wanted := make(map[string]bool, len(keep))
 	for _, target := range keep {
 		wanted[target.Path] = true

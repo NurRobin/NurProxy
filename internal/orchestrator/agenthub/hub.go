@@ -23,6 +23,9 @@ import (
 type Event struct {
 	Type string          `json:"type"`
 	Data json.RawMessage `json:"data,omitempty"`
+	// ID is sent as the SSE "id:" line. For a desired-state snapshot it is
+	// the revision of that state; an agent that predates revisions ignores it.
+	ID string `json:"id,omitempty"`
 }
 
 // Event type constants.
@@ -131,6 +134,12 @@ func (s *subscriber) dropQueuedSnapshots() {
 }
 
 func (h *Hub) PublishManagedIntentSet(agentID string, envelope helperprotocol.ManagedIntentSetEnvelope) bool {
+	return h.PublishManagedIntentSetRev(agentID, envelope, "")
+}
+
+// PublishManagedIntentSetRev is PublishManagedIntentSet for the desired state
+// with revision rev.
+func (h *Hub) PublishManagedIntentSetRev(agentID string, envelope helperprotocol.ManagedIntentSetEnvelope, rev string) bool {
 	if envelope.Validate() != nil {
 		return false
 	}
@@ -138,7 +147,7 @@ func (h *Hub) PublishManagedIntentSet(agentID string, envelope helperprotocol.Ma
 	if err != nil {
 		return false
 	}
-	return h.Publish(agentID, Event{Type: EventManagedRoutes, Data: data})
+	return h.Publish(agentID, Event{Type: EventManagedRoutes, Data: data, ID: rev})
 }
 
 // Hub tracks live agent connections and fans events out to them. It is safe for
@@ -258,11 +267,17 @@ func (h *Hub) PublishIntents(agentID string, intents []proxymodel.RouteIntent) b
 // config (preflight ordering). Certs ride this agent-initiated stream — there is
 // no inbound probe of the agent (invariant #2).
 func (h *Hub) PublishIntentSet(agentID string, set proxymodel.IntentSet) bool {
+	return h.PublishIntentSetRev(agentID, set, "")
+}
+
+// PublishIntentSetRev is PublishIntentSet for the desired state with
+// revision rev.
+func (h *Hub) PublishIntentSetRev(agentID string, set proxymodel.IntentSet, rev string) bool {
 	data, err := json.Marshal(set)
 	if err != nil {
 		return false
 	}
-	return h.Publish(agentID, Event{Type: EventRoutes, Data: data})
+	return h.Publish(agentID, Event{Type: EventRoutes, Data: data, ID: rev})
 }
 
 // PublishUpgrade pushes a self-update command. It reports whether a live

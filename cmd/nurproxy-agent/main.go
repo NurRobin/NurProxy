@@ -499,7 +499,10 @@ func main() {
 	// changes — no inbound reachability required. The client also tracks the
 	// artifacts it has applied so the heartbeat can report their checksums for
 	// drift detection (§11).
+	disabled := disabledFeatures(os.Getenv("NP_AGENT_FEATURES_DISABLE"))
 	streamClient := stream.New(cfg.OrchestratorURL, mgr.AgentID(), mgr.Token(), holder, hs).
+		WithRevisions(!disabled[models.AgentFeatureDesiredRevision]).
+		WithDropPushFile(dropPushFile(cfg.DryRun)).
 		WithLogPaths(append(append([]string(nil), cfg.ProxyLogPaths...), own.paths()...)).
 		WithCertStore(certStore).
 		WithCertLoader(func(fingerprint string) (*certdiscover.Bundle, error) {
@@ -596,8 +599,8 @@ func main() {
 
 	// Step 5: Start heartbeat loop. It carries the health snapshot so the
 	// dashboard always sees the agent and any problems it's reporting.
-	hb := ddns.New(cfg.OrchestratorURL, mgr.AgentID(), mgr.Token(), version, heartbeatInterval, hs.Snapshot)
-	features := []string{models.AgentFeatureBackendProbes, models.AgentFeatureProxyRestart, models.AgentFeatureDetectNow}
+	hb := ddns.New(cfg.OrchestratorURL, mgr.AgentID(), mgr.Token(), version, beatInterval(cfg.DryRun), hs.Snapshot)
+	features := []string{models.AgentFeatureBackendProbes, models.AgentFeatureProxyRestart, models.AgentFeatureDetectNow, models.AgentFeatureDesiredRevision}
 	// Detection is cached per part, so host changes (e.g. a previously
 	// conflicting proxy releasing :443) show up within minutes; the port check
 	// runs on every beat while the built-in proxy is down. "detect_now" from
@@ -653,6 +656,12 @@ func main() {
 	// Report each managed artifact's checksum so the orchestrator detects drift
 	// (on-disk/live != accepted state, §11) without ever probing the agent inbound.
 	hb.SetArtifactChecksumsFn(streamClient.ManagedChecksums)
+	// The revision last applied cleanly, and a resync request when certificate
+	// or config files went missing, so the orchestrator pushes only on change.
+	hb.SetSyncStateFn(func() ddns.SyncReport {
+		st := streamClient.SyncState()
+		return ddns.SyncReport{AppliedRevision: st.AppliedRevision, Resync: st.Resync, ResyncReason: st.ResyncReason}
+	})
 	if updater != nil {
 		hb.SetVersionFn(updater.CurrentVersion)
 		hb.SetSelfUpdateFn(func() *models.SelfUpdateStatus { status := updater.Status(); return &status })
@@ -696,7 +705,7 @@ func main() {
 	}
 	hb.SetProxyRetryFn(supervisor.Status)
 	streamClient.WithProxyRestart(supervisor.RestartNow)
-	hb.SetFeatures(features...)
+	hb.SetFeatures(withoutFeatures(features, disabled)...)
 	go supervisor.Run(ctx)
 
 	hb.Start(ctx)
@@ -979,4 +988,37 @@ func declaredCapsFromNames(names []string) *proxy.Capabilities {
 		}
 	}
 	return &c
+}
+
+// disabledFeatures parses NP_AGENT_FEATURES_DISABLE, a comma-separated list
+// of models.AgentFeature* this agent must not announce or use. It exists so
+// tests can run a new agent as one that predates a feature.
+func disabledFeatures(v string) map[string]bool {
+	out := map[string]bool{}
+	for _, f := range strings.Split(v, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			out[f] = true
+		}
+	}
+	return out
+}
+
+func withoutFeatures(features []string, disabled map[string]bool) []string {
+	kept := make([]string, 0, len(features))
+	for _, f := range features {
+		if !disabled[f] {
+			kept = append(kept, f)
+		}
+	}
+	return kept
+}
+
+// dropPushFile is NP_DRY_RUN_DROP_PUSH_FILE for a dry-run agent: while that
+// file exists the agent drops the next desired-state push and removes it, so
+// sandbox tests can lose a push on purpose.
+func dropPushFile(dryRun bool) string {
+	if !dryRun {
+		return ""
+	}
+	return strings.TrimSpace(os.Getenv("NP_DRY_RUN_DROP_PUSH_FILE"))
 }

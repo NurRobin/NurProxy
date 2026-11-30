@@ -363,7 +363,11 @@ type settingRule func(value string) (string, error)
 // orchestrator reads is here with its type and range; anything else is
 // rejected so a typo ("acme_emial") cannot silently create a dead setting.
 var writableSettings = map[string]settingRule{
-	"reconciler_interval":     intRule(5, 86400, "seconds"),
+	"reconciler_interval": intRule(5, 86400, "seconds"),
+	// route_resync_interval is the full push every agent gets even when its
+	// desired state did not change; at or below reconciler_interval (or 0)
+	// every cycle pushes, as before revisions. API/CLI only.
+	"route_resync_interval":   intRule(0, 86400, "seconds"),
 	"agent_offline_timeout":   intRule(10, 86400, "seconds"),
 	"session_expiry_hours":    intRule(1, 8760, "hours"),
 	"failover_grace":          failoverRule("failover_grace"),

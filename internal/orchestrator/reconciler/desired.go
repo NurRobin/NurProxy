@@ -331,16 +331,21 @@ func assembleIntentSet(agent *models.Agent, desired map[string]desiredRoute, kee
 	// apply revision is a digest of this set; without a stable order an unchanged
 	// desired state gets a new revision, and a new signed intent, on every push.
 	sort.SliceStable(certs, func(i, j int) bool { return certs[i].Host < certs[j].Host })
-	intents := intentsFromDesired(desired, backendForAgent(agent))
+	intents := sortedIntents(intentsFromDesired(desired, backendForAgent(agent)))
+	return proxymodel.IntentSet{
+		Intents: intents,
+		Certs:   certs, Keep: keepExtra,
+		PruneCerts: true, CertKeep: certKeep,
+	}
+}
+
+// sortedIntents orders intents by artifact, then host, in place.
+func sortedIntents(intents []proxymodel.RouteIntent) []proxymodel.RouteIntent {
 	sort.Slice(intents, func(i, j int) bool {
 		if intents[i].ArtifactID != intents[j].ArtifactID {
 			return intents[i].ArtifactID < intents[j].ArtifactID
 		}
 		return intents[i].Route.Host < intents[j].Route.Host
 	})
-	return proxymodel.IntentSet{
-		Intents: intents,
-		Certs:   certs, Keep: keepExtra,
-		PruneCerts: true, CertKeep: certKeep,
-	}
+	return intents
 }

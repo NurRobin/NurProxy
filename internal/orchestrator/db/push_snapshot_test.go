@@ -305,3 +305,41 @@ func TestArtifactDriftStateMatchesReconcile(t *testing.T) {
 		})
 	}
 }
+
+// A certificate whose key does not decrypt is left out of the bundles, but
+// both digest paths still cover it with the same digest: otherwise the
+// reconcile cycle and the push compute different revisions for good.
+func TestCertDigestsCoverUnreadableKey(t *testing.T) {
+	d := testDB(t)
+	hosts := []string{"ok.example.com", "broken.example.com", "missing.example.com"}
+	for _, h := range hosts[:2] {
+		if err := d.UpsertCertificate(&models.Certificate{ID: h, Host: h, Names: []string{h}, CertPEM: "CERT-" + h, KeyPEM: "KEY-" + h}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := d.sql.Exec(`UPDATE certificates SET key_pem_enc = 'garbage' WHERE host = ?`, "broken.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	cycle, err := d.CertDigests(hosts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundles, push, err := d.LoadCertBundlesDigests(hosts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := bundles["broken.example.com"]; ok {
+		t.Fatal("bundle with an undecryptable key was returned")
+	}
+	if _, ok := bundles["ok.example.com"]; !ok {
+		t.Fatal("readable bundle missing")
+	}
+	if len(cycle) != 2 || len(push) != 2 {
+		t.Fatalf("digests cover %d (cycle) and %d (push) hosts, want 2", len(cycle), len(push))
+	}
+	for h, dg := range cycle {
+		if push[h] != dg {
+			t.Fatalf("digest of %s: cycle %q, push %q", h, dg, push[h])
+		}
+	}
+}

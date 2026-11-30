@@ -270,3 +270,21 @@ func (d *DB) DeleteServer(id string) error {
 	}
 	return nil
 }
+
+// ServerAgentIDs maps every server's id to its agent's id.
+func (d *DB) ServerAgentIDs() (map[string]string, error) {
+	rows, err := d.read.Query(`SELECT id, agent_id FROM servers`)
+	if err != nil {
+		return nil, fmt.Errorf("listing server agents: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var id, agentID string
+		if err := rows.Scan(&id, &agentID); err != nil {
+			return nil, fmt.Errorf("scanning server agent: %w", err)
+		}
+		out[id] = agentID
+	}
+	return out, rows.Err()
+}

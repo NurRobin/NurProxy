@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/shared/auth"
@@ -526,6 +527,12 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		ProxyRetry *models.ProxyRetry `json:"proxy_retry"`
 		// Features are the models.AgentFeature* the agent supports.
 		Features []string `json:"features"`
+		// AppliedRevision, Resync and ResyncReason report which desired state
+		// the agent applied last and whether it asks for a full push
+		// (models.AgentFeatureDesiredRevision). An older agent sends none.
+		AppliedRevision string `json:"applied_revision"`
+		Resync          bool   `json:"resync"`
+		ResyncReason    string `json:"resync_reason"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -613,6 +620,12 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// Backend checks and the proxy's restart state are kept in memory: they
 	// describe the last minute and mean nothing after a restart.
 	s.live.record(id, time.Now(), req.BackendProbes, req.ProxyRetry, req.Features)
+	if t, ok := s.pusher.(routeSyncTracker); ok {
+		t.NoteAgentSync(id, models.AgentSyncReport{
+			Features: req.Features, AppliedRevision: req.AppliedRevision,
+			Resync: req.Resync, ResyncReason: truncateRunes(req.ResyncReason, 512),
+		})
+	}
 
 	// The backends this agent should check from its host, and what its
 	// checks of them say about outages.
@@ -716,6 +729,12 @@ func (s *Server) reconcileArtifactChecksums(r *http.Request, agentID string, che
 		if !changed {
 			continue
 		}
+		// The next cycle pushes the agent: with auto-reconcile on, that
+		// overwrites the change; otherwise the push keeps the file and holds
+		// the route back until the operator decides.
+		if t, ok := s.pusher.(routeSyncTracker); ok {
+			t.MarkAgentDirty(agentID)
+		}
 		if drifted {
 			s.auditAs(r, models.AuditSourceAgent, "config_artifact", c.ArtifactID, "drifted",
 				fmt.Sprintf("on-disk content diverged from accepted state (agent %s)", agentID))
@@ -724,4 +743,12 @@ func (s *Server) reconcileArtifactChecksums(r *http.Request, agentID string, che
 				fmt.Sprintf("on-disk content back in agreement (agent %s)", agentID))
 		}
 	}
+}
+
+// truncateRunes cuts s to at most n runes.
+func truncateRunes(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n])
 }

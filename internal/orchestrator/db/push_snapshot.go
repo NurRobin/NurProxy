@@ -1,7 +1,9 @@
 package db
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"sort"
@@ -134,7 +136,18 @@ func (d *DB) LoadAgentPushSnapshot(agentID string) (*AgentPushSnapshot, error) {
 // decrypt is logged and left out, like a missing one: one unreadable
 // certificate must not stop a push.
 func (d *DB) LoadCertBundles(hosts []string) (map[string]*models.Certificate, error) {
+	out, _, err := d.LoadCertBundlesDigests(hosts)
+	return out, err
+}
+
+// LoadCertBundlesDigests is LoadCertBundles that also returns each row's
+// CertDigests value, from the same query. A certificate whose key does not
+// decrypt is left out of the bundles but keeps its digest, so the digests
+// cover the same hosts as CertDigests and a push carries the revision the
+// reconcile cycle computes.
+func (d *DB) LoadCertBundlesDigests(hosts []string) (map[string]*models.Certificate, map[string]string, error) {
 	out := make(map[string]*models.Certificate, len(hosts))
+	digests := make(map[string]string, len(hosts))
 	err := forChunks(hosts, func(ph string, args []any) error {
 		rows, err := d.read.Query(`
 			SELECT id, host, names, is_wildcard, cert_pem, key_pem_enc, issued_at, expires_at, updated_at, source
@@ -144,12 +157,77 @@ func (d *DB) LoadCertBundles(hosts []string) (map[string]*models.Certificate, er
 		}
 		defer rows.Close()
 		for rows.Next() {
-			c, err := d.scanCertificate(rows)
+			raw := &digestScan{rows: rows}
+			c, err := d.scanCertificate(raw)
 			if err != nil {
 				log.Printf("db: skipping unreadable certificate: %v", err)
+				if raw.scanned {
+					digests[raw.host] = certDigest(raw.cert, raw.key)
+				}
 				continue
 			}
 			out[c.Host] = c
+			digests[c.Host] = certDigest(raw.cert, raw.key)
+		}
+		return rows.Err()
+	})
+	return out, digests, err
+}
+
+// digestScan keeps the host, stored cert and encrypted key scanCertificate
+// reads (columns 2, 5 and 6 of LoadCertBundles' query).
+type digestScan struct {
+	rows            *sql.Rows
+	scanned         bool
+	host, cert, key string
+}
+
+func (s *digestScan) Scan(dest ...any) error {
+	if err := s.rows.Scan(dest...); err != nil {
+		return err
+	}
+	if len(dest) > 5 {
+		s.scanned = true
+		if v, ok := dest[1].(*string); ok {
+			s.host = *v
+		}
+		if v, ok := dest[4].(*string); ok {
+			s.cert = *v
+		}
+		if v, ok := dest[5].(*string); ok {
+			s.key = *v
+		}
+	}
+	return nil
+}
+
+// certDigest is a SHA-256 over a stored certificate and its encrypted key.
+func certDigest(cert, encKey string) string {
+	h := sha256.New()
+	h.Write([]byte(cert))
+	h.Write([]byte{0})
+	h.Write([]byte(encKey))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// CertDigests returns, per host stored under hosts, a SHA-256 over its
+// certificate and its encrypted key, without decrypting the key. The digest
+// changes whenever either is rewritten, so it stands for the bundle content
+// in a desired-state revision.
+func (d *DB) CertDigests(hosts []string) (map[string]string, error) {
+	out := make(map[string]string, len(hosts))
+	err := forChunks(hosts, func(ph string, args []any) error {
+		rows, err := d.read.Query(`SELECT host, cert_pem, key_pem_enc FROM certificates WHERE host IN (`+ph+`)`, args...)
+		if err != nil {
+			return fmt.Errorf("loading certificate digests: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var host, cert, key string
+			if err := rows.Scan(&host, &cert, &key); err != nil {
+				return fmt.Errorf("scanning certificate digest: %w", err)
+			}
+			out[host] = certDigest(cert, key)
 		}
 		return rows.Err()
 	})
