@@ -917,7 +917,7 @@ func startDryOrchestrator(t *testing.T, bin binaries, dataRoot string) *sandboxS
 	// --- bootstrap auth + API key (cookie session) ---------------------------
 	jar, _ := cookiejar.New(nil)
 	cli := &http.Client{Jar: jar}
-	postJSON(t, cli, base+"/api/v1/auth/setup", map[string]string{"password": adminPassword}, nil)
+	setupAdmin(t, cli, base, filepath.Join(dataRoot, "orch"))
 	var keyResp struct {
 		APIKey string `json:"api_key"`
 	}
@@ -1172,6 +1172,33 @@ func postJSON(t *testing.T, cli *http.Client, url string, body, out any) {
 		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
 			t.Fatalf("decode %s: %v", url, err)
 		}
+	}
+}
+
+// setupAdmin sets the admin password the way an operator on the host does:
+// with the one-time setup token from <data-dir>/setup-token. It first checks
+// that a loopback request without the token is refused, since a reverse proxy
+// on the same host would look just like this client.
+func setupAdmin(t *testing.T, cli *http.Client, base, dataDir string) {
+	t.Helper()
+	resp, err := cli.Post(base+"/api/v1/auth/setup", "application/json", strings.NewReader(`{"password":"`+adminPassword+`"}`))
+	if err != nil {
+		t.Fatalf("POST auth/setup: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("setup from loopback without the setup token = %d, want 403", resp.StatusCode)
+	}
+	raw, err := os.ReadFile(filepath.Join(dataDir, "setup-token"))
+	if err != nil {
+		t.Fatalf("reading the setup token: %v", err)
+	}
+	postJSON(t, cli, base+"/api/v1/auth/setup", map[string]string{
+		"password":    adminPassword,
+		"setup_token": strings.TrimSpace(string(raw)),
+	}, nil)
+	if _, err := os.Stat(filepath.Join(dataDir, "setup-token")); !os.IsNotExist(err) {
+		t.Fatalf("setup token file still there after setup: %v", err)
 	}
 }
 

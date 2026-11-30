@@ -165,7 +165,9 @@ export NP_API_URL="$BASE"
 # The workdir is wiped on every run, so the DB is always fresh — auth setup
 # must succeed. Capture its output and surface it on failure instead of masking
 # the real error behind an eventual empty API_KEY.
-if ! setup_out=$("$ORCH_BIN" auth setup --password "$PASSWORD" 2>&1); then
+# Setup always needs the one-time setup token; the CLI reads it from the
+# orchestrator's data dir.
+if ! setup_out=$("$ORCH_BIN" auth setup --password "$PASSWORD" --data-dir "$WORKDIR/orch" 2>&1); then
   echo "error: auth setup failed:" >&2
   echo "$setup_out" >&2
   cat "$WORKDIR/orch.log" >&2

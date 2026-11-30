@@ -246,7 +246,9 @@ Everything the dashboard does is reachable from the built-in management CLI, whi
 ```bash
 export NP_API_URL=http://localhost:8080
 
-# Bootstrap a fresh install with nothing but the binary:
+# Bootstrap a fresh install with nothing but the binary. The one-time setup
+# token is read from <data-dir>/setup-token (--data-dir / NP_DATA_DIR), or pass
+# it with --setup-token / NP_SETUP_TOKEN:
 nurproxy auth setup --password 'choose-a-strong-one'
 nurproxy apikey create --password 'choose-a-strong-one'   # prints the key once
 

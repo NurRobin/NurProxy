@@ -82,7 +82,7 @@ type Server struct {
 	// apiKeyTouched throttles last_used_at writes per API key id.
 	apiKeyTouched sync.Map
 
-	// setupToken guards first-run setup from anywhere but direct loopback.
+	// setupToken guards first-run setup; every setup request must carry it.
 	setupToken *setupTokenState
 
 	// tokenBackfilled guards the once-per-agent encrypted-token backfill in

@@ -415,6 +415,16 @@ type BasicAuthConfig struct {
 	PasswordSet bool `json:"password_set,omitempty"`
 }
 
+// Redacted returns the domain as every outward surface (REST, MCP) shows it:
+// the basic-auth hash is replaced by password_set. The receiver is a copy and
+// the stored domain is not changed.
+func (d Domain) Redacted() Domain {
+	if ba := d.ProxyConfig.BasicAuth; ba != nil {
+		d.ProxyConfig.BasicAuth = &BasicAuthConfig{Username: ba.Username, PasswordSet: ba.Password != ""}
+	}
+	return d
+}
+
 // RawConfig is the per-backend escape hatch for a domain's proxy config (§6).
 // When set, the operator's raw native config is used verbatim instead of being
 // rendered from the structured ProxyConfig fields. It replaces the old

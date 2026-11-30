@@ -209,13 +209,10 @@ func prepareBasicAuth(pc *models.ProxyConfig, stored *models.BasicAuthConfig) er
 	return nil
 }
 
-// redactDomain returns the domain as API responses show it: the basic-auth
-// hash is replaced by password_set. The stored domain is not changed.
+// redactDomain returns the domain as API responses show it; see
+// models.Domain.Redacted.
 func redactDomain(d models.Domain) models.Domain {
-	if ba := d.ProxyConfig.BasicAuth; ba != nil {
-		d.ProxyConfig.BasicAuth = &models.BasicAuthConfig{Username: ba.Username, PasswordSet: ba.Password != ""}
-	}
-	return d
+	return d.Redacted()
 }
 
 func redactDomains(doms []models.Domain) []models.Domain {

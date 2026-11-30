@@ -84,8 +84,13 @@ func TestSetupToken(t *testing.T) {
 		wantStatus int
 		wantCode   string
 	}{
-		{"loopback without token", func(string) setupReq { return setupReq{remote: local} }, http.StatusOK, ""},
-		{"ipv6 loopback without token", func(string) setupReq { return setupReq{remote: "[::1]:5000"} }, http.StatusOK, ""},
+		// Loopback is no exception: a proxy on the same host that sets no
+		// forwarding header (nginx proxy_pass without proxy_set_header, socat,
+		// ssh -R) looks exactly like a local browser.
+		{"loopback without token", func(string) setupReq { return setupReq{remote: local} }, http.StatusForbidden, "setup_token_required"},
+		{"ipv6 loopback without token", func(string) setupReq { return setupReq{remote: "[::1]:5000"} }, http.StatusForbidden, "setup_token_required"},
+		{"loopback with wrong token", func(string) setupReq { return setupReq{remote: local, token: "AAAA-BBBB-CCCC-DDDD"} }, http.StatusForbidden, "setup_token_invalid"},
+		{"loopback with token", func(tok string) setupReq { return setupReq{remote: local, token: tok} }, http.StatusOK, ""},
 		{"remote without token", func(string) setupReq { return setupReq{remote: remote} }, http.StatusForbidden, "setup_token_required"},
 		{"remote with wrong token", func(string) setupReq { return setupReq{remote: remote, token: "AAAA-BBBB-CCCC-DDDD"} }, http.StatusForbidden, "setup_token_invalid"},
 		{"remote with token", func(tok string) setupReq { return setupReq{remote: remote, token: tok} }, http.StatusOK, ""},
@@ -94,9 +99,6 @@ func TestSetupToken(t *testing.T) {
 		}, http.StatusOK, ""},
 		{"loopback through a proxy without token", func(string) setupReq {
 			return setupReq{remote: local, headers: map[string]string{"X-Forwarded-For": "198.51.100.7"}}
-		}, http.StatusForbidden, "setup_token_required"},
-		{"loopback with Forwarded header without token", func(string) setupReq {
-			return setupReq{remote: local, headers: map[string]string{"Forwarded": "for=198.51.100.7"}}
 		}, http.StatusForbidden, "setup_token_required"},
 		{"loopback through a proxy with token", func(tok string) setupReq {
 			return setupReq{remote: local, token: tok, headers: map[string]string{"X-Real-IP": "198.51.100.7"}}
@@ -113,8 +115,8 @@ func TestSetupToken(t *testing.T) {
 			}
 			sr := tt.req(tok)
 			st := authStatus(t, h, sr.remote, sr.headers)
-			if got, want := st["setup_token_required"], sr.remote != local && sr.remote != "[::1]:5000" || len(sr.headers) > 0; got != want {
-				t.Fatalf("status setup_token_required = %v, want %v", got, want)
+			if got := st["setup_token_required"]; got != true {
+				t.Fatalf("status setup_token_required = %v, want true", got)
 			}
 			w := doSetup(t, h, sr)
 			if w.Code != tt.wantStatus {
@@ -187,7 +189,7 @@ func TestSystemInfo_ReportsDataDir(t *testing.T) {
 	dir := t.TempDir()
 	srv, _ := fileServer(t, dir)
 	h := srv.Handler()
-	if w := doSetup(t, h, setupReq{remote: "127.0.0.1:1"}); w.Code != http.StatusOK {
+	if w := doSetup(t, h, setupReq{remote: "127.0.0.1:1", token: readSetupToken(t, dir)}); w.Code != http.StatusOK {
 		t.Fatalf("setup = %d", w.Code)
 	}
 	cookie := loginCookie(t, h)

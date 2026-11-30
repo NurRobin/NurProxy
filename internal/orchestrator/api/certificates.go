@@ -435,12 +435,14 @@ func (s *Server) handleRenewCertificate(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
+	releasedKeep := false
 	if imported && target.KeepImported {
 		// Replacing on purpose ends "keep"; the renewal pass skips kept hosts.
 		if err := s.db.SetCertKeepImported(host, false); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to release the uploaded certificate")
 			return
 		}
+		releasedKeep = true
 	}
 	// The operator asked for a certificate now: an adoption hold must not
 	// swallow the request.
@@ -461,7 +463,16 @@ func (s *Server) handleRenewCertificate(w http.ResponseWriter, r *http.Request) 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		done <- renewer.RenewNow(ctx, host)
+		err := renewer.RenewNow(ctx, host)
+		if releasedKeep && errors.Is(err, tls.ErrNothingToRenew) {
+			// No order was placed (no ACME account, a hold), so nothing replaced
+			// the uploaded certificate: it stays kept. Otherwise a renewal pass
+			// much later would replace a certificate the operator meant to keep.
+			if kErr := s.db.SetCertKeepImported(host, true); kErr != nil {
+				log.Printf("api: restoring keep on the uploaded certificate for %s: %v", host, kErr)
+			}
+		}
+		done <- err
 	}()
 	timer := time.NewTimer(certRenewWait)
 	defer timer.Stop()

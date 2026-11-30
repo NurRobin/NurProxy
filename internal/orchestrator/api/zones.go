@@ -52,7 +52,12 @@ func (s *Server) handleCreateZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if z := findExistingZone(existing, req.ProviderID, req.ExternalID, req.Name); z != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"id": z.ID, "name": z.Name, "existing": true})
+		resp := map[string]any{"id": z.ID, "name": z.Name, "existing": true}
+		if owner := s.zoneOwnedElsewhere(z, req.ProviderID); owner != nil {
+			resp["provider_id"] = owner.ID
+			resp["provider_name"] = owner.Name
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 
@@ -107,10 +112,15 @@ func (s *Server) handleCreateZonesBatch(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// ProviderID/ProviderName are set only when an existing zone belongs to
+	// another provider than the one asked for: the zone was NOT added to the
+	// requested provider, and its DNS calls keep using the other one's token.
 	type zoneResp struct {
-		ID       string `json:"id"`
-		Name     string `json:"name"`
-		Existing bool   `json:"existing,omitempty"`
+		ID           string `json:"id"`
+		Name         string `json:"name"`
+		Existing     bool   `json:"existing,omitempty"`
+		ProviderID   string `json:"provider_id,omitempty"`
+		ProviderName string `json:"provider_name,omitempty"`
 	}
 	resp := []zoneResp{}
 
@@ -119,7 +129,11 @@ func (s *Server) handleCreateZonesBatch(w http.ResponseWriter, r *http.Request) 
 		// retried request) must not create the zone a second time: every
 		// dropdown would list it twice and domains could land on either copy.
 		if z := findExistingZone(existing, req.ProviderID, zr.ExternalID, zr.Name); z != nil {
-			resp = append(resp, zoneResp{ID: z.ID, Name: z.Name, Existing: true})
+			zr := zoneResp{ID: z.ID, Name: z.Name, Existing: true}
+			if owner := s.zoneOwnedElsewhere(z, req.ProviderID); owner != nil {
+				zr.ProviderID, zr.ProviderName = owner.ID, owner.Name
+			}
+			resp = append(resp, zr)
 			continue
 		}
 		z := &models.Zone{
@@ -159,6 +173,20 @@ func findExistingZone(zones []models.Zone, providerID, externalID, name string) 
 		}
 	}
 	return nil
+}
+
+// zoneOwnedElsewhere returns the provider an existing zone belongs to when
+// that is not the provider a create request named, and nil when it is the
+// same one. The answer then names the owner, so a client does not take
+// "existing" for "now managed by the provider I just connected".
+func (s *Server) zoneOwnedElsewhere(z *models.Zone, requestedProviderID string) *models.Provider {
+	if z.ProviderID == requestedProviderID {
+		return nil
+	}
+	if p, err := s.db.GetProvider(z.ProviderID); err == nil && p != nil {
+		return p
+	}
+	return &models.Provider{ID: z.ProviderID}
 }
 
 // DELETE /api/v1/zones/{id}

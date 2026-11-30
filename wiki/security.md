@@ -6,17 +6,15 @@ traffic. A few things worth knowing.
 ## First launch: the setup token
 
 A fresh orchestrator has no password yet, so whoever opens the dashboard first
-would set it. To stop someone else on the network from doing that, setup from
-another machine needs a one-time **setup token**:
+would set it. To stop someone else from doing that, setting the first password
+always needs a one-time **setup token**:
 
 - The orchestrator creates it at start, prints it once in its log and writes it
   to `<data-dir>/setup-token` (mode 0600). It stays the same across restarts
   until setup is done, then the file is deleted and the token stops working.
-- The setup form asks for it only when it is needed.
-- Opening the dashboard on the orchestrator's own host via `localhost` /
-  `127.0.0.1` needs no token. A request that went through a reverse proxy
-  (it carries `X-Forwarded-For`, `X-Real-IP`, `Forwarded` or another
-  forwarding header) always needs it, even when the proxy runs on the same host.
+- The setup form in the dashboard always asks for it, also on `localhost`.
+- On the orchestrator's host, `nurproxy auth setup` reads the token file by
+  itself, so first-run setup there stays one command (see [CLI](cli.md)).
 
 ```bash
 # Package / systemd install
@@ -25,6 +23,16 @@ sudo cat /var/lib/nurproxy/setup-token     # or: journalctl -u nurproxy | grep "
 # Docker
 docker logs nurproxy 2>&1 | grep "setup token"
 ```
+
+**Why there is no exception for localhost.** Earlier builds skipped the token
+for requests from `127.0.0.1` that carried no forwarding header. A reverse
+proxy, tunnel or port forward on the same host also connects from `127.0.0.1`,
+and many send no such header (nginx `proxy_pass` without `proxy_set_header`,
+HAProxy without `option forwardfor`, `socat`, `ssh -R`). Behind one of those,
+anyone who reached the public address first could have set the admin password.
+The orchestrator cannot tell such a proxy from a local browser, so the proof of
+being on the host is now the token file, which only someone with access to the
+data directory can read.
 
 `GET /api/v1/auth/status` reports `setup_token_required`; `POST /api/v1/auth/setup`
 takes it as `setup_token` and answers 403 with `code` `setup_token_required` or

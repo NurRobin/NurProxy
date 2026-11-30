@@ -2,12 +2,14 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	orchtls "github.com/NurRobin/NurProxy/internal/orchestrator/tls"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
@@ -30,6 +32,7 @@ func TestRenewCertificate_importedNeedsConfirmation(t *testing.T) {
 		name       string
 		keep       bool
 		replace    bool
+		renewErr   error
 		wantStatus int
 		wantRenew  bool
 		wantKept   bool
@@ -38,10 +41,14 @@ func TestRenewCertificate_importedNeedsConfirmation(t *testing.T) {
 		{name: "kept and unconfirmed stays kept", keep: true, wantStatus: http.StatusConflict, wantKept: true},
 		{name: "confirmed replaces", replace: true, wantStatus: http.StatusOK, wantRenew: true},
 		{name: "confirmed replace releases keep", keep: true, replace: true, wantStatus: http.StatusOK, wantRenew: true},
+		// Nothing was ordered, so nothing replaced the upload: it must stay kept.
+		{name: "confirmed replace with nothing to renew stays kept", keep: true, replace: true, renewErr: orchtls.ErrNothingToRenew, wantStatus: http.StatusConflict, wantRenew: true, wantKept: true},
+		{name: "nothing to renew does not start keeping", replace: true, renewErr: orchtls.ErrNothingToRenew, wantStatus: http.StatusConflict, wantRenew: true},
+		{name: "failed order leaves keep released", keep: true, replace: true, renewErr: errors.New("dns 403"), wantStatus: http.StatusBadGateway, wantRenew: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			issuer := &renewingIssuer{}
+			issuer := &renewingIssuer{err: tc.renewErr}
 			f, srv := seedCertFixture(t, issuer, true)
 			importAppCert(t, srv, 60)
 			if tc.keep {
@@ -54,7 +61,7 @@ func TestRenewCertificate_importedNeedsConfirmation(t *testing.T) {
 			if w.Code != tc.wantStatus {
 				t.Fatalf("status = %d, want %d: %s", w.Code, tc.wantStatus, w.Body.String())
 			}
-			if w.Code == http.StatusConflict && !strings.Contains(w.Body.String(), `"code":"imported"`) {
+			if w.Code == http.StatusConflict && !tc.replace && !strings.Contains(w.Body.String(), `"code":"imported"`) {
 				t.Errorf("409 body lacks code imported: %s", w.Body.String())
 			}
 			if got := len(issuer.renewed) == 1; got != tc.wantRenew {

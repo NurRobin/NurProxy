@@ -50,6 +50,34 @@ nurproxy apikey create --password 'choose-a-strong-one' # prints the API key ONC
 export NP_API_KEY=np_ak_...   # paste the key from the previous command
 ```
 
+Setting the first password always needs the one-time
+[setup token](security.md#first-launch-the-setup-token). `auth setup` looks for
+it in this order:
+
+1. `--setup-token <token>`
+2. `NP_SETUP_TOKEN`
+3. the file `setup-token` in the orchestrator's data directory, taken from
+   `--data-dir`, then `NP_DATA_DIR`, then `./data`
+
+On the orchestrator's host the third way needs nothing extra as long as the
+command can read the data directory (run it as the service user or with `sudo`,
+the file is mode 0600):
+
+```bash
+sudo nurproxy auth setup --password 'choose-a-strong-one' --data-dir /var/lib/nurproxy
+```
+
+From another machine, or against Docker, copy the token from the orchestrator
+log and pass it:
+
+```bash
+docker logs nurproxy 2>&1 | grep "setup token"
+nurproxy auth setup --password 'choose-a-strong-one' --setup-token ABCD-EFGH-IJKL-MNOP
+```
+
+Without a token the orchestrator answers `403 setup token required` and names
+the file.
+
 From here on, the exported `NP_API_KEY` authenticates every command.
 
 ## Command reference
@@ -59,6 +87,7 @@ From here on, the exported `NP_API_KEY` authenticates every command.
 ```bash
 nurproxy auth status [--key k | --password p]  # do these credentials work?
 nurproxy auth setup --password <pw>            # one-time admin password bootstrap
+              [--setup-token T | --data-dir DIR]   #   setup token: flag, NP_SETUP_TOKEN, or <data-dir>/setup-token
 nurproxy auth reset-password [--data-dir DIR] [--password new]
                                                # on the orchestrator host: forgotten password
 ```

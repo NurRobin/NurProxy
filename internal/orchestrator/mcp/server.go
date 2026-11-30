@@ -351,6 +351,10 @@ func toolListDomains(d *db.DB, args json.RawMessage) (any, error) {
 	if err := d.FillDomainFailover(domains); err != nil {
 		return nil, err
 	}
+	// Same redaction as REST: the basic-auth hash never leaves the orchestrator.
+	for i := range domains {
+		domains[i] = domains[i].Redacted()
+	}
 	return domains, nil
 }
 
@@ -591,10 +595,11 @@ type domainResult struct {
 }
 
 func domainWithWarnings(dom *models.Domain, warnings []string) any {
+	shown := dom.Redacted()
 	if len(warnings) == 0 {
-		return dom
+		return &shown
 	}
-	return domainResult{Domain: dom, Warnings: warnings}
+	return domainResult{Domain: &shown, Warnings: warnings}
 }
 
 func toolDeleteDomain(d *db.DB, args json.RawMessage) (any, error) {

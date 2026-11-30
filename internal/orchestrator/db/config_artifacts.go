@@ -294,10 +294,13 @@ func (d *DB) AppendConfigArtifactVersion(artifactID, content string, source mode
 // the host (raw edit, rollback, reset to model). Like AppendConfigArtifactVersion
 // it writes a version only on semantic change, but the artifact goes to
 // apply_state "applying" until the agent's next apply-ACK confirms it. A
-// semantically equal write changes nothing on the host, so it only updates the
-// source when that differs (a reset to model whose render matches the manual
-// bytes must still hand authority back to the domain). changed reports whether a
-// new version or a new source was written.
+// semantically equal write on an artifact that is in sync with its host changes
+// nothing there, so it only updates the source when that differs (a reset to
+// model whose render matches the manual bytes must still hand authority back to
+// the domain). On a drifted or apply_failed artifact the host does not have the
+// stored content, so an equal write clears the drift/error and goes applying
+// without a new version. changed reports whether the caller has something to
+// push: a new version, a new source, or a drift/failure to resolve.
 func (d *DB) StageConfigArtifactVersion(artifactID, content string, source models.ArtifactSource, actor, note string) (ver *models.ConfigArtifactVersion, changed bool, err error) {
 	return d.appendConfigArtifactVersion(artifactID, content, source, actor, note, true)
 }
@@ -312,11 +315,11 @@ func (d *DB) appendConfigArtifactVersion(artifactID, content string, source mode
 	}
 	defer tx.Rollback()
 
-	var liveVersion int
-	var curSource, curContent, backend string
+	var liveVersion, curDrifted int
+	var curSource, curContent, backend, curState string
 	err = tx.QueryRow(
-		"SELECT live_version, source, content, backend FROM config_artifacts WHERE id = ?", artifactID,
-	).Scan(&liveVersion, &curSource, &curContent, &backend)
+		"SELECT live_version, source, content, backend, drifted, apply_state FROM config_artifacts WHERE id = ?", artifactID,
+	).Scan(&liveVersion, &curSource, &curContent, &backend, &curDrifted, &curState)
 	if err == sql.ErrNoRows {
 		return nil, false, fmt.Errorf("%w: %s", ErrArtifactNotFound, artifactID)
 	}
@@ -333,8 +336,26 @@ func (d *DB) appendConfigArtifactVersion(artifactID, content string, source mode
 	if configeq.Equal(backend, curContent, content) {
 		changed := false
 		if staged {
-			// Nothing changes on the host; only a different source is news.
-			if source != curSource {
+			// The stored content equals the staged one, but that says nothing
+			// about the host when the artifact is drifted or its last apply
+			// failed: the operator asked for exactly these bytes, so resolve it
+			// like a drift reject and have the caller push them again.
+			outOfSync := curDrifted != 0 ||
+				curState == models.ArtifactStateDrifted ||
+				curState == models.ArtifactStateApplyFailed
+			switch {
+			case outOfSync:
+				if _, err := tx.Exec(`
+					UPDATE config_artifacts
+					SET source = ?, drifted = 0, apply_state = ?, last_error = '', drift_content = '', updated_at = ?
+					WHERE id = ?`,
+					source, models.ArtifactStateApplying, now.Format(time.RFC3339), artifactID,
+				); err != nil {
+					return nil, false, fmt.Errorf("re-staging unchanged artifact: %w", err)
+				}
+				changed = true
+			case source != curSource:
+				// In sync with the host; only a different source is news.
 				if _, err := tx.Exec(`UPDATE config_artifacts SET source = ?, updated_at = ? WHERE id = ?`,
 					source, now.Format(time.RFC3339), artifactID); err != nil {
 					return nil, false, fmt.Errorf("updating artifact source: %w", err)

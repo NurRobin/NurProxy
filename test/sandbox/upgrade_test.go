@@ -46,7 +46,7 @@ func TestSandboxAgentUpgrade(t *testing.T) {
 
 	jar, _ := cookiejar.New(nil)
 	cli := &http.Client{Jar: jar}
-	postJSON(t, cli, base+"/api/v1/auth/setup", map[string]string{"password": adminPassword}, nil)
+	setupAdmin(t, cli, base, filepath.Join(dataRoot, "orch"))
 	var keyResp struct {
 		APIKey string `json:"api_key"`
 	}

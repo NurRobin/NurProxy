@@ -86,10 +86,6 @@ func TestSessionSecret_ConcurrentServersShareBootstrapKey(t *testing.T) {
 				servers = append(servers, <-serverResults)
 			}
 
-			body, err := json.Marshal(map[string]string{"password": "testpassword123"})
-			if err != nil {
-				t.Fatal(err)
-			}
 			type setupResult struct {
 				status int
 				cookie *http.Cookie
@@ -100,11 +96,14 @@ func TestSessionSecret_ConcurrentServersShareBootstrapKey(t *testing.T) {
 			ready.Add(2)
 			for _, srv := range servers[:2] {
 				go func(srv *Server) {
+					// File-backed servers guard setup with a setup token; each
+					// server sends the one it holds.
+					srv.setupToken.mu.Lock()
+					tok := srv.setupToken.token
+					srv.setupToken.mu.Unlock()
+					body, _ := json.Marshal(map[string]string{"password": "testpassword123", "setup_token": tok})
 					req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/setup", bytes.NewReader(body))
 					req.Header.Set("Content-Type", "application/json")
-					// File-backed servers guard setup with a setup token unless the
-					// request comes straight from loopback.
-					req.RemoteAddr = "127.0.0.1:40000"
 					w := httptest.NewRecorder()
 					ready.Done()
 					<-setupStart

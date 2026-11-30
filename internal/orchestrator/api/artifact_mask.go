@@ -272,6 +272,20 @@ func checkCaddyMatchers(m any, path string) error {
 	return nil
 }
 
+// caddyDialOK reports whether dial is an upstream address Caddy accepts:
+// host:port, a placeholder, or a Unix socket ("unix//run/app.sock",
+// "unix+h2c//run/app.sock"), which has no port.
+func caddyDialOK(dial string) bool {
+	if strings.HasPrefix(dial, "{") {
+		return true
+	}
+	if network, addr, ok := strings.Cut(dial, "/"); ok && (network == "unix" || network == "unix+h2c") {
+		return addr != ""
+	}
+	_, _, err := net.SplitHostPort(dial)
+	return err == nil
+}
+
 func checkCaddyHandler(raw any, path string) error {
 	h, ok := raw.(map[string]any)
 	if !ok {
@@ -305,13 +319,20 @@ func checkCaddyHandler(raw any, path string) error {
 			}
 		}
 	case "reverse_proxy":
+		// Caddy takes its backends from "upstreams", from "dynamic_upstreams"
+		// (SRV/A lookups) or both; only having neither is surely a mistake.
+		_, dynamic := h["dynamic_upstreams"]
 		ups, present := h["upstreams"]
-		if !present {
+		if !present && !dynamic {
 			return fmt.Errorf("%s: reverse_proxy needs \"upstreams\", e.g. [{\"dial\": \"10.0.0.5:3000\"}]", path)
 		}
-		list, ok := ups.([]any)
-		if !ok || len(list) == 0 {
-			return typeErr(path+".upstreams", `a list like [{"dial": "10.0.0.5:3000"}]`, ups)
+		var list []any
+		if present {
+			var ok bool
+			list, ok = ups.([]any)
+			if !ok || (len(list) == 0 && !dynamic) {
+				return typeErr(path+".upstreams", `a list like [{"dial": "10.0.0.5:3000"}]`, ups)
+			}
 		}
 		for i, u := range list {
 			up := fmt.Sprintf("%s.upstreams[%d]", path, i)
@@ -323,7 +344,7 @@ func checkCaddyHandler(raw any, path string) error {
 			if !ok {
 				return typeErr(up+".dial", `a string like "10.0.0.5:3000"`, obj["dial"])
 			}
-			if _, _, err := net.SplitHostPort(dial); err != nil && !strings.HasPrefix(dial, "{") {
+			if !caddyDialOK(dial) {
 				return fmt.Errorf("%s.dial: %q needs host and port, like \"10.0.0.5:3000\"", up, dial)
 			}
 		}

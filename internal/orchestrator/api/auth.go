@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io/fs"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -66,7 +65,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	if err != nil || hash == "" {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"setup_required":       true,
-			"setup_token_required": s.setupTokenRequired(r),
+			"setup_token_required": s.setupTokenRequired(),
 			"authenticated":        false,
 		})
 		return
@@ -104,7 +103,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if s.setupTokenRequired(r) {
+	if s.setupTokenRequired() {
 		if req.SetupToken == "" {
 			writeJSON(w, http.StatusForbidden, map[string]string{
 				"error": "setup token required: copy it from the orchestrator log or " + s.setupToken.displayPath(),
@@ -506,7 +505,7 @@ func (s *Server) initSetupToken() *setupTokenState {
 	if st.path != "" {
 		where = " (also in " + st.path + ")"
 	}
-	log.Printf("first-run setup: setting the admin password from another machine needs setup token %s%s; not needed on this machine via localhost", formatSetupToken(st.token), where)
+	log.Printf("first-run setup: setting the admin password needs setup token %s%s; on this host, nurproxy auth setup reads that file itself", formatSetupToken(st.token), where)
 	return st
 }
 
@@ -557,26 +556,13 @@ func (st *setupTokenState) displayPath() string {
 }
 
 // setupTokenRequired reports whether a setup request must carry the token:
-// always, unless it comes straight from loopback without any forwarding
-// header. A reverse proxy on the same host forwards from loopback too, so any
-// forwarding header counts as "from elsewhere".
-func (s *Server) setupTokenRequired(r *http.Request) bool {
-	return s.setupToken.active() && !isDirectLoopback(r)
-}
-
-// forwardingHeaders mark a request relayed by a proxy.
-var forwardingHeaders = []string{"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-Ip", "Forwarded"}
-
-// isDirectLoopback reports whether the peer is a loopback address and the
-// request carries no forwarding header.
-func isDirectLoopback(r *http.Request) bool {
-	for _, h := range forwardingHeaders {
-		if r.Header.Get(h) != "" {
-			return false
-		}
-	}
-	ip := net.ParseIP(clientIP(r))
-	return ip != nil && ip.IsLoopback()
+// always, while one is active. There is deliberately no exception for
+// loopback peers: a reverse proxy, tunnel or port forward on the same host
+// connects from 127.0.0.1 too, and one that sets no forwarding header is
+// indistinguishable from a local browser. The host keeps its convenience by
+// reading the token file instead (nurproxy auth setup does that itself).
+func (s *Server) setupTokenRequired() bool {
+	return s.setupToken.active()
 }
 
 // GET /api/v1/system — facts about this orchestrator an operator needs for

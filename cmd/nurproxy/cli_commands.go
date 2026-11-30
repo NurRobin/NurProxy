@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -1251,12 +1252,21 @@ func cmdAuth(args []string) {
 	case "setup":
 		// Bootstrap: sets the admin password on a fresh install. Needs no
 		// credentials, so it bypasses the client's auth flow. The password comes
-		// from the shared --password / NP_API_PASSWORD flag.
-		c, _, _ := parseClient("auth setup", rest, "", nil)
+		// from the shared --password / NP_API_PASSWORD flag. The orchestrator
+		// asks every setup request for its one-time setup token.
+		var token, dataDir *string
+		c, _, _ := parseClient("auth setup", rest, "", func(fs *flag.FlagSet) {
+			token = fs.String("setup-token", "", "Setup token from the orchestrator log "+envHint("NP_SETUP_TOKEN")+"; left out, it is read from <data-dir>/setup-token")
+			dataDir = fs.String("data-dir", "", "Orchestrator data directory to read the setup token from (default: $NP_DATA_DIR or ./data)")
+		})
 		if c.password == "" {
 			fatalf("--password (or NP_API_PASSWORD) is required")
 		}
-		raw, err := c.postNoAuth("/api/v1/auth/setup", map[string]string{"password": c.password})
+		tok, err := resolveSetupToken(*token, os.Getenv("NP_SETUP_TOKEN"), resolveDataDir(*dataDir))
+		if err != nil {
+			fatalf("auth setup: %v", err)
+		}
+		raw, err := c.postNoAuth("/api/v1/auth/setup", setupBody(c.password, tok))
 		if err != nil {
 			fatalf("%v", err)
 		}
@@ -1274,8 +1284,46 @@ func cmdAuth(args []string) {
 		cmdResetPassword(rest)
 
 	default:
-		usage("auth", "setup", "status", "reset-password [--data-dir DIR]   on the orchestrator host: set a new admin password")
+		usage("auth", "setup [--setup-token T | --data-dir DIR]   first-run admin password; the token is read from <data-dir>/setup-token when left out", "status", "reset-password [--data-dir DIR]   on the orchestrator host: set a new admin password")
 	}
+}
+
+// setupTokenFileName is the file the orchestrator writes its one-time setup
+// token to, inside its data directory.
+const setupTokenFileName = "setup-token"
+
+// resolveSetupToken picks the setup token for auth setup: the flag, then
+// NP_SETUP_TOKEN, then <dataDir>/setup-token. That file is there when the
+// command runs on the orchestrator's host as a user who may read it, which is
+// what keeps first-run setup on the host a single command. No token at all is
+// not an error here: an orchestrator that is already set up answers 409
+// either way, and one that wants a token says where to find it.
+func resolveSetupToken(flagVal, envVal, dataDir string) (string, error) {
+	if v := strings.TrimSpace(flagVal); v != "" {
+		return v, nil
+	}
+	if v := strings.TrimSpace(envVal); v != "" {
+		return v, nil
+	}
+	path := filepath.Join(dataDir, setupTokenFileName)
+	raw, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		return strings.TrimSpace(string(raw)), nil
+	case errors.Is(err, os.ErrNotExist):
+		return "", nil
+	default:
+		return "", fmt.Errorf("reading %s: %w (pass --setup-token or NP_SETUP_TOKEN instead)", path, err)
+	}
+}
+
+// setupBody is the auth setup request; setup_token is left out when empty.
+func setupBody(password, token string) map[string]string {
+	body := map[string]string{"password": password}
+	if token != "" {
+		body["setup_token"] = token
+	}
+	return body
 }
 
 // postNoAuth performs an unauthenticated POST (for the setup bootstrap).

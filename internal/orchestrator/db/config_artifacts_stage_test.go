@@ -97,3 +97,72 @@ func TestReconcileArtifactChecksum_applyingIsNotDrift(t *testing.T) {
 		t.Errorf("state = %s, want applying", got.ApplyState)
 	}
 }
+
+// TestStageConfigArtifactVersion_equalContentResolvesOutOfSync: reset to
+// model, rollback and raw edit stage content that can equal the stored one
+// while the host holds something else (drift) or failed to apply it. Staging
+// must then clear the drift or error and go applying, so the caller pushes.
+func TestStageConfigArtifactVersion_equalContentResolvesOutOfSync(t *testing.T) {
+	const stored = `{"handle":[]}`
+	drift := func(t *testing.T, d *DB) {
+		t.Helper()
+		foreign := `{"handle":["changed on the host"]}`
+		if _, _, err := d.ReconcileArtifactChecksum("dom-1", "agent-1", ChecksumContent(foreign), foreign); err != nil {
+			t.Fatal(err)
+		}
+	}
+	failed := func(t *testing.T, d *DB) {
+		t.Helper()
+		if err := d.SetConfigArtifactApplyState("dom-1", models.ArtifactStateApplyFailed, "reload failed"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stage := func(source models.ArtifactSource) func(*DB) error {
+		return func(d *DB) error {
+			_, changed, err := d.StageConfigArtifactVersion("dom-1", `{ "handle": [] }`, source, "admin", "edit")
+			if err == nil && !changed {
+				t.Errorf("changed = false, want true so the caller pushes")
+			}
+			return err
+		}
+	}
+	rollback := func(d *DB) error {
+		_, err := d.RollbackConfigArtifact("dom-1", 1, "admin", "rollback to version 1")
+		return err
+	}
+	tests := []struct {
+		name       string
+		breakIt    func(*testing.T, *DB)
+		wantBroken models.ArtifactApplyState
+		act        func(*DB) error
+		wantSource models.ArtifactSource
+	}{
+		{"reset to model on a drifted artifact", drift, models.ArtifactStateDrifted, stage(models.ArtifactSourceGenerated), models.ArtifactSourceGenerated},
+		{"raw edit with the stored bytes on a drifted artifact", drift, models.ArtifactStateDrifted, stage(models.ArtifactSourceManual), models.ArtifactSourceManual},
+		{"rollback to the live version on a drifted artifact", drift, models.ArtifactStateDrifted, rollback, models.ArtifactSourceManual},
+		{"reset to model after a failed apply", failed, models.ArtifactStateApplyFailed, stage(models.ArtifactSourceGenerated), models.ArtifactSourceGenerated},
+		{"rollback to the live version after a failed apply", failed, models.ArtifactStateApplyFailed, rollback, models.ArtifactSourceManual},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDB(t)
+			createTestAgentRow(t, d, "agent-1")
+			createTestArtifact(t, d, "dom-1", "agent-1") // v1, generated, live
+			tc.breakIt(t, d)
+			if got, _ := d.GetConfigArtifact("dom-1"); got.ApplyState != tc.wantBroken {
+				t.Fatalf("precondition: state = %s, want %s", got.ApplyState, tc.wantBroken)
+			}
+			if err := tc.act(d); err != nil {
+				t.Fatal(err)
+			}
+			got, _ := d.GetConfigArtifact("dom-1")
+			if got.Drifted || got.DriftContent != "" || got.LastError != "" || got.ApplyState != models.ArtifactStateApplying {
+				t.Errorf("drifted=%t drift_content=%q last_error=%q state=%s, want cleared and applying",
+					got.Drifted, got.DriftContent, got.LastError, got.ApplyState)
+			}
+			if got.Source != tc.wantSource || got.LiveVersion != 1 || got.Content != stored {
+				t.Errorf("source=%s v%d content=%s, want %s v1 and the stored content", got.Source, got.LiveVersion, got.Content, tc.wantSource)
+			}
+		})
+	}
+}
