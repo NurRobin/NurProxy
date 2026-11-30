@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CheckCircle2, ChevronRight, XCircle } from 'lucide-react';
-import { api, ApiError, type WebhookConfig } from '../lib/api';
+import { api, ApiError, type WebhookConfig, type WebhookDelivery } from '../lib/api';
+import { clockTime, refreshAttention } from '../lib/attention';
 import { cn } from '../lib/cn';
 import Button from './Button';
 import { Checkbox, Field, Input, PasswordInput, Select } from './Field';
@@ -22,15 +23,21 @@ const PLACEHOLDERS: Record<Format, string> = {
 // Every audit action the dashboard offers as a checkbox, grouped by what it is
 // about. Actions configured through the API that are not listed here are kept
 // as they are on save.
-const EVENT_GROUPS: { id: string; events: string[] }[] = [
-  { id: 'agents', events: ['status_change', 'upgrade_failed'] },
+//
+// One checkbox may stand for several actions that only make sense together (a
+// backend going down and coming back); its label key is the first action.
+const EVENT_GROUPS: { id: string; events: (string | string[])[] }[] = [
+  { id: 'agents', events: ['status_change', 'caddy_state', 'upgrade_failed'] },
+  { id: 'servers', events: [['backend_down', 'backend_recovered']] },
   { id: 'failover', events: ['failover', 'failover_all_down'] },
   { id: 'certs', events: ['issue_failed', 'renew_failed', 'cert_rate_limited', 'cert_ca_unreachable', 'cert_issued', 'renewed'] },
   { id: 'dns', events: ['dns_create_failed', 'dns_update_failed', 'dns_takeover'] },
   { id: 'config', events: ['apply_failed', 'route_push_failed', 'drifted', 'drift_detected'] },
   { id: 'changes', events: ['adopt', 'delete'] },
 ];
-const CATALOG = EVENT_GROUPS.flatMap((g) => g.events);
+const actionsOf = (entry: string | string[]) => (Array.isArray(entry) ? entry : [entry]);
+const ENTRIES = EVENT_GROUPS.flatMap((g) => g.events.map(actionsOf));
+const CATALOG = ENTRIES.flat();
 
 function sameSet(a: Set<string>, b: Set<string>) {
   return a.size === b.size && [...a].every((x) => b.has(x));
@@ -66,10 +73,13 @@ export default function NotificationSettings({ id, onDirtyChange }: { id?: strin
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<TestResult>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
+  // The latest delivery, kept apart from the form so refreshing it never touches unsaved edits.
+  const [delivery, setDelivery] = useState<WebhookDelivery | null>(null);
 
   const apply = useCallback((c: WebhookConfig) => {
     const ev = new Set(c.events);
     setConfig(c);
+    setDelivery(c.last_delivery ?? null);
     setSaved({ url: c.url, format: c.format, events: ev, secretSet: c.secret_set, dashboardUrl: c.dashboard_url ?? '' });
     setUrl(c.url); setFormat(c.format); setEvents(new Set(ev)); setDashboardUrl(c.dashboard_url ?? '');
     setSecret(''); setClearSecret(false);
@@ -89,6 +99,16 @@ export default function NotificationSettings({ id, onDirtyChange }: { id?: strin
     return () => window.clearInterval(timer);
   }, [loadError, load]);
 
+  const refreshDelivery = useCallback(() => {
+    api.getWebhook().then((c) => setDelivery(c.last_delivery ?? null)).catch(() => { /* the next poll tries again */ });
+  }, []);
+  const loadedOk = !!config;
+  useEffect(() => {
+    if (!loadedOk) return;
+    const timer = window.setInterval(refreshDelivery, 30000);
+    return () => window.clearInterval(timer);
+  }, [loadedOk, refreshDelivery]);
+
   // Actions stored via the API that have no checkbox here; kept on save.
   const extras = useMemo(() => [...saved.events].filter((e) => !CATALOG.includes(e)), [saved.events]);
 
@@ -97,10 +117,10 @@ export default function NotificationSettings({ id, onDirtyChange }: { id?: strin
   useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
-  function toggle(action: string, on: boolean) {
+  function toggle(actions: string[], on: boolean) {
     setEvents((prev) => {
       const next = new Set(prev);
-      if (on) next.add(action); else next.delete(action);
+      for (const action of actions) { if (on) next.add(action); else next.delete(action); }
       return next;
     });
   }
@@ -163,6 +183,8 @@ export default function NotificationSettings({ id, onDirtyChange }: { id?: strin
     try {
       const res = await api.testWebhook({ url: url.trim(), format, secret: secret || undefined });
       setTestResult(res.delivered ? { ok: true } : { ok: false, error: res.error ?? '' });
+      // A test that got through ends a failing delivery state.
+      if (res.delivered) { refreshDelivery(); void refreshAttention(); }
     } catch (err) {
       const field = fieldOf(err);
       if (field) setErrors({ [field]: errMessage(err) });
@@ -174,18 +196,20 @@ export default function NotificationSettings({ id, onDirtyChange }: { id?: strin
 
   const enabled = saved.url !== '' && saved.events.size > 0;
   const isDefault = !!config && sameSet(events, new Set(config.default_events));
+  // Counted as the checkboxes show it: a pair of actions behind one box is one event.
+  const selected = ENTRIES.filter((actions) => actions.some((x) => events.has(x))).length + extras.filter((x) => events.has(x)).length;
   const eventsSummary = events.size === 0
     ? t('settings.notifNoEvents')
     : isDefault
-      ? t('settings.notifEventsDefault', { count: events.size })
-      : t('settings.notifEventsCount', { count: events.size, total: CATALOG.length + extras.length });
+      ? t('settings.notifEventsDefault', { count: selected })
+      : t('settings.notifEventsCount', { count: selected, total: ENTRIES.length + extras.length });
+  // "On" would be a lie while the receiver refuses what is sent.
+  const failing = enabled && delivery?.ok === false ? delivery : null;
+  const chipTone = failing ? 'border-danger-border bg-danger-soft text-danger-fg' : enabled ? 'border-success-border bg-success-soft text-success-fg' : 'border-border text-fg-muted';
   const statusChip = config && (
-    <span className={cn(
-      'inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium',
-      enabled ? 'border-success-border bg-success-soft text-success-fg' : 'border-border text-fg-muted',
-    )}>
-      <span className={cn('h-1.5 w-1.5 rounded-full', enabled ? 'bg-success' : 'bg-fg-faint')} aria-hidden="true" />
-      {enabled ? t('settings.notifOn') : t('settings.notifOff')}
+    <span className={cn('inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium', chipTone)}>
+      <span className={cn('h-1.5 w-1.5 rounded-full', failing ? 'bg-danger' : enabled ? 'bg-success' : 'bg-fg-faint')} aria-hidden="true" />
+      {failing ? t('settings.notifDelivery.failed') : enabled ? t('settings.notifOn') : t('settings.notifOff')}
     </span>
   );
 
@@ -212,6 +236,15 @@ export default function NotificationSettings({ id, onDirtyChange }: { id?: strin
       {!config && !loadError && <p className="text-sm text-fg-muted">{t('common.loading')}</p>}
       {config && (
         <>
+          {failing && (
+            <p role="status" className="break-words text-sm text-danger-fg">
+              {[
+                clockTime(failing.at),
+                failing.error,
+                failing.failed_count ? t('settings.notifDelivery.missed', { count: failing.failed_count }) : '',
+              ].filter(Boolean).join(' · ')}
+            </p>
+          )}
           <div className="grid gap-4 sm:grid-cols-[12rem_minmax(0,1fr)]">
             <Field label={t('settings.notifService')} htmlFor="notif-format">
               <Select id="notif-format" value={format} onChange={(e) => { setFormat(e.target.value as Format); setTestResult(null); }}>
@@ -294,8 +327,8 @@ export default function NotificationSettings({ id, onDirtyChange }: { id?: strin
                 {EVENT_GROUPS.map((g) => (
                   <div key={g.id}>
                     <p className="mb-0.5 text-xs font-semibold uppercase tracking-wide text-fg-faint">{t(`settings.notifGroup.${g.id}`)}</p>
-                    {g.events.map((action) => (
-                      <Checkbox key={action} label={t(`settings.notifEvent.${action}`)} checked={events.has(action)} onChange={(e) => toggle(action, e.target.checked)} />
+                    {g.events.map(actionsOf).map((actions) => (
+                      <Checkbox key={actions[0]} label={t(`settings.notifEvent.${actions[0]}`)} checked={actions.some((x) => events.has(x))} onChange={(e) => toggle(actions, e.target.checked)} />
                     ))}
                   </div>
                 ))}

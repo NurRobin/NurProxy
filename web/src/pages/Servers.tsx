@@ -1,15 +1,16 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ChevronDown, ChevronRight, Pencil, Plus, ScanSearch, Search, Server as ServerIcon, Trash2, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, History, Pencil, Plus, ScanSearch, Search, Server as ServerIcon, Trash2, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import type { Agent, Server, Domain, DiscoveredNetwork, DiscoverySource, Zone } from '../lib/types';
 import { domainFqdn, formatClock, formatDateTime, formatRelativeTime } from '../lib/utils';
 import { usePolling } from '../lib/usePolling';
-import { backendState, domainServing, effectiveDomainStatus, type BackendState } from '../lib/status';
+import { backendState, domainBackend, domainServing, effectiveDomainStatus, type BackendState } from '../lib/status';
 import { cn } from '../lib/cn';
 import { refreshAttention } from '../lib/attention';
-import { cleanPastedAddress, nginxNote, parseAddr, serverAddressProblem, serverOrigin, sortNetworks, sourceProblem, type ServerOrigin } from '../lib/discovery';
+import { activityLink } from '../lib/activity';
+import { cleanPastedAddress, discoveryNotice, nginxNote, parseAddr, serverAddressProblem, serverOrigin, sortNetworks, sourceProblem, type ServerOrigin } from '../lib/discovery';
 import StatusBadge from '../components/StatusBadge';
 import Modal from '../components/Modal';
 import ConfirmDialog from '../components/ConfirmDialog';
@@ -152,6 +153,8 @@ export default function Servers() {
   const [formAgent, setFormAgent] = useState('');
   const [name, setName] = useState('');
   const [address, setAddress] = useState('');
+  // The server whose discovered address is being taken over right now.
+  const [adopting, setAdopting] = useState<string | null>(null);
   const [notes, setNotes] = useState('');
   // What the form was opened with, to tell whether Esc would lose input.
   const [initial, setInitial] = useState({ name: '', address: '', notes: '' });
@@ -366,6 +369,32 @@ export default function Servers() {
     return `/domains?${p.toString()}`;
   }
 
+  // Takes the address the discovery source reports now. The change is a plain
+  // update, so undo is the same update back (unlike a delete, nothing is held).
+  async function adoptAddress(server: Server, next: string) {
+    const previous = server.address;
+    const put = async (address: string) => {
+      await api.updateServer(server.id, { name: server.name, address, notes: server.notes ?? '' });
+      fetchData();
+      void refreshAttention();
+    };
+    setAdopting(server.id);
+    try {
+      await put(next);
+      toast.push(t('servers.discovery.adopted', { name: server.name, address: next }), 'success', {
+        duration: 10000,
+        action: {
+          label: t('common.undo'),
+          onClick: () => { put(previous).catch((err) => toast.error(errMessage(err, t('servers.saveFailed')))); },
+        },
+      });
+    } catch (err) {
+      toast.error(errMessage(err, t('servers.saveFailed')));
+    } finally {
+      setAdopting(null);
+    }
+  }
+
   async function handleSave() {
     if (missingRequired || addressInvalid || nameError) return;
     setSaving(true); setError('');
@@ -411,7 +440,8 @@ export default function Servers() {
   });
 
   // The status each domain shows on the Domains page (an offline agent or a
-  // stopped proxy makes it "Not served"), so both pages tell the same story.
+  // stopped proxy or an unreachable backend makes it "Not served"), so both
+  // pages tell the same story.
   const agentOfServer = (sid: string) => {
     const srv = allServers.find((sv) => sv.id === sid);
     return srv ? agents.find((a) => a.id === srv.agent_id) : undefined;
@@ -419,7 +449,7 @@ export default function Servers() {
   const healthFor = (sid: string): ServerHealth =>
     healthOf(domains
       .filter((d) => d.server_id === sid && d.status !== 'deleting')
-      .map((d) => effectiveDomainStatus(d, domainServing(d, agentOfServer))));
+      .map((d) => effectiveDomainStatus(d, domainServing(d, agentOfServer), domainBackend(d, (id) => allServers.find((sv) => sv.id === id)))));
 
   // Same backend host on other agents ("also on edge2"): one box, several ways in.
   const alsoOn = (s: Server): string[] => {
@@ -780,6 +810,12 @@ export default function Servers() {
                       // An agent that went offline a moment ago says nothing current about its backends.
                       const backend = agent.status === 'offline' && backendOf(s) === 'ok' ? 'unknown' : backendOf(s);
                       const downPorts = (s.probes ?? []).filter((p) => !p.ok);
+                      const source = sources.find((src) => src.id === s.discovery_source_id);
+                      const notice = gone ? null : discoveryNotice(s, inUse(s.id));
+                      const viewAge = notice?.seenAt
+                        ? t('servers.discovery.asOf', { time: notice.stale ? formatRelativeTime(notice.seenAt) : formatClock(notice.seenAt) })
+                        : notice ? t('servers.discovery.ageUnknown') : undefined;
+                      const guest = /\/lxc\//.test(s.external_id ?? '') ? 'container' : /\/qemu\//.test(s.external_id ?? '') ? 'vm' : 'machine';
                       return (
                         <li
                           key={s.id}
@@ -794,7 +830,13 @@ export default function Servers() {
                               <span className="truncate text-sm font-medium text-fg">{s.name}</span>
                               {s.external_id && (
                                 <span title={s.external_id} className="flex-shrink-0 rounded bg-surface-3 px-1.5 py-0.5 text-xs text-fg-muted">
-                                  {sources.find((src) => src.id === s.discovery_source_id)?.name ?? t('discovery.importedBadge')}
+                                  {source?.name ?? t('discovery.importedBadge')}
+                                </span>
+                              )}
+                              {notice?.notRunning && (
+                                <span title={viewAge} className="flex-shrink-0 rounded bg-warning-soft px-1.5 py-0.5 text-xs font-medium text-warning-fg">
+                                  {notice.notRunning === 'stopped' ? t(`servers.discovery.stopped.${guest}`) : t(`servers.discovery.state.${guest}`, { status: notice.notRunning })}
+                                  {notice.stale && viewAge && <span className="font-normal"> · {viewAge}</span>}
                                 </span>
                               )}
                               {s.discovery_missing_since && (
@@ -808,10 +850,23 @@ export default function Servers() {
                             </p>
                             {s.notes && <p className="truncate text-xs text-fg-muted" title={origin ? undefined : s.notes}>{origin ? originText(origin) : s.notes}</p>}
                           </div>
-                          <p className="min-w-0 flex-1 truncate text-sm" title={s.address}>
-                            <span className="font-mono text-fg">{s.address}</span>
-                            {also.length > 0 && <span className="text-xs text-fg-muted"> · {t('servers.alsoOn', { agents: also.join(', ') })}</span>}
-                          </p>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm" title={s.address}>
+                              <span className="font-mono text-fg">{s.address}</span>
+                              {also.length > 0 && <span className="text-xs text-fg-muted"> · {t('servers.alsoOn', { agents: also.join(', ') })}</span>}
+                            </p>
+                            {notice?.newAddress && (
+                              <p className="flex flex-wrap items-center gap-x-1.5 text-xs text-warning-fg" title={viewAge}>
+                                <span>{t('servers.discovery.addressIn', { source: source?.type_name ?? source?.name ?? t('discovery.importedBadge') })} <span className="font-mono">{notice.newAddress}</span></span>
+                                {notice.stale && viewAge && <span>· {viewAge}</span>}
+                                <span aria-hidden="true">·</span>
+                                <button type="button" onClick={() => void adoptAddress(s, notice.newAddress!)} disabled={adopting === s.id}
+                                  className="font-medium underline underline-offset-2 hover:no-underline disabled:opacity-60">
+                                  {t('servers.discovery.adopt')}
+                                </button>
+                              </p>
+                            )}
+                          </div>
                           <div className="flex flex-shrink-0 flex-wrap items-center justify-between gap-2 sm:justify-end">
                             {!gone && <BackendBadge state={backend} server={s} agent={agent} down={downPorts} />}
                             <span className="flex min-w-0 items-center gap-1 text-xs text-fg-muted">
@@ -945,7 +1000,13 @@ export default function Servers() {
         title={editing ? t('servers.editServer') : t('servers.addServer')}
         footer={
           <>
-            {missingRequired && <span className="mr-auto text-xs text-fg-muted">{t('domains.stillNeeded', { fields: missingFields.join(', ') })}</span>}
+            {missingRequired ? <span className="mr-auto text-xs text-fg-muted">{t('domains.stillNeeded', { fields: missingFields.join(', ') })}</span>
+              : editing && (
+                <Link to={activityLink('server', editing.id)} className="mr-auto inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline">
+                  <History className="h-3.5 w-3.5" aria-hidden="true" />
+                  {t('servers.history')}
+                </Link>
+              )}
             <Button variant="secondary" onClick={requestCloseForm}>{t('common.cancel')}</Button>
             <Button onClick={handleSave} loading={saving} disabled={missingRequired || addressInvalid || unchanged || !!nameError}>
               {editing ? t('common.save') : t('servers.addServer')}
@@ -1130,14 +1191,19 @@ function BackendBadge({ state, server, agent, down }: { state: BackendState; ser
       : !agent.features?.includes('backend_probes') ? t('servers.probeUnknownOld', { agent: agent.name })
         : t('servers.probeUnknownPending');
   }
-  return (
-    <span title={title} role={state === 'down' ? 'status' : undefined}
-      className={cn('inline-flex max-w-full items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium', tone.badge)}>
+  const badge = cn('inline-flex max-w-full items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium', tone.badge);
+  const body = (
+    <>
       <span className={cn('h-1.5 w-1.5 flex-shrink-0 rounded-full', tone.dot)} aria-hidden="true" />
       <span className="truncate">{label}</span>
       {title && state !== 'ok' && <span className="sr-only">{title}</span>}
-    </span>
+    </>
   );
+  // A backend that is down has a story (since when, did it flap): its history is one click away.
+  if (state === 'down') {
+    return <Link to={activityLink('server', server.id)} title={title} className={cn(badge, 'hover:brightness-105')}>{body}</Link>;
+  }
+  return <span title={title} className={badge}>{body}</span>;
 }
 
 // RefsPopover names the other domains that use a server through a path route

@@ -82,3 +82,71 @@ func TestImportedServerUniquePerMachine(t *testing.T) {
 		t.Fatalf("server after source delete = %+v, %v; want kept and unlinked", s, err)
 	}
 }
+
+// A database at schema 45 still has the unused notifiers table and no
+// last_result_at; migrating drops the one and back-fills the other only for
+// sources whose last run succeeded.
+func TestMigration46And47(t *testing.T) {
+	d := testDB(t)
+	for _, stmt := range []string{
+		`DELETE FROM schema_version WHERE version > 45`,
+		`CREATE TABLE notifiers (id TEXT PRIMARY KEY, type TEXT NOT NULL)`,
+		`ALTER TABLE discovery_sources DROP COLUMN last_result_at`,
+		`INSERT INTO discovery_sources (id, type, name, config, last_run_at, last_error, last_result) VALUES
+			('ok', 'proxmox', 'ok', '', '2026-11-01T10:00:00Z', '', '{"candidates":[]}'),
+			('failed', 'proxmox', 'failed', '', '2026-11-02T10:00:00Z', 'connection refused', '{"candidates":[]}'),
+			('never', 'proxmox', 'never', '', '', '', '')`,
+	} {
+		if _, err := d.sql.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	if err := d.migrate(); err != nil {
+		t.Fatalf("migrating from 45: %v", err)
+	}
+	if got := schemaVersion(t, d); got != len(migrations) {
+		t.Fatalf("schema_version = %d, want %d", got, len(migrations))
+	}
+	var n int
+	if err := d.sql.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = 'notifiers'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("notifiers still in sqlite_master (%d, %v)", n, err)
+	}
+	tests := []struct{ id, want string }{
+		{"ok", "2026-11-01T10:00:00Z"},
+		{"failed", ""},
+		{"never", ""},
+	}
+	for _, tt := range tests {
+		var got string
+		if err := d.sql.QueryRow(`SELECT last_result_at FROM discovery_sources WHERE id = ?`, tt.id).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != tt.want {
+			t.Errorf("source %s: last_result_at = %q, want %q", tt.id, got, tt.want)
+		}
+	}
+}
+
+func TestDiscoveryFailureKeepsLastResultAt(t *testing.T) {
+	d := testDB(t)
+	if err := d.CreateDiscoverySource(&models.DiscoverySource{ID: "src-1", Type: "proxmox", Name: "PVE", Config: "{}"}); err != nil {
+		t.Fatal(err)
+	}
+	ok := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	if err := d.RecordDiscoveryRun("src-1", ok, `{"candidates":[]}`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecordDiscoveryFailure("src-1", ok.Add(time.Hour), "connection refused"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.GetDiscoverySource("src-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LastResultAt == nil || !got.LastResultAt.Equal(ok) {
+		t.Errorf("LastResultAt = %v, want %v", got.LastResultAt, ok)
+	}
+	if got.LastRunAt == nil || !got.LastRunAt.Equal(ok.Add(time.Hour)) {
+		t.Errorf("LastRunAt = %v, want the failed run", got.LastRunAt)
+	}
+}

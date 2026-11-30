@@ -82,6 +82,11 @@ type Reconciler struct {
 	// put the domain in error (dnsReadFailureLimit).
 	dnsReadFailures sync.Map
 
+	// unmanagedSeen holds, per agent, the unmanaged routes already reported
+	// (newUnmanagedRoutes).
+	unmanagedMu   sync.Mutex
+	unmanagedSeen map[string]map[string]bool
+
 	applyAuthority interface {
 		SignApplyIntent(helperprotocol.ApplyIntent) (helperprotocol.Signed[helperprotocol.ApplyIntent], error)
 	}
@@ -706,6 +711,31 @@ func (r *Reconciler) reconcileAgents(_ context.Context) error {
 	return nil
 }
 
+// newUnmanagedRoutes remembers the unmanaged routes currently on an agent and
+// returns, sorted, the ones that were not there on the previous pass. The
+// memory lasts as long as the process: after a restart each is reported once
+// more.
+func (r *Reconciler) newUnmanagedRoutes(agentID string, current map[string]bool) []string {
+	r.unmanagedMu.Lock()
+	defer r.unmanagedMu.Unlock()
+	var fresh []string
+	for fqdn := range current {
+		if !r.unmanagedSeen[agentID][fqdn] {
+			fresh = append(fresh, fqdn)
+		}
+	}
+	sort.Strings(fresh)
+	if r.unmanagedSeen == nil {
+		r.unmanagedSeen = map[string]map[string]bool{}
+	}
+	if len(current) == 0 {
+		delete(r.unmanagedSeen, agentID)
+	} else {
+		r.unmanagedSeen[agentID] = current
+	}
+	return fresh
+}
+
 // offlineTimeout is how long an agent may go without a heartbeat before it is
 // considered offline. It reads the agent_offline_timeout setting (seconds),
 // clamped to a sane floor so a misconfiguration can't make agents flap.
@@ -1021,12 +1051,18 @@ func (r *Reconciler) reconcileRoutes(ctx context.Context, agent *models.Agent) e
 		}
 	}
 
-	// Check for unmanaged routes (on agent but not in DB).
+	// Check for unmanaged routes (on agent but not in DB). A route that
+	// stays is reported once, not on every cycle; one that went away and
+	// came back is reported again.
+	unmanaged := map[string]bool{}
 	for fqdn := range actualByFQDN {
 		if _, desired := desiredByFQDN[fqdn]; !desired {
-			log.Printf("reconciler: WARNING unmanaged route %s on agent %s", fqdn, agent.ID)
-			r.audit("agent", agent.ID, "unmanaged_route", fmt.Sprintf("unmanaged route detected: %s", fqdn))
+			unmanaged[fqdn] = true
 		}
+	}
+	for _, fqdn := range r.newUnmanagedRoutes(agent.ID, unmanaged) {
+		log.Printf("reconciler: WARNING unmanaged route %s on agent %s", fqdn, agent.ID)
+		r.audit("agent", agent.ID, "unmanaged_route", fmt.Sprintf("unmanaged route detected: %s", fqdn))
 	}
 
 	return nil

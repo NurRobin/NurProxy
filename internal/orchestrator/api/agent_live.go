@@ -1,12 +1,14 @@
 package api
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -133,32 +135,248 @@ func (s *Server) usedBackendPorts() (map[string][]int, error) {
 	return backendPorts(domains), nil
 }
 
-// probeTargets is the list of backends an agent is asked to check: each of
-// its servers with every port in use on it. Never nil, so the heartbeat
-// answer always carries the field.
-func (s *Server) probeTargets(agentID string) []models.ProbeTarget {
-	targets := []models.ProbeTarget{}
+// backendPair is one port in use on one server: what a backend check is about
+// from the operator's side. Two servers with the same address share a check.
+type backendPair struct {
+	serverID string
+	target   models.ProbeTarget
+}
+
+// backendPairs lists every port in use on each of the agent's servers.
+func (s *Server) backendPairs(agentID string) ([]backendPair, error) {
 	servers, err := s.db.ListServersByAgent(agentID)
 	if err != nil {
-		log.Printf("heartbeat: listing servers of agent %s for backend checks: %v", agentID, err)
-		return targets
+		return nil, fmt.Errorf("listing servers: %w", err)
 	}
 	ports, err := s.usedBackendPorts()
 	if err != nil {
-		log.Printf("heartbeat: backend checks for agent %s: %v", agentID, err)
-		return targets
+		return nil, err
 	}
-	seen := map[models.ProbeTarget]bool{}
+	var pairs []backendPair
 	for _, srv := range servers {
 		for _, port := range ports[srv.ID] {
-			t := models.ProbeTarget{Address: srv.Address, Port: port}
-			if !seen[t] {
-				seen[t] = true
-				targets = append(targets, t)
-			}
+			pairs = append(pairs, backendPair{serverID: srv.ID, target: models.ProbeTarget{Address: srv.Address, Port: port}})
+		}
+	}
+	return pairs, nil
+}
+
+// probeTargets is the list of backends an agent is asked to check: each of
+// its servers with every port in use on it. Never nil, so the heartbeat
+// answer always carries the field.
+func probeTargets(pairs []backendPair) []models.ProbeTarget {
+	targets := []models.ProbeTarget{}
+	seen := map[models.ProbeTarget]bool{}
+	for _, p := range pairs {
+		if !seen[p.target] {
+			seen[p.target] = true
+			targets = append(targets, p.target)
 		}
 	}
 	return targets
+}
+
+// backendEventDelay is how long a backend check must keep its result before
+// the change is written to the audit log. A container restart or a deploy
+// takes a backend away for seconds; that is not an outage worth a
+// notification.
+const backendEventDelay = 60 * time.Second
+
+// backendNoLongerChecked is the wording of a backend_recovered entry that
+// closes an outage because its target went out of use, not because it
+// answered again: "<address>:<port> no longer checked from <agent> (was down
+// for <duration>)". The webhook headline is chosen by it.
+const backendNoLongerChecked = "no longer checked from"
+
+// maxProbeErrorInAudit caps the agent-supplied error text in an audit entry.
+const maxProbeErrorInAudit = 200
+
+// backendTrack follows one backendPair across heartbeats.
+type backendTrack struct {
+	ok bool
+	// first is when the orchestrator first received the current result.
+	first time.Time
+	// reported is set once backend_down was written and until
+	// backend_recovered follows; downSince is when that outage began.
+	reported  bool
+	downSince time.Time
+}
+
+type agentBackends struct {
+	at     time.Time
+	tracks map[backendPair]*backendTrack
+}
+
+// backendEvent is an audit entry the watch asks for.
+type backendEvent struct {
+	serverID, action, details string
+}
+
+// backendWatch turns the stream of backend checks into backend_down and
+// backend_recovered events, one per server, each only after the new result
+// held for backendEventDelay. A reported outage whose target stops being in
+// use is closed with a backend_recovered that says so.
+type backendWatch struct {
+	mu     sync.Mutex
+	agents map[string]*agentBackends
+}
+
+// forget drops what is known about an agent's backends: it was deleted or
+// went offline. An outage reported before is not followed by a "recovered".
+func (bw *backendWatch) forget(agentID string) {
+	bw.mu.Lock()
+	defer bw.mu.Unlock()
+	delete(bw.agents, agentID)
+}
+
+// observe takes one heartbeat's checks and returns the events to write.
+// probes is nil when the agent sent none. lastReported says whether the
+// newest backend event already written for a server and target is a
+// backend_down, and when; it is asked once per pair that is new to the watch
+// (after an orchestrator restart), so an outage that is still going on is
+// not reported twice and its end is still noticed.
+func (bw *backendWatch) observe(agentID, agentName string, now time.Time, pairs []backendPair,
+	probes *[]models.BackendProbe, lastReported func(backendPair) (bool, time.Time)) []backendEvent {
+	bw.mu.Lock()
+	defer bw.mu.Unlock()
+	if bw.agents == nil {
+		bw.agents = map[string]*agentBackends{}
+	}
+	ab := bw.agents[agentID]
+	// After a gap in the heartbeats nothing is known about the time between.
+	if ab == nil || now.Sub(ab.at) > liveReportTTL {
+		ab = &agentBackends{}
+		bw.agents[agentID] = ab
+	}
+	ab.at = now
+	if probes == nil {
+		ab.tracks = nil
+		return nil
+	}
+	results := make(map[models.ProbeTarget]models.BackendProbe, len(*probes))
+	for i, p := range *probes {
+		if i >= maxProbesPerBeat {
+			break
+		}
+		results[models.ProbeTarget{Address: p.Address, Port: p.Port}] = p
+	}
+
+	var events []backendEvent
+	next := make(map[backendPair]*backendTrack, len(pairs))
+	for _, pair := range pairs {
+		track := ab.tracks[pair]
+		p, checked := results[pair.target]
+		if !checked {
+			if track != nil {
+				next[pair] = track
+			}
+			continue
+		}
+		if track == nil {
+			track = &backendTrack{ok: p.OK, first: now}
+			if down, at := lastReported(pair); down {
+				track.reported, track.downSince = true, at
+				if began := probeSince(now, p); !p.OK && began.Before(at) {
+					track.downSince = began
+				}
+			}
+		} else if track.ok != p.OK {
+			track.ok, track.first = p.OK, now
+		}
+		next[pair] = track
+
+		// The agent knows when the result began; the orchestrator only when
+		// it first heard of it. The earlier of the two counts.
+		since := track.first
+		if began := probeSince(now, p); began.Before(since) {
+			since = began
+		}
+		if now.Sub(since) < backendEventDelay {
+			continue
+		}
+		target := fmt.Sprintf("%s:%d", pair.target.Address, pair.target.Port)
+		switch {
+		case !p.OK && !track.reported:
+			track.reported, track.downSince = true, since
+			events = append(events, backendEvent{pair.serverID, "backend_down",
+				fmt.Sprintf("%s unreachable from %s: %s", target, agentName, probeErrorText(p.Error))})
+		case p.OK && track.reported:
+			track.reported = false
+			down := since.Sub(track.downSince).Round(time.Second)
+			if down < 0 {
+				down = 0
+			}
+			events = append(events, backendEvent{pair.serverID, "backend_recovered",
+				fmt.Sprintf("%s reachable again from %s (down for %s)", target, agentName, down)})
+		}
+	}
+	// A pair that is no longer in use (port or address changed, domain or
+	// server deleted) is dropped by not carrying it over. An outage reported
+	// for it would stay open forever, so it is closed here.
+	var gone []backendPair
+	for pair, track := range ab.tracks {
+		if _, kept := next[pair]; !kept && track.reported {
+			gone = append(gone, pair)
+		}
+	}
+	slices.SortFunc(gone, func(a, b backendPair) int {
+		return cmp.Or(cmp.Compare(a.serverID, b.serverID), cmp.Compare(a.target.Address, b.target.Address), cmp.Compare(a.target.Port, b.target.Port))
+	})
+	for _, pair := range gone {
+		down := now.Sub(ab.tracks[pair].downSince).Round(time.Second)
+		if down < 0 {
+			down = 0
+		}
+		events = append(events, backendEvent{pair.serverID, "backend_recovered",
+			fmt.Sprintf("%s:%d %s %s (was down for %s)", pair.target.Address, pair.target.Port, backendNoLongerChecked, agentName, down)})
+	}
+	ab.tracks = next
+	return events
+}
+
+// probeSince is when the result of p began, on the orchestrator's clock. The
+// agent's clock may be off by minutes, so its timestamps are never compared
+// with the orchestrator's: only how long the result held by the agent's own
+// clock is taken over. Without that it is now.
+func probeSince(now time.Time, p models.BackendProbe) time.Time {
+	if p.Since == nil {
+		return now
+	}
+	held := p.CheckedAt.Sub(*p.Since)
+	if held < 0 {
+		held = 0
+	}
+	return now.Add(-held)
+}
+
+// probeErrorText makes the agent's error fit one audit line.
+func probeErrorText(msg string) string {
+	msg = strings.Join(strings.Fields(msg), " ")
+	if msg == "" {
+		return "no connection"
+	}
+	if r := []rune(msg); len(r) > maxProbeErrorInAudit {
+		msg = string(r[:maxProbeErrorInAudit-1]) + "…"
+	}
+	return msg
+}
+
+// watchBackends writes the backend events of one heartbeat to the audit log.
+func (s *Server) watchBackends(r *http.Request, agent *models.Agent, pairs []backendPair, probes *[]models.BackendProbe) {
+	name := agent.Name
+	if name == "" {
+		name = agent.FQDN
+	}
+	events := s.backends.observe(agent.ID, name, time.Now(), pairs, probes, func(p backendPair) (bool, time.Time) {
+		action, at, err := s.db.LastBackendEvent(p.serverID, fmt.Sprintf("%s:%d ", p.target.Address, p.target.Port))
+		if err != nil {
+			log.Printf("heartbeat: reading the last backend event of server %s: %v", p.serverID, err)
+		}
+		return action == "backend_down", at
+	})
+	for _, ev := range events {
+		s.auditAs(r, models.AuditSourceAgent, "server", ev.serverID, ev.action, ev.details)
+	}
 }
 
 // serverProbes returns the agent's latest check per port in use on srv, or

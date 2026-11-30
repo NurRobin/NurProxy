@@ -36,6 +36,9 @@ Leaving the URL empty switches notifications off.
 |---|---|---|---|
 | Agents | Agent offline or back online | `status_change` | yes |
 | Agents | Agent upgrade failed | `upgrade_failed` | yes |
+| Agents | Built-in proxy stopped or running again | `caddy_state` | yes |
+| Servers | Backend not reachable | `backend_down` | yes |
+| Servers | Backend reachable again | `backend_recovered` | yes |
 | Failover | Domain moved to a backup server | `failover` | yes |
 | Failover | All servers of a domain down | `failover_all_down` | yes |
 | Certificates | Certificate not issued | `issue_failed` | yes |
@@ -53,17 +56,47 @@ Leaving the URL empty switches notifications off.
 | Changes | Agent approved | `adopt` | yes |
 | Changes | Something deleted | `delete` | yes |
 
+`caddy_state` is only written for agents that run the built-in proxy. An
+agent that manages an existing nginx or Apache has the built-in one switched
+off on purpose, so nothing is sent for it.
+
+`backend_down` is written once a backend has refused connections from its
+agent for 60 seconds without a break, `backend_recovered` once it has
+answered again for 60 seconds. A container restart or a deploy sends nothing.
+Each affected [server](servers.md#backend-outages-in-the-activity-log) gets
+its own message.
+
+A list of events you chose yourself is never extended: after an upgrade the
+three events above are off there until you tick them. With the default
+selection they are on.
+
 Every event is also in the activity log. A delivery is tried three times over
-a few seconds; if the receiver stays down, that message is dropped (the
-orchestrator log says so). Alerts are best-effort: for a hard guarantee,
-monitor `/api/v1/health` or `/metrics` from outside as well.
+a few seconds; if the receiver stays down, that message is dropped. Alerts
+are best-effort: for a hard guarantee, monitor NurProxy from outside as well
+(see [Monitoring from outside](#monitoring-from-outside)).
+
+## When delivery fails
+
+NurProxy remembers whether the last message got through. When it did not,
+**Settings → Notifications** shows "Delivery failed" with the time, the
+receiver's answer (for example `401 Unauthorized`, `timeout`,
+`connection refused`) and how many events were lost, and the overview shows a
+warning. The activity log gets one entry when delivery starts failing
+(`webhook_delivery_failed`) and one when it works again (`webhook_delivered`),
+not one per lost event. These two are never sent to the webhook.
+
+The state is cleared by the next successful delivery, by a successful
+**Send test**, and when you change the URL, the service or the signing
+secret. The stored error never contains the webhook URL; where an error text
+quotes it, only the host is kept.
 
 ## What gets sent
 
 Every message is titled by what happened to which object, with names instead
-of IDs: "edge2 is offline", "edge2 is back online", "app1.example.com: DNS
-update failed", "app1.example.com: certificate renewal failed",
-"app4.example.com deleted", "Let's Encrypt is not reachable".
+of IDs: "edge2 is offline", "edge2 is back online", "Proxy on edge2 stopped",
+"app-vm: backend not reachable", "app1.example.com: DNS update failed",
+"app1.example.com: certificate renewal failed", "app4.example.com deleted",
+"Let's Encrypt is not reachable".
 
 **Webhook (JSON)** posts the event as `application/json`:
 
@@ -84,6 +117,12 @@ update failed", "app1.example.com: certificate renewal failed",
 
 `entity_name` and `link` are left out when unknown (a deleted object, no
 dashboard link set).
+
+`details` is the activity log's text, unchanged. For a backend outage it
+reads `<address>:<port> unreachable from <agent>: <error>` and
+`<address>:<port> reachable again from <agent> (down for 4m30s)`; for the
+built-in proxy `caddy_running=false` or `caddy_running=true`. The chat
+formats turn the latter into a sentence.
 
 With a **signing secret** every request carries
 `X-NurProxy-Signature: sha256=<hex>`, the HMAC-SHA256 of the body keyed with
@@ -108,7 +147,19 @@ The section stores five settings, which you can also set directly:
 | `webhook_secret` | signing secret (write-only), empty = unsigned |
 | `dashboard_url` | `http(s)://…` address alerts link to; empty = no links. Set on the first sign-in when empty |
 
-`GET /api/v1/notifications/webhook` also returns `dashboard_url`.
+`GET /api/v1/notifications/webhook` also returns `dashboard_url` and
+`last_delivery`, the outcome of the most recent delivery:
+
+```json
+"last_delivery": { "ok": false, "at": "2026-11-30T13:20:05Z", "action": "status_change",
+                   "error": "401 Unauthorized", "failing_since": "2026-11-30T09:02:11Z", "failed_count": 3 }
+```
+
+It is `null` until something was delivered to the current URL, service and
+secret. After a success it is `{"ok": true, "at": …, "action": …}`; `action`
+is `test` after a successful **Send test**. While it is failing,
+`GET /api/v1/health` carries `checks.notifications = "last delivery failed"`
+and `since.notifications` (no error text there: the endpoint needs no login).
 
 ```bash
 # Current configuration (never includes the secret)
@@ -126,3 +177,31 @@ curl -X PUT -H "Authorization: Bearer $KEY" -d '{"value":"ntfy"}' \
 
 An invalid value (for example a URL without `https://`) is rejected with
 `400` and `{"error": "…", "field": "webhook_url"}`.
+
+## Monitoring from outside
+
+A webhook cannot tell you that the orchestrator itself is down, or that the
+webhook stopped working. Two endpoints are made for a monitor that runs
+somewhere else:
+
+- `GET /api/v1/health` needs no login. It answers `200` with
+  `"status": "ok"` while the orchestrator and its database work and `503`
+  otherwise. `checks` names what needs a look (`acme_ca`, `notifications`,
+  `agent_dns_cleanup`, `domain_dns_cleanup`), `since` when it started.
+- `GET /metrics` is a Prometheus scrape endpoint with the fleet's state
+  (agents online, domains by status, certificate expiry). It needs an API
+  key, because it names your hosts:
+
+  ```yaml
+  scrape_configs:
+    - job_name: nurproxy
+      metrics_path: /metrics
+      authorization:
+        credentials: "<an API key>"
+      static_configs:
+        - targets: ["nurproxy.example.com"]
+  ```
+
+  Create a key of its own for the monitor (**Settings → API & tools**, or
+  `nurproxy apikey create --name prometheus`), so you can revoke it without
+  touching your scripts.

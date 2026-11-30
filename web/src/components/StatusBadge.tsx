@@ -97,7 +97,9 @@ function attentionChipList(a: Attention, t: TFunction): Chip[] {
     a.agentsWithIssues === 1 ? t('attention.issues', { count: a.issues }) : t('attention.agentsWithIssues', { count: a.agentsWithIssues }));
   add('certs', a.certProblems, '/certificates?filter=problems', a.certsBroken > 0 ? 'danger' : 'warning', t('attention.certProblems', { count: a.certProblems }));
   add('apply-failed', a.applyFailed, a.applyFailedId ? `/config?artifact=${encodeURIComponent(a.applyFailedId)}` : '/config', 'danger', t('attention.applyFailed', { count: a.applyFailed }));
-  add('backends-down', a.backendsDown, '/servers?status=unreachable', 'danger', t('attention.backendsDown', { count: a.backendsDown }));
+  const backends = t('attention.backendsDown', { count: a.backendsDown });
+  add('backends-down', a.backendsDown, '/servers?status=unreachable', 'danger',
+    a.backendDownDomains ? `${backends} · ${t('servers.domainCount', { count: a.backendDownDomains })}` : backends);
   add('cant-apply', a.agentsCantApply, agentLink(a.cantApplyAgentId, '/agents?status=degraded'), 'warning', t('attention.cantApply', { count: a.agentsCantApply }));
   add('acme-email', a.noAcmeEmail ? 1 : 0, '/settings#tls', 'warning', t('attention.noAcmeEmail'));
   add('certs-expiring', a.certsExpiring, '/certificates?filter=expiring', 'warning', t('attention.certsExpiring', { count: a.certsExpiring }));
@@ -106,6 +108,7 @@ function attentionChipList(a: Attention, t: TFunction): Chip[] {
   add('drifted', a.drifted, '/config?drift=1', 'warning', t('attention.drifted', { count: a.drifted }));
   add('dns-cleanup', a.dnsCleanupFailing > 0 ? 1 : 0, '/settings#system', 'warning', t('attention.dnsCleanupFailing', { count: a.dnsCleanupFailing }));
   add('discovery', a.discoveryFailing, '/servers', 'warning', t('attention.discoveryFailing', { count: a.discoveryFailing }));
+  add('notifications', a.notifyFailing ? 1 : 0, '/settings#notifications', 'warning', t('attention.notifyFailing'));
   return chips;
 }
 

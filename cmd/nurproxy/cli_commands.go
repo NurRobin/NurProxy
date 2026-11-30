@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"text/tabwriter"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/shared/models"
@@ -1215,33 +1216,231 @@ func removePathRoute(routes []models.PathRoute, match, path string) ([]models.Pa
 func cmdAPIKey(args []string) {
 	action, rest := shift(args)
 	switch action {
+	case "list":
+		c, _, _ := parseClient("apikey list", rest, "", nil)
+		raw, human, err := apiKeyList(c)
+		if err != nil {
+			fatalf("%v", err)
+		}
+		c.emit(raw, human)
+
 	case "show":
 		c, _, _ := parseClient("apikey show", rest, "", nil)
-		raw, err := c.get("/api/v1/api-key")
+		raw, human, err := apiKeyShow(c)
 		if err != nil {
 			fatalf("%v", err)
 		}
-		c.emit(raw, prettyJSON(raw))
+		c.emit(raw, human)
 
 	case "create":
-		c, _, _ := parseClient("apikey create", rest, "", nil)
-		raw, err := c.do(http.MethodPost, "/api/v1/api-key", nil)
+		var name string
+		c, fs, _ := parseClient("apikey create", rest, "", func(fs *flag.FlagSet) {
+			fs.StringVar(&name, "name", defaultAPIKeyName, "Name of the key; creating \"default\" again replaces its secret")
+		})
+		raw, human, err := apiKeyCreate(c, name, flagSet(fs, "name"))
 		if err != nil {
 			fatalf("%v", err)
 		}
-		c.emit(raw, "API key (shown once): "+gjson(raw, "api_key"))
+		c.emit(raw, human)
 
 	case "revoke":
-		c, _, _ := parseClient("apikey revoke", rest, "", nil)
-		raw, err := c.del("/api/v1/api-key")
+		c, name := parseAPIKeyRevoke(rest)
+		raw, human, err := apiKeyRevoke(c, name)
 		if err != nil {
 			fatalf("%v", err)
 		}
-		c.emit(raw, "API key revoked")
+		c.emit(raw, human)
 
 	default:
-		usage("apikey", "show", "create", "revoke")
+		usage("apikey", "list", "create [--name <name>]", "revoke [<name>]", "show")
 	}
+}
+
+// defaultAPIKeyName is the key the commands act on when no name is given: the
+// one key older orchestrators had.
+const defaultAPIKeyName = "default"
+
+// parseAPIKeyRevoke parses "apikey revoke [<name>]": the name is optional.
+func parseAPIKeyRevoke(args []string) (*client, string) {
+	fs := flag.NewFlagSet("apikey revoke", flag.ExitOnError)
+	u, k, p, j := registerClientFlags(fs)
+	pos, err := parseInterspersed(fs, args)
+	if err == nil && len(pos) > 1 {
+		err = fmt.Errorf("unexpected argument %q (only one key name expected)", pos[1])
+	}
+	if err != nil {
+		fatalf("apikey revoke: %v", err)
+	}
+	name := ""
+	if len(pos) == 1 {
+		name = pos[0]
+	}
+	return clientFromFlags(*u, *k, *p, *j), name
+}
+
+// apiKeyRow is one key as GET /api/v1/api-keys lists it.
+type apiKeyRow struct {
+	ID         int64      `json:"id"`
+	Name       string     `json:"name"`
+	Hint       string     `json:"hint"`
+	CreatedAt  time.Time  `json:"created_at"`
+	LastUsedAt *time.Time `json:"last_used_at"`
+}
+
+// errNoNamedKeys says the orchestrator predates named API keys (0.6 and
+// older): it has no /api/v1/api-keys, only the single-key /api/v1/api-key.
+var errNoNamedKeys = errors.New("this orchestrator has no named API keys")
+
+// listAPIKeys fetches the named keys, or errNoNamedKeys from an orchestrator
+// without them.
+func listAPIKeys(c *client) ([]byte, []apiKeyRow, error) {
+	raw, err := c.get("/api/v1/api-keys")
+	if isHTTPStatus(err, http.StatusNotFound) {
+		return nil, nil, errNoNamedKeys
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	var keys []apiKeyRow
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return nil, nil, fmt.Errorf("reading the key list: %w", err)
+	}
+	return raw, keys, nil
+}
+
+func isHTTPStatus(err error, status int) bool {
+	var se *apiStatusError
+	return errors.As(err, &se) && se.Status == status
+}
+
+// apiKeyList returns the keys as the API lists them and as a table. Against an
+// orchestrator without named keys it shows that one key instead.
+func apiKeyList(c *client) (raw []byte, human string, err error) {
+	raw, keys, err := listAPIKeys(c)
+	if errors.Is(err, errNoNamedKeys) {
+		raw, err = c.get(legacyAPIKeyPath)
+		if err != nil {
+			return nil, "", err
+		}
+		return raw, prettyJSON(raw), nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if len(keys) == 0 {
+		return raw, "No API keys. Create one with: nurproxy apikey create", nil
+	}
+	var b strings.Builder
+	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "NAME\tKEY\tCREATED\tLAST USED")
+	for _, k := range keys {
+		used := "never"
+		if k.LastUsedAt != nil {
+			used = k.LastUsedAt.Local().Format("2006-01-02 15:04")
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", k.Name, k.Hint, k.CreatedAt.Local().Format("2006-01-02 15:04"), used)
+	}
+	_ = tw.Flush()
+	return raw, strings.TrimRight(b.String(), "\n"), nil
+}
+
+// apiKeyShow reports the "default" key in the shape "apikey show --json" has
+// always printed, {"exists": bool, "masked": "<preview>"}, so scripts reading
+// it keep working. key_count, the number of named keys, is added when the
+// orchestrator has them.
+func apiKeyShow(c *client) (raw []byte, human string, err error) {
+	raw, err = c.get(legacyAPIKeyPath)
+	if err != nil {
+		return nil, "", err
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, "", fmt.Errorf("reading the key: %w", err)
+	}
+	if _, keys, err := listAPIKeys(c); err == nil {
+		out["key_count"] = len(keys)
+	} else if !errors.Is(err, errNoNamedKeys) {
+		return nil, "", err
+	}
+	if raw, err = json.Marshal(out); err != nil {
+		return nil, "", err
+	}
+	return raw, prettyJSON(raw), nil
+}
+
+// legacyAPIKeyPath is the single-key endpoint of orchestrators up to 0.6. It
+// is only used when /api/v1/api-keys answers 404.
+const legacyAPIKeyPath = "/api/v1/api-key"
+
+// apiKeyCreate creates the named key and returns it once. "default" is the
+// key scripts have always used: creating it again replaces its secret in one
+// step, so the old one works until the new one exists. Any other name must be
+// free. named says whether --name was given, which an orchestrator without
+// named keys cannot honor.
+func apiKeyCreate(c *client, name string, named bool) (raw []byte, human string, err error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, "", errors.New("--name must not be empty")
+	}
+	body := map[string]any{"name": name}
+	if name == defaultAPIKeyName {
+		body["replace"] = true
+	}
+	raw, err = c.do(http.MethodPost, "/api/v1/api-keys", body)
+	switch {
+	case isHTTPStatus(err, http.StatusNotFound):
+		if named {
+			return nil, "", errors.New("this orchestrator does not support named API keys (it predates them); upgrade it, or run the command without --name")
+		}
+		if raw, err = c.do(http.MethodPost, legacyAPIKeyPath, nil); err != nil {
+			return nil, "", err
+		}
+	case isHTTPStatus(err, http.StatusConflict):
+		return nil, "", fmt.Errorf("an API key named %q already exists; revoke it first (nurproxy apikey revoke %s) or pick another name", name, name)
+	case err != nil:
+		return nil, "", err
+	}
+	human = "API key (shown once): " + gjson(raw, "api_key")
+	if name != defaultAPIKeyName {
+		human = fmt.Sprintf("API key %q (shown once): %s", name, gjson(raw, "api_key"))
+	}
+	return raw, human, nil
+}
+
+// apiKeyRevoke revokes the key with that name ("" = "default"). Revoking a
+// default key that does not exist is not an error, as it never was; a name
+// that was typed and matches nothing is.
+func apiKeyRevoke(c *client, name string) (raw []byte, human string, err error) {
+	named := name != ""
+	if !named {
+		name = defaultAPIKeyName
+	}
+	_, keys, err := listAPIKeys(c)
+	if errors.Is(err, errNoNamedKeys) {
+		if name != defaultAPIKeyName {
+			return nil, "", errors.New("this orchestrator does not support named API keys (it predates them); it has one key, revoke it with: nurproxy apikey revoke")
+		}
+		if raw, err = c.del(legacyAPIKeyPath); err != nil {
+			return nil, "", err
+		}
+		return raw, "API key revoked", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	for _, k := range keys {
+		if k.Name != name {
+			continue
+		}
+		if raw, err = c.del(fmt.Sprintf("/api/v1/api-keys/%d", k.ID)); err != nil {
+			return nil, "", err
+		}
+		return raw, fmt.Sprintf("API key %q revoked", name), nil
+	}
+	if named {
+		return nil, "", fmt.Errorf("no API key named %q (see: nurproxy apikey list)", name)
+	}
+	return []byte(`{"message":"no default API key"}`), "No default API key to revoke", nil
 }
 
 // --- auth ----------------------------------------------------------------

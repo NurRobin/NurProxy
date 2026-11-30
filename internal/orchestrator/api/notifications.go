@@ -122,6 +122,7 @@ func (s *Server) rememberDashboardURL(r *http.Request) {
 // Notifications settings section shows it. The secret is never returned, only
 // whether one is stored. events is the effective action list (the curated
 // defaults when nothing was chosen), custom says whether it was chosen.
+// last_delivery is the outcome of the most recent delivery.
 func (s *Server) handleGetWebhook(w http.ResponseWriter, r *http.Request) {
 	url, _ := s.db.GetSetting("webhook_url")
 	secret, _ := s.db.GetSetting("webhook_secret")
@@ -146,6 +147,9 @@ func (s *Server) handleGetWebhook(w http.ResponseWriter, r *http.Request) {
 		"custom":         custom,
 		"default_events": notifier.DefaultEvents,
 		"dashboard_url":  dashboardBase(s.db),
+		// null until something was delivered to the current URL, format and
+		// secret.
+		"last_delivery": lastWebhookDelivery(s.db),
 	})
 }
 
@@ -212,6 +216,7 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	recordWebhookTest(s.db, cfg)
 	s.audit(r, "system", "webhook", "webhook_test", "test notification delivered")
 	writeJSON(w, http.StatusOK, map[string]any{"delivered": true})
 }

@@ -1,7 +1,7 @@
 import { useEffect, useSyncExternalStore } from 'react';
 // Explicit .ts extensions keep this module loadable by the node test runner (test/attention.test.ts).
 import { api, ApiError, type HealthResponse } from './api.ts';
-import { agentHealth, cannotApply, domainServing, proxyDown } from './status.ts';
+import { agentHealth, backendApplies, cannotApply, domainBackend, domainServing, proxyDown } from './status.ts';
 import { matchesCertFilter, type CertificateView } from './certificates.ts';
 import type { TFunction } from 'i18next';
 import { sourceProblem } from './discovery.ts';
@@ -39,6 +39,8 @@ export interface Attention {
   backendsDown: number;
   /** The single unreachable backend's server, so a chip can open it. */
   backendDownServerId?: string;
+  /** Domains whose upstream is one of those ports (not part of `total`, it explains backendsDown). */
+  backendDownDomains: number;
   /** Agents with open error/critical recovery diagnostics, and how many diagnostics. */
   agentsWithIssues: number;
   issues: number;
@@ -67,6 +69,8 @@ export interface Attention {
   dnsCleanupFailing: number;
   /** Discovery sources whose last run failed or whose periodic run is overdue. */
   discoveryFailing: number;
+  /** The webhook receiver refuses what is sent: alerts do not arrive. */
+  notifyFailing: boolean;
   /** Agents waiting for approval: an action, not a fault, so not part of `total`. */
   pendingAgents: number;
   /** The single pending agent, so the overview can offer "Approve edge9". */
@@ -201,6 +205,12 @@ export function dnsCleanupFailures(health?: HealthResponse | null): number {
   return failing;
 }
 
+/** /health reports that the last webhook delivery failed. */
+export function notifyFailure(health?: HealthResponse | null): boolean {
+  const c = health?.checks?.notifications;
+  return !!c && c !== 'ok';
+}
+
 /** The certificate counts the Certificates page shows under "Problems". */
 export function certProblemCounts(certificates: CertificateInfo[]): { problems: number; broken: number } {
   const problems = certificates.filter((c) => matchesCertFilter(c as CertificateView, 'problems'));
@@ -233,6 +243,8 @@ export function computeAttention({
   const cantApply = agents.filter(cannotApply);
   const certs = certProblemCounts(certificates);
   const backends = downBackends(servers);
+  const serverById = new Map(servers.map((srv) => [srv.id, srv]));
+  const backendDomains = live.filter((d, i) => backendApplies(d, serving[i], domainBackend(d, (sid) => serverById.get(sid))));
   const discovery = discoverySources.filter((src) => sourceProblem(src) !== null);
   const domainErrors = live.filter((d) => d.status === 'error');
   const limited = live.filter((d, i) => d.status === 'degraded' && serving[i] === 'served');
@@ -242,6 +254,7 @@ export function computeAttention({
   const certProblemHosts = certificates.filter((c) => matchesCertFilter(c as CertificateView, 'problems')).map((c) => c.host);
   const expiring = certificates.filter((c) => c.state === 'expiring');
   const cleanup = dnsCleanupFailures(health);
+  const notifying = notifyFailure(health);
   // The domains an agent outage takes down belong to that problem: one more
   // domain on a dead agent is news even when the agent was acknowledged.
   const domainsWhere = (state: string) => live.filter((_, i) => serving[i] === state).map((d) => `domain:${d.id}`);
@@ -262,6 +275,7 @@ export function computeAttention({
     notAppliedDomains: live.filter((d, i) => serving[i] === 'not_applied' && d.status === 'active').length,
     backendsDown: backends.length,
     backendDownServerId: backends.length === 1 ? backends[0].serverId : undefined,
+    backendDownDomains: backendDomains.length,
     agentsWithIssues: withIssues.length,
     issues: withIssues.reduce((n, ag) => n + (diagnostics[ag.id] ?? 0), 0),
     issueAgentId: withIssues.length === 1 ? withIssues[0].id : undefined,
@@ -276,6 +290,7 @@ export function computeAttention({
     noAcmeEmail: acmeEmailSet === false && !!health && !health.acme_dry_run && live.some(usesCentralTLS),
     dnsCleanupFailing: cleanup,
     discoveryFailing: discovery.length,
+    notifyFailing: notifying,
     pendingAgents: health_.filter((h) => h === 'pending').length,
     pendingAgentId: undefined,
     notSetUp: !agents.some((ag) => ag.status !== 'pending'),
@@ -292,7 +307,7 @@ export function computeAttention({
       'agent-problems': withIssues.map((ag) => `${ag.id}#${diagnostics[ag.id] ?? 0}`),
       certs: certProblemHosts,
       'apply-failed': failed.map((x) => x.id),
-      'backends-down': backends.map((b) => `${b.serverId}:${b.port}`),
+      'backends-down': [...backends.map((b) => `${b.serverId}:${b.port}`), ...backendDomains.map((d) => `domain:${d.id}`)],
       'cant-apply': cantApply.map((ag) => ag.id),
       'acme-email': ['acme-email'],
       'certs-expiring': expiring.map((c) => c.host),
@@ -302,6 +317,8 @@ export function computeAttention({
       // /health names no records, only how many fail.
       'dns-cleanup': [`failing#${cleanup}`],
       discovery: discovery.map((src) => src.id),
+      // Per outage: a delivery that fails again later is a new problem.
+      notifications: [`since#${health?.since?.notifications ?? ''}`],
     },
     severe: false,
     unknown: failing,
@@ -376,6 +393,7 @@ export function attentionParts(a: Attention): AttentionPart[] {
     { key: 'drifted', count: a.drifted, severe: false },
     { key: 'dns-cleanup', count: a.dnsCleanupFailing > 0 ? 1 : 0, severe: false },
     { key: 'discovery', count: a.discoveryFailing, severe: false },
+    { key: 'notifications', count: a.notifyFailing ? 1 : 0, severe: false },
   ];
   return parts.filter((p) => p.count > 0).map((p) => ({ ...p, ids: a.refs[p.key] ?? [] }));
 }
@@ -386,10 +404,12 @@ export function attentionParts(a: Attention): AttentionPart[] {
  * events about these on top, whatever unrelated event came later.
  */
 export function openProblemRefs({
-  agents, domains, artifacts, serverAgent = {}, certificates = [], diagnostics = {},
-}: Pick<AttentionInput, 'agents' | 'domains' | 'artifacts' | 'serverAgent' | 'certificates' | 'diagnostics'>): Set<string> {
+  agents, domains, artifacts, serverAgent = {}, certificates = [], diagnostics = {}, servers = [],
+}: Pick<AttentionInput, 'agents' | 'domains' | 'artifacts' | 'serverAgent' | 'certificates' | 'diagnostics' | 'servers'>): Set<string> {
   const refs = new Set<string>();
   const byId = new Map(agents.map((a) => [a.id, a]));
+  const serverById = new Map(servers.map((srv) => [srv.id, srv]));
+  for (const b of downBackends(servers)) refs.add(`server:${b.serverId}`);
   for (const ag of agents) {
     const h = agentHealth(ag);
     if (h === 'offline' || h === 'error' || h === 'degraded' || (diagnostics[ag.id] ?? 0) > 0) refs.add(`agent:${ag.id}`);
@@ -397,7 +417,8 @@ export function openProblemRefs({
   for (const d of domains) {
     if (d.status === 'deleting') continue;
     const serving = domainServing(d, (sid) => byId.get(serverAgent[sid] ?? ''));
-    if (d.status === 'error' || d.status === 'degraded' || serving !== 'served') refs.add(`domain:${d.id}`);
+    const backend = backendApplies(d, serving, domainBackend(d, (sid) => serverById.get(sid)));
+    if (d.status === 'error' || d.status === 'degraded' || serving !== 'served' || backend) refs.add(`domain:${d.id}`);
   }
   for (const x of artifacts) {
     if (x.enabled && (x.apply_state === 'apply_failed' || x.apply_state === 'drifted' || x.drifted)) refs.add(`config_artifact:${x.id}`);

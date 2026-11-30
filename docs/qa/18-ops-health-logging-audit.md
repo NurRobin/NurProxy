@@ -8,7 +8,7 @@
 - Both binaries built: `make build-all` (produces `./nurproxy` and `./nurproxy-agent`).
 - For most tests, a dry stack is enough: `make dev-sandbox` (orchestrator + 1 agent, seeded topology, dashboard up). It boots the orchestrator on `:8080` unless `PORT=` is set, and seeds a provider/zone/adopted agents/servers/central-TLS domains, so the audit log already has entries to inspect.
 - `curl` and `jq` available for inspecting JSON responses.
-- An **admin API key** for authenticated endpoints (`/audit-log` needs auth; `/health` does not). Generate one: `POST /api/v1/api-key` (returns the plaintext once) or read it from the sandbox launcher output. Pass it as `Authorization: Bearer <key>`.
+- An **admin API key** for authenticated endpoints (`/audit-log` needs auth; `/health` does not). Generate one: `POST /api/v1/api-keys` with `{"name":"qa"}` (returns the plaintext once) or read it from the sandbox launcher output. Pass it as `Authorization: Bearer <key>`.
 - Know your orchestrator base URL; examples below assume `http://localhost:8080`.
 
 ## Features covered
@@ -173,13 +173,13 @@
     echo -n "$s: "; curl -s -H "Authorization: Bearer $KEY" "localhost:8080/api/v1/audit-log?source=$s" | jq '.total'
   done
   # generate an api-sourced entry and confirm it lands as source=api
-  curl -s -X POST -H "Authorization: Bearer $KEY" localhost:8080/api/v1/api-key >/dev/null  # NOTE: rotates the key
+  curl -s -X POST -H "Authorization: Bearer $KEY" -d '{"name":"qa-audit"}' localhost:8080/api/v1/api-keys >/dev/null  # a second key; $KEY stays valid
   ```
 - **Pass:** the `source` filter returns only matching entries and a matching `total`. An action driven via the admin API key shows `source:"api"`; a dashboard-session action shows `ui`. The set of observed sources is a subset of the six enum values.
 - **Coverage:** D.
 - **Pitfalls:**
   - `AuditSource` is a `type AuditSource = string` **alias**, so the API accepts any `source=` string — an unknown value just returns zero rows, it is not rejected. Spelling matters (`dryrun`, not `dry-run` or `dry_run`).
-  - Regenerating the admin API key (`POST /api/v1/api-key`) **rotates** it — your `$KEY` becomes invalid afterward. Capture the new key from the response if you run that step.
+  - `POST /api/v1/api-keys` with a new name adds a key and leaves `$KEY` alone. With `"replace": true` (or the deprecated `POST /api/v1/api-key`, which rotates `default`) the named key gets a new secret and the old one stops working — capture the new key from the response if you do that to the key you are using.
 
 ### System vs dryrun source tagging
 - **Must:** orchestrator-internal actions (reconciler, TLS renewal) are tagged `system` in normal operation, but when DNS/ACME calls are **simulated** in dry-run they are tagged `dryrun` so a simulated CNAME/A/TXT/cert change can never be mistaken for a real one (`reconciler.go:1250-1263`, `cmd/nurproxy/main.go:256-264`). Real system events stay `system`.

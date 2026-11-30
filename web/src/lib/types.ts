@@ -176,11 +176,16 @@ export interface Agent {
   id: string;
   name: string;
   fqdn: string;
-  api_url: string;
   zones?: Zone[];
   dns_mode: 'static' | 'ddns';
   ddns_interval: number;
   public_ip?: string;
+  /** The agent's public IPv6 address, when it has one (AAAA record). */
+  public_ip6?: string;
+  /** false: the A record existed before and NurProxy only uses it. Absent on older orchestrators. */
+  dns_record_owned?: boolean;
+  /** The same for the AAAA record. */
+  dns_record_owned6?: boolean;
   status: 'pending' | 'adopted' | 'offline' | 'error';
   last_seen?: string;
   version?: string;
@@ -449,6 +454,22 @@ export interface Server {
    * list when nothing sends traffic to the server.
    */
   probes?: { port: number; ok: boolean; since?: string; checked_at: string; error?: string }[];
+  /**
+   * What the discovery source last saw of the machine behind an imported
+   * server. Absent when the server is not imported, the machine is not in the
+   * stored result, or the orchestrator is older.
+   */
+  discovery?: ServerDiscovery;
+}
+
+export interface ServerDiscovery {
+  /** As the source reports it ("running", "stopped", "paused", ...); empty when unknown. */
+  status: string;
+  /** Reachable addresses only; empty for a stopped guest. */
+  addresses: string[];
+  suggested_address?: string;
+  /** The last successful run of the source. */
+  seen_at?: string;
 }
 
 export interface DiscoveryType {
@@ -475,6 +496,8 @@ export interface DiscoverySource {
   candidates: number;
   imported: number;
   missing: number;
+  /** Warnings of the stored result ("node pve2 is offline"). Absent on older orchestrators. */
+  warnings?: string[];
 }
 
 export type DiscoveredAddressKind = 'private' | 'shared' | 'public' | 'container-bridge' | 'link-local' | 'loopback';
@@ -580,8 +603,6 @@ export interface DomainFailoverStatus {
   all_down: boolean;
   switched_at?: string;
   switches: number;
-  evaluated_at?: string;
-  settle_since?: string;
   /** A down target is held while agents report in after a restart or outage. */
   settling: boolean;
   candidates: FailoverCandidate[];
@@ -639,6 +660,10 @@ export interface ProxyConfig {
   timeout_read?: number;
   timeout_write?: number;
   timeout_idle?: number;
+  /** @deprecated API-only; use a path route with strip_prefix. Shown when set, never edited. */
+  path_strip?: string;
+  /** @deprecated API-only, like path_strip. */
+  path_rewrite?: string;
 }
 
 export interface BasicAuth {
@@ -827,8 +852,6 @@ export interface CertificateInfo {
   last_error?: string;
   last_error_at?: string;
   next_attempt_at?: string;
-  /** Domains of the same zone that share this wildcard certificate. */
-  shared_with?: number;
   /** Cert-only domains: where the agent installs the bundle (default data dir). */
   cert_path?: string;
   key_path?: string;

@@ -400,6 +400,9 @@ type DiscoverySource struct {
 	// demand.
 	SyncInterval int        `json:"sync_interval"`
 	LastRunAt    *time.Time `json:"last_run_at,omitempty"`
+	// LastResultAt is the last successful run: the age of the stored result.
+	// LastRunAt also moves when a run fails.
+	LastResultAt *time.Time `json:"last_result_at,omitempty"`
 	LastError    string     `json:"last_error,omitempty"`
 	CreatedAt    time.Time  `json:"created_at"`
 }
@@ -934,17 +937,6 @@ type Setting struct {
 	Key       string    `json:"key"`
 	Value     string    `json:"value"`
 	UpdatedAt time.Time `json:"updated_at"`
-}
-
-// Notifier represents a configured notification channel.
-type Notifier struct {
-	ID        string    `json:"id"`
-	Type      string    `json:"type"`
-	Name      string    `json:"name"`
-	Config    string    `json:"-"`
-	Events    []string  `json:"events"`
-	Enabled   bool      `json:"enabled"`
-	CreatedAt time.Time `json:"created_at"`
 }
 
 // Certificate is a TLS certificate issued centrally by the orchestrator via

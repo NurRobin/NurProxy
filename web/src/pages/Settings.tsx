@@ -6,7 +6,7 @@ import { api, ApiError } from '../lib/api';
 import { LANGUAGES } from '../lib/i18n';
 import { cn } from '../lib/cn';
 import type { Provider, Zone, Setting } from '../lib/types';
-import type { HealthResponse, ProviderZoneCandidate, SystemInfo, TestProviderZone } from '../lib/api';
+import type { DNSCleanup, HealthResponse, ProviderZoneCandidate, SystemInfo, TestProviderZone } from '../lib/api';
 import Modal from '../components/Modal';
 import ConfirmDialog from '../components/ConfirmDialog';
 import Button from '../components/Button';
@@ -22,7 +22,9 @@ import { CommandBlock } from '../components/CommandBlock';
 import { useToast } from '../components/toast-context';
 import { useUIVariant, UI_VARIANTS } from '../lib/ui-variant-context';
 import { useTheme, type Theme } from '../lib/theme-context';
-import { caProblem, dnsCleanupFailures, refreshAttention } from '../lib/attention';
+import { caProblem, clockTime, dnsCleanupFailures, notifyFailure, refreshAttention, useAttention } from '../lib/attention';
+import { SessionSection, SyncSection } from '../components/TimingSettings';
+import DnsCleanupDetails from '../components/DnsCleanupDetails';
 import { serverErrorText } from '../lib/server-errors';
 import { useUnsavedGuard } from '../lib/useUnsavedGuard';
 
@@ -59,12 +61,16 @@ function scrollToSection(id: string, smooth = true) {
 
 /** One health check from /health as a localized line. */
 function healthLine(t: ReturnType<typeof useTranslation>['t'], key: string, value: string, health: HealthResponse | null): { label: string; ok: boolean; text: string } {
-  const known = ['database', 'acme_ca', 'agent_dns_cleanup', 'domain_dns_cleanup'].includes(key);
+  const known = ['database', 'acme_ca', 'agent_dns_cleanup', 'domain_dns_cleanup', 'notifications'].includes(key);
   const label = known ? t(`settings.check.${key}`) : key;
   if (value === 'ok') return { label, ok: true, text: t('settings.statusOk') };
   // The label already says "CA"; the line carries since + cause only.
   if (key === 'acme_ca') return { label, ok: false, text: caProblem(t, health)?.detail || t('settings.statusFailing') };
   if (key === 'database') return { label, ok: false, text: t('settings.checkDbDown') };
+  if (key === 'notifications') {
+    const since = health?.since?.notifications;
+    return { label, ok: false, text: [t('settings.notifDelivery.failed'), since ? t('banner.since', { time: clockTime(since) }) : ''].filter(Boolean).join(' · ') };
+  }
   const nums = value.match(/\d+/g)?.map(Number) ?? [];
   if (key.endsWith('_dns_cleanup') && nums.length > 0) {
     if (value.startsWith('ok')) return { label, ok: true, text: t('settings.checkCleanupQueued', { count: nums[0] }) };
@@ -124,10 +130,13 @@ export default function Settings() {
 
   // Server settings: the edited value next to the last saved one, so each
   // section knows whether its Save has anything to do.
-  const [reconcilerInterval, setReconcilerInterval] = useState('');
-  const [savedInterval, setSavedInterval] = useState('');
-  const [reconcilerSaving, setReconcilerSaving] = useState(false);
-  const [intervalError, setIntervalError] = useState('');
+  // GET /settings as key → value, for the sections that keep their own form state.
+  const [stored, setStored] = useState<Record<string, string>>({});
+  const [syncDirty, setSyncDirty] = useState(false);
+  const [sessionDirty, setSessionDirty] = useState(false);
+  const mergeStored = useCallback((changed: Record<string, string>) => setStored((prev) => ({ ...prev, ...changed })), []);
+  // The old DNS records still queued for deletion; null when unknown (older orchestrator, load failed).
+  const [cleanups, setCleanups] = useState<DNSCleanup[] | null>(null);
   const [safeAutoRepair, setSafeAutoRepair] = useState(true);
   const [savedSafeAutoRepair, setSavedSafeAutoRepair] = useState(true);
   const [safeAutoRepairSaving, setSafeAutoRepairSaving] = useState(false);
@@ -156,6 +165,8 @@ export default function Settings() {
   const [system, setSystem] = useState<SystemInfo | null>(null);
 
   const [notifDirty, setNotifDirty] = useState(false);
+  // Failover timings only matter once a domain has a backup server.
+  const hasBackups = useAttention().domains.some((d) => (d.backup_server_ids?.length ?? 0) > 0);
 
   const loadProviders = useCallback(async () => {
     try {
@@ -170,8 +181,7 @@ export default function Settings() {
     try {
       const s = await api.getSettings();
       const value = (key: string) => s.find((st: Setting) => st.key === key)?.value;
-      const rec = value('reconciler_interval') ?? '';
-      setReconcilerInterval(rec); setSavedInterval(rec);
+      setStored(Object.fromEntries(s.map((st: Setting) => [st.key, st.value])));
       const repair = value('safe_auto_repair') !== 'false';
       setSafeAutoRepair(repair); setSavedSafeAutoRepair(repair);
       setMcpEnabled(value('mcp_enabled') === 'true');
@@ -242,19 +252,20 @@ export default function Settings() {
     return () => window.removeEventListener('scroll', update, { capture: true });
   }, [loading]);
 
-  const intervalDirty = reconcilerInterval !== savedInterval;
-  // Checked while typing: an invalid value disables Save and says why right there.
-  const intervalProblem = useMemo(() => {
-    if (!intervalDirty) return '';
-    const n = Number(reconcilerInterval.trim());
-    if (reconcilerInterval.trim() === '' || !Number.isInteger(n) || n < 5) return t('settings.intervalInvalid');
-    if (n > 86400) return t('settings.intervalTooLarge');
-    return '';
-  }, [intervalDirty, reconcilerInterval, t]);
+  // Which records hang is only worth a request while /health says some fail.
+  const cleanupFailing = dnsCleanupFailures(health);
+  useEffect(() => {
+    if (cleanupFailing === 0) { setCleanups(null); return; }
+    let cancelled = false;
+    api.listDNSCleanups()
+      .then((res) => { if (!cancelled) setCleanups(Array.isArray(res.cleanups) ? res.cleanups : null); })
+      .catch(() => { if (!cancelled) setCleanups(null); });
+    return () => { cancelled = true; };
+  }, [cleanupFailing]);
   const repairDirty = safeAutoRepair !== savedSafeAutoRepair;
   const acmeDirty = acmeEmail.trim() !== savedAcme.email || acmeStaging !== savedAcme.staging;
   const passwordDirty = !!(currentPassword || newPassword || confirmPassword);
-  const guard = useUnsavedGuard(intervalDirty || repairDirty || acmeDirty || passwordDirty || notifDirty);
+  const guard = useUnsavedGuard(syncDirty || sessionDirty || repairDirty || acmeDirty || passwordDirty || notifDirty);
 
   function resetProviderModal() {
     setProvApiToken(''); setProvTestLoading(false); setProvTestError('');
@@ -442,23 +453,6 @@ export default function Settings() {
     } catch (err) { toast.error(serverErrorText(t, err, t('settings.zoneRemoveFailed'))); }
   }
 
-  async function handleSaveReconciler() {
-    if (intervalProblem) return;
-    const n = Number(reconcilerInterval.trim());
-    setIntervalError('');
-    setReconcilerSaving(true);
-    try {
-      await api.updateSetting('reconciler_interval', String(n));
-      setReconcilerInterval(String(n)); setSavedInterval(String(n));
-      toast.success(t('settings.intervalSaved'));
-    }
-    catch (err) {
-      if (err instanceof ApiError && err.status === 400) setIntervalError(t('settings.intervalInvalid'));
-      else toast.error(serverErrorText(t, err, t('settings.saveFailedGeneric')));
-    }
-    finally { setReconcilerSaving(false); }
-  }
-
   async function handleSaveSafeAutoRepair() {
     setSafeAutoRepairSaving(true);
     try {
@@ -574,9 +568,15 @@ export default function Settings() {
     const ca = caProblem(t, health);
     if (ca) out.push({ id: 'ca', text: ca.title, detail: [ca.detail, ca.hint].filter(Boolean).join(' · '), action: t('settings.problemDetails'), target: 'system' });
     const cleanup = dnsCleanupFailures(health);
-    if (cleanup > 0) out.push({ id: 'dns-cleanup', text: t('attention.dnsCleanupFailing', { count: cleanup }), detail: t('settings.problemCleanupHint'), action: t('settings.problemDetails'), target: 'system' });
+    if (cleanup > 0) {
+      // Names the first record that hangs; the rest is in the System section.
+      const first = cleanups?.find((c) => c.attempts > 0);
+      const detail = first ? [`${first.record_type} ${first.fqdn}`, cleanup > 1 ? t('settings.cleanup.more', { count: cleanup - 1 }) : ''].filter(Boolean).join(' ') : undefined;
+      out.push({ id: 'dns-cleanup', text: t('attention.dnsCleanupFailing', { count: cleanup }), detail, action: t('settings.problemDetails'), target: 'system' });
+    }
+    if (notifyFailure(health)) out.push({ id: 'notifications', text: t('attention.notifyFailing'), action: t('settings.problemDetails'), target: 'notifications' });
     return out;
-  }, [settingsError, loading, savedAcme.email, health, t]);
+  }, [settingsError, loading, savedAcme.email, health, cleanups, t]);
 
   if (loading) return <div className="py-12 text-center text-sm text-fg-muted">{t('common.loading')}</div>;
 
@@ -588,6 +588,8 @@ export default function Settings() {
   // "OK" only when every check is fine, not just when the server is up.
   const healthOk = health?.status === 'ok' && checks.every((c) => c.ok);
   const serverSettings = (node: ReactNode) => (settingsError ? null : node);
+  // The records behind one cleanup check ("agent_dns_cleanup" → kind "agent"), failing ones only.
+  const cleanupsOf = (check: string) => (cleanups ?? []).filter((c) => `${c.kind}_dns_cleanup` === check && c.attempts > 0);
 
   return (
     <div className="max-w-6xl space-y-6">
@@ -829,9 +831,12 @@ export default function Settings() {
             {passwordChanged && <div className="max-w-sm"><Callout tone="success">{t('settings.pwUpdated')}</Callout></div>}
           </SettingsSection>
 
-          <SettingsSection
+          <SessionSection
             id="sessions"
-            title={t('settings.sessions')}
+            stored={stored}
+            defaults={settingsError ? undefined : system?.setting_defaults}
+            onSaved={mergeStored}
+            onDirtyChange={setSessionDirty}
             action={<Button variant="danger-ghost" size="sm" onClick={() => setConfirmLogoutAll(true)} className={rowAction}>{t('settings.signOutEverywhere')}</Button>}
           />
 
@@ -859,29 +864,7 @@ export default function Settings() {
           </ApiKeys>
 
           {serverSettings(
-            <SettingsSection
-              id="sync"
-              title={t('settings.reconciler')}
-              help="reconciler"
-              footer={<SaveFooter dirty={intervalDirty} saving={reconcilerSaving} onSave={handleSaveReconciler} disabled={!!intervalProblem} />}
-            >
-              <Field label={t('settings.intervalSeconds')} htmlFor="reconciler-interval" className="max-w-xs">
-                <Input
-                  id="reconciler-interval"
-                  type="number"
-                  inputMode="numeric"
-                  className="w-40"
-                  value={reconcilerInterval}
-                  onChange={(e) => { setReconcilerInterval(e.target.value); setIntervalError(''); }}
-                  onKeyDown={(e) => { if (e.key === 'Enter' && intervalDirty && !intervalProblem) void handleSaveReconciler(); }}
-                  min={5}
-                  max={86400}
-                  aria-invalid={!!(intervalProblem || intervalError)}
-                  aria-describedby={intervalProblem || intervalError ? 'reconciler-interval-error' : undefined}
-                />
-                <FieldError id="reconciler-interval-error">{intervalProblem || intervalError}</FieldError>
-              </Field>
-            </SettingsSection>,
+            <SyncSection id="sync" stored={stored} defaults={system?.setting_defaults} onSaved={mergeStored} onDirtyChange={setSyncDirty} hasBackups={hasBackups} />,
           )}
 
           {serverSettings(
@@ -926,7 +909,9 @@ export default function Settings() {
                   <dt className="text-fg-muted">{c.label}</dt>
                   <dd className={cn('inline-flex min-w-0 items-start gap-1.5 max-sm:mb-2', c.ok ? 'text-fg' : 'text-warning-fg')}>
                     {c.ok ? <CheckCircle2 className="mt-0.5 h-4 w-4 flex-shrink-0 text-success-fg" aria-hidden="true" /> : <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" aria-hidden="true" />}
-                    <span className="min-w-0 break-words">{c.text}</span>
+                    {!c.ok && cleanupsOf(c.key).length > 0
+                      ? <DnsCleanupDetails summary={c.text} cleanups={cleanupsOf(c.key)} onProviders={jump('providers')} />
+                      : <span className="min-w-0 break-words">{c.text}</span>}
                   </dd>
                 </div>
               ))}

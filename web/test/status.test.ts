@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { agentHealth, backendState, cannotApply, domainServing, effectiveDomainStatus, domainUrgency } from '../src/lib/status.ts';
+import { agentHealth, backendApplies, backendState, cannotApply, domainBackend, domainServing, effectiveDomainStatus, domainUrgency } from '../src/lib/status.ts';
 
 const agents = {
   up: { status: 'adopted', caddy_running: true },
@@ -62,4 +62,46 @@ test('a server without probes is unknown, never reachable', () => {
     ['nothing uses the server, older agent', {}, false, 'unused'],
   ];
   for (const [name, server, inUse, want] of cases) assert.equal(backendState(server, inUse), want, name);
+});
+
+const probed = (sid: string) => ({
+  s1: { probes: [{ port: 9000, ok: false, since: '2026-11-30T13:20:00Z' }, { port: 9001, ok: true }] },
+  s2: { probes: [{ port: 8080, ok: false }] },
+  bare: {},
+} as Record<string, { probes?: { port: number; ok: boolean; since?: string }[] }>)[sid];
+
+test('domainBackend finds the unreachable upstream of a domain', () => {
+  const base = { server_id: 's1', port: 9000 };
+  assert.deepEqual(domainBackend(base, probed), { serverId: 's1', port: 9000, since: '2026-11-30T13:20:00Z' });
+  assert.equal(domainBackend({ server_id: 's1', port: 9001 }, probed), undefined, 'reachable port');
+  assert.equal(domainBackend({ server_id: 'bare', port: 9000 }, probed), undefined, 'no probes says nothing');
+  assert.equal(domainBackend({ server_id: 'gone', port: 9000 }, probed), undefined, 'unknown server');
+  assert.equal(domainBackend({ server_id: 's1', active_server_id: 'bare', port: 9000 }, probed), undefined, 'failed over: the active server counts');
+  assert.deepEqual(
+    domainBackend({ server_id: 's1', port: 9001, proxy_config: { routes: [{ path: '/api', server_id: 's2', port: 8080 }] } }, probed),
+    { serverId: 's2', port: 8080, since: undefined, path: '/api' },
+  );
+  assert.equal(domainBackend({ ...base, proxy_config: { routes: [{ path: '/api', server_id: 's2', port: 8080 }] } }, probed)?.path, undefined, 'the own upstream comes first');
+  assert.equal(domainBackend({ ...base, cert_only: true }, probed), undefined, 'cert-only has no upstream');
+  assert.equal(domainBackend({ ...base, manual_config: true }, probed), undefined, 'pinned config');
+  assert.equal(domainBackend({ ...base, manual_artifact: true }, probed), undefined, 'pinned artifact');
+});
+
+test('effective status: an unreachable backend is not served, a route backend limited', () => {
+  const own = { serverId: 's1', port: 9000 };
+  const route = { serverId: 's2', port: 8080, path: '/api' };
+  assert.equal(effectiveDomainStatus({ status: 'active' }, 'served', own), 'not_served');
+  assert.equal(effectiveDomainStatus({ status: 'degraded' }, 'served', own), 'not_served');
+  assert.equal(effectiveDomainStatus({ status: 'active' }, 'served', route), 'degraded');
+  assert.equal(effectiveDomainStatus({ status: 'active' }, 'not_applied', own), 'not_served', 'worse than changes not applied');
+  assert.equal(effectiveDomainStatus({ status: 'active' }, 'served', undefined), 'active');
+  // The exceptions: something else already is the reason.
+  for (const status of ['error', 'pending', 'deleting']) {
+    assert.equal(effectiveDomainStatus({ status }, 'served', own), status, status);
+    assert.equal(backendApplies({ status }, 'served', own), false, status);
+  }
+  assert.equal(effectiveDomainStatus({ status: 'active' }, 'agent_offline', route), 'not_served');
+  assert.equal(backendApplies({ status: 'active' }, 'agent_offline', own), false, 'agent offline');
+  assert.equal(backendApplies({ status: 'active' }, 'proxy_down', own), false, 'proxy stopped');
+  assert.equal(backendApplies({ status: 'active' }, 'served', own), true);
 });

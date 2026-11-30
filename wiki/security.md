@@ -102,12 +102,21 @@ never finished setup (open the dashboard for that).
   an outage, create the new key, switch the tool over, then revoke the old one.
 - Creating and revoking keys is in the activity log with the key's name, and
   requests made with a key are logged as `api_key:<name>`.
-- The key that existed before keys had names is called `default`. The older
-  single-key endpoints still work on it: `GET/POST/DELETE /api/v1/api-key`
-  (POST rotates `default` only).
+- The key that existed before keys had names is called `default`.
 - API: `GET /api/v1/api-keys`, `POST /api/v1/api-keys` with `{"name":"ci"}`
   (answer includes `api_key` once; 409 `name_taken` for a duplicate name),
-  `DELETE /api/v1/api-keys/{id}`.
+  `DELETE /api/v1/api-keys/{id}`. `POST` with `{"name":"ci","replace":true}`
+  gives an existing key a new secret in one step; the old secret stops
+  working at once.
+- CLI: `nurproxy apikey list | create [--name ci] | revoke [<name>]`, see
+  [CLI](cli#apikey).
+- **Deprecated:** the single-key endpoints `GET/POST/DELETE /api/v1/api-key`
+  from 0.6 and older still work on the `default` key (POST rotates it), but
+  answer with `Deprecation: true` and
+  `Link: </api/v1/api-keys>; rel="successor-version"`, and the orchestrator
+  logs the first call. They will be removed in a later release, at the
+  earliest one release after the first that ships `/api/v1/api-keys`. Move
+  scripts to `/api/v1/api-keys`.
 
 ## MCP endpoint
 

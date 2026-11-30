@@ -35,6 +35,23 @@ NurProxy owns only its own `nurproxy-*` artifacts. If one is edited on the host,
 
 With more than three drifts, **Bulk review** shows each diff and lets you tick which ones to keep or overwrite (`POST /api/v1/artifacts/bulk` with `action` and `ids`; rows without host content are skipped on keep). Hand-written vhosts are never touched without an explicit decision.
 
+## Old DNS records are not deleted
+
+When an agent or a domain is renamed or deleted, the DNS record of the old name is queued for deletion and the reconciler tries on every cycle. If the provider keeps refusing (a token without edit permission, a zone that was removed), **Settings → System** shows "N old DNS record(s) queued for deletion, M failing". Open the line: it lists each record with its type, name, number of attempts and the provider's error. Fix the cause at the provider (usually the token, see [Cloudflare token](cloudflare-token)); the next cycle deletes the record, nothing has to be retried by hand.
+
+`GET /api/v1/dns/cleanups` (login required, read-only) returns the same list:
+
+```json
+{ "pending": 2, "failing": 1,
+  "cleanups": [
+    { "kind": "agent", "id": 12, "fqdn": "edge-old.example.com", "record_type": "AAAA",
+      "zone": "example.com", "provider": "cloudflare-main", "owner": "edge2", "reason": "rename",
+      "attempts": 4, "last_error": "403 Forbidden: token lacks DNS edit permission",
+      "queued_at": "2026-11-29T22:10:00Z" } ] }
+```
+
+`kind` is `agent` (an A or AAAA record) or `domain` (a CNAME), `reason` is `rename`, `delete` or `stale`. `owner` is the agent's name or the domain's host name today, empty when it no longer exists; `zone` and `provider` are empty when they were deleted. Records that keep failing come first. `/api/v1/health` only carries the two numbers (`agent_dns_cleanup`, `domain_dns_cleanup`), because it needs no login.
+
 ## A domain ignores its settings ("Manual")
 
 A raw edit on the Config page, a kept host change on a generated route, or **Restore this version** makes the route manual: NurProxy pushes exactly that text and the domain's settings (port, HTTPS, headers) stop applying. A restore is manual on purpose, otherwise the next reconcile would render the route from the settings again and undo it. The Config page shows "Manual", the domain dialog shows the manual-config warning, and saving domain settings answers with a warning instead of a plain success (`PUT /api/v1/domains/{id}` returns `manual_override: true`). **Reset to settings** (Config page or domain dialog) hands the route back to the domain.

@@ -32,7 +32,7 @@ func TestMigration_TablesExist(t *testing.T) {
 
 	tables := []string{
 		"providers", "agents", "servers", "domains",
-		"notifiers", "audit_log", "settings", "schema_version",
+		"audit_log", "settings", "schema_version",
 		"zones", "agent_zones",
 		"config_artifacts", "config_artifact_versions",
 	}

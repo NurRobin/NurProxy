@@ -11,8 +11,10 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
+	neturl "net/url"
 	"strings"
 	"time"
 
@@ -77,6 +79,9 @@ func (s *Sink) Notify(ctx context.Context, ev notifier.Event) error {
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if err := s.post(ctx, url, secret, req); err != nil {
 			lastErr = err
+			if attempt == maxAttempts {
+				break
+			}
 			select {
 			case <-ctx.Done():
 				return lastErr
@@ -128,11 +133,28 @@ func (s *Sink) post(ctx context.Context, url, secret string, p payload) error {
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
+		// The client's error quotes the request URL, and with ntfy, Discord
+		// and Slack the URL is the credential. Keep only the cause, so the
+		// error can be logged and stored.
+		var ue *neturl.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
 		return fmt.Errorf("webhook: delivering: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return fmt.Errorf("webhook: receiver returned %d", resp.StatusCode)
+		return &StatusError{Code: resp.StatusCode}
 	}
 	return nil
+}
+
+// StatusError is a delivery the receiver answered with a status other than
+// 2xx.
+type StatusError struct {
+	Code int
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("webhook: receiver returned %d", e.Code)
 }

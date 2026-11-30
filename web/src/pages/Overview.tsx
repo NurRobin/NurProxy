@@ -234,10 +234,10 @@ function previewGroups(groups: ActivityGroup[], open: Set<string>, max: number):
 function ActivityPreview({ entries }: { entries: AuditLogEntry[] }) {
   const { t } = useTranslation();
   const snap = useAttention();
-  const { agents, domains, artifacts, serverAgent, certificates, diagnostics } = snap;
+  const { agents, domains, artifacts, serverAgent, certificates, diagnostics, servers } = snap;
   const open = useMemo(
-    () => openProblemRefs({ agents, domains, artifacts, serverAgent, certificates, diagnostics }),
-    [agents, domains, artifacts, serverAgent, certificates, diagnostics],
+    () => openProblemRefs({ agents, domains, artifacts, serverAgent, certificates, diagnostics, servers }),
+    [agents, domains, artifacts, serverAgent, certificates, diagnostics, servers],
   );
   const groups = previewGroups(groupActivity(entries.filter((e) => !READ_ONLY_ACTIONS.has(e.action))), open, ACTIVITY_PREVIEW);
   if (groups.length === 0) return null;

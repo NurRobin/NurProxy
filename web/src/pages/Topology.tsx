@@ -7,7 +7,7 @@ import { api } from '../lib/api';
 import type { Agent, Server, Domain, Zone } from '../lib/types';
 import { formatRelativeTime, domainFqdn } from '../lib/utils';
 import { usePolling } from '../lib/usePolling';
-import { statusMeta, agentHealth, healthMeta, domainServing, effectiveDomainStatus } from '../lib/status';
+import { statusMeta, agentHealth, healthMeta, domainBackend, domainServing, effectiveDomainStatus } from '../lib/status';
 import { cn } from '../lib/cn';
 import { Input } from '../components/Field';
 import { HealthSummary } from './Overview';
@@ -91,7 +91,7 @@ export default function Topology() {
   const fqdn = (d: Domain) => domainFqdn(d.subdomain, zoneName(d.zone_id));
   const agentOfServer = (sid: string) => { const sv = allServers.find((x) => x.id === sid); return sv ? agents.find((a) => a.id === sv.agent_id) : undefined; };
   // A domain on an agent that cannot serve it shows "not served", whatever its own status says.
-  const shownStatus = (d: Domain) => effectiveDomainStatus(d, domainServing(d, agentOfServer));
+  const shownStatus = (d: Domain) => effectiveDomainStatus(d, domainServing(d, agentOfServer), domainBackend(d, (sid) => allServers.find((x) => x.id === sid)));
 
   // Ordered columns (grouped so connectors cross as little as possible).
   const orderedServers = useMemo(() => agents.flatMap((a) => serversByAgent[a.id] ?? []), [agents, serversByAgent]);

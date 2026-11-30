@@ -4,7 +4,7 @@ import i18n from '../lib/i18n';
 import { usePolling } from '../lib/usePolling';
 import { useUnsavedGuard } from '../lib/useUnsavedGuard';
 import { useTranslation } from 'react-i18next';
-import { AlertCircle, ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Check, ExternalLink, HelpCircle, Lock, Pencil, Plus, RotateCw, Search, Trash2, X } from 'lucide-react';
+import { AlertCircle, ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Check, ExternalLink, FileText, HelpCircle, History, Lock, Pencil, Plus, RotateCw, Search, Trash2, X } from 'lucide-react';
 import { api } from '../lib/api';
 import { proxyConfigChanges, wildcardEligible, pathRouteEdit, splitTypedName, type PathRouteEdit, type ProxyConfigUpdate } from '../lib/proxy-config';
 import { accessDraftFromConfig, accessPatch, accessErrors, accessDirtyTabs, accessErrorFromApi, accessErrorTab, accessPasswordFrom, copyAccessFrom, hasAccessSettings, isProtected, type AccessDraft } from '../lib/access';
@@ -14,9 +14,12 @@ import DomainAccessPanel from '../components/DomainAccessPanel';
 import type { Domain, Agent, Server, Zone, Provider, ProxyCapabilities, DNSTakeoverPlan, CertificateInfo, ConfigArtifact } from '../lib/types';
 import { formatRelativeTime, domainFqdn } from '../lib/utils';
 import { cn } from '../lib/cn';
-import { domainServing, effectiveDomainStatus } from '../lib/status';
+import { backendApplies, domainBackend, domainServing, effectiveDomainStatus } from '../lib/status';
 import { describeReason, type ReasonKind } from '../lib/reasons';
-import { refreshAttention } from '../lib/attention';
+import { clockTime, refreshAttention } from '../lib/attention';
+import { activityLink } from '../lib/activity';
+import { agentLogPaths } from '../lib/recovery-ui';
+import LogTailViewer from '../components/LogTailViewer';
 import StatusBadge from '../components/StatusBadge';
 import Modal from '../components/Modal';
 import ConfirmDialog from '../components/ConfirmDialog';
@@ -365,6 +368,11 @@ export default function Domains() {
   const [savedNote, setSavedNote] = useState<{ text: string; at: number } | null>(null);
   const [discardConfirm, setDiscardConfirm] = useState(false);
   const [resetConfirm, setResetConfirm] = useState(false);
+  // The proxy log of the agent serving the open domain, filtered to its host name.
+  const [proxyLog, setProxyLog] = useState<{ agentId: string; agentName: string; path: string; host: string } | null>(null);
+  // Asks before the deprecated API-only path rewrite of the open domain is cleared.
+  const [rewriteConfirm, setRewriteConfirm] = useState(false);
+  const [rewriteClearing, setRewriteClearing] = useState(false);
   // Guards the async manual-config probe against a dialog reopened for another domain.
   const openDomainId = useRef<number | null>(null);
   const [configManual, setConfigManual] = useState(false);
@@ -507,9 +515,12 @@ export default function Domains() {
     else if (srv) target = targetAddress(srv.address, d.port);
     else target = '—';
     if (!d.cert_only && !live && d.proxy_config?.upstream_scheme === 'https') target = `https://${target}`;
-    let status: string = effectiveDomainStatus(d, serving);
+    // An upstream the agent cannot reach, when that is what the status shows.
+    const downBackend = domainBackend(d, getServerInfo);
+    const backend = backendApplies(d, serving, downBackend) ? downBackend : undefined;
+    let status: string = effectiveDomainStatus(d, serving, backend);
     // Backend reasons go through describeReason; our own are already worded.
-    const backendReason = status === 'error' || status === 'degraded' ? d.error_msg || d.dns_error : undefined;
+    const backendReason = !backend && (status === 'error' || status === 'degraded') ? d.error_msg || d.dns_error : undefined;
     let reason = backendReason ? describeReason(t, backendReason, domainReasonKind(d, backendReason)).text : undefined;
     // Central TLS without a certificate serves plain HTTP only: limited, not active.
     const noCert = status === 'active' && usesCentralTLS(d) && (cert?.state === 'missing' || cert?.state === 'pending');
@@ -527,6 +538,13 @@ export default function Domains() {
         ? t('domains.reasonProxyDown', { agent: servingAgent.name })
         : t('domains.reasonAgentOffline', { agent: servingAgent.name });
     }
+    if (backend) {
+      const upstream = targetAddress(getServerInfo(backend.serverId)?.address ?? '', backend.port);
+      reason = backend.path === undefined
+        ? t('domains.backend.down', { target: upstream })
+        : t('domains.backend.routeDown', { path: backend.path, target: upstream });
+      if (backend.since) reason += ` · ${t('banner.since', { time: clockTime(backend.since) })}`;
+    }
     return {
       fqdn: zone ? domainFqdn(d.subdomain, zone) : d.subdomain,
       target,
@@ -535,6 +553,7 @@ export default function Domains() {
       agentName: activeSrv?.agentName ?? srv?.agentName ?? '—',
       servingAgent,
       serving,
+      backend,
       status,
       reason,
       reasonRaw: backendReason,
@@ -923,6 +942,24 @@ export default function Domains() {
     ? domains.find((x) => x.id !== detailDomain.id && x.zone_id === rename.zone && x.subdomain.toLowerCase() === rename.sub.trim().toLowerCase())
     : undefined;
   const renameUnchanged = !!rename && !!detailDomain && rename.sub.trim() === detailDomain.subdomain && rename.zone === detailDomain.zone_id;
+  async function clearPathRewrite() {
+    if (!detailDomain) return;
+    const id = detailDomain.id;
+    setRewriteClearing(true);
+    try {
+      await api.updateDomain(id, { proxy_config: { path_strip: null, path_rewrite: null } });
+      const fresh = await api.getDomain(id).catch(() => null);
+      if (fresh && openDomainId.current === id) setDetailDomain(fresh);
+      setRewriteConfirm(false);
+      toast.success(t('domains.pathRewrite.removed'));
+      fetchData();
+    } catch (err) {
+      toast.error(errMessage(err, t('domains.saveFailed')));
+    } finally {
+      setRewriteClearing(false);
+    }
+  }
+
   // Renames only the name: unsaved edits on the tabs stay drafts.
   async function handleRename() {
     if (!detailDomain || !rename) return;
@@ -1848,13 +1885,21 @@ export default function Domains() {
           const eligible = wildcardEligible(d.subdomain, d.ssl_mode, d.proxy_config?.tls_policy);
           // Not served: servers on other online agents that serve this zone
           // are a way out, as the new target or as a backup.
-          const otherServers = info.status === 'not_served' && info.servingAgent && !d.cert_only
+          const otherServers = info.status === 'not_served' && !info.backend && info.servingAgent && !d.cert_only
             ? serverOptions.filter((s) => s.agent_id !== info.servingAgent!.id && domainServing({ server_id: s.id }, agentOfServer) === 'served'
               && agentServesZone(s.agent_id, d.zone_id))
             : [];
           const canAddBackup = otherServers.length > 0 && editBackups.length < MAX_BACKUPS
             && otherServers.some((s) => !editBackups.some((b) => getServerInfo(b)?.agent_id === s.agent_id));
           const retried = retry && retry.id === d.id && retry.checked ? retry : null;
+          // Set through the API only and deprecated: shown so the route explains itself, never edited here.
+          const pathRewrite = d.cert_only ? '' : [
+            d.proxy_config?.path_strip && t('domains.pathRewrite.strip', { path: d.proxy_config.path_strip }),
+            d.proxy_config?.path_rewrite && t('domains.pathRewrite.rewrite', { path: d.proxy_config.path_rewrite }),
+          ].filter(Boolean).join(', ');
+          // The proxy's log explains a problem, so it is offered only next to one,
+          // and only when the serving agent is connected and reported that file.
+          const proxyLogPath = !d.cert_only && info.servingAgent?.status === 'adopted' ? agentLogPaths(info.servingAgent).proxy : undefined;
           return (
           <div className="space-y-5">
             <div className="space-y-3">
@@ -1868,12 +1913,18 @@ export default function Domains() {
                   <button type="button" onClick={previewTakeover} disabled={takeoverLoading}
                     className="text-xs font-medium text-accent hover:underline disabled:opacity-60">{t('domains.takeoverPreview')}</button>
                 )}
-                {!d.cert_only && (
-                  <Link to={configLink} className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline">
-                    {t('domains.configHistory')}
-                    <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                <span className="ml-auto inline-flex items-center gap-x-3">
+                  <Link to={activityLink('domain', String(d.id))} className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline">
+                    <History className="h-3 w-3" aria-hidden="true" />
+                    {t('domains.history')}
                   </Link>
-                )}
+                  {!d.cert_only && (
+                    <Link to={configLink} className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline">
+                      {t('domains.configHistory')}
+                      <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                    </Link>
+                  )}
+                </span>
               </div>
 
               {problem && (
@@ -1891,7 +1942,7 @@ export default function Domains() {
                     </p>
                   )}
                   <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-sm">
-                    {info.serving !== 'agent_offline' && (
+                    {info.serving !== 'agent_offline' && !info.backend && (
                       <button type="button" onClick={() => handleRetry(d)} disabled={retrying || (!!retry && retry.id === d.id && !retry.checked)} className={cn(actionLink, 'disabled:opacity-60')}>
                         <RotateCw className={cn('h-3.5 w-3.5', (retrying || (!!retry && retry.id === d.id && !retry.checked)) && 'animate-spin')} aria-hidden="true" />
                         {t('domains.retry')}
@@ -1909,10 +1960,21 @@ export default function Domains() {
                         {t('domains.addBackup')}
                       </button>
                     )}
-                    {info.status === 'not_served' && info.servingAgent && (
+                    {info.status === 'not_served' && !info.backend && info.servingAgent && (
                       <Link to={`/agents?agent=${encodeURIComponent(info.servingAgent.name)}`} className={actionLink}>
                         {t('domains.openAgent', { agent: info.servingAgent.name })}
                       </Link>
+                    )}
+                    {info.backend && (
+                      <Link to={`/servers?edit=${encodeURIComponent(info.backend.serverId)}`} className={actionLink}>
+                        {t('domains.backend.openServer', { server: getServerInfo(info.backend.serverId)?.name ?? '' })}
+                      </Link>
+                    )}
+                    {proxyLogPath && info.servingAgent && (
+                      <button type="button" className={actionLink} onClick={() => setProxyLog({ agentId: info.servingAgent!.id, agentName: info.servingAgent!.name, path: proxyLogPath, host: info.fqdn })}>
+                        <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                        {t('logtail.proxyLog')}
+                      </button>
                     )}
                     {info.status !== 'not_served' && cause === 'dns_conflict' && canTakeover && !takeoverPlan && (
                       <button type="button" onClick={previewTakeover} disabled={takeoverLoading} className={actionLink}>{t('domains.takeoverPreview')}</button>
@@ -2100,6 +2162,13 @@ export default function Domains() {
                       </div>
                     </div>
                   </div>
+                )}
+
+                {pathRewrite && (
+                  <p className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-warning-soft px-3 py-2 text-sm text-warning-fg">
+                    <span className="min-w-0 break-words">{t('domains.pathRewrite.set')} <span className="font-mono text-xs">{pathRewrite}</span></span>
+                    <button type="button" onClick={() => setRewriteConfirm(true)} className={actionLink}>{t('common.remove')}</button>
+                  </p>
                 )}
 
                 {/* The proxy config itself is edited on the Config page, which
@@ -2337,6 +2406,22 @@ export default function Domains() {
         title={t('domains.discardTitle')}
         message={t('domains.discardMsg', { tabs: unsavedLabels.map(tabLabel).join(', ') })}
         confirmLabel={t('domains.discardConfirm')}
+        danger
+      />
+
+      {proxyLog && (
+        <LogTailViewer open agentId={proxyLog.agentId} path={proxyLog.path} initialFilter={proxyLog.host}
+          onClose={() => setProxyLog(null)} title={`${t('logtail.proxyLog')} · ${proxyLog.agentName}`} />
+      )}
+
+      <ConfirmDialog
+        open={rewriteConfirm}
+        onClose={() => setRewriteConfirm(false)}
+        onConfirm={clearPathRewrite}
+        loading={rewriteClearing}
+        title={t('domains.pathRewrite.removeTitle')}
+        message={t('domains.pathRewrite.removeMsg')}
+        confirmLabel={t('common.remove')}
         danger
       />
 

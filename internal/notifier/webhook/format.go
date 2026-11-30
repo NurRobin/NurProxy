@@ -130,7 +130,18 @@ var headlines = map[string]string{
 	"adopt":               "%s adopted",
 	"delete":              "%s deleted",
 	"cert_ca_unreachable": "Let's Encrypt is not reachable",
+	"backend_down":        "%s: backend not reachable",
+	"backend_recovered":   "%s: backend reachable again",
 }
+
+// backendNoLongerChecked marks the details of a backend_recovered event that
+// closes an outage whose target is no longer in use (see the orchestrator's
+// backend watch).
+const backendNoLongerChecked = " no longer checked from "
+
+// proxyStopped is the details text of a caddy_state event that reports the
+// built-in proxy as not running.
+const proxyStopped = "caddy_running=false"
 
 // Title is the headline of a notification, e.g. "edge2 is offline" or
 // "app1.example.com: DNS update failed".
@@ -148,6 +159,17 @@ func Title(ev notifier.Event) string {
 			return name + " is back online"
 		}
 		return name + ": status changed"
+	case "caddy_state":
+		if ev.Details == proxyStopped {
+			return "Proxy on " + name + " stopped"
+		}
+		return "Proxy on " + name + " is running again"
+	case "backend_recovered":
+		// The outage ended because the target went out of use, not because
+		// it answered again.
+		if strings.Contains(ev.Details, backendNoLongerChecked) {
+			return name + ": backend no longer checked"
+		}
 	}
 	if h, ok := headlines[ev.Action]; ok {
 		if strings.Contains(h, "%s") {
@@ -162,9 +184,15 @@ func Title(ev notifier.Event) string {
 // is already named in the title.
 func Body(ev notifier.Event) string {
 	var b strings.Builder
-	if ev.Details != "" {
+	switch {
+	case ev.Action == "caddy_state" && ev.Details == proxyStopped:
+		// The details of this event are a flag, not a sentence.
+		b.WriteString("The built-in proxy is not running. Domains on this agent are not served.")
+	case ev.Action == "caddy_state":
+		b.WriteString("The built-in proxy is running again.")
+	case ev.Details != "":
 		b.WriteString(ev.Details)
-	} else {
+	default:
 		b.WriteString(strings.ReplaceAll(ev.Action, "_", " "))
 	}
 	if !ev.Time.IsZero() {
@@ -182,7 +210,9 @@ func IsFailure(ev notifier.Event) bool {
 		return !strings.Contains(ev.Details, "online")
 	}
 	switch action {
-	case "failover", "failover_all_down", "drifted", "drift_detected", "cert_ca_unreachable", "cert_rate_limited":
+	case "caddy_state":
+		return ev.Details == proxyStopped
+	case "failover", "failover_all_down", "drifted", "drift_detected", "cert_ca_unreachable", "cert_rate_limited", "backend_down":
 		return true
 	}
 	return strings.HasSuffix(action, "_failed")

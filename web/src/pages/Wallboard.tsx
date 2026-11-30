@@ -3,7 +3,7 @@ import { CloudOff } from 'lucide-react';
 import { formatRelativeTime } from '../lib/utils';
 import { useTick } from '../lib/usePolling';
 import { useAttention, servingServer } from '../lib/attention';
-import { agentHealth, cannotApply, domainServing, effectiveDomainStatus, healthMeta, type AgentHealth } from '../lib/status';
+import { agentHealth, cannotApply, domainBackend, domainServing, effectiveDomainStatus, healthMeta, type AgentHealth } from '../lib/status';
 import { approveLink, pendingName } from '../lib/recovery-ui';
 import { cn } from '../lib/cn';
 import { AttentionChips } from '../components/StatusBadge';
@@ -18,7 +18,7 @@ const HEALTH_ORDER: Record<AgentHealth, number> = { error: 0, offline: 1, degrad
 
 export default function Wallboard() {
   const { t } = useTranslation();
-  const { agents, domains: stored, serverAgent, attention: a, loaded, lastOk, failing, error } = useAttention();
+  const { agents, domains: stored, serverAgent, servers, attention: a, loaded, lastOk, failing, error } = useAttention();
   useTick(5000);
 
   if (!loaded) return <div className="flex h-[60vh] items-center justify-center text-fg-muted">{t('wallboard.loading')}</div>;
@@ -32,7 +32,8 @@ export default function Wallboard() {
   const pendingAgent = a.pendingAgentId ? agents.find((x) => x.id === a.pendingAgentId) : undefined;
   // What each domain shows: a domain on a down agent is "not served", however its own status reads.
   const byId = new Map(agents.map((x) => [x.id, x]));
-  const domains = stored.map((d) => ({ ...d, status: effectiveDomainStatus(d, domainServing(d, (sid) => byId.get(serverAgent[sid] ?? ''))) }));
+  const serverById = new Map(servers.map((x) => [x.id, x]));
+  const domains = stored.map((d) => ({ ...d, status: effectiveDomainStatus(d, domainServing(d, (sid) => byId.get(serverAgent[sid] ?? '')), domainBackend(d, (sid) => serverById.get(sid))) }));
   // Served, only edits do not arrive: still counted as active.
   const active = count(domains, 'active') + count(domains, 'not_applied');
   // Domains each agent that cannot serve was carrying: what is actually down right now.

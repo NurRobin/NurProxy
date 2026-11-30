@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type MouseEvent } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { Download, KeyRound, MoreHorizontal, RefreshCw, Search, ShieldCheck } from 'lucide-react';
+import { Download, History, KeyRound, MoreHorizontal, RefreshCw, Search, ShieldCheck } from 'lucide-react';
 import { api } from '../lib/api';
 import {
   canRenew, certNeedsAttention, daysLeft, formatDay, formatWhen, isImported, isStagingLeftover, isUntrusted, matchesCertFilter, renewDue, sortCertificates,
@@ -13,6 +13,7 @@ import { cn } from '../lib/cn';
 import CertificateChip from '../components/CertificateChip';
 import { CertErrorCallout, UntrustedLine } from '../components/CertificateSection';
 import { useCertificateDownload, useRenewCertificate } from '../components/useRenewCertificate';
+import { activityLink } from '../lib/activity';
 import ContextMenu, { type MenuState } from '../components/ContextMenu';
 import LoadError from '../components/LoadError';
 import EmptyState from '../components/EmptyState';
@@ -142,10 +143,9 @@ function TrustLine({ cert, onRenew }: { cert: CertificateView; onRenew: (cert: C
   );
 }
 
-/** "⋯" with the row's downloads; only for hosts with a certificate on file. */
+/** "⋯" with the row's history and, for hosts with a certificate on file, its downloads. */
 function RowMenu({ cert, onOpen }: { cert: CertificateView; onOpen: (e: MouseEvent<HTMLButtonElement>, cert: CertificateView) => void }) {
   const { t } = useTranslation();
-  if (!cert.expires_at || cert.domain_ids.length === 0) return null;
   const label = t('certs.actions', { host: cert.host });
   return (
     <Button variant="ghost" size="sm" className="w-8 px-0" aria-label={label} title={label} aria-haspopup="menu"
@@ -158,6 +158,7 @@ function RowMenu({ cert, onOpen }: { cert: CertificateView; onOpen: (e: MouseEve
 export default function Certificates() {
   const { t, i18n } = useTranslation();
   const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
   const [certs, setCerts] = useState<CertificateView[] | null>(null);
   const [loadError, setLoadError] = useState<unknown>(null);
   const [lastOkAt, setLastOkAt] = useState<number | null>(null);
@@ -184,11 +185,16 @@ export default function Certificates() {
     e.stopPropagation();
     const r = e.currentTarget.getBoundingClientRect();
     const id = c.domain_ids[0];
+    const onFile = !!c.expires_at && c.domain_ids.length > 0;
     setMenu({
       x: r.right - 220, y: r.bottom + 4,
       items: [
-        { label: t('certs.downloadChain'), icon: <Download className="h-4 w-4" />, onSelect: () => download(id, c.host, 'fullchain') },
-        { label: t('certs.downloadKeyMenu'), icon: <KeyRound className="h-4 w-4" />, onSelect: () => download(id, c.host, 'key') },
+        ...(onFile ? [
+          { label: t('certs.downloadChain'), icon: <Download className="h-4 w-4" />, onSelect: () => download(id, c.host, 'fullchain') },
+          { label: t('certs.downloadKeyMenu'), icon: <KeyRound className="h-4 w-4" />, onSelect: () => download(id, c.host, 'key') },
+        ] : []),
+        // Certificate events are filed under the host name.
+        { label: t('certs.history'), icon: <History className="h-4 w-4" />, onSelect: () => navigate(activityLink('certificate', c.host)) },
       ],
     });
   };

@@ -106,6 +106,40 @@ export interface SystemInfo {
   version: string;
   /** Absolute data directory; empty for an in-memory database. */
   data_dir: string;
+  /** What a setting is while nothing is stored for it, by key. Absent on older orchestrators. */
+  setting_defaults?: Record<string, string>;
+}
+
+/** One old DNS record the orchestrator still has to delete (GET /dns/cleanups). */
+export interface DNSCleanup {
+  kind: 'agent' | 'domain';
+  id: number;
+  fqdn: string;
+  record_type: string;
+  zone: string;
+  provider: string;
+  /** Today's name of the agent or domain the record belonged to; empty when it is gone. */
+  owner: string;
+  reason: string;
+  attempts: number;
+  last_error: string;
+  queued_at: string;
+}
+
+export interface DNSCleanups {
+  pending: number;
+  failing: number;
+  cleanups: DNSCleanup[];
+}
+
+/** The latest webhook delivery; error fields only while it fails. */
+export interface WebhookDelivery {
+  ok: boolean;
+  at: string;
+  action?: string;
+  error?: string;
+  failing_since?: string;
+  failed_count?: number;
 }
 
 export interface AuditLogResponse {
@@ -149,6 +183,8 @@ export interface WebhookConfig {
   default_events: string[];
   /** Address alerts link back to; empty = no links. */
   dashboard_url?: string;
+  /** null until something was sent with the current URL, format and secret; absent on older orchestrators. */
+  last_delivery?: WebhookDelivery | null;
 }
 
 export interface DomainConfig {
@@ -180,7 +216,6 @@ export const api = {
 
   // Providers
   listProviders: () => request<Provider[]>('/providers'),
-  getProvider: (id: string) => request<Provider>(`/providers/${id}`),
   createProvider: (data: { type: string; name: string; config: unknown }) =>
     request<{ id: string; name: string }>('/providers', { method: 'POST', body: JSON.stringify(data) }),
   updateProvider: (id: string, data: Partial<Provider>) =>
@@ -190,7 +225,6 @@ export const api = {
   deleteProviderWithZones: (id: string) => request<{ message: string }>(`/providers/${id}?with_zones=true`, { method: 'DELETE' }),
   testProvider: (data: { type: string; config: unknown }) =>
     request<{ valid: boolean; message: string; zones?: TestProviderZone[] }>('/providers/test', { method: 'POST', body: JSON.stringify(data) }),
-  listProviderZones: (id: string) => request<Zone[]>(`/providers/${id}/zones`),
 
   // Zones
   listAllZones: () => request<Zone[]>('/zones'),
@@ -408,6 +442,7 @@ export const api = {
     request<APIKeyInfo & { api_key: string }>('/api-keys', { method: 'POST', body: JSON.stringify({ name }) }),
   deleteAPIKey: (id: number) => request<{ message: string }>(`/api-keys/${id}`, { method: 'DELETE' }),
   systemInfo: () => request<SystemInfo>('/system'),
+  listDNSCleanups: () => request<DNSCleanups>('/dns/cleanups'),
 
   // Sessions: logout (above) ends this browser only; this ends every device.
   logoutAll: () => request<{ message: string }>('/auth/logout-all', { method: 'POST' }),

@@ -1,6 +1,6 @@
 # MCP Server (AI-driven management)
 > **Scope:** the optional Model Context Protocol endpoint that lets AI tools drive NurProxy (inspect agents/servers, manage domains) over a single JSON-RPC 2.0 HTTP endpoint — enablement, auth, rate limiting, protocol handshake, and every tool.
-> **Code:** `internal/orchestrator/mcp/server.go`, `internal/orchestrator/mcp/jsonrpc.go`, mount in `cmd/nurproxy/main.go:157-161`, settings/api-key endpoints in `internal/orchestrator/api/system.go` + `internal/orchestrator/api/server.go:224-227`, audit source `internal/shared/models/models.go:402`.
+> **Code:** `internal/orchestrator/mcp/server.go`, `internal/orchestrator/mcp/jsonrpc.go`, mount in `cmd/nurproxy/main.go:157-161`, settings endpoints in `internal/orchestrator/api/system.go`, API keys in `internal/orchestrator/api/api_keys.go`, audit source `internal/shared/models/models.go:402`.
 > **Coverage legend:** D = coverable dry, R = needs a real run.
 
 ## Prerequisites
@@ -128,7 +128,7 @@ curl -s -X POST "$BASE/mcp" -H "Authorization: Bearer $KEY" \
 ```
 **Pass:** No/wrong token → `401` + `WWW-Authenticate: Bearer`; correct token → JSON-RPC 200. (Regression guard: `TestUnauthorized`, `server_test.go:100-110`.)
 **Coverage:** D.
-**Pitfalls:** Uses the **same** `admin_api_key` as the REST API — it is not a separate MCP key. If the key is revoked (`DELETE /api/v1/api-key`, which empties the setting, `system.go:101-107`), MCP returns 401 even while enabled. Token comparison is `subtle.ConstantTimeCompare`.
+**Pitfalls:** Uses the **same** API keys as the REST API — there is no separate MCP key. If the key is revoked (`DELETE /api/v1/api-keys/{id}`; the deprecated `DELETE /api/v1/api-key` revokes `default`), MCP returns 401 even while enabled. Token comparison is `subtle.ConstantTimeCompare`.
 
 ### Rate limit on failed auth
 **Must:** Failed auth attempts are throttled per client IP: 10 fails per 15 min locks the IP out for 15 min, returning **429** with a `Retry-After` header (seconds). A successful auth resets the counter (`server.go:43-44, 90-102`). IP is keyed on `RemoteAddr`, not `X-Forwarded-For` (`server.go:72-77`).

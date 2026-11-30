@@ -62,7 +62,7 @@ export function useNavBadges(): Record<string, NavBadgeInfo> {
       count: serverCount,
       tone: n('backends-down') > 0 ? 'danger' : 'warning',
       label: join([
-        n('backends-down') > 0 && t('attention.backendsDown', { count: a.backendsDown }),
+        n('backends-down') > 0 && [t('attention.backendsDown', { count: a.backendsDown }), a.backendDownDomains > 0 && t('servers.domainCount', { count: a.backendDownDomains })].filter(Boolean).join(' · '),
         n('discovery') > 0 && t('attention.discoveryFailing', { count: a.discoveryFailing }),
       ]),
     };
@@ -96,7 +96,7 @@ export function useNavBadges(): Record<string, NavBadgeInfo> {
   }
 
   // Problems, not records: two failing DNS cleanups are one thing to fix.
-  const settingsCount = n('acme-email') + n('dns-cleanup');
+  const settingsCount = n('acme-email') + n('dns-cleanup') + n('notifications');
   if (settingsCount > 0) {
     badges['/settings'] = {
       count: settingsCount,
@@ -104,6 +104,7 @@ export function useNavBadges(): Record<string, NavBadgeInfo> {
       label: join([
         n('acme-email') > 0 && t('attention.noAcmeEmail'),
         n('dns-cleanup') > 0 && t('attention.dnsCleanupFailing', { count: a.dnsCleanupFailing }),
+        n('notifications') > 0 && t('attention.notifyFailing'),
       ]),
     };
   }

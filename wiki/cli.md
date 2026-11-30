@@ -105,10 +105,24 @@ hidden input unless `--password` is given. See
 ### apikey
 
 ```bash
-nurproxy apikey show                        # whether a key exists (masked)
-nurproxy apikey create                      # (re)generate — shown once
-nurproxy apikey revoke
+nurproxy apikey list                        # name, preview, created, last used
+nurproxy apikey create --name ci            # a named key, shown once
+nurproxy apikey create                      # the key "default"; replaces its secret if it exists
+nurproxy apikey revoke ci                   # revoke one key by name
+nurproxy apikey revoke                      # revoke "default"
+nurproxy apikey show                        # whether "default" exists, and its preview
 ```
+
+With `list`, `--json` prints the answer of `/api/v1/api-keys` unchanged.
+`apikey show --json` keeps the shape it always had, `{"exists": …,
+"masked": "…"}` for the `default` key, plus `key_count` (how many named keys
+exist) on orchestrators that have named keys. A name that is
+taken is refused; revoke the key first or pick another name. Only `default`
+is replaced in place, so scripts that call `apikey create` keep working.
+
+Against an orchestrator of 0.6 or older, which has one unnamed key, the
+commands use its `/api/v1/api-key` endpoints instead; `--name` and a name
+for `revoke` are refused there with a message that says why.
 
 ### provider
 

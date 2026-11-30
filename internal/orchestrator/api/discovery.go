@@ -46,10 +46,13 @@ type discoverySourceResponse struct {
 	Candidates int `json:"candidates"`
 	Imported   int `json:"imported"`
 	Missing    int `json:"missing"`
+	// Warnings are the non-fatal problems of the last successful run, e.g.
+	// a cluster node that was offline. Never nil.
+	Warnings []string `json:"warnings"`
 }
 
 func (s *Server) sourceResponse(src *models.DiscoverySource) discoverySourceResponse {
-	resp := discoverySourceResponse{DiscoverySource: *src, TypeName: src.Type, Settings: map[string]any{}}
+	resp := discoverySourceResponse{DiscoverySource: *src, TypeName: src.Type, Settings: map[string]any{}, Warnings: []string{}}
 	resp.Config = ""
 	if d, err := s.discovery.Discoverer(src.Type); err == nil {
 		resp.TypeName = d.Info().Name
@@ -59,6 +62,9 @@ func (s *Server) sourceResponse(src *models.DiscoverySource) discoverySourceResp
 	if v, err := s.discovery.View(src.ID); err == nil {
 		resp.Candidates = len(v.Candidates)
 		resp.Missing = len(v.Missing)
+		if v.Warnings != nil {
+			resp.Warnings = v.Warnings
+		}
 		for _, c := range v.Candidates {
 			if c.ServerID != "" {
 				resp.Imported++

@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { ChevronRight, CircleAlert, Search, TriangleAlert, X } from 'lucide-react';
 import { api } from '../lib/api';
-import { effectiveAction, groupActivity, isAccess, severityOf, sinceFor, type ActivityGroup, type Severity } from '../lib/activity';
+import { apiKeyName, backendEvent, effectiveAction, groupActivity, isAccess, severityOf, sinceFor, type ActivityGroup, type Severity } from '../lib/activity';
 import { latestOnly } from '../lib/latest';
 import type { AuditLogEntry } from '../lib/types';
 import { usePolling, useTick } from '../lib/usePolling';
@@ -201,6 +201,9 @@ function rawDetails(t: TFunction, e: AuditLogEntry): string {
   if (cert !== undefined) return cert;
   if (!d || d === e.entity_name || changeText(t, e) || serverAgent(e) || importSource(e)) return '';
   if (e.action === 'status_change' || e.action === 'caddy_state') return '';
+  // The line already names port and agent; what is left is why the connection failed.
+  const backend = backendEvent(e);
+  if (backend) return backend.error ?? '';
   return d;
 }
 
@@ -217,7 +220,13 @@ function eventText(t: TFunction, group: ActivityGroup, name: string | undefined)
   const subject = subjectText(t, e, name);
   const source = importSource(e);
   if (source) return t('activity.ev.server.imported', { name: subject, source });
+  const backend = backendEvent(e);
+  if (backend) {
+    const line = t(`activity.ev.server.${e.action}`, { name: subject, port: backend.port, agent: backend.agent });
+    return backend.downFor ? `${line} · ${t('activity.ev.server.downFor', { duration: backend.downFor })}` : line;
+  }
   let action = effectiveAction(e);
+  if (e.action === 'backend_down' || e.action === 'backend_recovered') return `${subject}: ${t(`overview.event.${action}`)}`;
   if (action === 'cert_renew_requested' && group.entries.some((x) => x.action === 'renewed' || x.action === 'cert_issued')) action = 'renewed_manual';
   const text = t([`activity.ev.${e.entity_type}.${action}`, `activity.ev.${action}`], { name: subject, defaultValue: '' });
   if (text) return text;
@@ -245,8 +254,15 @@ function absTime(iso: string) {
   return formatDateTime(iso);
 }
 
+/** The channel an entry came through, with the key's name for the API ("API · ci"). */
+function sourceLabel(t: TFunction, e: AuditLogEntry): string {
+  const label = t(`overview.source.${e.source}`, { defaultValue: e.source });
+  const key = apiKeyName(e);
+  return key ? `${label} · ${key}` : label;
+}
+
 /** One single entry behind a group: what happened, to what, when, from where, and the raw details. */
-function EntryLine({ entry: e, name }: { entry: AuditLogEntry; name?: string }) {
+function EntryLine({ entry: e, name, onSource }: { entry: AuditLogEntry; name?: string; onSource?: (source: string) => void }) {
   const { t } = useTranslation();
   const action = effectiveAction(e);
   const change = changeText(t, e);
@@ -262,7 +278,12 @@ function EntryLine({ entry: e, name }: { entry: AuditLogEntry; name?: string }) 
         <span className="font-medium text-fg">{t(`overview.event.${action}`, { defaultValue: humanize(action) })}</span>
         <span>{subject}{change ? `: ${change}` : ''}</span>
         <span>· {new Date(e.created_at).toLocaleTimeString()}</span>
-        {e.source && <span>· {t(`overview.source.${e.source}`, { defaultValue: e.source })}</span>}
+        {e.source && (
+          <span>· {onSource ? (
+            <button type="button" onClick={() => onSource(e.source!)} title={t('activity.bySource.filter')}
+              className="rounded underline decoration-border-strong underline-offset-2 hover:text-fg">{sourceLabel(t, e)}</button>
+          ) : sourceLabel(t, e)}</span>
+        )}
       </p>
       {raw && <p className="mt-0.5 break-words font-mono text-[11px] text-fg-muted">{raw}</p>}
     </li>
@@ -270,7 +291,7 @@ function EntryLine({ entry: e, name }: { entry: AuditLogEntry; name?: string }) 
 }
 
 /** One row per thing that happened; the single entries behind it unfold below. */
-export function ActivityRow({ group }: { group: ActivityGroup }) {
+export function ActivityRow({ group, onSource }: { group: ActivityGroup; onSource?: (source: string) => void }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const { primary, entries, severity, tone, link, parts, extra, repeats } = group;
@@ -313,7 +334,7 @@ export function ActivityRow({ group }: { group: ActivityGroup }) {
       </div>
       {open && (
         <ul className="ml-8 mt-2 space-y-1.5 border-l border-border pl-3">
-          {entries.map((e) => <EntryLine key={e.id} entry={e} name={group.name} />)}
+          {entries.map((e) => <EntryLine key={e.id} entry={e} name={group.name} onSource={onSource} />)}
         </ul>
       )}
     </li>
@@ -333,6 +354,7 @@ export default function Activity() {
   const entityType = params.get('entity_type') ?? '';
   const entityId = params.get('entity_id') ?? '';
   const q = params.get('q') ?? '';
+  const source = params.get('source') ?? '';
   const [search, setSearch] = useState(q);
 
   const [entries, setEntries] = useState<AuditLogEntry[]>([]);
@@ -374,8 +396,9 @@ export default function Activity() {
     else if (TYPES[type]) p.entity_type = TYPES[type].join(',');
     if (entityId) p.entity_id = entityId;
     if (q) p.q = q;
+    if (source) p.source = source;
     return p;
-  }, [problems, type, entityType, entityId, q]);
+  }, [problems, type, entityType, entityId, q, source]);
 
   // A new filter starts from the first page again.
   const queryKey = `${JSON.stringify(query)} ${range}`;
@@ -411,7 +434,7 @@ export default function Activity() {
   const loadingMore = loaded && entries.length < Math.min(wanted, total);
 
   const groups = useMemo(() => groupActivity(entries), [entries]);
-  const filtered = problems || !!type || !!range || !!q || !!entityId;
+  const filtered = problems || !!type || !!range || !!q || !!entityId || !!source;
   const objectName = entityId ? (entries.find((e) => e.entity_id === entityId && e.entity_name)?.entity_name ?? entityId) : '';
 
   const clearAll = () => { setSearch(''); setParams(new URLSearchParams(), { replace: true }); };
@@ -445,14 +468,24 @@ export default function Activity() {
         </div>
       </div>
 
-      {entityId && (
-        <p className="flex items-center gap-2 text-sm text-fg-muted">
-          <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft px-2.5 py-0.5 font-medium text-accent">
-            {t('activity.only', { name: objectName })}
-            <button type="button" onClick={() => patchParams({ entity_id: '', entity_type: '' })} aria-label={t('activity.clearObject')} className="-mr-1 rounded-full p-0.5 hover:bg-accent/10">
-              <X className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          </span>
+      {(entityId || source) && (
+        <p className="flex flex-wrap items-center gap-2 text-sm text-fg-muted">
+          {entityId && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft px-2.5 py-0.5 font-medium text-accent">
+              {t('activity.only', { name: objectName })}
+              <button type="button" onClick={() => patchParams({ entity_id: '', entity_type: '' })} aria-label={t('activity.clearObject')} className="-mr-1 rounded-full p-0.5 hover:bg-accent/10">
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </span>
+          )}
+          {source && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft px-2.5 py-0.5 font-medium text-accent">
+              {t('activity.bySource.chip', { source: t(`overview.source.${source}`, { defaultValue: source }) })}
+              <button type="button" onClick={() => setParam('source', '')} aria-label={t('activity.bySource.clear')} className="-mr-1 rounded-full p-0.5 hover:bg-accent/10">
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </span>
+          )}
         </p>
       )}
 
@@ -475,7 +508,7 @@ export default function Activity() {
           ) : (
             <div className={cn('overflow-hidden rounded-xl border border-border bg-surface shadow-card', error != null && 'opacity-60')}>
               <ul className="divide-y divide-border">
-                {groups.map((g) => <ActivityRow key={g.key} group={g} />)}
+                {groups.map((g) => <ActivityRow key={g.key} group={g} onSource={(src) => setParam('source', src)} />)}
               </ul>
               {entries.length < total && entries.length < MAX && (
                 <button
