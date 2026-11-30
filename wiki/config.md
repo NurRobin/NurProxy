@@ -34,6 +34,40 @@ until the agent sends the content, only Overwrite is possible.
 With **Overwrite host changes automatically** on an agent, its host edits are
 replaced right away instead of waiting for you.
 
+## When configs are sent to an agent
+
+A change (a domain edit, a renewed certificate, a reset) is sent to the
+serving agent right away. Apart from that, an agent is only sent its configs
+again when something says it needs them:
+
+- its heartbeat (every 30 seconds) names a different version of its configs
+  than the orchestrator expects, for example after the agent restarted or a
+  push got lost;
+- it found a certificate or config file of its own missing on the host;
+- a config drifted (see above) or an operator action asked for it;
+- a domain on it is not active yet, or a config waits for or failed its apply.
+  A failure that repeats unchanged is retried after 1, 2, 4, 8 and then every
+  15 minutes; any change or a retry from the dashboard sends it at once;
+- nothing was sent for `route_resync_interval` seconds (default 1800). This
+  full sync catches what no heartbeat shows, such as a root-owned certificate
+  removed on a host where the privileged helper writes them.
+
+Agents older than this behaviour, and agents during the first heartbeat after
+an orchestrator restart, get their configs on every reconcile cycle as
+before.
+
+`route_resync_interval` is set through the API or the CLI only:
+
+```bash
+nurproxy settings set route_resync_interval 300   # full sync every 5 minutes
+nurproxy settings set route_resync_interval 0     # every cycle, the old behaviour
+```
+
+A value of 0, or one at or below `reconciler_interval`, sends every agent its
+configs on every cycle again, without a restart. "Last synced" on a domain
+stays current either way: it shows when the agent last confirmed its configs,
+by its apply or its heartbeat.
+
 ## Restore an older version
 
 **Restore this version** in the history pushes that version's content again.

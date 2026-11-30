@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   running again" and "backend not reachable / reachable again". A selection
   you chose yourself is not changed; tick the new events there if you want
   them.
+- Upgrade the orchestrator before the agents: it then pushes changed
+  configuration only (see Changed). To start carefully, set
+  `nurproxy settings set route_resync_interval 300` and raise it later; 0
+  restores the push on every cycle at any time.
 
 ### Added
 
@@ -51,6 +55,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The orchestrator no longer sends every agent its full configuration on
+  every reconcile cycle. An agent reports in its heartbeat which version it
+  applied and whether certificate or config files went missing on its host;
+  it is sent its configuration when that differs, when something changed,
+  while one of its domains is not active, and otherwise every
+  `route_resync_interval` seconds (default 1800, API/CLI only; 0 restores the
+  push on every cycle). In an idle installation that leaves no pushes, ACKs
+  or helper runs between those full syncs. A failure that repeats unchanged
+  is retried after 1, 2, 4, 8 and then 15 minutes instead of every cycle.
+  Agents without the feature are pushed every cycle as before. Upgrade the
+  orchestrator first; a new agent at an old orchestrator behaves as before.
+- Agents write certificate files only when their content changed, read
+  managed config files for drift only when they changed on disk, and log one
+  summary line per push instead of one line per certificate.
 - `caddy_state` is no longer written for agents that manage an existing
   nginx or Apache, where the built-in proxy is off on purpose.
 - An unmanaged route on an agent is written to the activity log once, not on
