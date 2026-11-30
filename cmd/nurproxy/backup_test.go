@@ -514,3 +514,26 @@ func copyFile(src, dst string) error {
 	}
 	return os.WriteFile(dst, b, 0600)
 }
+
+func TestDBVacuumKeepsData(t *testing.T) {
+	dir, marker := seedDataDir(t)
+	res, err := vacuumDataDir(dir)
+	if err != nil || !res.Ran || res.AfterBytes <= 0 {
+		t.Fatalf("vacuum = %+v, %v", res, err)
+	}
+	key, err := os.ReadFile(filepath.Join(dir, encryptionKeyName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(filepath.Join(dir, dbFileName), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if got, err := database.GetSetting("backup_marker"); err != nil || got != marker {
+		t.Errorf("marker after vacuum = %q, %v", got, err)
+	}
+	if _, err := vacuumDataDir(t.TempDir()); err == nil {
+		t.Error("vacuum of a directory without a database succeeded")
+	}
+}

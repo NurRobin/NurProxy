@@ -213,6 +213,7 @@ func TestSystemInfo_ReportsDataDir(t *testing.T) {
 		"failover_failback":       strconv.FormatBool(failover.LoadPolicy(emptySettings{}).Failback),
 		"failover_failback_delay": strconv.Itoa(int(failover.LoadPolicy(emptySettings{}).FailbackAfter.Seconds())),
 		"failover_settle":         strconv.Itoa(int(failover.LoadPolicy(emptySettings{}).Settle.Seconds())),
+		"audit_retention_days":    strconv.Itoa(db.DefaultAuditRetentionDays),
 	}
 	if len(info.SettingDefaults) != len(want) {
 		t.Errorf("setting_defaults = %v, want %v", info.SettingDefaults, want)

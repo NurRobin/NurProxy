@@ -1028,6 +1028,29 @@ var migrations = []string{
 	ALTER TABLE discovery_sources ADD COLUMN last_result_at TEXT NOT NULL DEFAULT '';
 	UPDATE discovery_sources SET last_result_at = last_run_at WHERE last_error = '' AND last_result <> '';
 	`,
+
+	// Migration 48: audit retention. One-time cleanup of the routine rows that
+	// are no longer written: every managed apply grant and success (the
+	// execution itself stays in managed_apply_executions), and repeated
+	// apply_failed rows, of which the first and last per artifact and error
+	// text remain. managed_apply_executions keeps at most 32 rows per agent
+	// (maxManagedApplyExecutionsPerAgent), always with the current one and the
+	// newest receipted one. The indexes serve the activity page's order and
+	// count and the per-object lookups of the audit log.
+	`
+	DELETE FROM audit_log WHERE entity_type = 'managed_apply' AND action IN ('grant_issued', 'succeeded');
+	DELETE FROM audit_log WHERE entity_type = 'config_artifact' AND action = 'apply_failed' AND id NOT IN (
+		SELECT MIN(id) FROM audit_log WHERE entity_type = 'config_artifact' AND action = 'apply_failed' GROUP BY entity_id, details
+		UNION ALL
+		SELECT MAX(id) FROM audit_log WHERE entity_type = 'config_artifact' AND action = 'apply_failed' GROUP BY entity_id, details);
+	DELETE FROM managed_apply_executions WHERE is_current = 0
+		AND rowid IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (
+			PARTITION BY agent_id ORDER BY intent_received_at DESC) AS n FROM managed_apply_executions) WHERE n > 32)
+		AND rowid NOT IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (
+			PARTITION BY agent_id ORDER BY receipt_received_at DESC) AS n FROM managed_apply_executions WHERE signed_receipt != '') WHERE n = 1);
+	CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at, id);
+	CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity_type, entity_id, id);
+	`,
 }
 
 // migrationRestrictParentFKs is the placeholder text of the migration that
