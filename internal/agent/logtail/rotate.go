@@ -15,7 +15,7 @@ const (
 	DefaultBackups = 3
 
 	// AgentLogName and ProxyLogName are the file names of the logs the built-in
-	// agent writes for itself and for its bundled Caddy. The dashboard recognises
+	// agent writes for itself and for its bundled Caddy. The dashboard recognizes
 	// them by these names among the agent's reported log paths, so keep them stable.
 	AgentLogName = "nurproxy-agent.log"
 	ProxyLogName = "caddy.log"

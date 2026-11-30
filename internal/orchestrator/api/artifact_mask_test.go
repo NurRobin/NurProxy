@@ -320,10 +320,10 @@ func TestArtifactEdit_validatesWithCurrentBackend(t *testing.T) {
 		wantCode    int
 		wantBackend string
 	}{
-		{"existing nginx, labelled caddy: nginx text accepted", "existing", "caddy", nginxText, http.StatusOK, "nginx"},
-		{"existing nginx, labelled caddy: broken nginx refused", "existing", "caddy", "server {\n listen 80;\n", http.StatusBadRequest, "nginx"},
-		{"built-in, labelled nginx: route JSON accepted", "built-in", "nginx", caddyRoute, http.StatusOK, "caddy"},
-		{"built-in, labelled nginx: nginx text refused", "built-in", "nginx", nginxText, http.StatusBadRequest, "caddy"},
+		{"existing nginx, labeled caddy: nginx text accepted", "existing", "caddy", nginxText, http.StatusOK, "nginx"},
+		{"existing nginx, labeled caddy: broken nginx refused", "existing", "caddy", "server {\n listen 80;\n", http.StatusBadRequest, "nginx"},
+		{"built-in, labeled nginx: route JSON accepted", "built-in", "nginx", caddyRoute, http.StatusOK, "caddy"},
+		{"built-in, labeled nginx: nginx text refused", "built-in", "nginx", nginxText, http.StatusBadRequest, "caddy"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

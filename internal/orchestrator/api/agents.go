@@ -65,7 +65,7 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		models.Agent
 		Zones []models.Zone `json:"zones"`
 		// OpenIssues counts unresolved error/critical recovery diagnostics, so the
-		// list can colour an agent that is online but has something broken.
+		// list can color an agent that is online but has something broken.
 		OpenIssues int `json:"open_issues"`
 	}
 	resp := make([]agentResponse, len(agents))

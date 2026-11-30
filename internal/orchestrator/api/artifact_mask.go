@@ -511,11 +511,12 @@ func checkBalancedBraces(content string) error {
 		switch {
 		case comment:
 		case quote != 0:
-			if escaped {
+			switch {
+			case escaped:
 				escaped = false
-			} else if c == '\\' {
+			case c == '\\':
 				escaped = true
-			} else if c == quote {
+			case c == quote:
 				quote = 0
 			}
 		case c == '#':

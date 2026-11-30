@@ -708,9 +708,9 @@ func promptNewPassword(in *os.File, out io.Writer) (string, error) {
 	}
 	r := bufio.NewReader(in)
 	read := func(prompt string) (string, error) {
-		fmt.Fprint(out, prompt)
+		_, _ = fmt.Fprint(out, prompt)
 		line, err := r.ReadString('\n')
-		fmt.Fprintln(out)
+		_, _ = fmt.Fprintln(out)
 		if err != nil && line == "" {
 			return "", errors.New("no password given")
 		}

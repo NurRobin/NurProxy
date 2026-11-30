@@ -102,22 +102,22 @@ func checkReachable(rawURL string) bool {
 func probeOrchestrator(w io.Writer, client *http.Client, rawURL string) bool {
 	resp, err := client.Get(rawURL)
 	if err != nil {
-		fmt.Fprintf(w, "! could not reach %s from this server (%v)\n", rawURL, err)
-		fmt.Fprintln(w, "  The orchestrator URL must be reachable FROM THIS machine, not just your browser.")
-		fmt.Fprintln(w, "  Continuing anyway; if the agent never appears in the dashboard, this is why.")
+		_, _ = fmt.Fprintf(w, "! could not reach %s from this server (%v)\n", rawURL, err)
+		_, _ = fmt.Fprintln(w, "  The orchestrator URL must be reachable FROM THIS machine, not just your browser.")
+		_, _ = fmt.Fprintln(w, "  Continuing anyway; if the agent never appears in the dashboard, this is why.")
 		return false
 	}
 	_ = resp.Body.Close()
-	fmt.Fprintf(w, "✓ reached %s (HTTP %d)\n", rawURL, resp.StatusCode)
+	_, _ = fmt.Fprintf(w, "✓ reached %s (HTTP %d)\n", rawURL, resp.StatusCode)
 	return true
 }
 
 // printApproveHint is the closing line of setup and install: the agent only
 // starts serving once an admin approves it in the dashboard.
 func printApproveHint(w io.Writer) {
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "The agent is starting and will register with the orchestrator.")
-	fmt.Fprintln(w, "Open the dashboard and approve (adopt) it to finish.")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "The agent is starting and will register with the orchestrator.")
+	_, _ = fmt.Fprintln(w, "Open the dashboard and approve (adopt) it to finish.")
 }
 
 // unitInstalled reports whether a nurproxy-agent service unit already exists
