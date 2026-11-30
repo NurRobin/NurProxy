@@ -270,7 +270,7 @@ func decodeSessionKey(encoded string) ([]byte, bool) {
 
 // Handler returns the mux wrapped with middleware.
 func (s *Server) Handler() http.Handler {
-	return loggingMiddleware(corsMiddleware(s.mux), os.Getenv("NP_LOG_REQUESTS") == "all")
+	return loggingMiddleware(compressMiddleware(corsMiddleware(s.mux)), os.Getenv("NP_LOG_REQUESTS") == "all")
 }
 
 func (s *Server) registerRoutes() {

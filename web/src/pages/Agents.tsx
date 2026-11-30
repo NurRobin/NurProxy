@@ -46,6 +46,10 @@ const EYEBROW = 'font-sans text-xs font-semibold uppercase tracking-wide text-fg
 // The list gets a filter field once it no longer fits on a screen or two.
 const SEARCH_THRESHOLD = 8;
 
+/** Agent list and rollout poll; zones and domains are refreshed every RELATED_POLL_MS. */
+const AGENT_POLL_MS = 5_000;
+const RELATED_POLL_MS = 30_000;
+
 // Problem filters of the list, also reachable as /agents?status=<filter>.
 const PROBLEM_FILTERS: AgentProblem[] = ['offline', 'error', 'degraded', 'outdated'];
 
@@ -109,14 +113,22 @@ export default function Agents() {
     return () => { active = false; };
   }, []);
 
-  const fetchData = useCallback(async () => {
+  // Zones and domains only feed names and counts here and rarely change, so
+  // the 5 s poll fetches them every 30 s; actions on the page reload all.
+  const relatedLoadedAt = useRef(0);
+  const load = useCallback(async (withRelated: boolean) => {
     try {
-      const [a, z, d, r] = await Promise.all([
-        api.listAgents(), api.listAllZones(), api.listDomains(),
+      const [a, r, related] = await Promise.all([
+        api.listAgents(),
         // The rollout panel is secondary: a failure here must not hide the agent list.
         api.getUpgradeRollout().then((res) => res.rollout).catch(() => null),
+        withRelated ? Promise.all([api.listAllZones(), api.listDomains()]) : null,
       ]);
-      setAgents(a); setZones(z); setDomains(d); setRollout(r);
+      setAgents(a); setRollout(r);
+      if (related) {
+        setZones(related[0]); setDomains(related[1]);
+        relatedLoadedAt.current = Date.now();
+      }
       setLoadError(null); setRefreshFailed(false); setLastLoadedAt(new Date().toISOString());
     } catch (err) {
       // No toast: this runs every few seconds, and the page itself says so.
@@ -126,12 +138,14 @@ export default function Agents() {
       setLoading(false);
     }
   }, []);
+  const fetchData = useCallback(() => load(true), [load]);
+  const poll = useCallback(() => load(Date.now() - relatedLoadedAt.current >= RELATED_POLL_MS), [load]);
 
   // Poll instead of fetching once: an agent's health, live proxy mode, and
   // detection change out-of-band (e.g. a §19 hot-switch flips it to existing,
   // or a permission grant clears an error). Polling makes the detail view
   // reflect those without a full page reload. Pauses while the tab is hidden.
-  usePolling(fetchData, 5000);
+  usePolling(poll, AGENT_POLL_MS);
 
   const loadServers = useCallback(async (agentId: string) => {
     try {

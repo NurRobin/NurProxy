@@ -1,0 +1,45 @@
+// The wiki pages as raw Markdown, split from wiki.ts so they load only when help opens.
+import gettingStarted from '../../../wiki/getting-started.md?raw';
+import cloudflareToken from '../../../wiki/cloudflare-token.md?raw';
+import agentReachability from '../../../wiki/agent-reachability.md?raw';
+import dnsModes from '../../../wiki/dns-modes.md?raw';
+import domainsDoc from '../../../wiki/domains.md?raw';
+import failoverDoc from '../../../wiki/failover.md?raw';
+import agentsDoc from '../../../wiki/agents.md?raw';
+import agentUpgrades from '../../../wiki/agent-upgrades.md?raw';
+import existingProxies from '../../../wiki/existing-proxies.md?raw';
+import existingProxyPermissions from '../../../wiki/existing-proxy-permissions.md?raw';
+import security from '../../../wiki/security.md?raw';
+import glossary from '../../../wiki/glossary.md?raw';
+import serversDoc from '../../../wiki/servers.md?raw';
+import serverDiscovery from '../../../wiki/server-discovery.md?raw';
+import troubleshooting from '../../../wiki/troubleshooting.md?raw';
+import cli from '../../../wiki/cli.md?raw';
+import notifications from '../../../wiki/notifications.md?raw';
+import backup from '../../../wiki/backup.md?raw';
+import certificates from '../../../wiki/certificates.md?raw';
+import activityDoc from '../../../wiki/activity.md?raw';
+
+/** Markdown source by topic slug. */
+export const WIKI_CONTENT: Record<string, string> = {
+  'getting-started': gettingStarted,
+  'cloudflare-token': cloudflareToken,
+  'agents': agentsDoc,
+  'servers': serversDoc,
+  'domains': domainsDoc,
+  'certificates': certificates,
+  'dns-modes': dnsModes,
+  'failover': failoverDoc,
+  'agent-upgrades': agentUpgrades,
+  'server-discovery': serverDiscovery,
+  'existing-proxies': existingProxies,
+  'existing-proxy-permissions': existingProxyPermissions,
+  'activity': activityDoc,
+  'notifications': notifications,
+  'security': security,
+  'backup': backup,
+  'cli': cli,
+  'glossary': glossary,
+  'agent-reachability': agentReachability,
+  'troubleshooting': troubleshooting,
+};

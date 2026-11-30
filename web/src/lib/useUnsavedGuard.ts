@@ -14,6 +14,15 @@ interface GuardContextValue {
 
 const GuardContext = createContext<GuardContextValue | null>(null);
 
+// Every guard that holds unsaved edits right now, wherever it renders (also
+// outside the provider), for code that runs outside React.
+const dirtyGuards = new Set<string>();
+
+/** True while any form on screen holds unsaved edits. */
+export function hasUnsavedEdits(): boolean {
+  return dirtyGuards.size > 0;
+}
+
 /**
  * The one navigation blocker of the authenticated app. React Router supports a
  * single active blocker per router, so every useUnsavedGuard registers here and
@@ -85,6 +94,11 @@ export function useUnsavedGuard(dirty: boolean) {
   const entry = useRef<GuardEntry>({ dirty });
 
   useEffect(() => { entry.current.dirty = dirty; }, [dirty]);
+  useEffect(() => {
+    if (!dirty) return;
+    dirtyGuards.add(id);
+    return () => { dirtyGuards.delete(id); };
+  }, [dirty, id]);
 
   const register = ctx?.register;
   useEffect(() => register?.(id, entry.current), [register, id]);

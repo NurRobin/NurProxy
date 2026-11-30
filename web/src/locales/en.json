@@ -2389,6 +2389,11 @@
     "serverSaid": "Server error: {{detail}}",
     "dashboard": "The dashboard"
   },
+  "chunk": {
+    "failed": "This part of the dashboard could not be loaded. If NurProxy was just updated, reloading the page fixes it.",
+    "reload": "Reload page",
+    "helpFailed": "The help pages could not be loaded."
+  },
   "notFound": {
     "title": "Page not found",
     "home": "Go to the Overview"
