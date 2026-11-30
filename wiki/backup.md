@@ -77,6 +77,26 @@ A backup from an older NurProxy is migrated on the next start.
 `nurproxy db version --data-dir DIR` shows the schema version of a data
 directory and whether the binary is newer or older than it.
 
+## Database size
+
+The activity log is the largest part of the database. It keeps 90 days by
+default ([Activity](activity.md#how-long-entries-are-kept)); the stored
+records of root helper applies keep the newest 32 per agent.
+
+Deleted rows leave free space inside the file. The orchestrator gives it back
+by itself: a little after each daily cleanup, and in one go at start when more
+than half of a file larger than 16 MB is free. To do it by hand:
+
+```bash
+sudo systemctl stop nurproxy          # optional, avoids waiting for writes
+sudo nurproxy db vacuum --data-dir /var/lib/nurproxy
+sudo systemctl start nurproxy
+```
+
+It needs free disk space of about the database size while it runs and prints
+the size before and after.
+Backups do not need it: `VACUUM INTO` only writes the used part anyway.
+
 ## Moving to a new host
 
 1. `nurproxy backup` on the old host, copy the file over.

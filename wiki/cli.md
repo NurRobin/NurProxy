@@ -8,7 +8,7 @@ servers, CI, and automation.
 The CLI is a thin client over the orchestrator's REST API. It does not touch the
 database directly, so it works against a local *or* remote orchestrator, and
 every change still lands in the audit log. The exceptions are the host-side
-commands (`backup`, `restore`, `db version`, `auth reset-password`): they work
+commands (`backup`, `restore`, `db version`, `db vacuum`, `auth reset-password`): they work
 on the data directory and need no running server.
 
 `nurproxy help` (or `--help`) lists every command; `nurproxy <command>` without

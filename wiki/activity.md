@@ -47,6 +47,31 @@ back.
 The filters are part of the address, so a link such as
 `/activity?result=error&range=24h` opens the same view for someone else.
 
+## How long entries are kept
+
+Entries older than 90 days are deleted once a day (first run 5 minutes after
+the orchestrator starts). **Settings → Activity log** offers 30, 90, 180 or 365
+days or unlimited; any value from 7 to 3650 days, or 0 for unlimited, can be
+set with `nurproxy settings set audit_retention_days <days>`.
+
+A few old entries stay longer because NurProxy still reads them: the newest
+"backend not reachable / reachable again" of each backend, and the newest entry
+that carries the name of a domain, agent, server, zone, DNS provider,
+discovery source or certificate, so a deleted object keeps its name in the
+history.
+
+Routine work is not logged: when the root helper re-applies a configuration and
+finds the host already matching it, nothing is written. Changes it made,
+rollbacks and failures are. A config that keeps failing with the same error is
+logged once, and again when the error changes.
+
+The space of deleted entries is reused by the database and given back to the
+file system a little at a time. After a large cleanup (the first start of this
+version deletes the routine entries of earlier versions) the orchestrator
+rebuilds the file once at start when more than half of it is free and it is
+larger than 16 MB. `nurproxy db vacuum` does the same by hand, see
+[Backup & restore](backup.md#database-size).
+
 ## API
 
 `GET /api/v1/audit-log` returns the log newest first. All parameters are
