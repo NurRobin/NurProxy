@@ -313,6 +313,7 @@ func (s *Server) handleRecoveryReport(w http.ResponseWriter, r *http.Request) {
 
 	s.recoveryMu.Lock()
 	defer s.recoveryMu.Unlock()
+	s.logUnknownRecoveryActions(id, envelope.Report.Capability)
 	if envelope.Report.Capability != nil {
 		if err := s.db.UpdateAgentRecoveryCapability(id, envelope.Report.Capability); err != nil {
 			writeError(w, http.StatusBadRequest, "failed to persist recovery capability")

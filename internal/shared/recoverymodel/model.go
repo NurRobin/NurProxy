@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -342,6 +343,42 @@ type Diagnostic struct {
 type Capability struct {
 	Stage   int      `json:"stage"`
 	Actions []Action `json:"actions"`
+	// Unknown lists the action names dropped while decoding because this
+	// build does not know them (an agent newer than the orchestrator). They
+	// are never stored, offered or run.
+	Unknown []string `json:"-"`
+}
+
+// UnmarshalJSON drops actions this build does not know instead of failing,
+// so one new action cannot reject a whole heartbeat or report. Unknown
+// fields are still rejected, and an empty action is kept so Validate
+// rejects it.
+func (c *Capability) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Stage   int       `json:"stage"`
+		Actions *[]string `json:"actions"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&wire); err != nil {
+		return err
+	}
+	decoded := Capability{Stage: wire.Stage}
+	if wire.Actions != nil {
+		decoded.Actions = make([]Action, 0, len(*wire.Actions))
+		for _, name := range *wire.Actions {
+			action := Action(name)
+			if name != "" && !action.Valid() {
+				if !slices.Contains(decoded.Unknown, name) {
+					decoded.Unknown = append(decoded.Unknown, name)
+				}
+				continue
+			}
+			decoded.Actions = append(decoded.Actions, action)
+		}
+	}
+	*c = decoded
+	return nil
 }
 
 type RepairRequest struct {

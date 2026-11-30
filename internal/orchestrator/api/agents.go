@@ -539,6 +539,8 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.logUnknownRecoveryActions(id, req.RecoveryCapability)
+
 	// Snapshot the prior state so we can detect and audit transitions.
 	prev, err := s.db.GetAgent(id)
 	if err != nil {
