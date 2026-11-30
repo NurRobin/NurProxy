@@ -1222,3 +1222,66 @@ func TestHandleEvent_proxyRestart(t *testing.T) {
 		t.Fatalf("restart handler ran %d times, want once", called)
 	}
 }
+
+// recovery_wake and detect_now reach their handlers, OnConnect runs per
+// connect, and an event the agent does not know is skipped without ending
+// the stream. That last part is what keeps an older agent working when a
+// newer orchestrator sends it an event it predates.
+func TestStreamWakeAndDetectEvents(t *testing.T) {
+	tests := []struct {
+		name       string
+		events     []string
+		wantWake   int32
+		wantDetect int32
+	}{
+		{"both events", []string{"recovery_wake", "detect_now"}, 1, 1},
+		{"unknown event is skipped", []string{"some_future_event", "detect_now", "recovery_wake", "recovery_wake"}, 2, 1},
+		{"only unknown events", []string{"some_future_event", "another_one"}, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/v1/agents/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				for _, ev := range tt.events {
+					_, _ = fmt.Fprintf(w, "event: %s\ndata: {}\n\n", ev)
+				}
+				// A marker event: once it is handled, every event before it was.
+				_, _ = fmt.Fprint(w, "event: proxy_restart\ndata: {}\n\n")
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			})
+			ts := httptest.NewServer(mux)
+			defer ts.Close()
+
+			var wakes, detects, connects atomic.Int32
+			marker := make(chan struct{}, 1)
+			c := New(ts.URL, "agent-1", "tok", caddybackend.New(caddy.NewMockClient()), health.New()).
+				WithRecoveryWake(func() { wakes.Add(1) }).
+				WithDetectNow(func() { detects.Add(1) }).
+				OnConnect(func() { connects.Add(1) }).
+				WithProxyRestart(func() { marker <- struct{}{} })
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go c.Run(ctx)
+
+			select {
+			case <-marker:
+			case <-time.After(5 * time.Second):
+				t.Fatal("stream stopped before the marker event")
+			}
+			if wakes.Load() != tt.wantWake || detects.Load() != tt.wantDetect || connects.Load() != 1 {
+				t.Fatalf("wakes=%d detects=%d connects=%d, want %d %d 1", wakes.Load(), detects.Load(), connects.Load(), tt.wantWake, tt.wantDetect)
+			}
+		})
+	}
+}
+
+// Without handlers the new events are ignored.
+func TestStreamWakeEventsWithoutHandlers(t *testing.T) {
+	c := New("http://unused", "agent-1", "tok", caddybackend.New(caddy.NewMockClient()), health.New())
+	for _, ev := range []string{"recovery_wake", "detect_now", "some_future_event"} {
+		c.handleEvent(context.Background(), ev, "{}")
+	}
+}

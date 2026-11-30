@@ -326,6 +326,8 @@ export const api = {
     request<{ message: string }>(`/domains/${id}/config/reset`, { method: 'POST' }),
   /** Asks the agent to restart its built-in proxy now (409 with a reason when it cannot). */
   restartAgentProxy: (id: string) => request<{ message: string }>(`/agents/${id}/proxy/restart`, { method: 'POST' }),
+  /** Asks the agent for a fresh proxy detection (it caches detection otherwise). 409 when it cannot. */
+  detectAgent: (id: string) => request<{ message: string }>(`/agents/${id}/detect`, { method: 'POST' }),
   /** Runs the domain's push, DNS pass and certificate issuance again now. */
   retryDomain: (id: number) =>
     request<{ message: string; pushed: string[]; offline?: string[]; dns: boolean; certificate: boolean }>(`/domains/${id}/retry`, { method: 'POST' }),

@@ -463,3 +463,54 @@ func (s *Server) handleRestartAgentProxy(w http.ResponseWriter, r *http.Request)
 	s.audit(r, "agent", id, "proxy_restart", "restart of the built-in proxy requested")
 	writeJSON(w, http.StatusAccepted, map[string]string{"message": "restart requested"})
 }
+
+// publishFeatureEvent sends a payload-less stream event to an agent that
+// announced feature in its last heartbeat. It reports whether a live stream
+// took the event; an agent without the feature is never sent it.
+func (s *Server) publishFeatureEvent(agentID, feature, eventType string) bool {
+	if s.hub == nil {
+		return false
+	}
+	live, ok := s.live.get(agentID, time.Now())
+	if !ok || !slices.Contains(live.features, feature) {
+		return false
+	}
+	return s.hub.Publish(agentID, agenthub.Event{Type: eventType, Data: json.RawMessage(`{}`)})
+}
+
+// Reasons a detection refresh is refused with 409.
+const (
+	detectDisconnected = "agent_disconnected"
+	detectUnsupported  = "unsupported"
+)
+
+// POST /api/v1/agents/{id}/detect
+//
+// Asks the agent to drop its cached proxy detection and report a fresh one
+// with its next heartbeat, a few seconds later. The setup assistant and the
+// certificate adoption dialog call it while they are open. Refused with 409
+// when the agent has no open stream or predates the feature; the agent then
+// still refreshes its detection by itself within minutes.
+func (s *Server) handleAgentDetectNow(w http.ResponseWriter, r *http.Request) {
+	id := pathParam(r, "id")
+	if _, err := s.db.GetAgent(id); err != nil {
+		writeError(w, http.StatusNotFound, "agent not found")
+		return
+	}
+	refuse := func(reason, msg string) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "reason": reason})
+	}
+	if s.hub == nil || !s.hub.Connected(id) {
+		refuse(detectDisconnected, "agent is not connected")
+		return
+	}
+	if live, ok := s.live.get(id, time.Now()); !ok || !slices.Contains(live.features, models.AgentFeatureDetectNow) {
+		refuse(detectUnsupported, "this agent version refreshes its detection only on its own schedule")
+		return
+	}
+	if !s.publishFeatureEvent(id, models.AgentFeatureDetectNow, agenthub.EventDetectNow) {
+		refuse(detectDisconnected, "agent is not connected")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"message": "detection requested"})
+}

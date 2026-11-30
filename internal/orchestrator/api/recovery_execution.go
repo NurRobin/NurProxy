@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/NurRobin/NurProxy/internal/orchestrator/agenthub"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/shared/auth"
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
@@ -219,6 +220,8 @@ func (s *Server) handleConfirmRecoveryExecutionPlan(w http.ResponseWriter, r *ht
 			return
 		}
 		s.audit(r, "recovery_plan", planID, "grant_issued", "agent="+agentID+" operation="+confirmed.OperationID)
+		// The agent fetches the grant on this event instead of polling for it.
+		s.publishFeatureEvent(agentID, models.AgentFeatureRecoveryWake, agenthub.EventRecoveryWake)
 	}
 	writeJSON(w, http.StatusOK, confirmed)
 }

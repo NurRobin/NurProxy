@@ -671,6 +671,8 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		"safe_auto_repair_effective": agent.SafeAutoRepairEffective,
 		// An agent that predates backend checks ignores the field.
 		"probe_targets": probeTargets(pairs),
+		// Stream events this orchestrator sends; an older agent ignores it.
+		"features": models.OrchestratorFeatures(),
 	})
 }
 

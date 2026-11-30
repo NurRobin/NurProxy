@@ -41,6 +41,21 @@ export default function DiskCertificates({ domainId, adoptedFrom, holdUntil, rel
   }, [domainId]);
   useEffect(() => { load(); }, [load, reloadKey]);
 
+  // Agents rescan their disks every few minutes. Ask the serving agent for a
+  // fresh scan once per domain and look again when its report is in.
+  const servingAgent = data?.serving_agent_id ?? '';
+  useEffect(() => {
+    if (!servingAgent) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    api.detectAgent(servingAgent)
+      .then(() => { if (!cancelled) timer = setTimeout(load, 5000); })
+      .catch(() => {
+        // An older or disconnected agent rescans on its own schedule.
+      });
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [servingAgent, load]);
+
   const shown = !!data && (data.candidates.length > 0 || data.hints.length > 0);
   useEffect(() => { onOffers?.(shown); }, [shown, onOffers]);
 

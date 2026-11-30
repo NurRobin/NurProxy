@@ -12,7 +12,20 @@ const (
 	// AgentFeatureProxyRestart: the agent restarts its built-in proxy on a
 	// "proxy_restart" stream event and retries a failed start by itself.
 	AgentFeatureProxyRestart = "proxy_restart"
+	// AgentFeatureRecoveryWake: the agent fetches its recovery plans on a
+	// "recovery_wake" stream event instead of polling every few seconds.
+	AgentFeatureRecoveryWake = "recovery_wake"
+	// AgentFeatureDetectNow: the agent refreshes its cached proxy detection on
+	// a "detect_now" stream event.
+	AgentFeatureDetectNow = "detect_now"
 )
+
+// OrchestratorFeatures returns the features the orchestrator announces in its
+// heartbeat answer. An agent only relies on a stream event the orchestrator
+// has announced and keeps its older polling otherwise.
+func OrchestratorFeatures() []string {
+	return []string{AgentFeatureRecoveryWake, AgentFeatureDetectNow}
+}
 
 // ProbeTarget is one backend the orchestrator asks an agent to check: a
 // server's address and a port some domain or path route sends traffic to.

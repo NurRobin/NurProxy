@@ -54,6 +54,17 @@ type Coordinator struct {
 	// that went missing later.
 	certSeen         map[string]struct{}
 	certPendingSince map[string]time.Time
+	// onDiagnostics is called with every new diagnostic snapshot.
+	onDiagnostics func([]recoverymodel.Diagnostic)
+}
+
+// OnDiagnostics registers fn to receive every new diagnostic snapshot. It is
+// called with the coordinator locked, so it must not call back into it and
+// must not block.
+func (c *Coordinator) OnDiagnostics(fn func([]recoverymodel.Diagnostic)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onDiagnostics = fn
 }
 
 // certInstallGrace is how long a newly desired cert host may lack its bundle
@@ -669,7 +680,7 @@ func (c *Coordinator) recordDiagnostic(d recoverymodel.Diagnostic, candidate pro
 }
 
 func (c *Coordinator) emitDiagnosticSnapshot() {
-	if c.reporter == nil {
+	if c.reporter == nil && c.onDiagnostics == nil {
 		return
 	}
 	diagnostics := make([]recoverymodel.Diagnostic, 0, len(c.diagnostics))
@@ -680,7 +691,12 @@ func (c *Coordinator) emitDiagnosticSnapshot() {
 	if diagnostics == nil {
 		diagnostics = []recoverymodel.Diagnostic{}
 	}
-	c.reporter.Enqueue(proxymodel.RecoveryReport{Diagnostics: diagnostics})
+	if c.onDiagnostics != nil {
+		c.onDiagnostics(diagnostics)
+	}
+	if c.reporter != nil {
+		c.reporter.Enqueue(proxymodel.RecoveryReport{Diagnostics: diagnostics})
+	}
 }
 
 func diagnosticForCandidate(agentID string, candidate proxy.RecoveryCandidate, now time.Time) recoverymodel.Diagnostic {

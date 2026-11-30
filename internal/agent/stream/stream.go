@@ -152,6 +152,12 @@ type Client struct {
 	// proxyRestart is called for a "proxy_restart" event (operator asked to
 	// restart the built-in proxy). Nil ignores the event.
 	proxyRestart func()
+	// recoveryWake is called for a "recovery_wake" event, detectNow for a
+	// "detect_now" event and onConnect after each successful connect. Nil
+	// ignores them.
+	recoveryWake func()
+	detectNow    func()
+	onConnect    func()
 
 	// logPaths is the operator-configured proxy_log_paths allowlist (§9). An
 	// on-demand tail (§15) is refused unless its path is within this set, so a
@@ -174,6 +180,27 @@ type Client struct {
 // now" request. It must not block the stream.
 func (c *Client) WithProxyRestart(fn func()) *Client {
 	c.proxyRestart = fn
+	return c
+}
+
+// WithRecoveryWake wires the handler of the "recovery_wake" event. It must
+// not block the stream.
+func (c *Client) WithRecoveryWake(fn func()) *Client {
+	c.recoveryWake = fn
+	return c
+}
+
+// WithDetectNow wires the handler of the "detect_now" event. It must not
+// block the stream.
+func (c *Client) WithDetectNow(fn func()) *Client {
+	c.detectNow = fn
+	return c
+}
+
+// OnConnect registers fn to run after every successful (re)connect. Events
+// may have been missed while the stream was down. It must not block.
+func (c *Client) OnConnect(fn func()) *Client {
+	c.onConnect = fn
 	return c
 }
 
@@ -394,6 +421,9 @@ func (c *Client) connect(ctx context.Context) error {
 		return fmt.Errorf("stream returned status %d", resp.StatusCode)
 	}
 	log.Printf("Stream: connected to orchestrator")
+	if c.onConnect != nil {
+		c.onConnect()
+	}
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLine)
@@ -494,6 +524,14 @@ func (c *Client) handleEvent(ctx context.Context, eventType, data string) {
 			return
 		}
 		c.proxyRestart()
+	case "recovery_wake":
+		if c.recoveryWake != nil {
+			c.recoveryWake()
+		}
+	case "detect_now":
+		if c.detectNow != nil {
+			c.detectNow()
+		}
 	case "upgrade":
 		if c.upgrades == nil {
 			log.Printf("Stream: ignoring upgrade request (self-update not wired)")

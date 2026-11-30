@@ -238,6 +238,15 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
   const shouldPoll = !!prepared && !applied;
   usePolling(shouldPoll ? poll : NOOP, 4000);
 
+  // The agent caches its proxy detection for minutes; while the assistant is
+  // open, ask for a fresh one so changes on the host show up within seconds.
+  const refreshDetection = useCallback(() => {
+    api.detectAgent(agent.id).catch(() => {
+      // An older or disconnected agent refreshes on its own schedule.
+    });
+  }, [agent.id]);
+  usePolling(open ? refreshDetection : NOOP, 10000);
+
   async function cancel() {
     if (!prepared) return;
     try {
