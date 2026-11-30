@@ -17,6 +17,12 @@ IDLE=${IDLE:-10}
 BOUNDARY=${BOUNDARY:-28}
 LATENCY=${LATENCY:-10}
 OUT=${OUT:-$PWD/helperidle-results}
+# A privileged systemd container can reach the host's virtual terminals. Never
+# run it on a machine with a local desktop session unless asked to.
+if [ -z "${NP_HELPERIDLE_FORCE:-}" ] && loginctl list-sessions --no-legend 2>/dev/null | awk '{print $4}' | grep -q '^seat'; then
+  echo "refusing: a local seat session is active (set NP_HELPERIDLE_FORCE=1 to run anyway)" >&2
+  exit 2
+fi
 images=("$@")
 [ ${#images[@]} -gt 0 ] || images=(debian:12 debian:13 ubuntu:24.04)
 version=helperidle-test
@@ -103,11 +109,11 @@ FROM $image
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends systemd systemd-sysv >/dev/null && rm -rf /var/lib/apt/lists/*
 # The container is privileged: keep its udev and anything touching hardware
 # off, so it can never re-trigger device events (monitors, disks) on the host.
-RUN for u in systemd-udevd.service systemd-udevd-control.socket systemd-udevd-kernel.socket systemd-udev-trigger.service systemd-udev-settle.service systemd-logind.service getty.target console-getty.service; do ln -sf /dev/null /etc/systemd/system/\$u; done
+RUN for u in systemd-udevd.service systemd-udevd-control.socket systemd-udevd-kernel.socket systemd-udev-trigger.service systemd-udev-settle.service systemd-logind.service systemd-vconsole-setup.service getty.target getty@.service autovt@.service serial-getty@.service console-getty.service; do ln -sf /dev/null /etc/systemd/system/\$u; done
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]
 DOCKERFILE
-  docker run -d --rm --name "$name" --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock \
+  docker run -d --rm --name "$name" --privileged --cgroupns=private -e container=docker --tmpfs /run --tmpfs /run/lock \
     -v "$work:/opt/np:ro" -v "$dir:/out" "$tag" >/dev/null
   for _ in $(seq 1 60); do
     state=$(docker exec "$name" systemctl is-system-running 2>/dev/null || true)
