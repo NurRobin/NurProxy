@@ -38,6 +38,7 @@ make dev-sandbox AGENTS=3        # multiple agents on one box (no port conflicts
 PORT=9000 make dev-sandbox       # orchestrator on :9000
 KEEP=0 make dev-sandbox          # seed then tear down (smoke check)
 WIZARD=1 make dev-sandbox        # leave first-run setup open (dashboard shows the setup wizard)
+PPROF=1 make dev-sandbox         # pprof on 127.0.0.1:6060 (orch) and 6060+n (agent n); PPROF_PORT moves it
 PROFILE=live make dev-sandbox    # agents run a REAL Caddy on 127.0.0.1:18080/18443 (needs caddy)
 ```
 This builds both binaries, starts a dry orchestrator + N dry agents, and seeds a
@@ -91,6 +92,21 @@ created with a dummy token works end-to-end.
    `make test-sandbox` — it boots the whole dry stack and asserts convergence
    with zero external deps. It also runs in CI on every push/PR targeting
    `main`, `dev`, or a `release/**` branch.
+
+### Profiling and footprint measurement
+Both binaries serve `net/http/pprof` when `NP_PPROF_ADDR` is set (off by
+default; loopback only — `127.0.0.1:…`, `[::1]:…`, `localhost:…` — anything
+else aborts startup; code in `internal/shared/pprofserver`). `PPROF=1 make
+dev-sandbox` sets it for every process. `/metrics` carries the Go runtime and
+process collectors. To compare a change before and after:
+```bash
+PPROF=1 AGENTS=3 make dev-sandbox
+python3 scripts/footprint/scale.py 500           # grow to 500 domains
+python3 scripts/footprint/sample.py idle500 600  # CPU, RSS, heap, alloc rate, requests per route
+go tool pprof http://127.0.0.1:6060/debug/pprof/profile?seconds=30
+```
+`scripts/footprint/README.md` lists the other scripts (`ops.py`, `epbench.py`,
+`measure.sh` for real hosts) and their environment variables.
 
 ### Live profile: real traffic through a real Caddy
 `PROFILE=live make dev-sandbox` keeps the orchestrator dry (no external DNS or

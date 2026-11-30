@@ -33,6 +33,7 @@ import (
 	"github.com/NurRobin/NurProxy/internal/shared/crypto"
 	"github.com/NurRobin/NurProxy/internal/shared/logging"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
+	"github.com/NurRobin/NurProxy/internal/shared/pprofserver"
 	"github.com/NurRobin/NurProxy/web"
 )
 
@@ -112,6 +113,12 @@ func main() {
 	discoveryDryRun := envBoolDefault("NP_DISCOVERY_DRY_RUN", dryRunAll)
 	if dnsDryRun || acmeDryRun || discoveryDryRun {
 		log.Printf("DRY-RUN MODE: dns=%v acme=%v discovery=%v fail=%q — no external DNS/ACME/discovery calls will be made", dnsDryRun, acmeDryRun, discoveryDryRun, acmeFailMode)
+	}
+
+	// Optional loopback-only pprof endpoint (NP_PPROF_ADDR, off by default). It
+	// has its own listener and mux; the API port never serves /debug/pprof.
+	if _, err := pprofserver.StartFromEnv(os.Getenv); err != nil {
+		log.Fatalf("pprof: %v", err)
 	}
 
 	// Ensure data dir exists

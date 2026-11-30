@@ -40,6 +40,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nurproxy apikey list`, `apikey create --name <name>` and `apikey revoke
   <name>` manage named API keys. `POST /api/v1/api-keys` accepts
   `"replace": true` to give an existing key a new secret in one step.
+- `NP_PPROF_ADDR` starts a Go pprof endpoint on the orchestrator or the agent
+  for profiling. Off by default, loopback addresses only; any other address
+  stops the process at startup.
+- `/metrics` also reports the orchestrator's Go runtime and process values
+  (`go_*`, `process_*`: heap, goroutines, GC, RSS, CPU, open files).
+- `PPROF=1 make dev-sandbox` starts every sandbox process with pprof, and
+  `scripts/footprint/` holds the scripts that measure CPU, memory and request
+  mix of a sandbox or a real host.
 
 ### Changed
 

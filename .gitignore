@@ -58,6 +58,8 @@ coverage.html
 # Build artifacts + local dev sandbox state
 /nurproxy-agent-*
 /.dev-sandbox/
+/footprint-results.jsonl
+scripts/footprint/__pycache__/
 
 # Local ghosttree projection (generated per machine, never committed)
 .ghosttree/

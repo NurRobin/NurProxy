@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
@@ -214,12 +215,18 @@ func (c *collector) collectFailover(ch chan<- prometheus.Metric, domains []model
 }
 
 // Handler returns the /metrics HTTP handler: a dedicated Prometheus registry
-// (only NurProxy metrics — no Go runtime noise unless wanted later) behind
-// admin-API-key Bearer auth. Without a generated key every request is 401 —
-// metrics never default to open.
+// with the NurProxy fleet metrics plus the standard Go runtime (go_*) and
+// process (process_*) collectors, so heap, goroutines, GC and RSS of the
+// orchestrator are readable in production. It sits behind admin-API-key Bearer
+// auth. Without a generated key every request is 401 — metrics never default
+// to open.
 func Handler(database *db.DB) http.Handler {
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(&collector{db: database})
+	reg.MustRegister(
+		&collector{db: database},
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+	)
 	promHandler := promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -56,6 +56,14 @@ When an agent or a domain is renamed or deleted, the DNS record of the old name 
 
 A raw edit on the Config page, a kept host change on a generated route, or **Restore this version** makes the route manual: NurProxy pushes exactly that text and the domain's settings (port, HTTPS, headers) stop applying. A restore is manual on purpose, otherwise the next reconcile would render the route from the settings again and undo it. The Config page shows "Manual", the domain dialog shows the manual-config warning, and saving domain settings answers with a warning instead of a plain success (`PUT /api/v1/domains/{id}` returns `manual_override: true`). **Reset to settings** (Config page or domain dialog) hands the route back to the domain.
 
+## The orchestrator or an agent uses a lot of CPU or memory
+
+`/metrics` shows the orchestrator's memory, goroutines and CPU time
+(`process_resident_memory_bytes`, `go_goroutines`, `process_cpu_seconds_total`).
+For a profile of either process, start it with `NP_PPROF_ADDR=127.0.0.1:6060`
+and read it through an SSH tunnel, see [Profiling](notifications#profiling-pprof).
+Attach the profile when you report the problem.
+
 ## A config change stays on "Applying…"
 
 A saved edit, restore, overwrite or reset stays "Applying…" until the agent confirms it. An offline agent applies it when it reconnects. A refused apply turns into "Apply failed" with the agent's error and a button to restore the version before it. The editor checks the syntax before saving (`PUT /api/v1/artifacts/{id}/content` answers 400 with line and column for broken JSON or unbalanced braces), so a typo never becomes the live version.
