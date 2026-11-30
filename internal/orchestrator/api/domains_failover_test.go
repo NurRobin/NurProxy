@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -157,6 +158,15 @@ func TestDomainIDFromArtifactID(t *testing.T) {
 	}
 }
 
+// ackReport stores one apply-ACK report from agentID.
+func ackReport(t *testing.T, srv *Server, agentID string, rep proxymodel.ArtifactReport) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+agentID+"/routes/ack", nil)
+	if err := srv.applyRoutesAck(req, agentID, []proxymodel.ArtifactReport{rep}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A backup agent's apply ACK decides whether it may take over: an apply
 // error or a central-TLS domain without its certificate keeps it out.
 func TestRecordStandbyReport(t *testing.T) {
@@ -189,24 +199,24 @@ func TestRecordStandbyReport(t *testing.T) {
 	}
 
 	// Another agent's report, or the primary artifact, is ignored.
-	srv.recordStandbyReport("agent-1", &proxymodel.ArtifactReport{ArtifactID: standbyID, Host: fqdn})
-	srv.recordStandbyReport("agent-2", &proxymodel.ArtifactReport{ArtifactID: fmt.Sprintf("dom-%d", domainID), Host: fqdn})
+	ackReport(t, srv, "agent-1", proxymodel.ArtifactReport{ArtifactID: standbyID, Host: fqdn})
+	ackReport(t, srv, "agent-2", proxymodel.ArtifactReport{ArtifactID: fmt.Sprintf("dom-%d", domainID), Host: fqdn})
 	if got := reason(); !strings.Contains(got, "not applied") {
 		t.Fatalf("foreign report counted: %q", got)
 	}
 
-	srv.recordStandbyReport("agent-2", &proxymodel.ArtifactReport{ArtifactID: standbyID, Host: fqdn, Error: "nginx -t failed"})
+	ackReport(t, srv, "agent-2", proxymodel.ArtifactReport{ArtifactID: standbyID, Host: fqdn, Error: "nginx -t failed"})
 	if got := reason(); !strings.Contains(got, "nginx -t failed") {
 		t.Fatalf("after a failed apply: %q", got)
 	}
-	srv.recordStandbyReport("agent-2", &proxymodel.ArtifactReport{ArtifactID: standbyID, Host: fqdn})
+	ackReport(t, srv, "agent-2", proxymodel.ArtifactReport{ArtifactID: standbyID, Host: fqdn})
 	if got := reason(); !strings.Contains(got, "certificate") {
 		t.Fatalf("central TLS without a cert: %q", got)
 	}
 	if err := database.UpsertCertificate(&models.Certificate{ID: "c1", Host: fqdn, Names: []string{fqdn}, CertPEM: "C", KeyPEM: "K"}); err != nil {
 		t.Fatal(err)
 	}
-	srv.recordStandbyReport("agent-2", &proxymodel.ArtifactReport{ArtifactID: standbyID, Host: fqdn})
+	ackReport(t, srv, "agent-2", proxymodel.ArtifactReport{ArtifactID: standbyID, Host: fqdn})
 	if got := reason(); got != "" {
 		t.Fatalf("ready backup, reason = %q", got)
 	}
