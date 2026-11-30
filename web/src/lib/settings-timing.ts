@@ -10,6 +10,16 @@ export function sessionChoices(current: number): number[] {
   return hours.sort((a, b) => a - b);
 }
 
+/** The audit retentions offered, in days; 0 keeps every entry. */
+export const AUDIT_RETENTION_DAYS = [30, 90, 180, 365, 0] as const;
+
+/** The offered retentions plus the current one when it is none of them (set through the API); "unlimited" stays last. */
+export function retentionChoices(current: number): number[] {
+  const days: number[] = AUDIT_RETENTION_DAYS.filter((d) => d > 0);
+  if (Number.isInteger(current) && current > 0 && !days.includes(current)) days.push(current);
+  return [...days.sort((a, b) => a - b), 0];
+}
+
 export const FAILOVER_KEYS = ['failover_grace', 'failover_failback', 'failover_failback_delay', 'failover_settle'] as const;
 export type FailoverKey = typeof FAILOVER_KEYS[number];
 

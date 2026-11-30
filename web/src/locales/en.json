@@ -1558,6 +1558,13 @@
       "days_other": "{{count}} days",
       "saved": "Session length saved. Applies from the next sign-in."
     },
+    "auditRetention": {
+      "title": "Activity log",
+      "label": "Keep entries for",
+      "hint": "Older entries in the activity log are deleted once a day, which keeps the database and backups small.",
+      "unlimited": "Unlimited",
+      "saved": "Retention saved. Applies from the next daily cleanup."
+    },
     "cleanup": {
       "attempts_one": "{{count}} attempt",
       "attempts_other": "{{count}} attempts",

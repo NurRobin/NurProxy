@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { effectiveSetting, failoverAfter, failoverTimingsShown, followStored, secondsValid, sessionChoices } from '../src/lib/settings-timing.ts';
+import { effectiveSetting, failoverAfter, failoverTimingsShown, followStored, retentionChoices, secondsValid, sessionChoices } from '../src/lib/settings-timing.ts';
 
 const defaults = { failover_grace: '30', failover_failback: 'true', failover_failback_delay: '300', failover_settle: '90', agent_offline_timeout: '90' };
 
@@ -8,6 +8,13 @@ test('session choices keep a value set elsewhere', () => {
   assert.deepEqual(sessionChoices(168), [8, 24, 168, 720]);
   assert.deepEqual(sessionChoices(72), [8, 24, 72, 168, 720]);
   assert.deepEqual(sessionChoices(Number.NaN), [8, 24, 168, 720]);
+});
+
+test('retention choices keep a value set elsewhere, unlimited last', () => {
+  assert.deepEqual(retentionChoices(90), [30, 90, 180, 365, 0]);
+  assert.deepEqual(retentionChoices(0), [30, 90, 180, 365, 0]);
+  assert.deepEqual(retentionChoices(14), [14, 30, 90, 180, 365, 0]);
+  assert.deepEqual(retentionChoices(Number.NaN), [30, 90, 180, 365, 0]);
 });
 
 test('a setting takes its stored value, else the default', () => {
