@@ -971,19 +971,54 @@ type sandboxStack struct {
 // via t.Cleanup.
 func startDryOrchestrator(t *testing.T, bin binaries, dataRoot string) *sandboxStack {
 	t.Helper()
-	orchPort := freePort(t)
-	base := fmt.Sprintf("http://127.0.0.1:%d", orchPort)
-	orch := startProcess(t, bin.orch, []string{
-		"-port", fmt.Sprintf("%d", orchPort),
-		"-data-dir", filepath.Join(dataRoot, "orch"),
-	}, "NP_DRY_RUN=true")
-	t.Cleanup(orch.stop)
+	s, _ := startDryOrchestratorEnv(t, bin, dataRoot)
+	return s
+}
 
+// orchProcess is a dry-run orchestrator that can be restarted on the same
+// port and data directory.
+type orchProcess struct {
+	t    *testing.T
+	bin  string
+	args []string
+	env  []string
+	base string
+	proc *process
+	// logs are the log files of every run, oldest first.
+	logs []string
+}
+
+func (o *orchProcess) start() {
+	o.t.Helper()
+	o.proc = startProcess(o.t, o.bin, o.args, o.env...)
+	o.t.Cleanup(o.proc.stop)
+	o.logs = append(o.logs, o.proc.logPath)
 	// A fresh-DB cold boot must run every migration and a single WAL fsync
 	// before the API serves /health; on slow/loaded CI disks that can take tens
 	// of seconds, so allow a generous readiness window (the convergence wait
 	// uses 75s for a full reconciler cycle).
-	waitFor(t, 60*time.Second, func() bool { return httpOK(base + "/api/v1/health") })
+	waitFor(o.t, 60*time.Second, func() bool { return httpOK(o.base + "/api/v1/health") })
+}
+
+// restart stops the orchestrator and starts it again.
+func (o *orchProcess) restart() {
+	o.t.Helper()
+	o.proc.terminate(10 * time.Second)
+	o.start()
+}
+
+// startDryOrchestratorEnv is startDryOrchestrator with extra environment for
+// the orchestrator, returning its process as well.
+func startDryOrchestratorEnv(t *testing.T, bin binaries, dataRoot string, env ...string) (*sandboxStack, *orchProcess) {
+	t.Helper()
+	orchPort := freePort(t)
+	base := fmt.Sprintf("http://127.0.0.1:%d", orchPort)
+	orch := &orchProcess{
+		t: t, bin: bin.orch, base: base,
+		args: []string{"-port", fmt.Sprintf("%d", orchPort), "-data-dir", filepath.Join(dataRoot, "orch")},
+		env:  append([]string{"NP_DRY_RUN=true"}, env...),
+	}
+	orch.start()
 
 	// Health must advertise the sandbox so the dashboard banner lights up.
 	var health map[string]any
@@ -1017,7 +1052,7 @@ func startDryOrchestrator(t *testing.T, bin binaries, dataRoot string) *sandboxS
 		t.Fatal("provider not created (dry-run validation should accept a dummy token)")
 	}
 	s.api.post("/api/v1/zones", map[string]string{"provider_id": prov.ID, "name": "sandbox.test"}, &s.zone)
-	return s
+	return s, orch
 }
 
 // adoptAgent waits for the agent with fqdn to register and adopts it onto the
@@ -1347,6 +1382,12 @@ func (c *apiClient) status(method, path string) int {
 // in for an operator's existing bundle.
 func sandboxServerCert(t *testing.T, host string) (certPEM, keyPEM string) {
 	t.Helper()
+	return sandboxServerCertUntil(t, host, time.Now().Add(60*24*time.Hour))
+}
+
+// sandboxServerCertUntil is sandboxServerCert expiring at notAfter.
+func sandboxServerCertUntil(t *testing.T, host string, notAfter time.Time) (certPEM, keyPEM string) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -1356,7 +1397,7 @@ func sandboxServerCert(t *testing.T, host string) (certPEM, keyPEM string) {
 		Subject:      pkix.Name{CommonName: host},
 		DNSNames:     []string{host},
 		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(60 * 24 * time.Hour),
+		NotAfter:     notAfter,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)

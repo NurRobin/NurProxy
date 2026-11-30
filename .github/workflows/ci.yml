@@ -77,7 +77,7 @@ jobs:
         env:
           # nginx -t runs from the nginx image when no local nginx is installed.
           NP_SANDBOX_DOCKER: '1'
-        run: go test -count=1 -tags=sandbox -timeout=480s -v ./test/sandbox/...
+        run: go test -count=1 -tags=sandbox -timeout=900s -v ./test/sandbox/...
 
   build:
     name: Build
