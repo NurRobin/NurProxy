@@ -1,0 +1,1822 @@
+{
+  "backend": "nginx",
+  "agents": [
+    {
+      "id": "edge-a",
+      "desired_routes": [
+        {
+          "fqdn": "app.example.com",
+          "artifact_id": "dom-1",
+          "zone": "example.com",
+          "standby": false,
+          "domain_id": 1,
+          "intent": {
+            "Host": "app.example.com",
+            "Upstream": {
+              "Addr": "10.0.1.1",
+              "Port": 8080,
+              "Scheme": ""
+            },
+            "WebSocket": false,
+            "ForceHTTPS": true,
+            "MaxBodySize": "",
+            "RequestHeaders": {
+              "X-Env": "golden",
+              "X-Team": "edge"
+            },
+            "ResponseHeaders": {
+              "X-Frame-Options": "DENY"
+            },
+            "Path": {
+              "StripPrefix": "",
+              "Rewrite": ""
+            },
+            "Timeouts": {
+              "Read": 60,
+              "Write": 0,
+              "Idle": 0
+            },
+            "BasicAuth": null,
+            "IPAllowlist": [
+              "10.0.0.0/8",
+              "192.168.0.0/16"
+            ],
+            "IPBlocklist": null,
+            "RateLimit": {
+              "RequestsPerSecond": 0
+            },
+            "TLS": {
+              "Policy": "central",
+              "Wildcard": false
+            },
+            "Raw": {
+              "Backend": "",
+              "Content": ""
+            }
+          },
+          "route": "{\"@id\":\"domain-app-example-com\",\"match\":[{\"host\":[\"app.example.com\"]}],\"handle\":[{\"handler\":\"subroute\",\"routes\":[{\"match\":[{\"protocol\":\"http\"}],\"handle\":[{\"handler\":\"static_response\",\"status_code\":\"302\",\"headers\":{\"Location\":[\"https://{http.request.host}{http.request.uri}\"]}}],\"terminal\":true}]},{\"handler\":\"subroute\",\"routes\":[{\"match\":[{\"not\":[{\"remote_ip\":{\"ranges\":[\"10.0.0.0/8\",\"192.168.0.0/16\"]}}]}],\"handle\":[{\"handler\":\"static_response\",\"status_code\":\"403\",\"body\":\"Forbidden\"}],\"terminal\":true},{\"handle\":[{\"handler\":\"reverse_proxy\",\"upstreams\":[{\"dial\":\"10.0.1.1:8080\"}],\"headers\":{\"request\":{\"set\":{\"X-Env\":[\"golden\"],\"X-Forwarded-Proto\":[\"{http.request.scheme}\"],\"X-Real-IP\":[\"{http.request.remote.host}\"],\"X-Team\":[\"edge\"]}},\"response\":{\"set\":{\"X-Frame-Options\":[\"DENY\"]}}},\"transport\":{\"protocol\":\"http\",\"response_header_timeout\":\"60s\"}}]}]}],\"terminal\":true}"
+        },
+        {
+          "fqdn": "failover.example.com",
+          "artifact_id": "dom-7",
+          "zone": "example.com",
+          "standby": false,
+          "domain_id": 7,
+          "intent": {
+            "Host": "failover.example.com",
+            "Upstream": {
+              "Addr": "10.0.1.1",
+              "Port": 8084,
+              "Scheme": ""
+            },
+            "WebSocket": true,
+            "ForceHTTPS": false,
+            "MaxBodySize": "",
+            "RequestHeaders": null,
+            "ResponseHeaders": null,
+            "Path": {
+              "StripPrefix": "",
+              "Rewrite": ""
+            },
+            "Timeouts": {
+              "Read": 0,
+              "Write": 0,
+              "Idle": 0
+            },
+            "BasicAuth": null,
+            "IPAllowlist": null,
+            "IPBlocklist": null,
+            "RateLimit": {
+              "RequestsPerSecond": 0
+            },
+            "TLS": {
+              "Policy": "central",
+              "Wildcard": false
+            },
+            "Raw": {
+              "Backend": "",
+              "Content": ""
+            }
+          },
+          "route": "{\"@id\":\"domain-failover-example-com\",\"match\":[{\"host\":[\"failover.example.com\"]}],\"handle\":[{\"handler\":\"subroute\",\"routes\":[{\"handle\":[{\"handler\":\"reverse_proxy\",\"upstreams\":[{\"dial\":\"10.0.1.1:8084\"}],\"flush_interval\":-1,\"headers\":{\"request\":{\"set\":{\"X-Forwarded-Proto\":[\"{http.request.scheme}\"],\"X-Real-IP\":[\"{http.request.remote.host}\"]}}}}]}]}],\"terminal\":true}"
+        },
+        {
+          "fqdn": "imported.example.com",
+          "artifact_id": "dom-4",
+          "zone": "example.com",
+          "standby": false,
+          "domain_id": 4,
+          "intent": {
+            "Host": "imported.example.com",
+            "Upstream": {
+              "Addr": "10.0.1.1",
+              "Port": 8083,
+              "Scheme": ""
+            },
+            "WebSocket": false,
+            "ForceHTTPS": false,
+            "MaxBodySize": "",
+            "RequestHeaders": null,
+            "ResponseHeaders": null,
+            "Path": {
+              "StripPrefix": "",
+              "Rewrite": ""
+            },
+            "Timeouts": {
+              "Read": 0,
+              "Write": 0,
+              "Idle": 0
+            },
+            "BasicAuth": null,
+            "IPAllowlist": null,
+            "IPBlocklist": null,
+            "RateLimit": {
+              "RequestsPerSecond": 0
+            },
+            "TLS": {
+              "Policy": "central",
+              "Wildcard": false
+            },
+            "Raw": {
+              "Backend": "",
+              "Content": ""
+            }
+          },
+          "route": "{\"@id\":\"domain-imported-example-com\",\"match\":[{\"host\":[\"imported.example.com\"]}],\"handle\":[{\"handler\":\"subroute\",\"routes\":[{\"handle\":[{\"handler\":\"reverse_proxy\",\"upstreams\":[{\"dial\":\"10.0.1.1:8083\"}],\"headers\":{\"request\":{\"set\":{\"X-Forwarded-Proto\":[\"{http.request.scheme}\"],\"X-Real-IP\":[\"{http.request.remote.host}\"]}}}}]}]}],\"terminal\":true}"
+        },
+        {
+          "fqdn": "manual.example.com",
+          "artifact_id": "dom-10",
+          "zone": "example.com",
+          "standby": false,
+          "domain_id": 10,
+          "intent": {
+            "Host": "manual.example.com",
+            "Upstream": {
+              "Addr": "",
+              "Port": 0,
+              "Scheme": ""
+            },
+            "WebSocket": false,
+            "ForceHTTPS": false,
+            "MaxBodySize": "",
+            "RequestHeaders": null,
+            "ResponseHeaders": null,
+            "Path": {
+              "StripPrefix": "",
+              "Rewrite": ""
+            },
+            "Timeouts": {
+              "Read": 0,
+              "Write": 0,
+              "Idle": 0
+            },
+            "BasicAuth": null,
+            "IPAllowlist": null,
+            "IPBlocklist": null,
+            "RateLimit": {
+              "RequestsPerSecond": 0
+            },
+            "TLS": {
+              "Policy": "",
+              "Wildcard": false
+            },
+            "Raw": {
+              "Backend": "nginx",
+              "Content": "server {\n    listen 80;\n    server_name manual.example.com;\n    return 204;\n}\n"
+            }
+          },
+          "route": "server {\n    listen 80;\n    server_name manual.example.com;\n    return 204;\n}\n"
+        },
+        {
+          "fqdn": "paths.example.com",
+          "artifact_id": "dom-2",
+          "zone": "example.com",
+          "standby": false,
+          "domain_id": 2,
+          "intent": {
+            "Host": "paths.example.com",
+            "Upstream": {
+              "Addr": "10.0.1.1",
+              "Port": 3000,
+              "Scheme": ""
+            },
+            "WebSocket": false,
+            "ForceHTTPS": false,
+            "MaxBodySize": "",
+            "RequestHeaders": null,
+            "ResponseHeaders": null,
+            "Path": {
+              "StripPrefix": "",
+              "Rewrite": ""
+            },
+            "Timeouts": {
+              "Read": 0,
+              "Write": 0,
+              "Idle": 0
+            },
+            "BasicAuth": null,
+            "IPAllowlist": null,
+            "IPBlocklist": null,
+            "RateLimit": {
+              "RequestsPerSecond": 0
+            },
+            "TLS": {
+              "Policy": "central",
+              "Wildcard": false
+            },
+            "PathRoutes": [
+              {
+                "Match": "prefix",
+                "Path": "/api",
+                "Upstream": {
+                  "Addr": "10.0.1.2",
+                  "Port": 9001,
+                  "Scheme": ""
+                },
+                "StripPrefix": true
+              },
+              {
+                "Match": "exact",
+                "Path": "/health",
+                "Upstream": {
+                  "Addr": "10.0.1.1",
+                  "Port": 8081,
+                  "Scheme": ""
+                }
+              },
+              {
+                "Match": "prefix",
+                "Path": "/ws",
+                "Upstream": {
+                  "Addr": "10.0.1.2",
+                  "Port": 9000,
+                  "Scheme": "https"
+                },
+                "WebSocket": true
+              }
+            ],
+            "Raw": {
+              "Backend": "",
+              "Content": ""
+            }
+          },
+          "route": "{\"@id\":\"domain-paths-example-com\",\"match\":[{\"host\":[\"paths.example.com\"]}],\"handle\":[{\"handler\":\"subroute\",\"routes\":[{\"handle\":[{\"handler\":\"subroute\",\"routes\":[{\"match\":[{\"path\":[\"/health\"]}],\"handle\":[{\"handler\":\"reverse_proxy\",\"upstreams\":[{\"dial\":\"10.0.1.1:8081\"}],\"headers\":{\"request\":{\"set\":{\"X-Forwarded-Proto\":[\"{http.request.scheme}\"],\"X-Real-IP\":[\"{http.request.remote.host}\"]}}}}],\"terminal\":true},{\"match\":[{\"path\":[\"/api\",\"/api/*\"]}],\"handle\":[{\"handler\":\"rewrite\",\"strip_path_prefix\":\"/api\"},{\"handler\":\"reverse_proxy\",\"upstreams\":[{\"dial\":\"10.0.1.2:9001\"}],\"headers\":{\"request\":{\"set\":{\"X-Forwarded-Proto\":[\"{http.request.scheme}\"],\"X-Real-IP\":[\"{http.request.remote.host}\"]}}}}],\"terminal\":true},{\"match\":[{\"path\":[\"/ws\",\"/ws/*\"]}],\"handle\":[{\"handler\":\"reverse_proxy\",\"upstreams\":[{\"dial\":\"10.0.1.2:9000\"}],\"flush_interval\":-1,\"headers\":{\"request\":{\"set\":{\"X-Forwarded-Proto\":[\"{http.request.scheme}\"],\"X-Real-IP\":[\"{http.request.remote.host}\"]}}},\"transport\":{\"protocol\":\"http\",\"tls\":{}}}],\"terminal\":true},{\"handle\":[{\"handler\":\"reverse_proxy\",\"upstreams\":[{\"dial\":\"10.0.1.1:3000\"}],\"headers\":{\"request\":{\"set\":{\"X-Forwarded-Proto\":[\"{http.request.scheme}\"],\"X-Real-IP\":[\"{http.request.remote.host}\"]}}}}]}]}]}]}],\"terminal\":true}"
+        },
+        {
+          "fqdn": "rawrow.example.com",
+          "artifact_id": "dom-11",
+          "zone": "example.com",
+          "standby": false,
+          "domain_id": 11,
+          "intent": {
+            "Host": "rawrow.example.com",
+            "Upstream": {
+              "Addr": "10.0.1.1",
+              "Port": 8088,
+              "Scheme": ""
+            },
+            "WebSocket": false,
+            "ForceHTTPS": false,
+            "MaxBodySize": "",
+            "RequestHeaders": null,
+            "ResponseHeaders": null,
+            "Path": {
+              "StripPrefix": "",
+              "Rewrite": ""
+            },
+            "Timeouts": {
+              "Read": 0,
+              "Write": 0,
+              "Idle": 0
+            },
+            "BasicAuth": null,
+            "IPAllowlist": null,
+            "IPBlocklist": null,
+            "RateLimit": {
+              "RequestsPerSecond": 0
+            },
+            "TLS": {
+              "Policy": "central",
+              "Wildcard": false
+            },
+            "Raw": {
+              "Backend": "nginx",
+              "Content": "server {\n    listen 80;\n    server_name rawrow.example.com;\n    return 204;\n}\n"
+            }
+          },
+          "route": "server {\n    listen 80;\n    server_name rawrow.example.com;\n    return 204;\n}\n"
+        },
+        {
+          "fqdn": "shop.example.org",
+          "artifact_id": "dom-13",
+          "zone": "example.org",
+          "standby": false,
+          "domain_id": 13,
+          "intent": {
+            "Host": "shop.example.org",
+            "Upstream": {
+              "Addr": "10.0.1.1",
+              "Port": 80,
+              "Scheme": ""
+            },
+            "WebSocket": false,
+            "ForceHTTPS": false,
+            "MaxBodySize": "",
+            "RequestHeaders": null,
+            "ResponseHeaders": null,
+            "Path": {
+              "StripPrefix": "",
+              "Rewrite": ""
+            },
+            "Timeouts": {
+              "Read": 0,
+              "Write": 0,
+              "Idle": 0
+            },
+            "BasicAuth": null,
+            "IPAllowlist": null,
+            "IPBlocklist": null,
+            "RateLimit": {
+              "RequestsPerSecond": 0
+            },
+            "TLS": {
+              "Policy": "central",
+              "Wildcard": false
+            },
+            "Raw": {
+              "Backend": "",
+              "Content": ""
+            }
+          },
+          "route": "{\"@id\":\"domain-shop-example-org\",\"match\":[{\"host\":[\"shop.example.org\"]}],\"handle\":[{\"handler\":\"subroute\",\"routes\":[{\"handle\":[{\"handler\":\"reverse_proxy\",\"upstreams\":[{\"dial\":\"10.0.1.1:80\"}],\"headers\":{\"request\":{\"set\":{\"X-Forwarded-Proto\":[\"{http.request.scheme}\"],\"X-Real-IP\":[\"{http.request.remote.host}\"]}}}}]}]}],\"terminal\":true}"
+        },
+        {
+          "fqdn": "wild.example.com",
+          "artifact_id": "dom-3",
+          "zone": "example.com",
+          "standby": false,
+          "domain_id": 3,
+          "intent": {
+            "Host": "wild.example.com",
+            "Upstream": {
+              "Addr": "10.0.1.1",
+              "Port": 8082,
+              "Scheme": ""
+            },
+            "WebSocket": false,
+            "ForceHTTPS": false,
+            "MaxBodySize": "",
+            "RequestHeaders": null,
+            "ResponseHeaders": null,
+            "Path": {
+              "StripPrefix": "",
+              "Rewrite": ""
+            },
+            "Timeouts": {
+              "Read": 0,
+              "Write": 0,
+              "Idle": 0
+            },
+            "BasicAuth": null,
+            "IPAllowlist": null,
+            "IPBlocklist": null,
+            "RateLimit": {
+              "RequestsPerSecond": 0
+            },
+            "TLS": {
+              "Policy": "central",
+              "Wildcard": false
+            },
+            "Raw": {
+              "Backend": "",
+              "Content": ""
+            }
+          },
+          "route": "{\"@id\":\"domain-wild-example-com\",\"match\":[{\"host\":[\"wild.example.com\"]}],\"handle\":[{\"handler\":\"subroute\",\"routes\":[{\"handle\":[{\"handler\":\"reverse_proxy\",\"upstreams\":[{\"dial\":\"10.0.1.1:8082\"}],\"headers\":{\"request\":{\"set\":{\"X-Forwarded-Proto\":[\"{http.request.scheme}\"],\"X-Real-IP\":[\"{http.request.remote.host}\"]}}}}]}]}],\"terminal\":true}"
+        }
+      ],
+      "keep_extra": [
+        "/etc/nginx/nurproxy/drifted.example.com.conf",
+        "/etc/nginx/nurproxy/broken.example.com.conf"
+      ],
+      "published_as": "managed_intent_set",
+      "intent_set": {
+        "intents": [
+          {
+            "artifact_id": "dom-1",
+            "backend": "nginx",
+            "route": {
+              "Host": "app.example.com",
+              "Upstream": {
+                "Addr": "10.0.1.1",
+                "Port": 8080,
+                "Scheme": ""
+              },
+              "WebSocket": false,
+              "ForceHTTPS": true,
+              "MaxBodySize": "",
+              "RequestHeaders": {
+                "X-Env": "golden",
+                "X-Team": "edge"
+              },
+              "ResponseHeaders": {
+                "X-Frame-Options": "DENY"
+              },
+              "Path": {
+                "StripPrefix": "",
+                "Rewrite": ""
+              },
+              "Timeouts": {
+                "Read": 60,
+                "Write": 0,
+                "Idle": 0
+              },
+              "BasicAuth": null,
+              "IPAllowlist": [
+                "10.0.0.0/8",
+                "192.168.0.0/16"
+              ],
+              "IPBlocklist": [],
+              "RateLimit": {
+                "RequestsPerSecond": 0
+              },
+              "TLS": {
+                "Policy": "central",
+                "Wildcard": false
+              },
+              "Raw": {
+                "Backend": "",
+                "Content": ""
+              }
+            }
+          },
+          {
+            "artifact_id": "dom-10",
+            "backend": "nginx",
+            "route": {
+              "Host": "manual.example.com",
+              "Upstream": {
+                "Addr": "",
+                "Port": 0,
+                "Scheme": ""
+              },
+              "WebSocket": false,
+              "ForceHTTPS": false,
+              "MaxBodySize": "",
+              "RequestHeaders": {},
+              "ResponseHeaders": {},
+              "Path": {
+                "StripPrefix": "",
+                "Rewrite": ""
+              },
+              "Timeouts": {
+                "Read": 0,
+                "Write": 0,
+                "Idle": 0
+              },
+              "BasicAuth": null,
+              "IPAllowlist": [],
+              "IPBlocklist": [],
+              "RateLimit": {
+                "RequestsPerSecond": 0
+              },
+              "TLS": {
+                "Policy": "",
+                "Wildcard": false
+              },
+              "Raw": {
+                "Backend": "nginx",
+                "Content": "server {\n    listen 80;\n    server_name manual.example.com;\n    return 204;\n}\n"
+              }
+            }
+          },
+          {
+            "artifact_id": "dom-11",
+            "backend": "nginx",
+            "route": {
+              "Host": "rawrow.example.com",
+              "Upstream": {
+                "Addr": "10.0.1.1",
+                "Port": 8088,
+                "Scheme": ""
+              },
+              "WebSocket": false,
+              "ForceHTTPS": false,
+              "MaxBodySize": "",
+              "RequestHeaders": {},
+              "ResponseHeaders": {},
+              "Path": {
+                "StripPrefix": "",
+                "Rewrite": ""
+              },
+              "Timeouts": {
+                "Read": 0,
+                "Write": 0,
+                "Idle": 0
+              },
+              "BasicAuth": null,
+              "IPAllowlist": [],
+              "IPBlocklist": [],
+              "RateLimit": {
+                "RequestsPerSecond": 0
+              },
+              "TLS": {
+                "Policy": "central",
+                "Wildcard": false
+              },
+              "Raw": {
+                "Backend": "nginx",
+                "Content": "server {\n    listen 80;\n    server_name rawrow.example.com;\n    return 204;\n}\n"
+              }
+            }
+          },
+          {
+            "artifact_id": "dom-13",
+            "backend": "nginx",
+            "route": {
+              "Host": "shop.example.org",
+              "Upstream": {
+                "Addr": "10.0.1.1",
+                "Port": 80,
+                "Scheme": ""
+              },
+              "WebSocket": false,
+              "ForceHTTPS": false,
+              "MaxBodySize": "",
+              "RequestHeaders": {},
+              "ResponseHeaders": {},
+              "Path": {
+                "StripPrefix": "",
+                "Rewrite": ""
+              },
+              "Timeouts": {
+                "Read": 0,
+                "Write": 0,
+                "Idle": 0
+              },
+              "BasicAuth": null,
+              "IPAllowlist": [],
+              "IPBlocklist": [],
+              "RateLimit": {
+                "RequestsPerSecond": 0
+              },
+              "TLS": {
+                "Policy": "central",
+                "Wildcard": false
+              },
+              "Raw": {
+                "Backend": "",
+                "Content": ""
+              }
+            }
+          },
+          {
+            "artifact_id": "dom-2",
+            "backend": "nginx",
+            "route": {
+              "Host": "paths.example.com",
+              "Upstream": {
+                "Addr": "10.0.1.1",
+                "Port": 3000,
+                "Scheme": ""
+              },
+              "WebSocket": false,
+              "ForceHTTPS": false,
+              "MaxBodySize": "",
+              "RequestHeaders": {},
+              "ResponseHeaders": {},
+              "Path": {
+                "StripPrefix": "",
+                "Rewrite": ""
+              },
+              "Timeouts": {
+                "Read": 0,
+                "Write": 0,
+                "Idle": 0
+              },
+              "BasicAuth": null,
+              "IPAllowlist": [],
+              "IPBlocklist": [],
+              "RateLimit": {
+                "RequestsPerSecond": 0
+              },
+              "TLS": {
+                "Policy": "central",
+                "Wildcard": false
+              },
+              "PathRoutes": [
+                {
+                  "Match": "prefix",
+                  "Path": "/api",
+                  "Upstream": {
+                    "Addr": "10.0.1.2",
+                    "Port": 9001,
+                    "Scheme": ""
+                  },
+                  "StripPrefix": true
+                },
+                {
+                  "Match": "exact",
+                  "Path": "/health",
+                  "Upstream": {
+                    "Addr": "10.0.1.1",
+                    "Port": 8081,
+                    "Scheme": ""
+                  }
+                },
+                {
+                  "Match": "prefix",
+                  "Path": "/ws",
+                  "Upstream": {
+                    "Addr": "10.0.1.2",
+                    "Port": 9000,
+                    "Scheme": "https"
+                  },
+                  "WebSocket": true
+                }
+              ],
+              "Raw": {
+                "Backend": "",
+                "Content": ""
+              }
+            }
+          },
+          {
+            "artifact_id": "dom-3",
+            "backend": "nginx",
+            "route": {
+              "Host": "wild.example.com",
+              "Upstream": {
+                "Addr": "10.0.1.1",
+                "Port": 8082,
+                "Scheme": ""
+              },
+              "WebSocket": false,
+              "ForceHTTPS": false,
+              "MaxBodySize": "",
+              "RequestHeaders": {},
+              "ResponseHeaders": {},
+              "Path": {
+                "StripPrefix": "",
+                "Rewrite": ""
+              },
+              "Timeouts": {
+                "Read": 0,
+                "Write": 0,
+                "Idle": 0
+              },
+              "BasicAuth": null,
+              "IPAllowlist": [],
+              "IPBlocklist": [],
+              "RateLimit": {
+                "RequestsPerSecond": 0
+              },
+              "TLS": {
+                "Policy": "central",
+                "Wildcard": false
+              },
+              "Raw": {
+                "Backend": "",
+                "Content": ""
+              }
+            }
+          },
+          {
+            "artifact_id": "dom-4",
+            "backend": "nginx",
+            "route": {
+              "Host": "imported.example.com",
+              "Upstream": {
+                "Addr": "10.0.1.1",
+                "Port": 8083,
+                "Scheme": ""
+              },
+              "WebSocket": false,
+              "ForceHTTPS": false,
+              "MaxBodySize": "",
+              "RequestHeaders": {},
+              "ResponseHeaders": {},
+              "Path": {
+                "StripPrefix": "",
+                "Rewrite": ""
+              },
+              "Timeouts": {
+                "Read": 0,
+                "Write": 0,
+                "Idle": 0
+              },
+              "BasicAuth": null,
+              "IPAllowlist": [],
+              "IPBlocklist": [],
+              "RateLimit": {
+                "RequestsPerSecond": 0
+              },
+              "TLS": {
+                "Policy": "central",
+                "Wildcard": false
+              },
+              "Raw": {
+                "Backend": "",
+                "Content": ""
+              }
+            }
+          },
+          {
+            "artifact_id": "dom-7",
+            "backend": "nginx",
+            "route": {
+              "Host": "failover.example.com",
+              "Upstream": {
+                "Addr": "10.0.1.1",
+                "Port": 8084,
+                "Scheme": ""
+              },
+              "WebSocket": true,
+              "ForceHTTPS": false,
+              "MaxBodySize": "",
+              "RequestHeaders": {},
+              "ResponseHeaders": {},
+              "Path": {
+                "StripPrefix": "",
+                "Rewrite": ""
+              },
+              "Timeouts": {
+                "Read": 0,
+                "Write": 0,
+                "Idle": 0
+              },
+              "BasicAuth": null,
+              "IPAllowlist": [],
+              "IPBlocklist": [],
+              "RateLimit": {
+                "RequestsPerSecond": 0
+              },
+              "TLS": {
+                "Policy": "central",
+                "Wildcard": false
+              },
+              "Raw": {
+                "Backend": "",
+                "Content": ""
+              }
+            }
+          }
+        ],
+        "certs": [
+          {
+            "host": "app.example.com",
+            "cert_pem": "test cert for app.example.com",
+            "key_pem": "test key for app.example.com"
+          },
+          {
+            "host": "certonly.example.com",
+            "cert_pem": "test cert for certonly.example.com",
+            "key_pem": "test key for certonly.example.com",
+            "materialize_key": true
+          },
+          {
+            "host": "failover.example.com",
+            "cert_pem": "test cert for failover.example.com",
+            "key_pem": "test key for failover.example.com"
+          },
+          {
+            "host": "imported.example.com",
+            "cert_pem": "test cert for imported.example.com",
+            "key_pem": "test key for imported.example.com"
+          },
+          {
+            "host": "manual.example.com",
+            "cert_pem": "test cert for manual.example.com",
+            "key_pem": "test key for manual.example.com",
+            "materialize_key": true
+          },
+          {
+            "host": "paths.example.com",
+            "cert_pem": "test cert for paths.example.com",
+            "key_pem": "test key for paths.example.com"
+          },
+          {
+            "host": "wild.example.com",
+            "cert_pem": "test cert for *.example.com",
+            "key_pem": "test key for *.example.com"
+          }
+        ],
+        "keep": [
+          "/etc/nginx/nurproxy/drifted.example.com.conf",
+          "/etc/nginx/nurproxy/broken.example.com.conf"
+        ],
+        "prune_certs": true,
+        "cert_keep": [
+          "app.example.com",
+          "broken.example.com",
+          "certonly-waiting.example.com",
+          "certonly.example.com",
+          "drifted.example.com",
+          "failover.example.com",
+          "imported.example.com",
+          "manual.example.com",
+          "paths.example.com",
+          "rawrow.example.com",
+          "shop.example.org",
+          "wild.example.com"
+        ]
+      },
+      "signed_apply_intent": {
+        "key_id": "orchestrator-ed25519-bf02eee4a725bc75f76cc953",
+        "envelope": {
+          "protocol_version": 1,
+          "message_type": "apply_intent",
+          "domain": "nurproxy.helper.v1",
+          "payload": {
+            "agent_id": "edge-a",
+            "helper_instance_id": "helper-edge-a",
+            "operation_id": "<clock>",
+            "desired_state_revision": "067d73f693d9197f1b25ab2d332996bf3c66be82379ade66d257abe11a9914e7",
+            "resource_ids": [
+              "cert-0b4de67302cc0cb3c755a91ae0d2a343",
+              "cert-12e21aa0d578d20e738b41586ab4220b",
+              "cert-28059829b1051f04ef03119067c0ce09",
+              "cert-40d43224da20321f9ccf19a39a6f6b74",
+              "cert-741929d5ff5d7a8cb7852680da091d68",
+              "cert-7df9b607884baedd31eac3120eb98d92",
+              "cert-aec5baf7b38886cef9242cecbf40ccc4",
+              "dom-1",
+              "dom-10",
+              "dom-11",
+              "dom-13",
+              "dom-2",
+              "dom-3",
+              "dom-4",
+              "dom-7"
+            ],
+            "artifact_manifest": [
+              {
+                "resource_id": "cert-28059829b1051f04ef03119067c0ce09",
+                "kind": "certificate",
+                "name": "app.example.com",
+                "sha256": "fbdd2411791d7c01ffcdea56fc0ae632d2aa9e26ca18f8eb92e12a811bf41dce",
+                "size": 29
+              },
+              {
+                "resource_id": "cert-28059829b1051f04ef03119067c0ce09",
+                "kind": "source_key",
+                "name": "app.example.com",
+                "sha256": "5d124bc0deb8ef3b4d4779356c0584c7abceb0a0ad6558b3e51be1077961119e",
+                "size": 28
+              },
+              {
+                "resource_id": "cert-12e21aa0d578d20e738b41586ab4220b",
+                "kind": "certificate",
+                "name": "certonly.example.com",
+                "sha256": "0ecc8266e6c2cfaac304b2499c43ce8d113f05322c291e217d6560dab3249f34",
+                "size": 34
+              },
+              {
+                "resource_id": "cert-12e21aa0d578d20e738b41586ab4220b",
+                "kind": "source_key",
+                "name": "certonly.example.com",
+                "sha256": "3d1dd4093648b88c35be65f001849953fbf0e0dcca58cb51e3b45bba705327dd",
+                "size": 33
+              },
+              {
+                "resource_id": "cert-7df9b607884baedd31eac3120eb98d92",
+                "kind": "certificate",
+                "name": "failover.example.com",
+                "sha256": "62b406ba2c5cf61dd00767c7001086257c48f8f30c1afa221a1316444066f2c7",
+                "size": 34
+              },
+              {
+                "resource_id": "cert-7df9b607884baedd31eac3120eb98d92",
+                "kind": "source_key",
+                "name": "failover.example.com",
+                "sha256": "e5a6af7811704d6a8e08a74b68e91b9800fd2f9a9e86a2a965d5840bb2396575",
+                "size": 33
+              },
+              {
+                "resource_id": "cert-aec5baf7b38886cef9242cecbf40ccc4",
+                "kind": "certificate",
+                "name": "imported.example.com",
+                "sha256": "dd2189c9e691b912b9df20a23531848ff04771e8f1340d315b17e5e195dd0742",
+                "size": 34
+              },
+              {
+                "resource_id": "cert-aec5baf7b38886cef9242cecbf40ccc4",
+                "kind": "source_key",
+                "name": "imported.example.com",
+                "sha256": "4cfb0461b384e5b0c12a3e0488f8b5a6a9f9f22c306cf29de53f7c39bba8c0d9",
+                "size": 33
+              },
+              {
+                "resource_id": "cert-741929d5ff5d7a8cb7852680da091d68",
+                "kind": "certificate",
+                "name": "manual.example.com",
+                "sha256": "8a3b46203ec5478350315fefe940dce4d23b78baa8be5d003e964ba32d588111",
+                "size": 32
+              },
+              {
+                "resource_id": "cert-741929d5ff5d7a8cb7852680da091d68",
+                "kind": "source_key",
+                "name": "manual.example.com",
+                "sha256": "cceece98b5739af0df3863e41e085af98708c1ce92454061b6716afe64d34014",
+                "size": 31
+              },
+              {
+                "resource_id": "cert-0b4de67302cc0cb3c755a91ae0d2a343",
+                "kind": "certificate",
+                "name": "paths.example.com",
+                "sha256": "0956dcaeb683ff53deb64b1de9350868c4e84e13d5d2ea84d688527b79f1bdfa",
+                "size": 31
+              },
+              {
+                "resource_id": "cert-0b4de67302cc0cb3c755a91ae0d2a343",
+                "kind": "source_key",
+                "name": "paths.example.com",
+                "sha256": "33a9adb7eb513b39ac10433ee94c81378753dcd878d48f10a61cd91b1451b329",
+                "size": 30
+              },
+              {
+                "resource_id": "cert-40d43224da20321f9ccf19a39a6f6b74",
+                "kind": "certificate",
+                "name": "wild.example.com",
+                "sha256": "2610c160b444c8abac16ae3bdf6e6ec50962a539f6bd56bf45f81723a7eb9146",
+                "size": 27
+              },
+              {
+                "resource_id": "cert-40d43224da20321f9ccf19a39a6f6b74",
+                "kind": "source_key",
+                "name": "wild.example.com",
+                "sha256": "c203c74794e3dbd5ef04a31e4fbde855b8a8e33264ef1a2c0a46cff534a1a360",
+                "size": 26
+              }
+            ],
+            "deletion_set": [
+              {
+                "resource_id": "dom-99",
+                "host": "old.example.com",
+                "backend": "nginx"
+              },
+              {
+                "resource_id": "dom-96",
+                "host": "Paths.example.com",
+                "backend": "nginx"
+              }
+            ],
+            "routes": [
+              {
+                "artifact_id": "dom-1",
+                "backend": "nginx",
+                "route": {
+                  "Host": "app.example.com",
+                  "Upstream": {
+                    "Addr": "10.0.1.1",
+                    "Port": 8080,
+                    "Scheme": ""
+                  },
+                  "WebSocket": false,
+                  "ForceHTTPS": true,
+                  "MaxBodySize": "",
+                  "RequestHeaders": {
+                    "X-Env": "golden",
+                    "X-Team": "edge"
+                  },
+                  "ResponseHeaders": {
+                    "X-Frame-Options": "DENY"
+                  },
+                  "Path": {
+                    "StripPrefix": "",
+                    "Rewrite": ""
+                  },
+                  "Timeouts": {
+                    "Read": 60,
+                    "Write": 0,
+                    "Idle": 0
+                  },
+                  "BasicAuth": null,
+                  "IPAllowlist": [
+                    "10.0.0.0/8",
+                    "192.168.0.0/16"
+                  ],
+                  "IPBlocklist": [],
+                  "RateLimit": {
+                    "RequestsPerSecond": 0
+                  },
+                  "TLS": {
+                    "Policy": "central",
+                    "Wildcard": false
+                  },
+                  "Raw": {
+                    "Backend": "",
+                    "Content": ""
+                  }
+                }
+              },
+              {
+                "artifact_id": "dom-10",
+                "backend": "nginx",
+                "route": {
+                  "Host": "manual.example.com",
+                  "Upstream": {
+                    "Addr": "",
+                    "Port": 0,
+                    "Scheme": ""
+                  },
+                  "WebSocket": false,
+                  "ForceHTTPS": false,
+                  "MaxBodySize": "",
+                  "RequestHeaders": {},
+                  "ResponseHeaders": {},
+                  "Path": {
+                    "StripPrefix": "",
+                    "Rewrite": ""
+                  },
+                  "Timeouts": {
+                    "Read": 0,
+                    "Write": 0,
+                    "Idle": 0
+                  },
+                  "BasicAuth": null,
+                  "IPAllowlist": [],
+                  "IPBlocklist": [],
+                  "RateLimit": {
+                    "RequestsPerSecond": 0
+                  },
+                  "TLS": {
+                    "Policy": "",
+                    "Wildcard": false
+                  },
+                  "Raw": {
+                    "Backend": "nginx",
+                    "Content": "server {\n    listen 80;\n    server_name manual.example.com;\n    return 204;\n}\n"
+                  }
+                }
+              },
+              {
+                "artifact_id": "dom-11",
+                "backend": "nginx",
+                "route": {
+                  "Host": "rawrow.example.com",
+                  "Upstream": {
+                    "Addr": "10.0.1.1",
+                    "Port": 8088,
+                    "Scheme": ""
+                  },
+                  "WebSocket": false,
+                  "ForceHTTPS": false,
+                  "MaxBodySize": "",
+                  "RequestHeaders": {},
+                  "ResponseHeaders": {},
+                  "Path": {
+                    "StripPrefix": "",
+                    "Rewrite": ""
+                  },
+                  "Timeouts": {
+                    "Read": 0,
+                    "Write": 0,
+                    "Idle": 0
+                  },
+                  "BasicAuth": null,
+                  "IPAllowlist": [],
+                  "IPBlocklist": [],
+                  "RateLimit": {
+                    "RequestsPerSecond": 0
+                  },
+                  "TLS": {
+                    "Policy": "central",
+                    "Wildcard": false
+                  },
+                  "Raw": {
+                    "Backend": "nginx",
+                    "Content": "server {\n    listen 80;\n    server_name rawrow.example.com;\n    return 204;\n}\n"
+                  }
+                }
+              },
+              {
+                "artifact_id": "dom-13",
+                "backend": "nginx",
+                "route": {
+                  "Host": "shop.example.org",
+                  "Upstream": {
+                    "Addr": "10.0.1.1",
+                    "Port": 80,
+                    "Scheme": ""
+                  },
+                  "WebSocket": false,
+                  "ForceHTTPS": false,
+                  "MaxBodySize": "",
+                  "RequestHeaders": {},
+                  "ResponseHeaders": {},
+                  "Path": {
+                    "StripPrefix": "",
+                    "Rewrite": ""
+                  },
+                  "Timeouts": {
+                    "Read": 0,
+                    "Write": 0,
+                    "Idle": 0
+                  },
+                  "BasicAuth": null,
+                  "IPAllowlist": [],
+                  "IPBlocklist": [],
+                  "RateLimit": {
+                    "RequestsPerSecond": 0
+                  },
+                  "TLS": {
+                    "Policy": "central",
+                    "Wildcard": false
+                  },
+                  "Raw": {
+                    "Backend": "",
+                    "Content": ""
+                  }
+                }
+              },
+              {
+                "artifact_id": "dom-2",
+                "backend": "nginx",
+                "route": {
+                  "Host": "paths.example.com",
+                  "Upstream": {
+                    "Addr": "10.0.1.1",
+                    "Port": 3000,
+                    "Scheme": ""
+                  },
+                  "WebSocket": false,
+                  "ForceHTTPS": false,
+                  "MaxBodySize": "",
+                  "RequestHeaders": {},
+                  "ResponseHeaders": {},
+                  "Path": {
+                    "StripPrefix": "",
+                    "Rewrite": ""
+                  },
+                  "Timeouts": {
+                    "Read": 0,
+                    "Write": 0,
+                    "Idle": 0
+                  },
+                  "BasicAuth": null,
+                  "IPAllowlist": [],
+                  "IPBlocklist": [],
+                  "RateLimit": {
+                    "RequestsPerSecond": 0
+                  },
+                  "TLS": {
+                    "Policy": "central",
+                    "Wildcard": false
+                  },
+                  "PathRoutes": [
+                    {
+                      "Match": "prefix",
+                      "Path": "/api",
+                      "Upstream": {
+                        "Addr": "10.0.1.2",
+                        "Port": 9001,
+                        "Scheme": ""
+                      },
+                      "StripPrefix": true
+                    },
+                    {
+                      "Match": "exact",
+                      "Path": "/health",
+                      "Upstream": {
+                        "Addr": "10.0.1.1",
+                        "Port": 8081,
+                        "Scheme": ""
+                      }
+                    },
+                    {
+                      "Match": "prefix",
+                      "Path": "/ws",
+                      "Upstream": {
+                        "Addr": "10.0.1.2",
+                        "Port": 9000,
+                        "Scheme": "https"
+                      },
+                      "WebSocket": true
+                    }
+                  ],
+                  "Raw": {
+                    "Backend": "",
+                    "Content": ""
+                  }
+                }
+              },
+              {
+                "artifact_id": "dom-3",
+                "backend": "nginx",
+                "route": {
+                  "Host": "wild.example.com",
+                  "Upstream": {
+                    "Addr": "10.0.1.1",
+                    "Port": 8082,
+                    "Scheme": ""
+                  },
+                  "WebSocket": false,
+                  "ForceHTTPS": false,
+                  "MaxBodySize": "",
+                  "RequestHeaders": {},
+                  "ResponseHeaders": {},
+                  "Path": {
+                    "StripPrefix": "",
+                    "Rewrite": ""
+                  },
+                  "Timeouts": {
+                    "Read": 0,
+                    "Write": 0,
+                    "Idle": 0
+                  },
+                  "BasicAuth": null,
+                  "IPAllowlist": [],
+                  "IPBlocklist": [],
+                  "RateLimit": {
+                    "RequestsPerSecond": 0
+                  },
+                  "TLS": {
+                    "Policy": "central",
+                    "Wildcard": false
+                  },
+                  "Raw": {
+                    "Backend": "",
+                    "Content": ""
+                  }
+                }
+              },
+              {
+                "artifact_id": "dom-4",
+                "backend": "nginx",
+                "route": {
+                  "Host": "imported.example.com",
+                  "Upstream": {
+                    "Addr": "10.0.1.1",
+                    "Port": 8083,
+                    "Scheme": ""
+                  },
+                  "WebSocket": false,
+                  "ForceHTTPS": false,
+                  "MaxBodySize": "",
+                  "RequestHeaders": {},
+                  "ResponseHeaders": {},
+                  "Path": {
+                    "StripPrefix": "",
+                    "Rewrite": ""
+                  },
+                  "Timeouts": {
+                    "Read": 0,
+                    "Write": 0,
+                    "Idle": 0
+                  },
+                  "BasicAuth": null,
+                  "IPAllowlist": [],
+                  "IPBlocklist": [],
+                  "RateLimit": {
+                    "RequestsPerSecond": 0
+                  },
+                  "TLS": {
+                    "Policy": "central",
+                    "Wildcard": false
+                  },
+                  "Raw": {
+                    "Backend": "",
+                    "Content": ""
+                  }
+                }
+              },
+              {
+                "artifact_id": "dom-7",
+                "backend": "nginx",
+                "route": {
+                  "Host": "failover.example.com",
+                  "Upstream": {
+                    "Addr": "10.0.1.1",
+                    "Port": 8084,
+                    "Scheme": ""
+                  },
+                  "WebSocket": true,
+                  "ForceHTTPS": false,
+                  "MaxBodySize": "",
+                  "RequestHeaders": {},
+                  "ResponseHeaders": {},
+                  "Path": {
+                    "StripPrefix": "",
+                    "Rewrite": ""
+                  },
+                  "Timeouts": {
+                    "Read": 0,
+                    "Write": 0,
+                    "Idle": 0
+                  },
+                  "BasicAuth": null,
+                  "IPAllowlist": [],
+                  "IPBlocklist": [],
+                  "RateLimit": {
+                    "RequestsPerSecond": 0
+                  },
+                  "TLS": {
+                    "Policy": "central",
+                    "Wildcard": false
+                  },
+                  "Raw": {
+                    "Backend": "",
+                    "Content": ""
+                  }
+                }
+              }
+            ],
+            "prune_certificates": true,
+            "certificate_keep": [
+              "app.example.com",
+              "broken.example.com",
+              "certonly-waiting.example.com",
+              "certonly.example.com",
+              "drifted.example.com",
+              "failover.example.com",
+              "imported.example.com",
+              "manual.example.com",
+              "paths.example.com",
+              "rawrow.example.com",
+              "shop.example.org",
+              "wild.example.com"
+            ],
+            "authorization_kind": "stored_convergence",
+            "authorization_event_id": "desired-<revision[:24]>",
+            "issued_at": "<clock>",
+            "expires_at": "<clock>"
+          }
+        }
+      },
+      "stored_tombstones": [
+        {
+          "resource_id": "dom-99",
+          "host": "old.example.com",
+          "backend": "nginx"
+        },
+        {
+          "resource_id": "dom-1",
+          "host": "app-renamed.example.com",
+          "backend": "nginx"
+        },
+        {
+          "resource_id": "dom-98",
+          "host": "old.example.com",
+          "backend": "nginx"
+        },
+        {
+          "resource_id": "dom-97",
+          "host": "paths.example.com",
+          "backend": "nginx"
+        },
+        {
+          "resource_id": "dom-96",
+          "host": "Paths.example.com",
+          "backend": "nginx"
+        }
+      ]
+    },
+    {
+      "id": "edge-b",
+      "desired_routes": [
+        {
+          "fqdn": "edge.example.com",
+          "artifact_id": "dom-14",
+          "zone": "example.com",
+          "standby": false,
+          "domain_id": 14,
+          "intent": {
+            "Host": "edge.example.com",
+            "Upstream": {
+              "Addr": "10.0.2.1",
+              "Port": 8443,
+              "Scheme": "https"
+            },
+            "WebSocket": false,
+            "ForceHTTPS": false,
+            "MaxBodySize": "50MB",
+            "RequestHeaders": null,
+            "ResponseHeaders": null,
+            "Path": {
+              "StripPrefix": "",
+              "Rewrite": ""
+            },
+            "Timeouts": {
+              "Read": 0,
+              "Write": 0,
+              "Idle": 0
+            },
+            "BasicAuth": null,
+            "IPAllowlist": null,
+            "IPBlocklist": null,
+            "RateLimit": {
+              "RequestsPerSecond": 0
+            },
+            "TLS": {
+              "Policy": "central",
+              "Wildcard": false
+            },
+            "Raw": {
+              "Backend": "",
+              "Content": ""
+            }
+          },
+          "route": "{\"@id\":\"domain-edge-example-com\",\"match\":[{\"host\":[\"edge.example.com\"]}],\"handle\":[{\"handler\":\"subroute\",\"routes\":[{\"handle\":[{\"handler\":\"request_body\",\"max_size\":\"50MB\"},{\"handler\":\"reverse_proxy\",\"upstreams\":[{\"dial\":\"10.0.2.1:8443\"}],\"headers\":{\"request\":{\"set\":{\"X-Forwarded-Proto\":[\"{http.request.scheme}\"],\"X-Real-IP\":[\"{http.request.remote.host}\"]}}},\"transport\":{\"protocol\":\"http\",\"tls\":{}}}]}]}],\"terminal\":true}"
+        },
+        {
+          "fqdn": "failover.example.com",
+          "artifact_id": "dom-7-sb-9dbb46138746",
+          "zone": "example.com",
+          "standby": true,
+          "domain_id": 7,
+          "intent": {
+            "Host": "failover.example.com",
+            "Upstream": {
+              "Addr": "10.0.2.1",
+              "Port": 8084,
+              "Scheme": ""
+            },
+            "WebSocket": true,
+            "ForceHTTPS": false,
+            "MaxBodySize": "",
+            "RequestHeaders": null,
+            "ResponseHeaders": null,
+            "Path": {
+              "StripPrefix": "",
+              "Rewrite": ""
+            },
+            "Timeouts": {
+              "Read": 0,
+              "Write": 0,
+              "Idle": 0
+            },
+            "BasicAuth": null,
+            "IPAllowlist": null,
+            "IPBlocklist": null,
+            "RateLimit": {
+              "RequestsPerSecond": 0
+            },
+            "TLS": {
+              "Policy": "central",
+              "Wildcard": false
+            },
+            "Raw": {
+              "Backend": "",
+              "Content": ""
+            }
+          },
+          "route": "{\"@id\":\"domain-failover-example-com\",\"match\":[{\"host\":[\"failover.example.com\"]}],\"handle\":[{\"handler\":\"subroute\",\"routes\":[{\"handle\":[{\"handler\":\"reverse_proxy\",\"upstreams\":[{\"dial\":\"10.0.2.1:8084\"}],\"flush_interval\":-1,\"headers\":{\"request\":{\"set\":{\"X-Forwarded-Proto\":[\"{http.request.scheme}\"],\"X-Real-IP\":[\"{http.request.remote.host}\"]}}}}]}]}],\"terminal\":true}"
+        }
+      ],
+      "keep_extra": null,
+      "published_as": "managed_intent_set",
+      "intent_set": {
+        "intents": [
+          {
+            "artifact_id": "dom-14",
+            "backend": "nginx",
+            "route": {
+              "Host": "edge.example.com",
+              "Upstream": {
+                "Addr": "10.0.2.1",
+                "Port": 8443,
+                "Scheme": "https"
+              },
+              "WebSocket": false,
+              "ForceHTTPS": false,
+              "MaxBodySize": "50MB",
+              "RequestHeaders": {},
+              "ResponseHeaders": {},
+              "Path": {
+                "StripPrefix": "",
+                "Rewrite": ""
+              },
+              "Timeouts": {
+                "Read": 0,
+                "Write": 0,
+                "Idle": 0
+              },
+              "BasicAuth": null,
+              "IPAllowlist": [],
+              "IPBlocklist": [],
+              "RateLimit": {
+                "RequestsPerSecond": 0
+              },
+              "TLS": {
+                "Policy": "central",
+                "Wildcard": false
+              },
+              "Raw": {
+                "Backend": "",
+                "Content": ""
+              }
+            }
+          },
+          {
+            "artifact_id": "dom-7-sb-9dbb46138746",
+            "backend": "nginx",
+            "route": {
+              "Host": "failover.example.com",
+              "Upstream": {
+                "Addr": "10.0.2.1",
+                "Port": 8084,
+                "Scheme": ""
+              },
+              "WebSocket": true,
+              "ForceHTTPS": false,
+              "MaxBodySize": "",
+              "RequestHeaders": {},
+              "ResponseHeaders": {},
+              "Path": {
+                "StripPrefix": "",
+                "Rewrite": ""
+              },
+              "Timeouts": {
+                "Read": 0,
+                "Write": 0,
+                "Idle": 0
+              },
+              "BasicAuth": null,
+              "IPAllowlist": [],
+              "IPBlocklist": [],
+              "RateLimit": {
+                "RequestsPerSecond": 0
+              },
+              "TLS": {
+                "Policy": "central",
+                "Wildcard": false
+              },
+              "Raw": {
+                "Backend": "",
+                "Content": ""
+              }
+            }
+          }
+        ],
+        "certs": [
+          {
+            "host": "edge.example.com",
+            "cert_pem": "test cert for edge.example.com",
+            "key_pem": "test key for edge.example.com"
+          },
+          {
+            "host": "failover.example.com",
+            "cert_pem": "test cert for failover.example.com",
+            "key_pem": "test key for failover.example.com"
+          }
+        ],
+        "prune_certs": true,
+        "cert_keep": [
+          "edge.example.com",
+          "failover.example.com"
+        ]
+      },
+      "signed_apply_intent": {
+        "key_id": "orchestrator-ed25519-bf02eee4a725bc75f76cc953",
+        "envelope": {
+          "protocol_version": 1,
+          "message_type": "apply_intent",
+          "domain": "nurproxy.helper.v1",
+          "payload": {
+            "agent_id": "edge-b",
+            "helper_instance_id": "helper-edge-b",
+            "operation_id": "<clock>",
+            "desired_state_revision": "9495311c4f38865190de29881f94547629630f3505c2ad33799e64d9b4a1fac8",
+            "resource_ids": [
+              "cert-7df9b607884baedd31eac3120eb98d92",
+              "cert-f07ec6c2aa9bca04de1c325d73ecb5e9",
+              "dom-14",
+              "dom-7-sb-9dbb46138746"
+            ],
+            "artifact_manifest": [
+              {
+                "resource_id": "cert-f07ec6c2aa9bca04de1c325d73ecb5e9",
+                "kind": "certificate",
+                "name": "edge.example.com",
+                "sha256": "104f4b5c0d20ae6e40a4dc5ce962a23fe7b2b44c04b1d32f7b0a60d99b2ce389",
+                "size": 30
+              },
+              {
+                "resource_id": "cert-f07ec6c2aa9bca04de1c325d73ecb5e9",
+                "kind": "source_key",
+                "name": "edge.example.com",
+                "sha256": "fb69a43ad74762cb54ef74d307ef350de02be34c037d4c864784fe10c861f17d",
+                "size": 29
+              },
+              {
+                "resource_id": "cert-7df9b607884baedd31eac3120eb98d92",
+                "kind": "certificate",
+                "name": "failover.example.com",
+                "sha256": "62b406ba2c5cf61dd00767c7001086257c48f8f30c1afa221a1316444066f2c7",
+                "size": 34
+              },
+              {
+                "resource_id": "cert-7df9b607884baedd31eac3120eb98d92",
+                "kind": "source_key",
+                "name": "failover.example.com",
+                "sha256": "e5a6af7811704d6a8e08a74b68e91b9800fd2f9a9e86a2a965d5840bb2396575",
+                "size": 33
+              }
+            ],
+            "deletion_set": [
+              {
+                "resource_id": "dom-95",
+                "host": "moved.example.com",
+                "backend": "nginx"
+              }
+            ],
+            "routes": [
+              {
+                "artifact_id": "dom-14",
+                "backend": "nginx",
+                "route": {
+                  "Host": "edge.example.com",
+                  "Upstream": {
+                    "Addr": "10.0.2.1",
+                    "Port": 8443,
+                    "Scheme": "https"
+                  },
+                  "WebSocket": false,
+                  "ForceHTTPS": false,
+                  "MaxBodySize": "50MB",
+                  "RequestHeaders": {},
+                  "ResponseHeaders": {},
+                  "Path": {
+                    "StripPrefix": "",
+                    "Rewrite": ""
+                  },
+                  "Timeouts": {
+                    "Read": 0,
+                    "Write": 0,
+                    "Idle": 0
+                  },
+                  "BasicAuth": null,
+                  "IPAllowlist": [],
+                  "IPBlocklist": [],
+                  "RateLimit": {
+                    "RequestsPerSecond": 0
+                  },
+                  "TLS": {
+                    "Policy": "central",
+                    "Wildcard": false
+                  },
+                  "Raw": {
+                    "Backend": "",
+                    "Content": ""
+                  }
+                }
+              },
+              {
+                "artifact_id": "dom-7-sb-9dbb46138746",
+                "backend": "nginx",
+                "route": {
+                  "Host": "failover.example.com",
+                  "Upstream": {
+                    "Addr": "10.0.2.1",
+                    "Port": 8084,
+                    "Scheme": ""
+                  },
+                  "WebSocket": true,
+                  "ForceHTTPS": false,
+                  "MaxBodySize": "",
+                  "RequestHeaders": {},
+                  "ResponseHeaders": {},
+                  "Path": {
+                    "StripPrefix": "",
+                    "Rewrite": ""
+                  },
+                  "Timeouts": {
+                    "Read": 0,
+                    "Write": 0,
+                    "Idle": 0
+                  },
+                  "BasicAuth": null,
+                  "IPAllowlist": [],
+                  "IPBlocklist": [],
+                  "RateLimit": {
+                    "RequestsPerSecond": 0
+                  },
+                  "TLS": {
+                    "Policy": "central",
+                    "Wildcard": false
+                  },
+                  "Raw": {
+                    "Backend": "",
+                    "Content": ""
+                  }
+                }
+              }
+            ],
+            "prune_certificates": true,
+            "certificate_keep": [
+              "edge.example.com",
+              "failover.example.com"
+            ],
+            "authorization_kind": "stored_convergence",
+            "authorization_event_id": "desired-<revision[:24]>",
+            "issued_at": "<clock>",
+            "expires_at": "<clock>"
+          }
+        }
+      },
+      "stored_tombstones": [
+        {
+          "resource_id": "dom-95",
+          "host": "moved.example.com",
+          "backend": "nginx"
+        }
+      ]
+    }
+  ],
+  "domains": [
+    {
+      "id": 1,
+      "host": "app.example.com",
+      "status": "active"
+    },
+    {
+      "id": 2,
+      "host": "paths.example.com",
+      "status": "active"
+    },
+    {
+      "id": 3,
+      "host": "wild.example.com",
+      "status": "active"
+    },
+    {
+      "id": 4,
+      "host": "imported.example.com",
+      "status": "active"
+    },
+    {
+      "id": 5,
+      "host": "certonly.example.com",
+      "status": "active"
+    },
+    {
+      "id": 6,
+      "host": "certonly-waiting.example.com",
+      "status": "pending"
+    },
+    {
+      "id": 7,
+      "host": "failover.example.com",
+      "status": "active"
+    },
+    {
+      "id": 8,
+      "host": "drifted.example.com",
+      "status": "active"
+    },
+    {
+      "id": 9,
+      "host": "broken.example.com",
+      "status": "error",
+      "error": "proxy settings are invalid, fix them to apply this domain again: request header name \"Bad Header\" may only contain letters, digits, '-' and '_'"
+    },
+    {
+      "id": 10,
+      "host": "manual.example.com",
+      "status": "active"
+    },
+    {
+      "id": 11,
+      "host": "rawrow.example.com",
+      "status": "active"
+    },
+    {
+      "id": 12,
+      "host": "gone.example.com",
+      "status": "deleting"
+    },
+    {
+      "id": 13,
+      "host": "shop.example.org",
+      "status": "active"
+    },
+    {
+      "id": 14,
+      "host": "edge.example.com",
+      "status": "active"
+    }
+  ],
+  "artifacts": [
+    {
+      "id": "dom-8",
+      "source": "generated",
+      "drifted": true,
+      "apply_state": "drifted"
+    },
+    {
+      "id": "dom-9",
+      "source": "generated",
+      "drifted": false,
+      "apply_state": "apply_failed",
+      "last_error": "not applied: the domain's proxy settings are invalid: request header name \"Bad Header\" may only contain letters, digits, '-' and '_'"
+    },
+    {
+      "id": "dom-10",
+      "source": "manual",
+      "drifted": false,
+      "apply_state": "live"
+    }
+  ]
+}
