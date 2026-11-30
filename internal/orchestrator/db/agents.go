@@ -218,14 +218,14 @@ func decodeRecoveryCapability(s sql.NullString) (*recoverymodel.Capability, erro
 	if !s.Valid || s.String == "" {
 		return nil, nil
 	}
-	var capability recoverymodel.Capability
-	if err := recoverymodel.DecodeStrict([]byte(s.String), &capability); err != nil {
+	capability, err := recoverymodel.DecodeStoredCapability([]byte(s.String))
+	if err != nil {
 		return nil, fmt.Errorf("decoding recovery capability: %w", err)
 	}
 	if err := capability.Validate(); err != nil {
 		return nil, fmt.Errorf("validating recovery capability: %w", err)
 	}
-	return &capability, nil
+	return capability, nil
 }
 
 func nullableBoolValue(value *bool) any {

@@ -490,10 +490,42 @@ func TestCapabilityDecodeDropsUnknownActions(t *testing.T) {
 }
 
 func TestCapabilityDecodeRejectsMalformedActions(t *testing.T) {
-	for _, raw := range []string{`{"stage":1,"actions":[1]}`, `{"stage":1,"actions":"remove_managed_temp"}`, `{"stage":"1"}`, `{"stage":1,"actions":[],"future":true}`} {
+	for _, raw := range []string{`{"stage":1,"actions":[1]}`, `{"stage":1,"actions":"remove_managed_temp"}`, `{"stage":"1"}`} {
 		var c Capability
 		if err := json.Unmarshal([]byte(raw), &c); err == nil {
 			t.Errorf("decode %s: want error", raw)
 		}
+	}
+}
+
+func TestCapabilityDecodeIgnoresUnknownFields(t *testing.T) {
+	var c Capability
+	if err := json.Unmarshal([]byte(`{"stage":1,"actions":["remove_managed_temp"],"future":true}`), &c); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if c.Stage != 1 || len(c.Actions) != 1 || c.Actions[0] != ActionRemoveManagedTemp {
+		t.Errorf("decoded %#v", c)
+	}
+}
+
+func TestDecodeStoredCapability(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		wantErr bool
+	}{
+		{"known actions", `{"stage":1,"actions":["remove_managed_temp"]}`, false},
+		{"no actions", `{"stage":1}`, false},
+		{"unknown field", `{"stage":1,"actions":[],"future":true}`, true},
+		{"unknown action", `{"stage":1,"actions":["future_action"]}`, true},
+		{"malformed", `{"stage":"1"}`, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := DecodeStoredCapability([]byte(tc.raw))
+			if (err != nil) != tc.wantErr {
+				t.Errorf("err = %v, want error %v", err, tc.wantErr)
+			}
+		})
 	}
 }

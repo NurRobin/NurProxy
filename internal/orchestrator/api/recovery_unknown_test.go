@@ -17,6 +17,7 @@ func TestUnknownRecoveryActionsAreDroppedNotRejected(t *testing.T) {
 	tests := []struct {
 		name        string
 		actions     []string
+		extra       map[string]any // fields this build does not know
 		wantStatus  int
 		wantStored  []recoverymodel.Action
 		wantLogged  []string
@@ -28,6 +29,8 @@ func TestUnknownRecoveryActionsAreDroppedNotRejected(t *testing.T) {
 			wantStored: []recoverymodel.Action{}, wantLogged: []string{"future_action"}, wantStorage: true},
 		{name: "mixed", actions: []string{"future_action", "prune_managed_orphan", "other_action"}, wantStatus: http.StatusOK,
 			wantStored: []recoverymodel.Action{recoverymodel.ActionPruneManagedOrphan}, wantLogged: []string{"future_action", "other_action"}, wantStorage: true},
+		{name: "unknown field ignored", actions: []string{"remove_managed_temp"}, extra: map[string]any{"future_field": true}, wantStatus: http.StatusOK,
+			wantStored: []recoverymodel.Action{recoverymodel.ActionRemoveManagedTemp}, wantStorage: true},
 		{name: "duplicate known still rejected", actions: []string{"remove_managed_temp", "remove_managed_temp"}, wantStatus: http.StatusBadRequest},
 	}
 	endpoints := []struct {
@@ -47,7 +50,11 @@ func TestUnknownRecoveryActionsAreDroppedNotRejected(t *testing.T) {
 		for _, tc := range tests {
 			t.Run(ep.name+"/"+tc.name, func(t *testing.T) {
 				_, database, h, _ := recoveryFixture(t)
-				capability, _ := json.Marshal(map[string]any{"stage": 1, "actions": tc.actions})
+				raw := map[string]any{"stage": 1, "actions": tc.actions}
+				for k, v := range tc.extra {
+					raw[k] = v
+				}
+				capability, _ := json.Marshal(raw)
 				var buf bytes.Buffer
 				log.SetOutput(&buf)
 				defer log.SetOutput(os.Stderr)

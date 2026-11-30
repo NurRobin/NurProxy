@@ -349,18 +349,16 @@ type Capability struct {
 	Unknown []string `json:"-"`
 }
 
-// UnmarshalJSON drops actions this build does not know instead of failing,
-// so one new action cannot reject a whole heartbeat or report. Unknown
-// fields are still rejected, and an empty action is kept so Validate
-// rejects it.
+// UnmarshalJSON drops actions and fields this build does not know instead
+// of failing, so an agent newer than the orchestrator cannot get a whole
+// heartbeat or report rejected. An empty action is kept so Validate rejects
+// it. Stored capabilities are checked strictly with DecodeStoredCapability.
 func (c *Capability) UnmarshalJSON(data []byte) error {
 	var wire struct {
 		Stage   int       `json:"stage"`
 		Actions *[]string `json:"actions"`
 	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&wire); err != nil {
+	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
 	decoded := Capability{Stage: wire.Stage}
@@ -379,6 +377,27 @@ func (c *Capability) UnmarshalJSON(data []byte) error {
 	}
 	*c = decoded
 	return nil
+}
+
+// DecodeStoredCapability decodes a capability this build wrote itself. Any
+// unknown field or action there means the stored data was not written by
+// NurProxy, so it is an error rather than dropped.
+func DecodeStoredCapability(data []byte) (*Capability, error) {
+	var wire struct {
+		Stage   int      `json:"stage"`
+		Actions []string `json:"actions"`
+	}
+	if err := DecodeStrict(data, &wire); err != nil {
+		return nil, err
+	}
+	var c Capability
+	if err := json.Unmarshal(data, &c); err != nil {
+		return nil, err
+	}
+	if len(c.Unknown) > 0 {
+		return nil, fmt.Errorf("unknown recovery action %q", c.Unknown[0])
+	}
+	return &c, nil
 }
 
 type RepairRequest struct {
