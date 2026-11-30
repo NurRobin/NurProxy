@@ -46,8 +46,12 @@ again when something says it needs them:
 - it found a certificate or config file of its own missing on the host;
 - a config drifted (see above) or an operator action asked for it;
 - a domain on it is not active yet, or a config waits for or failed its apply.
-  A failure that repeats unchanged is retried after 1, 2, 4, 8 and then every
-  15 minutes; any change or a retry from the dashboard sends it at once;
+  A failure that repeats unchanged (same configs, same error) is retried after
+  1, 2, 4, 8 and then every 15 minutes. That wait only holds back the failure
+  itself: a changed config, a retry from the dashboard, another domain on the
+  agent changing its status, or the agent finding a file missing after the
+  failure sends at once. An apply step outside a single domain that fails
+  (the agent's own TLS or prune step) counts as such a failure too;
 - nothing was sent for `route_resync_interval` seconds (default 1800). This
   full sync catches what no heartbeat shows, such as a root-owned certificate
   removed on a host where the privileged helper writes them.
@@ -64,7 +68,10 @@ nurproxy settings set route_resync_interval 0     # every cycle, the old behavio
 ```
 
 A value of 0, or one at or below `reconciler_interval`, sends every agent its
-configs on every cycle again, without a restart. "Last synced" on a domain
+configs on every cycle again, without a restart. Note that a domain that stays in `error`, or a config that stays
+`applying` (for example because the agent never answers for it), keeps its
+agent on a push every cycle, as before, until it is fixed or deleted; only a
+failure the agent reports again and again backs off. "Last synced" on a domain
 stays current either way: it shows when the agent last confirmed its configs,
 by its apply or its heartbeat.
 

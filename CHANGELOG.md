@@ -63,7 +63,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `route_resync_interval` seconds (default 1800, API/CLI only; 0 restores the
   push on every cycle). In an idle installation that leaves no pushes, ACKs
   or helper runs between those full syncs. A failure that repeats unchanged
-  is retried after 1, 2, 4, 8 and then 15 minutes instead of every cycle.
+  is retried after 1, 2, 4, 8 and then 15 minutes instead of every cycle;
+  that wait holds back only the failing state itself, so a status change of
+  another domain or a resync the agent asks for afterwards still goes out at
+  once.
   Agents without the feature are pushed every cycle as before. Upgrade the
   orchestrator first; a new agent at an old orchestrator behaves as before.
 - Agents write certificate files only when their content changed, read

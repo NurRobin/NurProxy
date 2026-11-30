@@ -61,6 +61,25 @@ func TestNeedPush(t *testing.T) {
 			s.failStreak, s.failRev, s.retryAt = 1, "r1", now.Add(time.Minute)
 			s.reportedRev, s.resync = "", true
 		}), pushInput{desiredRev: "r1"}, false},
+		{"backoff lets a resync asked after the failure through", with(func(s *agentSync) {
+			s.failStreak, s.failRev, s.failAt, s.retryAt = 5, "r1", now.Add(-2*time.Minute), now.Add(10*time.Minute)
+			s.reportedRev, s.resync, s.resyncAt = "", true, now.Add(-30*time.Second)
+		}), pushInput{desiredRev: "r1", unhealthy: true}, true},
+		{"backoff holds a resync asked before the failure", with(func(s *agentSync) {
+			s.failStreak, s.failRev, s.failAt, s.retryAt = 5, "r1", now.Add(-2*time.Minute), now.Add(10*time.Minute)
+			s.reportedRev, s.resync, s.resyncAt = "", true, now.Add(-5*time.Minute)
+		}), pushInput{desiredRev: "r1", unhealthy: true}, false},
+		{"backoff lets a health change through", with(func(s *agentSync) {
+			s.failStreak, s.failRev, s.retryAt = 5, "r1", now.Add(10*time.Minute)
+			s.failHealth, s.failHealthKnown, s.reportedRev = "h1", true, ""
+		}), pushInput{desiredRev: "r1", unhealthy: true, healthSig: "h2"}, true},
+		{"backoff holds the health it failed with", with(func(s *agentSync) {
+			s.failStreak, s.failRev, s.retryAt = 5, "r1", now.Add(10*time.Minute)
+			s.failHealth, s.failHealthKnown, s.reportedRev = "h1", true, ""
+		}), pushInput{desiredRev: "r1", unhealthy: true, healthSig: "h1"}, false},
+		{"backoff holds until the health after the failure is known", with(func(s *agentSync) {
+			s.failStreak, s.failRev, s.retryAt = 5, "r1", now.Add(10*time.Minute)
+		}), pushInput{desiredRev: "r1", unhealthy: true, healthSig: "h2"}, false},
 		{"backoff over", with(func(s *agentSync) {
 			s.failStreak, s.failRev, s.retryAt = 3, "r1", now.Add(-time.Second)
 		}), pushInput{desiredRev: "r1", unhealthy: true}, true},
@@ -337,6 +356,124 @@ func TestCycleGateBacksOffRepeatedFailure(t *testing.T) {
 	g.now = g.now.Add(time.Second)
 	g.cycle()
 	g.expectPushes(before+2, "backoff reset")
+}
+
+// A backoff for one failing artifact holds only that failure: another
+// domain's status change and a resync the agent starts asking for still go
+// out at once, while the unchanged failure alone keeps waiting.
+func TestCycleGateBackoffOnlyHoldsTheKnownFailure(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(g *gateRig)
+		want   int // pushes the change causes
+	}{
+		{"unchanged failure alone", func(g *gateRig) {
+			g.now = g.now.Add(time.Minute)
+			g.beat("", false)
+			g.cycle()
+		}, 0},
+		{"other domain pending", func(g *gateRig) {
+			if err := g.r.db.UpdateDomainStatus(g.dom.ID, models.DomainStatusPending, ""); err != nil {
+				g.t.Fatal(err)
+			}
+			g.now = g.now.Add(time.Minute)
+			g.beat("", false)
+			g.cycle()
+		}, 1},
+		{"resync asked during the backoff", func(g *gateRig) {
+			g.now = g.now.Add(time.Minute)
+			g.beat("", true) // pushes at once
+			g.cycle()        // settling: no second push
+		}, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newGateRig(t)
+			other := *g.dom
+			other.ID, other.Subdomain, other.Status = 0, "other", models.DomainStatusError
+			if err := g.r.db.CreateDomain(&other); err != nil {
+				t.Fatal(err)
+			}
+			if err := g.r.db.UpdateDomainStatus(other.ID, models.DomainStatusError, "nginx -t failed"); err != nil {
+				t.Fatal(err)
+			}
+			g.cycle()
+			rev := g.hub.pushes()[0]
+			fail := proxymodel.ApplyAck{Revision: rev, Reports: []proxymodel.ArtifactReport{{ArtifactID: artifactIDForDomain(other.ID), Error: "nginx -t failed"}}}
+			// Five failed ACKs of the same state: the backoff is at 15 min.
+			for i := range 5 {
+				g.r.NoteRoutesAck(g.agent.ID, fail)
+				g.beat("", false)
+				if i < 4 {
+					g.now = g.now.Add(failBackoff(i+1) + time.Second)
+					g.beat("", false)
+					before := len(g.hub.pushes())
+					g.cycle()
+					g.expectPushes(before+1, "retry after the backoff")
+				}
+			}
+			if st := g.r.sync.get(g.agent.ID); st.failStreak != 5 || st.retryAt.Sub(g.now) != failBackoffMax {
+				t.Fatalf("streak %d, retry in %s; want 5 and %s", st.failStreak, st.retryAt.Sub(g.now), failBackoffMax)
+			}
+			// The first cycle after the ACK learns the health it left.
+			g.now = g.now.Add(time.Minute)
+			g.beat("", false)
+			g.cycle()
+			before := len(g.hub.pushes())
+			g.expectPushes(before, "backing off")
+
+			tc.change(g)
+			g.expectPushes(before+tc.want, tc.name)
+		})
+	}
+}
+
+// failureSignature ignores what differs between two runs of one failure.
+func TestFailureSignatureNormalizes(t *testing.T) {
+	ack := func(msg string) proxymodel.ApplyAck {
+		return proxymodel.ApplyAck{Reports: []proxymodel.ArtifactReport{{ArtifactID: "dom-1", Error: msg}}}
+	}
+	cases := []struct {
+		name string
+		a, b proxymodel.ApplyAck
+		same bool
+	}{
+		{"nginx log prefix",
+			ack("2026/11/30 12:00:01 [emerg] 1234#1234: unknown directive \"foo\" in /etc/nginx/sites-enabled/nurproxy-app.conf:3"),
+			ack("2026/11/30 12:15:09 [emerg] 5678#5678: unknown directive \"foo\" in /etc/nginx/sites-enabled/nurproxy-app.conf:3"), true},
+		{"caddy json ts", ack(`{"level":"error","ts":1764504001.123,"msg":"bad"}`), ack(`{"level":"error","ts":1764504901.5,"msg":"bad"}`), true},
+		{"operation id", ack("operation 0b6f2a8e-1c3d-4e5f-8a9b-0c1d2e3f4a5b failed"), ack("operation 9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a failed"), true},
+		{"temp file", ack("open /etc/nginx/.nurproxy-helper-123456789: permission denied"), ack("open /etc/nginx/.nurproxy-helper-987654321: permission denied"), true},
+		{"other directive", ack(`unknown directive "foo"`), ack(`unknown directive "bar"`), false},
+		{"apply error counts", proxymodel.ApplyAck{ApplyError: "proxy apply step failed: prune"}, proxymodel.ApplyAck{}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := failureSignature(tc.a) == failureSignature(tc.b); got != tc.same {
+				t.Fatalf("same signature = %v, want %v", got, tc.same)
+			}
+		})
+	}
+	if failureSignature(proxymodel.ApplyAck{ApplyError: "proxy apply step failed: prune"}) == "" {
+		t.Fatal("an apply error alone left the signature empty")
+	}
+}
+
+// The cycle forgets the push state of a deleted agent.
+func TestSyncTrackerForgetsDeletedAgents(t *testing.T) {
+	g := newGateRig(t)
+	g.beat("r", false)
+	g.r.NoteAgentSync("agent-gone", models.AgentSyncReport{Features: []string{models.AgentFeatureDesiredRevision}})
+	if err := g.r.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	g.r.sync.mu.Lock()
+	_, gone := g.r.sync.agents["agent-gone"]
+	_, kept := g.r.sync.agents[g.agent.ID]
+	g.r.sync.mu.Unlock()
+	if gone || !kept {
+		t.Fatalf("after a cycle: deleted agent tracked %v, live agent tracked %v", gone, kept)
+	}
 }
 
 // The revision is stable for an unchanged desired state and moves with the

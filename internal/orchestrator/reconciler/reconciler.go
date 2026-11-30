@@ -215,7 +215,7 @@ func (r *Reconciler) pushAgent(agent *models.Agent) (bool, string, error) {
 	if err != nil {
 		return false, "", fmt.Errorf("loading desired state of agent %s: %w", agent.ID, err)
 	}
-	now := time.Now()
+	now := r.clock()
 	b := buildDesired(agent, snap, now)
 	r.applyDesiredWrites(b.writes)
 	needs, keep := certPlan(snap, b.desired, now)
@@ -586,6 +586,12 @@ func (r *Reconciler) RunOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listing agents for route reconciliation: %w", err)
 	}
+	// Push state of deleted agents is not needed any more.
+	known := make(map[string]struct{}, len(agents))
+	for i := range agents {
+		known[agents[i].ID] = struct{}{}
+	}
+	r.sync.retain(known)
 	for i := range agents {
 		if agents[i].Status != models.AgentStatusAdopted {
 			continue

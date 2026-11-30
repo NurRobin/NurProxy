@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -50,6 +51,8 @@ type agentSync struct {
 	reportedRev  string
 	resync       bool
 	resyncReason string
+	// resyncAt is when the agent started asking for the current resync.
+	resyncAt time.Time
 
 	desiredRev string // the revision last computed for the agent
 	pushedRev  string // the revision of the last published push
@@ -60,10 +63,15 @@ type agentSync struct {
 	ackedAt  time.Time
 	ackClean bool
 
-	// Backoff for a desired state that keeps failing the same way.
+	// Backoff for a desired state that keeps failing the same way. failAt
+	// is the last failed ACK. failHealth is the route health signature the
+	// first cycle after that ACK saw (failHealthKnown): a cycle that sees
+	// another one has a reason to push beyond the known failure.
 	failRev, failSig string
 	failStreak       int
-	retryAt          time.Time
+	failAt, retryAt  time.Time
+	failHealth       string
+	failHealthKnown  bool
 
 	// dirty asks for a push regardless of revisions: an operator action or a
 	// drift transition.
@@ -92,6 +100,17 @@ func (t *syncTracker) with(agentID string, fn func(st *agentSync)) {
 	fn(st)
 }
 
+// retain forgets the agents not in ids (deleted ones).
+func (t *syncTracker) retain(ids map[string]struct{}) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for id := range t.agents {
+		if _, ok := ids[id]; !ok {
+			delete(t.agents, id)
+		}
+	}
+}
+
 func (t *syncTracker) get(agentID string) agentSync {
 	var out agentSync
 	t.with(agentID, func(st *agentSync) { out = *st })
@@ -105,6 +124,8 @@ type pushInput struct {
 	// unhealthy: a domain of the agent is not active or one of its route
 	// artifacts is applying or failed, or the cycle just changed a status.
 	unhealthy bool
+	// healthSig is healthSignature of the agent's routes this cycle.
+	healthSig string
 	// resyncEvery is the full sync interval; zero or less pushes every
 	// cycle (route_resync_interval at or below reconciler_interval).
 	resyncEvery time.Duration
@@ -121,8 +142,11 @@ type pushInput struct {
 //	e) not every route is healthy (as before revisions)
 //	f) no push for resyncEvery
 //
-// b, c and e wait while a failing desired state backs off; a report that
-// differs and c also wait pushSettle after a push for its answer.
+// While the desired state that failed backs off, b and e wait unless the
+// route health moved away from what the failed ACK left (another domain went
+// pending, the failing one recovered), and c waits unless the agent started
+// asking after that ACK. A report that differs and c also wait pushSettle
+// after a push for its answer.
 func needPush(st agentSync, in pushInput) (bool, string) {
 	switch {
 	case in.resyncEvery <= 0:
@@ -134,7 +158,15 @@ func needPush(st agentSync, in pushInput) (bool, string) {
 	case st.pushedAt.IsZero() || in.now.Sub(st.pushedAt) >= in.resyncEvery:
 		return true, "periodic full sync"
 	}
-	if st.failStreak > 0 && st.failRev == in.desiredRev && in.now.Before(st.retryAt) {
+	settled := in.now.Sub(st.pushedAt) >= pushSettle
+	backoff := backingOff(st, in.now, in.desiredRev)
+	if st.resync && settled && (!backoff || st.resyncAt.After(st.failAt)) {
+		return true, "agent asked for resync: " + st.resyncReason
+	}
+	if backoff {
+		if st.failHealthKnown && in.healthSig != st.failHealth {
+			return true, healthChanged
+		}
 		return false, "backing off"
 	}
 	if in.unhealthy {
@@ -145,16 +177,23 @@ func needPush(st agentSync, in pushInput) (bool, string) {
 		// (detection landed, a time-based certificate choice).
 		return true, "desired state changed"
 	}
-	if in.now.Sub(st.pushedAt) < pushSettle {
+	if !settled {
 		return false, "push settling"
-	}
-	if st.resync {
-		return true, "agent asked for resync: " + st.resyncReason
 	}
 	if !confirmed(st, in.desiredRev) {
 		return true, "agent runs another revision"
 	}
 	return false, ""
+}
+
+// healthChanged is needPush's reason when the route health moved during a
+// backoff.
+const healthChanged = "route health changed during backoff"
+
+// backingOff reports whether desiredRev is the revision that failed and its
+// retry is not due yet.
+func backingOff(st agentSync, now time.Time, desiredRev string) bool {
+	return st.failStreak > 0 && st.failRev == desiredRev && now.Before(st.retryAt)
 }
 
 // confirmed reports whether the agent showed it runs rev: in its last
@@ -203,6 +242,7 @@ func (r *Reconciler) cycleWantsPush(agent *models.Agent) bool {
 		log.Printf("reconciler: revision of agent %s: %v", agent.ID, err)
 		return true
 	}
+	health := healthSignature(snap, b.writes)
 	var push bool
 	var why string
 	r.sync.with(agent.ID, func(st *agentSync) {
@@ -210,10 +250,17 @@ func (r *Reconciler) cycleWantsPush(agent *models.Agent) bool {
 		if confirmed(*st, rev) && st.reportedRev == rev {
 			st.confirmedAt = st.reportAt
 		}
-		push, why = needPush(*st, pushInput{now: now, desiredRev: rev, unhealthy: len(b.writes) > 0 || unhealthy(snap), resyncEvery: every})
+		if st.failStreak > 0 && !st.failHealthKnown {
+			st.failHealth, st.failHealthKnown = health, true
+		}
+		push, why = needPush(*st, pushInput{now: now, desiredRev: rev, unhealthy: len(b.writes) > 0 || unhealthy(snap), healthSig: health, resyncEvery: every})
+		if why == healthChanged {
+			// Push once for this health, not every cycle until the ACK.
+			st.failHealth = health
+		}
 	})
 	// Routine reasons stay quiet; these are rare and worth a line.
-	if push && (strings.HasPrefix(why, "agent asked for resync") || why == "agent runs another revision") {
+	if push && (strings.HasPrefix(why, "agent asked for resync") || why == "agent runs another revision" || why == healthChanged) {
 		log.Printf("reconciler: pushing agent %s: %s (reported %q, desired %q)", agent.ID, why, st.reportedRev, rev)
 	}
 	return push
@@ -240,6 +287,51 @@ func unhealthy(snap *db.AgentPushSnapshot) bool {
 		}
 	}
 	return false
+}
+
+// healthSignature condenses which domains of the snapshot are not active and
+// which route artifacts are applying or failed, with the status changes the
+// cycle's build found applied over them. During a backoff a different
+// signature means something besides the known failure changed.
+func healthSignature(snap *db.AgentPushSnapshot, writes []desiredWrite) string {
+	domains := map[int64]models.DomainStatus{}
+	for i := range snap.Domains {
+		domains[snap.Domains[i].ID] = snap.Domains[i].Status
+	}
+	var items []string
+	for i := range snap.Standby {
+		d := &snap.Standby[i].Domain
+		if d.Status != models.DomainStatusActive {
+			items = append(items, "s\x00"+strconv.FormatInt(d.ID, 10)+"\x00"+string(d.Status))
+		}
+	}
+	artifacts := map[string]models.ArtifactApplyState{}
+	for id, a := range snap.Artifacts {
+		artifacts[id] = a.ApplyState
+	}
+	for _, w := range writes {
+		if w.artifactID != "" {
+			artifacts[w.artifactID] = models.ArtifactStateApplyFailed
+		} else {
+			domains[w.domainID] = w.status
+		}
+	}
+	for id, status := range domains {
+		if status != models.DomainStatusActive {
+			items = append(items, "d\x00"+strconv.FormatInt(id, 10)+"\x00"+string(status))
+		}
+	}
+	for id, state := range artifacts {
+		if state == models.ArtifactStateApplying || state == models.ArtifactStateApplyFailed {
+			items = append(items, "a\x00"+id+"\x00"+string(state))
+		}
+	}
+	if len(items) == 0 {
+		return ""
+	}
+	sort.Strings(items)
+	sum := sha256.Sum256([]byte(strings.Join(items, "\n")))
+	return hex.EncodeToString(sum[:8])
 }
 
 // revisionInput is what a desired-state revision covers. Certificates stand
@@ -345,12 +437,13 @@ func (r *Reconciler) MarkAgentDirty(agentID string) {
 // worker send a change it held back for the push this ACK answers.
 func (r *Reconciler) NoteRoutesAck(agentID string, ack proxymodel.ApplyAck) {
 	now := r.clock()
-	sig := failureSignature(ack.Reports)
+	sig := failureSignature(ack)
 	r.sync.with(agentID, func(st *agentSync) {
 		st.ackedRev, st.ackedAt, st.ackClean = ack.Revision, now, sig == ""
 		switch {
 		case sig == "":
 			st.failStreak, st.failRev, st.failSig, st.retryAt = 0, "", "", time.Time{}
+			st.failHealth, st.failHealthKnown = "", false
 			if ack.Revision != "" && ack.Revision == st.desiredRev {
 				st.confirmedAt = now
 			}
@@ -362,7 +455,9 @@ func (r *Reconciler) NoteRoutesAck(agentID string, ack proxymodel.ApplyAck) {
 			} else {
 				st.failStreak, st.failRev, st.failSig = 1, ack.Revision, sig
 			}
-			st.retryAt = now.Add(failBackoff(st.failStreak))
+			st.failAt, st.retryAt = now, now.Add(failBackoff(st.failStreak))
+			// The next cycle records the health this failure left.
+			st.failHealth, st.failHealthKnown = "", false
 		}
 	})
 	r.pushes.acked(agentID, ack.Revision)
@@ -377,14 +472,19 @@ func failBackoff(streak int) time.Duration {
 	return min(d, failBackoffMax)
 }
 
-// failureSignature condenses an ACK's per-artifact errors; empty for a clean
-// apply.
-func failureSignature(reports []proxymodel.ArtifactReport) string {
+// failureSignature condenses an ACK's per-artifact errors and its
+// apply-level error; empty for a clean apply. Parts that differ between runs
+// of the same failure (timestamps, pids, temp file names, ids) are masked
+// first, or every retry would look like a new failure and reset the backoff.
+func failureSignature(ack proxymodel.ApplyAck) string {
 	var errs []string
-	for _, rep := range reports {
+	for _, rep := range ack.Reports {
 		if rep.Error != "" {
-			errs = append(errs, rep.ArtifactID+"\x00"+rep.Error)
+			errs = append(errs, rep.ArtifactID+"\x00"+normalizeFailure(rep.Error))
 		}
+	}
+	if ack.ApplyError != "" {
+		errs = append(errs, "\x00apply\x00"+normalizeFailure(ack.ApplyError))
 	}
 	if len(errs) == 0 {
 		return ""
@@ -394,15 +494,40 @@ func failureSignature(reports []proxymodel.ArtifactReport) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// volatileFailure matches what changes between two runs of the same failure:
+// timestamps (nginx/apache/caddy log prefixes, RFC 3339, caddy's "ts"), an
+// nginx "pid#tid:", a UUID, and the random suffix of a temp file.
+var volatileFailure = []struct {
+	re   *regexp.Regexp
+	with string
+}{
+	{regexp.MustCompile(`\d{4}[/-]\d{2}[/-]\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?`), "<time>"},
+	{regexp.MustCompile(`"ts":\s*[0-9.eE+-]+`), `"ts":<time>`},
+	{regexp.MustCompile(`\b\d+#\d+:`), "<pid>:"},
+	{regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`), "<id>"},
+	{regexp.MustCompile(`(\.nurproxy-[a-z-]+-|/tmp/[^\s/:]*?)\d{4,}`), "${1}<tmp>"},
+}
+
+func normalizeFailure(msg string) string {
+	for _, v := range volatileFailure {
+		msg = v.re.ReplaceAllString(msg, v.with)
+	}
+	return msg
+}
+
 // NoteAgentSync records a heartbeat's revision report. An agent that runs
 // another revision than the desired one, or asks for a resync, is pushed now
 // instead of on the next cycle, unless a push just went out or a failing
-// state backs off.
+// state backs off; a resync the agent started asking for after the failure
+// does not wait for the backoff.
 func (r *Reconciler) NoteAgentSync(agentID string, rep models.AgentSyncReport) {
 	now := r.clock()
 	revisions := slices.Contains(rep.Features, models.AgentFeatureDesiredRevision)
 	var push bool
 	r.sync.with(agentID, func(st *agentSync) {
+		if rep.Resync && !st.resync {
+			st.resyncAt = now
+		}
 		st.reportAt, st.revisions = now, revisions
 		st.reportedRev, st.resync, st.resyncReason = rep.AppliedRevision, rep.Resync, rep.ResyncReason
 		if !revisions {
@@ -414,10 +539,14 @@ func (r *Reconciler) NoteAgentSync(agentID string, rep models.AgentSyncReport) {
 		if st.pushedAt.IsZero() || now.Sub(st.pushedAt) < pushSettle {
 			return
 		}
-		if st.failStreak > 0 && st.failRev == st.desiredRev && now.Before(st.retryAt) {
+		if st.resync && (!backingOff(*st, now, st.desiredRev) || st.resyncAt.After(st.failAt)) {
+			push = true
 			return
 		}
-		push = st.resync || (st.desiredRev != "" && st.reportedRev != st.desiredRev)
+		if backingOff(*st, now, st.desiredRev) {
+			return
+		}
+		push = st.desiredRev != "" && st.reportedRev != st.desiredRev
 	})
 	if !push {
 		return
