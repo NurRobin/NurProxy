@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
 )
@@ -31,6 +32,33 @@ type RootConfig struct {
 	PackageTarget             PackageTargetConfig       `json:"package_target"`
 	FirewallTarget            *FirewallTargetConfig     `json:"firewall_target"`
 	ManagedApply              *ManagedApplyTargetConfig `json:"managed_apply"`
+	// IdleExitSeconds is how long the helper may sit without requests before
+	// it exits; systemd starts it again on the next connection. Absent means
+	// DefaultIdleExit, 0 means never exit.
+	IdleExitSeconds *int64 `json:"idle_exit_seconds,omitempty"`
+}
+
+const (
+	// DefaultIdleExit is the idle period after which the helper exits when
+	// root-helper.json does not set idle_exit_seconds.
+	DefaultIdleExit = 2 * time.Minute
+	// MinIdleExitSeconds keeps a configured idle exit well above systemd's
+	// start rate limit and the helper's own start-up cost.
+	MinIdleExitSeconds = 10
+	// MaxIdleExitSeconds bounds the configurable idle period to one day.
+	MaxIdleExitSeconds = 24 * 60 * 60
+)
+
+// IdleExit returns the configured idle period; zero means never exit.
+func (c RootConfig) IdleExit() time.Duration {
+	if c.IdleExitSeconds == nil {
+		return DefaultIdleExit
+	}
+	return time.Duration(*c.IdleExitSeconds) * time.Second
+}
+
+func validIdleExitSeconds(value *int64) bool {
+	return value == nil || *value == 0 || (*value >= MinIdleExitSeconds && *value <= MaxIdleExitSeconds)
 }
 
 type FirewallTargetConfig struct {
@@ -88,6 +116,9 @@ func (c RootConfig) Validate() error {
 	}
 	if err := validatePrivatePath(c.StoreDir); err != nil {
 		return fmt.Errorf("invalid helper store path: %w", err)
+	}
+	if !validIdleExitSeconds(c.IdleExitSeconds) {
+		return fmt.Errorf("idle_exit_seconds must be 0 or between %d and %d", MinIdleExitSeconds, MaxIdleExitSeconds)
 	}
 	if err := c.ProxyTarget.Validate(); err != nil {
 		return fmt.Errorf("invalid proxy target: %w", err)

@@ -188,3 +188,59 @@ func TestActivationFDRequiresExactlyOneMatchingSystemdDescriptor(t *testing.T) {
 		})
 	}
 }
+
+func TestServerIdleExit(t *testing.T) {
+	const idle = 100 * time.Millisecond
+	tests := []struct {
+		name     string
+		idle     time.Duration
+		hold     time.Duration
+		wantExit bool
+	}{
+		{name: "exits after idle", idle: idle, wantExit: true},
+		{name: "hold delays exit", idle: idle, hold: 4 * idle, wantExit: true},
+		{name: "zero keeps serving", idle: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newEngineFixture(t)
+			path := filepath.Join(t.TempDir(), "helper.sock")
+			listener, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: path, Net: "unixpacket"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			server := NewServer(fixture.engine)
+			server.SetIdleExit(tc.idle)
+			if tc.hold > 0 {
+				release := server.Hold()
+				time.AfterFunc(tc.hold, release)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			started := time.Now()
+			done := make(chan error, 1)
+			go func() { done <- server.Serve(ctx, listener) }()
+			select {
+			case err := <-done:
+				if !tc.wantExit {
+					t.Fatalf("Serve returned %v, want it to keep running", err)
+				}
+				if !errors.Is(err, ErrIdleExit) {
+					t.Fatalf("Serve = %v, want ErrIdleExit", err)
+				}
+				if elapsed := time.Since(started); elapsed < tc.hold+tc.idle {
+					t.Fatalf("exited after %v, want at least %v", elapsed, tc.hold+tc.idle)
+				}
+			case <-time.After(tc.hold + 10*idle):
+				if tc.wantExit {
+					t.Fatal("Serve did not exit for idleness")
+				}
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("Serve after cancel = %v", err)
+				}
+			}
+		})
+	}
+}
