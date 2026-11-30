@@ -248,30 +248,15 @@ var candidates = []candidate{
 func (d *Detector) Detect(ctx context.Context) (Detection, error) {
 	det := Detection{}
 
-	for _, c := range candidates {
-		bin, ok := d.resolveBinary(c.binaries)
-		if !ok {
-			continue
-		}
+	if c, bin, ok := d.findProxy(); ok {
 		det.Installed = true
 		det.Kind = c.kind
 		det.BinaryPath = bin
-
-		if out, err := d.run(ctx, bin, c.versionArgs...); err == nil {
-			det.Version = ParseVersion(c.kind, out)
-		}
-
-		paths := ResolvePaths(c.kind)
-		configDir := paths.ConfigDir
-		if d.configDirOverride != "" {
-			configDir = d.configDirOverride
-		}
-		det.ConfigDir = configDir
-		det.LogPaths = paths.LogPaths
+		det.Version = d.version(ctx, c, bin)
+		det.ConfigDir, det.LogPaths = d.paths(c.kind)
 		if c.kind == KindNginx {
-			det.DiscoveredUpstreams = nginxdiscover.Discover(gatherNginxConfig(configDir))
+			det.DiscoveredUpstreams = nginxdiscover.Discover(gatherNginxConfig(det.ConfigDir))
 		}
-		break
 	}
 
 	if s, ok := d.CertScanner(); ok {
@@ -282,6 +267,39 @@ func (d *Detector) Detect(ctx context.Context) (Detection, error) {
 	// Networks are a host property, independent of which proxy (if any) is installed.
 	det.Networks = collectNetworks()
 	return det, nil
+}
+
+// findProxy returns the first candidate whose binary resolves.
+func (d *Detector) findProxy() (candidate, string, bool) {
+	for _, c := range candidates {
+		if bin, ok := d.resolveBinary(c.binaries); ok {
+			return c, bin, true
+		}
+	}
+	return candidate{}, "", false
+}
+
+// version runs the binary's version command; "" when that fails.
+func (d *Detector) version(ctx context.Context, c candidate, bin string) string {
+	run := d.run
+	if run == nil {
+		run = runCombined
+	}
+	out, err := run(ctx, bin, c.versionArgs...)
+	if err != nil {
+		return ""
+	}
+	return ParseVersion(c.kind, out)
+}
+
+// paths returns the config dir (the operator's override, if any) and the log
+// paths for kind.
+func (d *Detector) paths(kind Kind) (string, []string) {
+	paths := ResolvePaths(kind)
+	if d.configDirOverride != "" {
+		return d.configDirOverride, paths.LogPaths
+	}
+	return paths.ConfigDir, paths.LogPaths
 }
 
 // collectNetworks reads the host's attached subnets (§38). A package variable so

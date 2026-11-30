@@ -529,6 +529,7 @@ func main() {
 	// guards cannot be established, the agent keeps reconciling normally but does
 	// not advertise or execute automatic repairs.
 	var recoveryCoordinator *recovery.Coordinator
+	startHardRecovery := false
 	var recoverySnapshots *recovery.SnapshotStore
 	var recoveryBreaker *recovery.Breaker
 	recoveryReporter := recovery.NewBoundedReporter(256, recovery.NewHTTPReportSender(cfg.OrchestratorURL, mgr.AgentID(), mgr.Token(), nil))
@@ -567,9 +568,7 @@ func main() {
 			recoveryReporter.Enqueue(proxymodel.RecoveryReport{Capability: &capability})
 			streamClient.WithRecovery(recoveryCoordinator)
 			go recoveryReporter.Run(ctx)
-			if existingMode && !cfg.DryRun {
-				go runHardRecoveryControl(ctx, cfg.OrchestratorURL, mgr.AgentID(), mgr.Token(), version, recoveryCoordinator, streamClient, recoverycontrol.DefaultStagingRoot)
-			}
+			startHardRecovery = existingMode && !cfg.DryRun
 		}
 	}
 
@@ -598,11 +597,24 @@ func main() {
 	// Step 5: Start heartbeat loop. It carries the health snapshot so the
 	// dashboard always sees the agent and any problems it's reporting.
 	hb := ddns.New(cfg.OrchestratorURL, mgr.AgentID(), mgr.Token(), version, heartbeatInterval, hs.Snapshot)
-	// Re-report detection on every beat so the orchestrator's stored copy tracks
-	// host changes (e.g. a previously-conflicting proxy releasing :443).
+	features := []string{models.AgentFeatureBackendProbes, models.AgentFeatureProxyRestart, models.AgentFeatureDetectNow}
+	// Detection is cached per part, so host changes (e.g. a previously
+	// conflicting proxy releasing :443) show up within minutes; the port check
+	// runs on every beat while the built-in proxy is down. "detect_now" from
+	// the dashboard refreshes it at once.
+	detector := proxy.NewCachedDetector(newDetector(), func() bool {
+		running, _ := hs.Snapshot()
+		return !running && holder.Mode() != "existing"
+	})
 	hb.SetDetectionFn(func() *models.ProxyDetection {
-		_, m := detectProxy(ctx, newDetector())
+		_, m := detectProxy(ctx, detector)
 		return withOwnLogPaths(m, own.paths())
+	})
+	permissions := newPermissionCache(permissionOKEvery)
+	streamClient.WithDetectNow(func() {
+		detector.Invalidate()
+		permissions.invalidate()
+		hb.Kick()
 	})
 	// Re-report the capability matrix on each beat so module changes (e.g.
 	// caddy-ratelimit installed later) propagate. The probe reuses the same caddy
@@ -612,16 +624,23 @@ func main() {
 	// reflects a hot-switch (or this persisted-existing startup) instead of
 	// assuming built-in.
 	hb.SetModeFn(holder.Mode)
-	// Re-run the §12 permission self-test each beat (existing mode only) and report
-	// it structured: which grant is missing (config-dir write / service reload) and
-	// the targeted remediation. Because it re-probes every beat, granting the right
-	// clears the dashboard warning on its own — no restart. osUser names the grant
-	// commands. Built-in mode reports nothing (checked=false → nil).
+	// Report the §12 permission self-test each beat (existing mode only),
+	// structured: which grant is missing (config-dir write / service reload) and
+	// the targeted remediation. A failing probe re-runs every beat, so granting
+	// the right clears the dashboard warning on its own — no restart; a passing
+	// one is reused for permissionOKEvery. osUser names the grant commands.
+	// Built-in mode reports nothing (checked=false → nil).
 	hb.SetPermissionsFn(func() *models.ProxyPermissions {
 		if reconfigureDeps.HelperManagedApply && holder.Mode() == "existing" {
 			return nil
 		}
-		res, rem, dirs, checked := holder.ProbePermissions(ctx, env)
+		be := holder.Current()
+		key := holder.Mode() + "\x00" + string(be.Info().Kind)
+		p := permissions.get(key, func() permissionResult {
+			res, rem, dirs, checked := holder.ProbePermissions(ctx, env)
+			return permissionResult{res: res, rem: rem, dirs: dirs, checked: checked}
+		})
+		res, rem, dirs, checked := p.res, p.rem, p.dirs, p.checked
 		if checked {
 			// Keep health/last_error in sync with the live probe so the stale startup
 			// blob clears the moment the operator grants the right — the structured
@@ -643,6 +662,13 @@ func main() {
 	if recoveryCoordinator != nil {
 		hb.SetRecoveryCapabilityFn(func() *recoverymodel.Capability { capability := recoveryCoordinator.Capability(); return &capability })
 		hb.SetRecoveryPolicyFn(recoveryCoordinator.SetPolicy)
+	}
+	if startHardRecovery {
+		loop := recoverycontrol.NewLoop(func() bool { return hb.OrchestratorSupports(models.AgentFeatureRecoveryWake) })
+		streamClient.WithRecoveryWake(loop.Wake).OnConnect(loop.Wake)
+		recoveryCoordinator.OnDiagnostics(recoverycontrol.WakeOnHardChange(loop.Wake))
+		features = append(features, models.AgentFeatureRecoveryWake)
+		go runHardRecoveryControl(ctx, cfg.OrchestratorURL, mgr.AgentID(), mgr.Token(), version, recoveryCoordinator, streamClient, recoverycontrol.DefaultStagingRoot, loop)
 	}
 
 	// Backend checks: the orchestrator names the server:port pairs its domains
@@ -670,7 +696,7 @@ func main() {
 	}
 	hb.SetProxyRetryFn(supervisor.Status)
 	streamClient.WithProxyRestart(supervisor.RestartNow)
-	hb.SetFeatures(models.AgentFeatureBackendProbes, models.AgentFeatureProxyRestart)
+	hb.SetFeatures(features...)
 	go supervisor.Run(ctx)
 
 	hb.Start(ctx)
@@ -780,7 +806,9 @@ func diskCertScanner(cfg *agentconfig.Config) (certdiscover.Scanner, bool) {
 // detectProxy runs read-only proxy detection and converts it to the shared wire
 // model. It never mutates host state; a detection error is logged and reported
 // as nil (the orchestrator keeps any prior value), never fatal.
-func detectProxy(ctx context.Context, d *proxy.Detector) (*proxy.Detection, *models.ProxyDetection) {
+func detectProxy(ctx context.Context, d interface {
+	Detect(context.Context) (proxy.Detection, error)
+}) (*proxy.Detection, *models.ProxyDetection) {
 	det, err := d.Detect(ctx)
 	if err != nil {
 		log.Printf("Proxy detection failed: %v", err)
@@ -834,7 +862,7 @@ func toRuntimeEnv(env runtimeenv.Env) *models.RuntimeEnv {
 	}
 }
 
-func runHardRecoveryControl(ctx context.Context, orchestratorURL, agentID, token, buildID string, coordinator *recovery.Coordinator, streamClient *stream.Client, stagingRoot string) {
+func runHardRecoveryControl(ctx context.Context, orchestratorURL, agentID, token, buildID string, coordinator *recovery.Coordinator, streamClient *stream.Client, stagingRoot string, loop *recoverycontrol.Loop) {
 	remote, err := recoverycontrol.NewHTTP(orchestratorURL, agentID, token, nil)
 	if err != nil {
 		log.Printf("WARNING: privileged recovery control is unavailable: %v", err)
@@ -874,24 +902,14 @@ func runHardRecoveryControl(ctx context.Context, orchestratorURL, agentID, token
 		case <-retry.C:
 		}
 	}
-	reconcile := func() {
+	loop.Run(ctx, func(ctx context.Context) bool {
 		reconcileCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 		defer cancel()
 		if err := controller.Reconcile(reconcileCtx, coordinator.ActiveDiagnostics()); err != nil && ctx.Err() == nil {
 			log.Printf("WARNING: privileged recovery reconciliation failed: %v", err)
 		}
-	}
-	reconcile()
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			reconcile()
-		}
-	}
+		return controller.AwaitingConfirmation()
+	})
 }
 
 // detectCapabilities probes the bundled Caddy backend's capability matrix (§8),

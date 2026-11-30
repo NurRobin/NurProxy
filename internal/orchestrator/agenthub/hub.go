@@ -53,6 +53,14 @@ const (
 	// EventProxyRestart asks the agent to restart its built-in proxy. It has no
 	// payload. Only sent to agents that announced models.AgentFeatureProxyRestart.
 	EventProxyRestart = "proxy_restart"
+	// EventRecoveryWake tells the agent to fetch its recovery plans now, e.g.
+	// after an operator confirmed one. No payload. Only sent to agents that
+	// announced models.AgentFeatureRecoveryWake.
+	EventRecoveryWake = "recovery_wake"
+	// EventDetectNow asks the agent to drop its cached proxy detection and
+	// report a fresh one. No payload. Only sent to agents that announced
+	// models.AgentFeatureDetectNow.
+	EventDetectNow = "detect_now"
 )
 
 // maxStreamsPerAgent caps how many concurrent SSE streams a single agent may

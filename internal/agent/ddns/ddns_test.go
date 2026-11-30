@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -307,6 +308,9 @@ func TestHeartbeatLogsOnlyChanges(t *testing.T) {
 			defer log.SetOutput(os.Stderr)
 
 			h := New(server.URL, "agent-1", "token", "v1", time.Hour, nil)
+			// Each beat looks the address up again.
+			clock := time.Now()
+			h.now = func() time.Time { clock = clock.Add(ipRefresh); return clock }
 			for i, b := range tc.beats {
 				ip.Store(b.ip)
 				status.Store(int32(b.status))
@@ -315,6 +319,178 @@ func TestHeartbeatLogsOnlyChanges(t *testing.T) {
 				if got := strings.Contains(buf.String(), "Heartbeat sent"); got != b.wantLog {
 					t.Errorf("beat %d: logged %v, want %v (log %q)", i, got, b.wantLog, buf.String())
 				}
+			}
+		})
+	}
+}
+
+// The public addresses are looked up at most every 5 minutes, a missing
+// IPv6 every 30 minutes, and a failed IPv4 lookup again on the next beat.
+func TestHeartbeatPublicIPCache(t *testing.T) {
+	type beat struct {
+		at          time.Duration
+		fail4       bool
+		want4       string
+		lookups4    int
+		lookups6    int
+		ip6Reported string
+	}
+	tests := []struct {
+		name  string
+		has6  bool
+		beats []beat
+	}{
+		{
+			name: "IPv4 only host",
+			beats: []beat{
+				{at: 0, want4: "203.0.113.1", lookups4: 1, lookups6: 1},
+				{at: 30 * time.Second, want4: "203.0.113.1", lookups4: 1, lookups6: 1},
+				{at: 4 * time.Minute, want4: "203.0.113.1", lookups4: 1, lookups6: 1},
+				{at: 5 * time.Minute, want4: "203.0.113.1", lookups4: 2, lookups6: 1},
+				{at: 29 * time.Minute, want4: "203.0.113.1", lookups4: 3, lookups6: 1},
+				{at: 30 * time.Minute, want4: "203.0.113.1", lookups4: 3, lookups6: 2},
+			},
+		},
+		{
+			name: "dual stack host",
+			has6: true,
+			beats: []beat{
+				{at: 0, want4: "203.0.113.1", lookups4: 1, lookups6: 1, ip6Reported: "2001:db8::1"},
+				{at: 30 * time.Second, want4: "203.0.113.1", lookups4: 1, lookups6: 1, ip6Reported: "2001:db8::1"},
+				{at: 5 * time.Minute, want4: "203.0.113.1", lookups4: 2, lookups6: 2, ip6Reported: "2001:db8::1"},
+			},
+		},
+		{
+			name: "failed IPv4 lookup is retried on the next beat",
+			beats: []beat{
+				{at: 0, fail4: true, want4: "", lookups4: 1, lookups6: 1},
+				{at: 30 * time.Second, want4: "203.0.113.1", lookups4: 2, lookups6: 1},
+				{at: time.Minute, want4: "203.0.113.1", lookups4: 2, lookups6: 1},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+			var now time.Time
+			lookups4, lookups6 := 0, 0
+			fail4 := false
+			h := New("http://unused", "agent-1", "token", "v1", time.Hour, nil)
+			h.now = func() time.Time { return now }
+			h.lookupIP4 = func(context.Context) (string, error) {
+				lookups4++
+				if fail4 {
+					return "", fmt.Errorf("offline")
+				}
+				return "203.0.113.1", nil
+			}
+			h.lookupIP6 = func(context.Context) (string, error) {
+				lookups6++
+				if !tt.has6 {
+					return "", fmt.Errorf("no IPv6")
+				}
+				return "2001:db8::1", nil
+			}
+			for i, b := range tt.beats {
+				now, fail4 = start.Add(b.at), b.fail4
+				ip4, ip6 := h.publicIPs(context.Background())
+				if ip4 != b.want4 || ip6 != b.ip6Reported || lookups4 != b.lookups4 || lookups6 != b.lookups6 {
+					t.Fatalf("beat %d: ip4=%q ip6=%q lookups=%d/%d, want %q %q %d/%d",
+						i, ip4, ip6, lookups4, lookups6, b.want4, b.ip6Reported, b.lookups4, b.lookups6)
+				}
+			}
+		})
+	}
+}
+
+// Detection and capabilities ride the beat only when they changed since the
+// last accepted beat, or the last one is 10 minutes old. A beat the
+// orchestrator refused does not count as delivered.
+func TestHeartbeatSendsChangedReportsOnly(t *testing.T) {
+	type beat struct {
+		at        time.Duration
+		kind      string
+		status    int
+		wantSent  bool
+		wantCaps  bool
+		capsRatel bool
+	}
+	beats := []beat{
+		{at: 0, kind: "nginx", status: 200, wantSent: true, wantCaps: true},
+		{at: 30 * time.Second, kind: "nginx", status: 200},
+		{at: time.Minute, kind: "apache", status: 200, wantSent: true},
+		{at: 2 * time.Minute, kind: "apache", status: 200, capsRatel: true, wantCaps: true},
+		{at: 12 * time.Minute, kind: "apache", status: 200, capsRatel: true, wantSent: true, wantCaps: true},
+		{at: 13 * time.Minute, kind: "caddy", status: 500, capsRatel: true, wantSent: true},
+		{at: 14 * time.Minute, kind: "caddy", status: 200, capsRatel: true, wantSent: true},
+		{at: 15 * time.Minute, kind: "caddy", status: 200, capsRatel: true},
+	}
+	var got heartbeatPayload
+	status := 200
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = heartbeatPayload{}
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decode: %v", err)
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	start := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	var now time.Time
+	kind, ratelimit := "", false
+	h := New(server.URL, "agent-1", "token", "v1", time.Hour, nil)
+	h.now = func() time.Time { return now }
+	h.lookupIP4 = func(context.Context) (string, error) { return "203.0.113.1", nil }
+	h.lookupIP6 = func(context.Context) (string, error) { return "", fmt.Errorf("no IPv6") }
+	h.SetDetectionFn(func() *models.ProxyDetection { return &models.ProxyDetection{Installed: true, Kind: kind} })
+	h.SetCapabilitiesFn(func() *models.ProxyCapabilities {
+		return &models.ProxyCapabilities{ReverseProxy: true, RateLimit: ratelimit}
+	})
+	for i, b := range beats {
+		now, kind, ratelimit, status = start.Add(b.at), b.kind, b.capsRatel, b.status
+		h.sendHeartbeat(context.Background())
+		if sent := got.ProxyDetection != nil; sent != b.wantSent {
+			t.Fatalf("beat %d: detection sent = %t, want %t", i, sent, b.wantSent)
+		}
+		if b.wantSent && got.ProxyDetection.Kind != b.kind {
+			t.Fatalf("beat %d: sent kind %q, want %q", i, got.ProxyDetection.Kind, b.kind)
+		}
+		if sent := got.ProxyCapabilities != nil; sent != b.wantCaps {
+			t.Fatalf("beat %d: capabilities sent = %t, want %t", i, sent, b.wantCaps)
+		}
+	}
+}
+
+// The orchestrator announces its stream features in the heartbeat answer;
+// one that predates them announces none, and the agent keeps polling.
+func TestHeartbeatOrchestratorFeatures(t *testing.T) {
+	tests := []struct {
+		name     string
+		response string
+		want     bool
+	}{
+		{"new orchestrator", `{"status":"adopted","features":["recovery_wake","detect_now"]}`, true},
+		{"old orchestrator", `{"status":"adopted"}`, false},
+		{"empty answer", ``, false},
+		{"other features only", `{"features":["something_else"]}`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tt.response))
+			}))
+			defer server.Close()
+			h := New(server.URL, "agent-1", "token", "v1", time.Hour, nil)
+			h.lookupIP4 = func(context.Context) (string, error) { return "203.0.113.1", nil }
+			h.lookupIP6 = func(context.Context) (string, error) { return "", fmt.Errorf("no IPv6") }
+			if h.OrchestratorSupports(models.AgentFeatureRecoveryWake) {
+				t.Fatal("feature known before the first answer")
+			}
+			h.sendHeartbeat(context.Background())
+			if got := h.OrchestratorSupports(models.AgentFeatureRecoveryWake); got != tt.want {
+				t.Fatalf("OrchestratorSupports = %t, want %t", got, tt.want)
 			}
 		})
 	}

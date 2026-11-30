@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -48,6 +50,60 @@ type Heartbeat struct {
 	lastSent string
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
+
+	// now, lookupIP4 and lookupIP6 are replaced in tests.
+	now       func() time.Time
+	lookupIP4 func(context.Context) (string, error)
+	lookupIP6 func(context.Context) (string, error)
+	// The public addresses are looked up at most every ipRefresh; a host
+	// without IPv6 is asked again after ip6FailedRetry. Only the beat loop
+	// touches these.
+	ip4, ip6     string
+	ip4At, ip6At time.Time
+	// detectionSent and capabilitiesSent leave an unchanged report out of
+	// the beat; the orchestrator keeps its stored copy.
+	detectionSent    reportDedup
+	capabilitiesSent reportDedup
+
+	orchFeaturesMu sync.RWMutex
+	orchFeatures   []string
+}
+
+const (
+	// ipRefresh is how long a looked-up public address is reused. A DDNS
+	// change reaches DNS within this time, like common DDNS clients.
+	ipRefresh = 5 * time.Minute
+	// ip6FailedRetry is how long a failed IPv6 lookup is remembered. Hosts
+	// without IPv6 would otherwise wait for three lookups on every beat.
+	ip6FailedRetry = 30 * time.Minute
+	// reportRefresh is the longest an unchanged detection or capability
+	// report is left out of the beat.
+	reportRefresh = 10 * time.Minute
+)
+
+// reportDedup remembers the last report the orchestrator accepted.
+type reportDedup struct {
+	sent bool
+	hash uint64
+	at   time.Time
+}
+
+// pending returns the report's hash and whether it has to be sent: it changed
+// since the last accepted one, or that one is older than reportRefresh.
+func (d *reportDedup) pending(v any, now time.Time) (uint64, bool) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return 0, true
+	}
+	f := fnv.New64a()
+	_, _ = f.Write(data)
+	sum := f.Sum64()
+	return sum, !d.sent || d.hash != sum || now.Sub(d.at) >= reportRefresh
+}
+
+// accepted records a report the orchestrator took.
+func (d *reportDedup) accepted(sum uint64, now time.Time) {
+	d.sent, d.hash, d.at = true, sum, now
 }
 
 // heartbeatPayload is the JSON body sent to the orchestrator.
@@ -111,7 +167,47 @@ func New(orchestratorURL, agentID, token, version string, interval time.Duration
 		client: &http.Client{
 			Timeout: 15 * time.Second,
 		},
+		now:       time.Now,
+		lookupIP4: DetectPublicIP,
+		lookupIP6: DetectPublicIP6,
 	}
+}
+
+// OrchestratorSupports reports whether the orchestrator announced feature in
+// its last heartbeat answer. It is false until the first answer arrives and
+// for an orchestrator that predates feature announcements.
+func (h *Heartbeat) OrchestratorSupports(feature string) bool {
+	h.orchFeaturesMu.RLock()
+	defer h.orchFeaturesMu.RUnlock()
+	return slices.Contains(h.orchFeatures, feature)
+}
+
+// publicIPs returns the agent's public IPv4 and IPv6, looked up again only
+// when the cached value is older than ipRefresh (ip6FailedRetry for a host
+// without IPv6). A failed IPv4 lookup returns "" and is retried on the next
+// beat; the orchestrator keeps the last known address for a blank one.
+func (h *Heartbeat) publicIPs(ctx context.Context) (string, string) {
+	now := h.now()
+	if h.ip4 == "" || now.Sub(h.ip4At) >= ipRefresh {
+		ip, err := h.lookupIP4(ctx)
+		if err != nil {
+			log.Printf("Heartbeat: failed to detect public IP: %v", err)
+			ip = ""
+		}
+		h.ip4, h.ip4At = ip, now
+	}
+	retry := ipRefresh
+	if h.ip6 == "" {
+		retry = ip6FailedRetry
+	}
+	if h.ip6At.IsZero() || now.Sub(h.ip6At) >= retry {
+		ip6, err := h.lookupIP6(ctx)
+		if err != nil {
+			ip6 = ""
+		}
+		h.ip6, h.ip6At = ip6, now
+	}
+	return h.ip4, h.ip6
 }
 
 // SetModeFn supplies the agent's current live reverse-proxy mode ("built-in" |
@@ -248,35 +344,36 @@ func (h *Heartbeat) sendHeartbeat(ctx context.Context) {
 	}
 
 	// A failed IP lookup must not skip the heartbeat: liveness and health
-	// reporting matter even when we can't refresh the public IP. Send a blank IP
-	// (the orchestrator keeps the last known value) and carry on.
-	ip, err := DetectPublicIP(ctx)
-	if err != nil {
-		log.Printf("Heartbeat: failed to detect public IP: %v", err)
-		ip = ""
-	}
-
-	// IPv6 is best-effort: most hosts have no routable IPv6, and a failure here
-	// must never affect the IPv4 heartbeat. A blank ip6 leaves the orchestrator's
-	// stored value (and any AAAA record) untouched.
-	ip6, err6 := DetectPublicIP6(ctx)
-	if err6 != nil {
-		ip6 = ""
-	}
+	// reporting matter even when we can't refresh the public IP. A blank IP
+	// (or ip6) leaves the orchestrator's stored value and DNS record untouched.
+	ip, ip6 := h.publicIPs(ctx)
+	now := h.now()
 
 	var mode string
 	if h.modeFn != nil {
 		mode = h.modeFn()
 	}
 
+	// Detection and capabilities are left out while unchanged; the
+	// orchestrator keeps its stored copy for a missing one.
 	var detection *models.ProxyDetection
+	var detectionSum uint64
 	if h.detectionFn != nil {
-		detection = h.detectionFn()
+		if d := h.detectionFn(); d != nil {
+			if sum, send := h.detectionSent.pending(d, now); send {
+				detection, detectionSum = d, sum
+			}
+		}
 	}
 
 	var capabilities *models.ProxyCapabilities
+	var capabilitiesSum uint64
 	if h.capabilitiesFn != nil {
-		capabilities = h.capabilitiesFn()
+		if c := h.capabilitiesFn(); c != nil {
+			if sum, send := h.capabilitiesSent.pending(c, now); send {
+				capabilities, capabilitiesSum = c, sum
+			}
+		}
 	}
 
 	var permissions *models.ProxyPermissions
@@ -358,25 +455,34 @@ func (h *Heartbeat) sendHeartbeat(ctx context.Context) {
 		h.lastSent = ""
 		return
 	}
+	if detection != nil {
+		h.detectionSent.accepted(detectionSum, now)
+	}
+	if capabilities != nil {
+		h.capabilitiesSent.accepted(capabilitiesSum, now)
+	}
 	if h.onSuccess != nil {
 		h.onSuccess()
 	}
-	if h.recoveryPolicyFn != nil || h.probeTargetsFn != nil {
-		var response struct {
-			SafeAutoRepairEffective *bool `json:"safe_auto_repair_effective"`
-			// ProbeTargets is absent from an orchestrator that does not ask
-			// for backend checks, and a (possibly empty) list otherwise.
-			ProbeTargets *[]models.ProbeTarget `json:"probe_targets"`
+	var response struct {
+		SafeAutoRepairEffective *bool `json:"safe_auto_repair_effective"`
+		// ProbeTargets is absent from an orchestrator that does not ask
+		// for backend checks, and a (possibly empty) list otherwise.
+		ProbeTargets *[]models.ProbeTarget `json:"probe_targets"`
+		// Features is absent from an orchestrator that predates it.
+		Features []string `json:"features"`
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if readErr == nil && len(bytes.TrimSpace(body)) > 0 && json.Unmarshal(body, &response) == nil {
+		if h.recoveryPolicyFn != nil && response.SafeAutoRepairEffective != nil {
+			h.recoveryPolicyFn(*response.SafeAutoRepairEffective)
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-		if readErr == nil && len(bytes.TrimSpace(body)) > 0 && json.Unmarshal(body, &response) == nil {
-			if h.recoveryPolicyFn != nil && response.SafeAutoRepairEffective != nil {
-				h.recoveryPolicyFn(*response.SafeAutoRepairEffective)
-			}
-			if h.probeTargetsFn != nil && response.ProbeTargets != nil {
-				h.probeTargetsFn(*response.ProbeTargets)
-			}
+		if h.probeTargetsFn != nil && response.ProbeTargets != nil {
+			h.probeTargetsFn(*response.ProbeTargets)
 		}
+		h.orchFeaturesMu.Lock()
+		h.orchFeatures = response.Features
+		h.orchFeaturesMu.Unlock()
 	}
 
 	if !h.noteSent(ip, ip6) {

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,9 +55,10 @@ func TestSandboxBackendChecksAndProxyRestart(t *testing.T) {
 	agentID := stack.adoptAgent(t, "edge1.sandbox.test", "edge1")
 
 	type agentView struct {
-		ID           string   `json:"id"`
-		CaddyRunning bool     `json:"caddy_running"`
-		Features     []string `json:"features"`
+		ID           string    `json:"id"`
+		CaddyRunning bool      `json:"caddy_running"`
+		Features     []string  `json:"features"`
+		LastSeen     time.Time `json:"last_seen"`
 		ProxyRetry   *struct {
 			Attempts  int    `json:"attempts"`
 			NextAt    string `json:"next_at"`
@@ -97,6 +99,19 @@ func TestSandboxBackendChecksAndProxyRestart(t *testing.T) {
 		t.Fatalf("proxy restart = %d, want 202\nagent log:\n%s", code, agent.logTail(40))
 	}
 	waitFor(t, 20*time.Second, func() bool { return getAgent().CaddyRunning })
+
+	// "detect_now" reaches the agent over its stream, and the agent answers
+	// with a heartbeat (it refreshes last_seen) right away instead of at its
+	// next 30 s tick.
+	if !slices.Contains(getAgent().Features, "detect_now") {
+		t.Fatalf("agent did not announce detect_now: %v", getAgent().Features)
+	}
+	time.Sleep(1100 * time.Millisecond) // last_seen may have second precision
+	before := getAgent().LastSeen
+	if code := stack.api.status(http.MethodPost, "/api/v1/agents/"+agentID+"/detect"); code != http.StatusAccepted {
+		t.Fatalf("detect = %d, want 202\nagent log:\n%s", code, agent.logTail(40))
+	}
+	waitFor(t, 10*time.Second, func() bool { return getAgent().LastSeen.After(before) })
 
 	// --- backends -------------------------------------------------------------
 	addServer := func(name, address string) string {

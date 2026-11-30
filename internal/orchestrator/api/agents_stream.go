@@ -16,9 +16,13 @@ import (
 	"github.com/NurRobin/NurProxy/internal/shared/recoverymodel"
 )
 
-// streamKeepalive is how often the open stream emits a keepalive and refreshes
-// the agent's last_seen, so a connected-but-quiet agent never drifts offline.
+// streamKeepalive is how often the open stream emits a keepalive.
 const streamKeepalive = 20 * time.Second
+
+// streamLastSeenEvery is the least time between two last_seen writes from the
+// keepalive. The agent's heartbeat refreshes last_seen as well; the keepalive
+// only keeps a connected agent online when its heartbeats fail.
+const streamLastSeenEvery = 30 * time.Second
 
 // handleAgentStream is the agent's long-lived outbound connection (Server-Sent
 // Events). The agent opens it and holds it; the orchestrator pushes config down
@@ -63,11 +67,14 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 			log.Printf("stream: initial route push for agent %s failed: %v", id, err)
 		}
 	}
+	// Queued manual repairs go out on connect; new ones are sent when they are
+	// created (handleCreateRepair).
 	s.publishPendingManualRepairs(id)
 
 	ctx := r.Context()
 	ka := time.NewTicker(streamKeepalive)
 	defer ka.Stop()
+	lastSeenAt := time.Now()
 
 	for {
 		select {
@@ -82,14 +89,16 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 			}
 			writeSSEEvent(w, ev)
 			flusher.Flush()
-		case <-ka.C:
+		case now := <-ka.C:
 			// Refresh last_seen (blank IP = keep the known value) and ping.
-			if err := s.db.UpdateAgentHeartbeat(id, ""); err != nil {
-				log.Printf("stream: keepalive heartbeat for agent %s failed: %v", id, err)
+			if now.Sub(lastSeenAt) >= streamLastSeenEvery {
+				if err := s.db.UpdateAgentHeartbeat(id, ""); err != nil {
+					log.Printf("stream: keepalive heartbeat for agent %s failed: %v", id, err)
+				}
+				lastSeenAt = now
 			}
 			_, _ = fmt.Fprint(w, ": keepalive\n\n")
 			flusher.Flush()
-			s.publishPendingManualRepairs(id)
 		}
 	}
 }
