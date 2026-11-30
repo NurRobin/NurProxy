@@ -58,6 +58,8 @@ func (p *Process) Start(ctx context.Context) error {
 		p.running = true
 		return nil
 	}
+	// A binary that was missing at an earlier start has been installed since.
+	p.mock = false
 
 	// Build a minimal initial config with just the admin listener. Keeping the
 	// HTTP server out of the bootstrap means Caddy reliably starts (binding only
@@ -174,6 +176,19 @@ type Client struct {
 	listenHost string
 	httpPort   int
 	httpsPort  int
+
+	// mockGate, when set, decides whether the mock's EnsureServer succeeds.
+	mockGate func() error
+}
+
+// WithMockGate makes a mock client's EnsureServer return gate's error, so a
+// dry-run can simulate a proxy that cannot bind its ports. It has no effect
+// on a real client. Returns the receiver for chaining.
+func (c *Client) WithMockGate(gate func() error) *Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.mockGate = gate
+	return c
 }
 
 // WithListen sets the address srv0 listens on. Zero ports keep the defaults
@@ -258,6 +273,16 @@ func NewMockClient() *Client {
 	}
 }
 
+// UseAdmin points the client at a live Caddy admin API and leaves mock mode.
+// A client created as a mock (Caddy was not running when the agent started)
+// becomes a real one this way once the process is up.
+func (c *Client) UseAdmin(adminPort int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.baseURL = fmt.Sprintf("http://localhost:%d", adminPort)
+	c.mock = false
+}
+
 // SetMock enables or disables mock mode.
 func (c *Client) SetMock(mock bool) {
 	c.mu.Lock()
@@ -271,6 +296,13 @@ func (c *Client) EnsureServer(ctx context.Context) error {
 	c.mu.Lock()
 	listen, ports := c.listen(), c.httpAppPorts()
 	if c.mock {
+		gate := c.mockGate
+		if gate != nil {
+			if err := gate(); err != nil {
+				c.mu.Unlock()
+				return err
+			}
+		}
 		if c.mockConfig["server"] == nil {
 			c.mockConfig["server"] = map[string]interface{}{
 				"listen": listen,

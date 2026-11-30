@@ -4,12 +4,12 @@ import { useTranslation } from 'react-i18next';
 import { ChevronDown, ChevronRight, Pencil, Plus, ScanSearch, Search, Server as ServerIcon, Trash2, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import type { Agent, Server, Domain, DiscoveredNetwork, DiscoverySource, Zone } from '../lib/types';
-import { domainFqdn, formatRelativeTime } from '../lib/utils';
+import { domainFqdn, formatClock, formatDateTime, formatRelativeTime } from '../lib/utils';
 import { usePolling } from '../lib/usePolling';
-import { domainServing, effectiveDomainStatus } from '../lib/status';
+import { backendState, domainServing, effectiveDomainStatus, type BackendState } from '../lib/status';
 import { cn } from '../lib/cn';
 import { refreshAttention } from '../lib/attention';
-import { cleanPastedAddress, nginxNote, parseAddr, serverAddressProblem, serverOrigin, sortNetworks, type ServerOrigin } from '../lib/discovery';
+import { cleanPastedAddress, nginxNote, parseAddr, serverAddressProblem, serverOrigin, sortNetworks, sourceProblem, type ServerOrigin } from '../lib/discovery';
 import StatusBadge from '../components/StatusBadge';
 import Modal from '../components/Modal';
 import ConfirmDialog from '../components/ConfirmDialog';
@@ -265,10 +265,22 @@ export default function Servers() {
   }
 
   const dirty = showForm && (name !== initial.name || address !== initial.address || notes !== initial.notes);
+  // Closing without saving. When the form was opened from the domain dialog's
+  // "+ New server…", the operator goes back there with what they had typed,
+  // instead of being left on this page with the domain draft gone.
+  function closeForm() {
+    setShowForm(false);
+    if (!thenDomain) return;
+    const back = new URLSearchParams({ new: '1' });
+    if (hint.subdomain) back.set('subdomain', hint.subdomain);
+    if (hint.zone) back.set('zone', hint.zone);
+    if (hint.port) back.set('port', String(hint.port));
+    navigate(`/domains?${back.toString()}`);
+  }
   function requestCloseForm() {
     if (saving) return;
     if (dirty) setDiscardAsk(true);
-    else setShowForm(false);
+    else closeForm();
   }
 
   // Deep links: ?add=1 opens the add dialog (the setup wizard's "Create first
@@ -335,7 +347,10 @@ export default function Servers() {
   const unchanged = !!editing && name.trim() === editing.name && address.trim() === editing.address && notes === (editing.notes ?? '');
   // Another server on the same agent with the same host: allowed (two names
   // for one box), but usually a slip.
-  const nameClash = name.trim() === '' ? undefined
+  // A name that is left as it was is not checked: a duplicate from an old
+  // import must not block changing this server's address.
+  const nameKept = !!editing && name.trim().toLowerCase() === editing.name.trim().toLowerCase();
+  const nameClash = name.trim() === '' || nameKept ? undefined
     : (serversByAgent[formAgent] ?? []).find((s) => s.id !== editing?.id && s.name.trim().toLowerCase() === name.trim().toLowerCase());
   const nameError = nameClash ? t('servers.nameTaken', { name: nameClash.name })
     : nameTaken && nameTaken.toLowerCase() === name.trim().toLowerCase() ? t('servers.nameTaken', { name: nameTaken }) : '';
@@ -518,14 +533,51 @@ export default function Servers() {
     return [];
   }
 
+  // "Run now" on a failing discovery source, right where the failure is shown.
+  const [runningSource, setRunningSource] = useState('');
+  async function runSource(src: DiscoverySource) {
+    setRunningSource(src.id);
+    try {
+      const view = await api.runDiscovery(src.id);
+      toast.success(t('servers.sourceRunOk', { name: src.name, count: view.candidates.length }));
+      void refreshAttention();
+    } catch (err) {
+      toast.error(errMessage(err, t('discovery.runFailed')));
+    } finally {
+      setRunningSource('');
+      fetchData();
+    }
+  }
+
   // One configured type names the button after it ("Discover from Proxmox VE").
   const sourceTypes = [...new Set(sources.map((src) => src.type_name))];
   const discoverLabel = sourceTypes.length === 1 ? t('discovery.discoverFrom', { name: sourceTypes[0] }) : t('discovery.discoverServers');
 
+  // Whether traffic is sent to a server at all: only then is there a port to check.
+  const inUse = (sid: string) => {
+    const u = usage(sid);
+    return u.own.some((d) => d.status !== 'deleting' && !d.cert_only) || u.routes.length > 0 || u.backups.length > 0;
+  };
+  const backendOf = (s: Server): BackendState => backendState(s, inUse(s.id));
+
+  // ?status=unreachable (the Overview chip and the nav badge link here) keeps
+  // only the servers with a port their agent cannot reach.
+  const onlyUnreachable = searchParams.get('status') === 'unreachable';
+  const clearStatusFilter = () => setSearchParams((prev) => {
+    const p = new URLSearchParams(prev);
+    p.delete('status');
+    return p;
+  }, { replace: true });
+
   const totalServers = allServers.length;
   const needle = query.trim().toLowerCase();
-  const matches = (s: Server) => !needle || [s.name, s.address, s.notes ?? ''].some((v) => v.toLowerCase().includes(needle));
+  const matches = (s: Server) =>
+    (!needle || [s.name, s.address, s.notes ?? ''].some((v) => v.toLowerCase().includes(needle)))
+    && (!onlyUnreachable || backendOf(s) === 'down');
+  const filtering = !!needle || onlyUnreachable;
   const shownCount = allServers.filter(matches).length;
+  const unreachableCount = allServers.filter((s) => backendOf(s) === 'down').length;
+  const failingSources = sources.filter((src) => sourceProblem(src) !== null);
   const totalSuggestions = eligible.reduce((n, a) => n + suggestionsFor(a, serversByAgent[a.id] ?? []).length, 0);
 
   if (loading) return <div className="py-12 text-center text-sm text-fg-muted">{t('common.loading')}</div>;
@@ -594,6 +646,46 @@ export default function Servers() {
               <button type="button" onClick={fetchData} className="font-medium underline underline-offset-2 hover:no-underline">{t('common.retry')}</button>
             </p>
           )}
+          {failingSources.map((src) => (
+            <Callout key={src.id} tone="warning">
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                <p className="min-w-0 [overflow-wrap:anywhere]">
+                  {sourceProblem(src) === 'failed'
+                    ? t('servers.sourceFailed', { name: src.name, error: src.last_error })
+                    : t('servers.sourceOverdue', { name: src.name, time: formatDateTime(src.last_run_at ?? src.created_at) })}
+                </p>
+                <span className="flex flex-shrink-0 flex-wrap items-center gap-x-3 gap-y-1">
+                  <Button variant="secondary" size="sm" loading={runningSource === src.id} disabled={runningSource !== '' && runningSource !== src.id} onClick={() => runSource(src)}>
+                    {t('servers.sourceRun')}
+                  </Button>
+                  <Link to="/settings#discovery" className="text-sm font-medium underline underline-offset-2 hover:no-underline">{t('servers.sourceSettings')}</Link>
+                </span>
+              </div>
+            </Callout>
+          ))}
+          {(onlyUnreachable || unreachableCount > 0) && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                aria-pressed={onlyUnreachable}
+                onClick={() => (onlyUnreachable ? clearStatusFilter() : setSearchParams((prev) => { const p = new URLSearchParams(prev); p.set('status', 'unreachable'); return p; }, { replace: true }))}
+                className={cn(
+                  'inline-flex h-10 items-center gap-1.5 rounded-lg border px-3 text-sm font-medium transition-colors sm:h-8',
+                  onlyUnreachable ? 'border-accent bg-accent-soft text-fg' : 'border-border bg-surface text-fg-muted hover:bg-surface-2 hover:text-fg',
+                )}
+              >
+                {t('servers.filterUnreachable')}
+                <span className={cn('tabular-nums text-xs', onlyUnreachable ? 'text-fg-muted' : 'text-fg-faint')}>{unreachableCount}</span>
+                {onlyUnreachable && <X className="h-3.5 w-3.5" aria-hidden="true" />}
+              </button>
+              {onlyUnreachable && unreachableCount === 0 && (
+                <p className="text-sm text-fg-muted">
+                  {t('servers.filterUnreachableNone')}{' '}
+                  <button type="button" onClick={clearStatusFilter} className="font-medium text-accent underline-offset-2 hover:underline">{t('servers.filterShowAll')}</button>
+                </p>
+              )}
+            </div>
+          )}
           {totalServers >= SEARCH_FROM && (
             <div className="relative sm:max-w-xs">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-faint" aria-hidden="true" />
@@ -603,7 +695,7 @@ export default function Servers() {
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={t('servers.searchPh')}
                 aria-label={t('servers.searchPh')}
-                className="pl-9 pr-9"
+                className="pl-9 pr-9 [&::-webkit-search-cancel-button]:appearance-none"
               />
               {query && (
                 <button type="button" onClick={() => setQuery('')} aria-label={t('common.clear')} className="absolute right-1 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded text-fg-muted hover:text-fg">
@@ -620,9 +712,9 @@ export default function Servers() {
             const servers = allOnAgent.filter(matches);
             const loadFailed = agent.id in agentErrors;
             const hasData = agent.id in serversByAgent;
-            // While searching, a card without hits is noise.
-            if (needle && servers.length === 0) return null;
-            const suggestions = needle ? [] : suggestionsFor(agent, allOnAgent);
+            // While searching or filtering, a card without hits is noise.
+            if (filtering && servers.length === 0) return null;
+            const suggestions = filtering ? [] : suggestionsFor(agent, allOnAgent);
             return (
               <section key={agent.id} aria-label={agent.name} className="rounded-xl border border-border bg-surface shadow-card">
                 <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-t-xl border-b border-border bg-surface-2/60 py-2 pl-4 pr-2 sm:pl-5">
@@ -633,7 +725,13 @@ export default function Servers() {
                     )}
                     {/* Adopted is the normal state on this page; only a deviation gets a badge. */}
                     {agent.status !== 'adopted' && <StatusBadge status={agent.status} />}
-                    {hasData && <span className="whitespace-nowrap text-xs text-fg-muted">· {t('counts.servers', { count: allOnAgent.length })}</span>}
+                    {hasData && (
+                      <span className="whitespace-nowrap text-xs text-fg-muted">
+                        · {filtering && servers.length !== allOnAgent.length
+                          ? t('servers.shownOf', { shown: servers.length, total: t('counts.servers', { count: allOnAgent.length }) })
+                          : t('counts.servers', { count: allOnAgent.length })}
+                      </span>
+                    )}
                     {loadFailed && hasData && (
                       <span role="status" className="whitespace-nowrap text-xs text-warning-fg">
                         · {t('servers.agentStale')}{' '}
@@ -677,14 +775,18 @@ export default function Servers() {
                         health.limited > 0 && t('servers.healthLimited', { count: health.limited }),
                       ].filter(Boolean).join(' · ');
                       const origin = serverOrigin(s.notes);
-                      const also = alsoOn(s);
+                      // "also on" needs every agent's list; with one missing it would be half the answer.
+                      const also = Object.keys(agentErrors).length > 0 ? [] : alsoOn(s);
+                      // An agent that went offline a moment ago says nothing current about its backends.
+                      const backend = agent.status === 'offline' && backendOf(s) === 'ok' ? 'unknown' : backendOf(s);
+                      const downPorts = (s.probes ?? []).filter((p) => !p.ok);
                       return (
                         <li
                           key={s.id}
                           className={cn(
                             'flex flex-col gap-x-4 gap-y-1.5 px-4 py-3 sm:flex-row sm:items-center sm:px-5',
                             gone && 'opacity-60',
-                            !gone && bad > 0 && 'bg-danger-soft/30 shadow-[inset_3px_0_0_var(--danger)]',
+                            !gone && (bad > 0 || backend === 'down') && 'bg-danger-soft/30 shadow-[inset_3px_0_0_var(--danger)]',
                           )}
                         >
                           <div className="min-w-0 sm:w-48 sm:flex-shrink-0 lg:w-64">
@@ -697,7 +799,7 @@ export default function Servers() {
                               )}
                               {s.discovery_missing_since && (
                                 <span
-                                  title={t('discovery.goneTitle', { when: new Date(s.discovery_missing_since).toLocaleString() })}
+                                  title={t('discovery.goneTitle', { when: formatDateTime(s.discovery_missing_since) })}
                                   className="flex-shrink-0 rounded bg-warning-soft px-1.5 py-0.5 text-xs font-medium text-warning-fg"
                                 >
                                   {t('discovery.goneBadge')}
@@ -710,13 +812,14 @@ export default function Servers() {
                             <span className="font-mono text-fg">{s.address}</span>
                             {also.length > 0 && <span className="text-xs text-fg-muted"> · {t('servers.alsoOn', { agents: also.join(', ') })}</span>}
                           </p>
-                          <div className="flex flex-shrink-0 items-center justify-between gap-2 sm:justify-end">
+                          <div className="flex flex-shrink-0 flex-wrap items-center justify-between gap-2 sm:justify-end">
+                            {!gone && <BackendBadge state={backend} server={s} agent={agent} down={downPorts} />}
                             <span className="flex min-w-0 items-center gap-1 text-xs text-fg-muted">
                               {gone ? (
                                 <span role="status" className="font-medium text-warning-fg">{t('servers.removing')}</span>
                               ) : used > 0 ? (
                                 <>
-                                  <Link to={`/domains?server=${encodeURIComponent(s.id)}`} className="truncate text-accent hover:underline">
+                                  <Link to={`/domains?server=${encodeURIComponent(s.id)}`} className="truncate underline decoration-border-strong underline-offset-2 hover:text-fg">
                                     {t('servers.domainCount', { count: used })}
                                   </Link>
                                   {problems && (
@@ -963,7 +1066,7 @@ export default function Servers() {
       <ConfirmDialog
         open={discardAsk}
         onClose={() => setDiscardAsk(false)}
-        onConfirm={() => { setDiscardAsk(false); setShowForm(false); }}
+        onConfirm={() => { setDiscardAsk(false); closeForm(); }}
         title={t('servers.discardTitle')}
         message={t('servers.discardMsg')}
         confirmLabel={t('servers.discardConfirm')}
@@ -994,6 +1097,46 @@ export default function Servers() {
         />
       )}
     </div>
+  );
+}
+
+const BACKEND_TONE: Record<Exclude<BackendState, 'unused'>, { badge: string; dot: string }> = {
+  ok: { badge: 'bg-success-soft text-success-fg', dot: 'bg-success' },
+  down: { badge: 'bg-danger-soft text-danger-fg', dot: 'bg-danger' },
+  unknown: { badge: 'bg-surface-2 text-fg-muted', dot: 'bg-fg-faint' },
+};
+
+/**
+ * Whether the agent can reach the server's ports in use: green, red with the
+ * ports and since when, or grey when nobody knows (and why, on hover). A
+ * server nothing sends traffic to has no port to check and gets no badge.
+ */
+function BackendBadge({ state, server, agent, down }: { state: BackendState; server: Server; agent: Agent; down: NonNullable<Server['probes']> }) {
+  const { t } = useTranslation();
+  if (state === 'unused') return null;
+  const tone = BACKEND_TONE[state];
+  let label = t('servers.probeUnknown');
+  let title: string;
+  if (state === 'down') {
+    const since = down.map((p) => p.since).filter(Boolean).sort()[0];
+    label = t('servers.probeDown', { ports: down.map((p) => p.port).join(', :') }) + (since ? ` · ${t('banner.since', { time: formatClock(since) })}` : '');
+    title = down.map((p) => t('servers.probeDownTitle', { agent: agent.name, address: server.address, port: p.port, error: p.error || '—' })).join('\n');
+  } else if (state === 'ok') {
+    const checked = (server.probes ?? []).map((p) => p.checked_at).sort()[0];
+    label = t('servers.probeOk');
+    title = t('servers.probeOkTitle', { agent: agent.name, address: server.address, time: checked ? formatClock(checked) : '' });
+  } else {
+    title = agent.status === 'offline' ? t('servers.probeUnknownOffline', { agent: agent.name })
+      : !agent.features?.includes('backend_probes') ? t('servers.probeUnknownOld', { agent: agent.name })
+        : t('servers.probeUnknownPending');
+  }
+  return (
+    <span title={title} role={state === 'down' ? 'status' : undefined}
+      className={cn('inline-flex max-w-full items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium', tone.badge)}>
+      <span className={cn('h-1.5 w-1.5 flex-shrink-0 rounded-full', tone.dot)} aria-hidden="true" />
+      <span className="truncate">{label}</span>
+      {title && state !== 'ok' && <span className="sr-only">{title}</span>}
+    </span>
   );
 }
 

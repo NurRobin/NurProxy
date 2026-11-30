@@ -60,6 +60,13 @@ NP_DRY_RUN=true ./nurproxy-agent -orchestrator http://localhost:8080 -fqdn edge1
 NP_DRY_RUN=true NP_DRY_RUN_DISK_CERTS=legacy.example.com ./nurproxy-agent ...
                                            # also report a simulated on-disk certbot bundle
                                            # for those names, to exercise cert adoption (#80)
+NP_DRY_RUN=true NP_DRY_RUN_PROBE_DOWN=10.0.0.5:9000 ./nurproxy-agent ...
+                                           # backend checks: dry-run reports every backend as
+                                           # reachable, except the "host[:port]" listed here;
+                                           # loopback targets are really dialed
+NP_DRY_RUN=true NP_DRY_RUN_PROXY_FAIL=3 ./nurproxy-agent ...
+                                           # the simulated proxy starts stopped and its first 3
+                                           # start attempts fail (exercises the auto-restart)
 ```
 Provider setup (validate + list-zones) is mocked too, so a Cloudflare provider
 created with a dummy token works end-to-end.

@@ -10,7 +10,7 @@ in existing mode. Each change is a new **version**; nothing is overwritten. The
 | Source | Where the content comes from | What a domain change does |
 |---|---|---|
 | **Generated** | Rendered from the domain's settings (server, port, HTTPS, headers …). | Renders a new version. |
-| **Manual** | Your own text: a raw edit, a restored older version, or a host change you kept. Shown as *Pinned* on a domain. | Nothing. The settings stop applying until you reset. |
+| **Manual** | Your own text: a raw edit, a restored older version, or a host change you kept. Shown as *Manual* on a domain. | Nothing. The settings stop applying until you reset. |
 
 A manual config stays exactly as you left it, so a later reconcile cannot undo
 a hand edit. **Reset to settings** (Config page, or the domain dialog's
@@ -40,6 +40,12 @@ replaced right away instead of waiting for you.
 It is saved as a new version (the history keeps everything) and the config
 turns manual, so the settings do not overwrite it on the next change. Reset to
 settings when you want them back.
+
+A version whose content is the same as the config in effect cannot be
+restored: there is nothing to change, and the config stays as it is.
+
+The history belongs to the domain. Deleting a domain deletes its config and
+every version with it; the delete dialog says how many.
 
 ## Recovery from the host
 
@@ -80,7 +86,7 @@ and `nurproxy auth reset-password` for a lost password.
 | GET | `/api/v1/artifacts` | Every config. Filters: `agent_id`, `domain_id`, `source`, `apply_state`, `drifted=true`. |
 | GET | `/api/v1/artifacts/{id}` | One config with its live content and, while drifted, `drift_content`. |
 | GET | `/api/v1/artifacts/{id}/versions` | The history, newest first. |
-| POST | `/api/v1/artifacts/{id}/rollback` | `{"version": n}` restores a version as a new manual one. |
+| POST | `/api/v1/artifacts/{id}/rollback` | `{"version": n}` restores a version as a new manual one. A version equal to the config in effect is refused with `409` and `reason: "already_current"`; nothing changes then. |
 | POST | `/api/v1/artifacts/{id}/accept` | Keeps the host change (`409` while only a checksum arrived). |
 | POST | `/api/v1/artifacts/{id}/reject` | Overwrites the host change with the live version. |
 | POST | `/api/v1/artifacts/bulk` | `{"action": "accept"\|"reject", "agent_id"?, "ids"?}` for several drifted configs. |

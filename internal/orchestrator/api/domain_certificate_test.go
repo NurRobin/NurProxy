@@ -551,3 +551,43 @@ func stagingPEM(t *testing.T, host string) string {
 	}
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 }
+
+// A staging certificate is what the operator asked for while the instance
+// orders from a staging CA; once the directory is production (or the default)
+// it is a leftover browsers warn about.
+func TestListCertificates_stagingLeftover(t *testing.T) {
+	tests := []struct {
+		name      string
+		directory string
+		want      bool
+	}{
+		{name: "default directory is production", directory: "", want: true},
+		{name: "production directory", directory: "https://acme-v02.api.letsencrypt.org/directory", want: true},
+		{name: "staging directory", directory: "https://acme-staging-v02.api.letsencrypt.org/directory", want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f, srv := seedCertFixture(t, &renewingIssuer{}, true)
+			if err := srv.db.SetSetting("acme_directory", tc.directory); err != nil {
+				t.Fatal(err)
+			}
+			staging := stagingPEM(t, "app.example.com")
+			if err := srv.db.UpsertCertificate(&models.Certificate{ID: "app.example.com", Host: "app.example.com", Names: []string{"app.example.com"}, CertPEM: staging, KeyPEM: "K", ExpiresAt: time.Now().Add(60 * 24 * time.Hour)}); err != nil {
+				t.Fatal(err)
+			}
+			c := listCerts(t, f)["app.example.com"]
+			if !c.Staging || c.StagingLeftover != tc.want {
+				t.Errorf("staging=%v staging_leftover=%v, want leftover=%v", c.Staging, c.StagingLeftover, tc.want)
+			}
+		})
+	}
+}
+
+// Audit details carry full timestamps so a reader east or west of Greenwich
+// sees the same day the certificate views show.
+func TestAuditTime(t *testing.T) {
+	at := time.Date(2027, 1, 8, 23, 34, 0, 0, time.FixedZone("CET", 3600))
+	if got, want := auditTime(at), "2027-01-08T22:34:00Z"; got != want {
+		t.Errorf("auditTime = %q, want %q", got, want)
+	}
+}

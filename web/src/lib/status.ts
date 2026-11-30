@@ -156,3 +156,17 @@ const HEALTH_META: Record<AgentHealth, HealthMeta> = {
 export function healthMeta(health: AgentHealth): HealthMeta {
   return HEALTH_META[health];
 }
+
+/** Whether an agent can reach a server's ports: down, ok, not known, or nothing uses the server. */
+export type BackendState = 'down' | 'ok' | 'unknown' | 'unused';
+
+/**
+ * The reachability of a server from its agent's probes. One unreachable port
+ * makes it down. Without probes a server that carries traffic is unknown,
+ * never ok: an older agent or one that stopped reporting says nothing.
+ */
+export function backendState(server: { probes?: { ok: boolean }[] }, inUse: boolean): BackendState {
+  if (server.probes?.some((p) => !p.ok)) return 'down';
+  if (!inUse) return 'unused';
+  return server.probes && server.probes.length > 0 ? 'ok' : 'unknown';
+}

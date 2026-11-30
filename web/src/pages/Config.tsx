@@ -11,7 +11,7 @@ import { usePolling } from '../lib/usePolling';
 import { useUnsavedGuard } from '../lib/useUnsavedGuard';
 import { copyText } from '../lib/clipboard';
 import { cn } from '../lib/cn';
-import { describeConfigChange, diffLines, diffStats, errorLine, prettyContent } from '../lib/diff';
+import { describeConfigChange, diffLines, diffStats, errorLine, prettyContent, sameConfig } from '../lib/diff';
 import { changeText, outcomeReported, toastOutcome, waitForApply } from '../lib/artifact-apply';
 import ArtifactStatusBadge from '../components/ArtifactStatusBadge';
 import DiffView, { CodeEditor, CodeView } from '../components/DiffView';
@@ -791,6 +791,10 @@ function ArtifactDetail({
   const curLabel = t('config.versionN', { n: artifact.live_version });
 
   function askRestore(v: ConfigArtifactVersion) {
+    if (sameConfig(v.content, artifact.content)) {
+      toast.push(t('config.restoreSame'), 'info');
+      return;
+    }
     const notes: ReactNode[] = [t('config.restoreBody', { agent: agentName, n: v.version })];
     const pin = artifact.domain_id != null ? t('config.pinWarning', { domain: label.title }) : null;
     if (pin && !isPinned(artifact)) notes.push(<strong className="font-medium text-warning-fg">{pin}</strong>);
@@ -808,7 +812,8 @@ function ArtifactDetail({
           onChanged();
           void refreshAttention();
         } catch (err) {
-          toast.error(errMessage(err, t('config.rollbackFailed')));
+          const same = err instanceof ApiError && (err.data as { reason?: string } | undefined)?.reason === 'already_current';
+          toast.error(same ? t('config.restoreSame') : errMessage(err, t('config.rollbackFailed')));
         }
       },
     });
@@ -1026,7 +1031,15 @@ function ArtifactDetail({
                 invalid={!!(draftError || saveError)}
                 onChange={(e) => { setDraft(e.target.value); setSaveError(null); }}
                 onKeyDown={(e) => {
-                  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); handleSaveRaw(); }
+                  const saveKey = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's';
+                  // While a dialog is open over the editor the keys belong to
+                  // it: Escape closes the dialog (it listens on the document),
+                  // and Ctrl+S must not save behind an open question.
+                  if (dialogOpen) {
+                    if (saveKey) e.preventDefault();
+                    return;
+                  }
+                  if (saveKey) { e.preventDefault(); handleSaveRaw(); }
                   else if (e.key === 'Escape') {
                     // Stop here: the discard prompt this opens listens for
                     // Escape on the document and would close on this same key.
@@ -1099,6 +1112,7 @@ function ArtifactDetail({
           versions={versions}
           loading={loadingVersions}
           liveVersion={artifact.live_version}
+          liveContent={artifact.content}
           agentNameById={agentNameById}
           onRestore={askRestore}
         />
@@ -1413,12 +1427,15 @@ function VersionHistory({
   versions,
   loading,
   liveVersion,
+  liveContent,
   agentNameById,
   onRestore,
 }: {
   versions: ConfigArtifactVersion[];
   loading: boolean;
   liveVersion: number;
+  /** The config in effect; a version equal to it has nothing to restore. */
+  liveContent: string;
   agentNameById: (id: string) => string;
   onRestore: (version: ConfigArtifactVersion) => void;
 }) {
@@ -1494,7 +1511,9 @@ function VersionHistory({
                       </Button>
                     </span>
                   ) : (
-                    <Button variant="secondary" size="sm" onClick={() => onRestore(v)} title={t('config.restoreVersion')}>
+                    <Button variant="secondary" size="sm" onClick={() => onRestore(v)}
+                      disabled={sameConfig(v.content, liveContent)}
+                      title={sameConfig(v.content, liveContent) ? t('config.restoreSame') : t('config.restoreVersion')}>
                       <RotateCcw className="h-3.5 w-3.5" />
                       {t('config.restore')}
                     </Button>

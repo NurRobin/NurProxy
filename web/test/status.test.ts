@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { agentHealth, cannotApply, domainServing, effectiveDomainStatus, domainUrgency } from '../src/lib/status.ts';
+import { agentHealth, backendState, cannotApply, domainServing, effectiveDomainStatus, domainUrgency } from '../src/lib/status.ts';
 
 const agents = {
   up: { status: 'adopted', caddy_running: true },
@@ -49,4 +49,17 @@ test('an agent that cannot reload its host proxy keeps serving, but changes are 
   assert.equal(effectiveDomainStatus({ status: 'error' }, 'not_applied'), 'error');
   assert.equal(effectiveDomainStatus({ status: 'degraded' }, 'not_applied'), 'degraded');
   assert.ok(domainUrgency('not_applied') < domainUrgency('active'));
+});
+
+test('a server without probes is unknown, never reachable', () => {
+  const ok = { ok: true }, down = { ok: false };
+  const cases: [string, { probes?: { ok: boolean }[] }, boolean, string][] = [
+    ['every port answers', { probes: [ok, ok] }, true, 'ok'],
+    ['one port does not', { probes: [ok, down] }, true, 'down'],
+    ['older agent: no probes at all', {}, true, 'unknown'],
+    ['agent checks, but not this server yet', { probes: [] }, true, 'unknown'],
+    ['nothing uses the server', { probes: [] }, false, 'unused'],
+    ['nothing uses the server, older agent', {}, false, 'unused'],
+  ];
+  for (const [name, server, inUse, want] of cases) assert.equal(backendState(server, inUse), want, name);
 });

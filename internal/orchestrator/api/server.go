@@ -110,6 +110,10 @@ type Server struct {
 
 	// discovery runs server discovery sources (#25).
 	discovery *discoverysvc.Service
+
+	// live holds what agents last reported about their backends and their
+	// built-in proxy's restart attempts (memory only).
+	live liveStore
 }
 
 // lifetimeContext is the server's lifetime context (set by StartUpgradeLoop).
@@ -338,6 +342,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/recovery/applies/{operationId}/receipt", s.requireAgentAuth(s.handleSubmitManagedApplyReceipt))
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/repairs/{opId}/ack", s.requireAgentAuth(s.handleRepairAck))
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}/safe-auto-repair", s.requireAuth(s.handleSetSafeAutoRepair))
+	s.mux.HandleFunc("POST /api/v1/agents/{id}/proxy/restart", s.requireAuth(s.handleRestartAgentProxy))
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/upgrade", s.requireAuth(s.handleUpgradeAgent))
 	s.mux.HandleFunc("GET /api/v1/agents/{id}/upgrades", s.requireAuth(s.handleListAgentUpgrades))
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}/auto-upgrade", s.requireAuth(s.handleSetAutoUpgrade))

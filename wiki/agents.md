@@ -51,12 +51,33 @@ are listed as **Not served**, the error is said in plain words, and for a port
 conflict it offers the command that names the program holding the port
 (`sudo ss -ltnp 'sport = :443'`).
 
+A stopped built-in proxy does not stay down: the agent starts it again by
+itself, first after 10 seconds, then with a growing pause up to one minute, and
+puts the routes back once it runs. The callout shows **Retrying · attempt 3 ·
+next in 20 s**. **Restart proxy now** skips the wait (and restarts a running
+proxy); the SSH commands stay available under *Fix by hand*. The same happens
+when the Caddy process exits later, or when Caddy is installed after the agent
+was started without it.
+
+`POST /api/v1/agents/{id}/proxy/restart` sends that request down the agent's
+stream and answers `202`. It answers `409` with a `reason` when it cannot:
+`not_builtin` (the agent manages an existing proxy; restart that service on
+the host), `agent_disconnected` (no open stream) or `unsupported` (the agent is
+older than the feature). `GET /api/v1/agents` reports `proxy_retry`
+(`attempts`, `next_at`, `last_error`) while an agent is retrying, and
+`features` with what the agent announced (`backend_probes`, `proxy_restart`).
+Both come from the last heartbeat and are dropped two minutes after it. The
+request is logged as `proxy_restart`.
+
+To try it in dry-run, start an agent with `NP_DRY_RUN_PROXY_FAIL=3`: its
+simulated proxy starts stopped and the first three start attempts fail.
+
 Open **error** or **critical** findings under **Diagnosis & recovery**
 also turn an agent red (**N issues**, linking to the recovery section).
 `GET /api/v1/agents` reports them per agent as `open_issues`.
 
-The list has filter chips for **Offline**, **Errors**, **Limited** and
-**Outdated**; `/agents?status=offline|error|degraded|outdated` opens the list
+The list has filter chips for **Offline**, **Problems**, **Limited** (named
+**Changes not applied** when that is the only reason) and **Outdated**; `/agents?status=offline|error|degraded|outdated` opens the list
 filtered with the worst matching agent selected. `/agents?agent=<name, hostname
 or id>` opens one agent and stays in the address bar while it is selected.
 

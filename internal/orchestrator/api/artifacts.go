@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
+	"github.com/NurRobin/NurProxy/internal/shared/configeq"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
@@ -145,10 +146,15 @@ func (s *Server) handleRejectArtifact(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, art)
 }
 
+// artifactAlreadyCurrent is the 409 reason for restoring a version whose
+// content equals the config in effect.
+const artifactAlreadyCurrent = "already_current"
+
 // POST /api/v1/artifacts/{id}/rollback — promote a prior version to live (§11)
 // and re-apply it to the host. Body: {"version": N}. The result is pinned as
 // manual (see db.RollbackConfigArtifact): a domain's settings stop applying to
 // it until "reset to model", so the next reconcile cannot silently undo it.
+// A version equal to the config in effect is refused with 409 "already_current".
 func (s *Server) handleRollbackArtifact(w http.ResponseWriter, r *http.Request) {
 	id := pathParam(r, "id")
 	var body struct {
@@ -166,6 +172,21 @@ func (s *Server) handleRollbackArtifact(w http.ResponseWriter, r *http.Request) 
 	art, err := s.db.GetConfigArtifact(id)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "artifact not found")
+		return
+	}
+	target, err := s.db.GetConfigArtifactVersion(id, body.Version)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// Restoring what is already in effect would write no version and change
+	// nothing on the host, yet still pin the artifact as manual: the history
+	// would say "generated" while the domain's settings silently stop applying.
+	if configeq.Equal(art.Backend, art.Content, target.Content) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":  fmt.Sprintf("version %d is the same as the config in effect; nothing to restore", body.Version),
+			"reason": artifactAlreadyCurrent,
+		})
 		return
 	}
 	note := versionNote(noteRollback, map[string]string{"version": strconv.Itoa(body.Version)},

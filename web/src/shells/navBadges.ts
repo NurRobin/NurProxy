@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { ackKey, attentionParts, useAttention } from '../lib/attention';
+import { attentionParts, useAttention } from '../lib/attention';
 
 export interface NavBadgeInfo {
   count: number | '?';
@@ -15,10 +15,10 @@ export interface NavBadgeInfo {
  */
 export function useNavBadges(): Record<string, NavBadgeInfo> {
   const { t } = useTranslation();
-  const { attention: a, acked } = useAttention();
+  const { attention: a } = useAttention();
   const badges: Record<string, NavBadgeInfo> = {};
   // Counts per problem kind, without what this viewer acknowledged.
-  const parts = new Map(attentionParts(a).filter((p) => !acked.has(ackKey(p))).map((p) => [p.key, p] as const));
+  const parts = new Map(attentionParts(a).filter((p) => !a.ackedKeys.includes(p.key)).map((p) => [p.key, p] as const));
   const n = (key: string) => parts.get(key)?.count ?? 0;
   const red = (...keys: string[]) => keys.some((k) => parts.get(k)?.severe);
   const join = (parts: (string | false)[]) => parts.filter(Boolean).join(', ');
@@ -55,8 +55,16 @@ export function useNavBadges(): Record<string, NavBadgeInfo> {
     };
   }
 
-  if (n('backends-down') > 0) {
-    badges['/servers'] = { count: n('backends-down'), tone: 'warning', label: t('attention.backendsDown', { count: a.backendsDown }) };
+  const serverCount = n('backends-down') + n('discovery');
+  if (serverCount > 0) {
+    badges['/servers'] = {
+      count: serverCount,
+      tone: n('backends-down') > 0 ? 'danger' : 'warning',
+      label: join([
+        n('backends-down') > 0 && t('attention.backendsDown', { count: a.backendsDown }),
+        n('discovery') > 0 && t('attention.discoveryFailing', { count: a.discoveryFailing }),
+      ]),
+    };
   }
 
   // The same number the Certificates page shows under "Problems" (+ the CA and

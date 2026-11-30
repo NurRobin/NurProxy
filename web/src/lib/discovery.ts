@@ -56,6 +56,28 @@ export function rowsWithBadAddress(rows: ImportRow[]): ImportRow[] {
 }
 
 /**
+ * Selected rows whose server name is not free on the target agent, by
+ * external id: 'exists' when a server there already has the name, 'twice'
+ * when an earlier selected row uses it. Names are compared like the API does
+ * (trimmed, case-insensitive). A row left without a name is not checked here:
+ * the server falls back to the machine's own name.
+ */
+export function rowsWithTakenName(rows: ImportRow[], existingNames: string[]): Map<string, 'exists' | 'twice'> {
+  const key = (n: string) => n.trim().toLowerCase();
+  const taken = new Set(existingNames.map(key));
+  const picked = new Set<string>();
+  const out = new Map<string, 'exists' | 'twice'>();
+  for (const r of rows) {
+    if (!r.selected || key(r.name) === '') continue;
+    const k = key(r.name);
+    if (taken.has(k)) out.set(r.external_id, 'exists');
+    else if (picked.has(k)) out.set(r.external_id, 'twice');
+    picked.add(k);
+  }
+  return out;
+}
+
+/**
  * The import request items. Name and address are only sent when the operator
  * changed them, so the server applies the candidate's own values otherwise.
  * Machines already imported under the target agent are never sent.
@@ -154,6 +176,27 @@ export function sortNetworks(nets: DiscoveredNetwork[]): DiscoveredNetwork[] {
   const rank = (n: DiscoveredNetwork) =>
     (isBridgeInterface(n.interface) ? 3 : 0) + (n.network.includes(':') ? 2 : isPrivateIPv4(n.network) ? 0 : 1);
   return nets.map((n, i) => ({ n, i })).sort((a, b) => rank(a.n) - rank(b.n) || a.i - b.i).map((x) => x.n);
+}
+
+// A periodic run counts as overdue when it is this far behind its interval:
+// one whole interval, but at least ten minutes, so a slow run or a short
+// orchestrator restart does not raise a warning.
+const OVERDUE_GRACE_MS = 10 * 60 * 1000;
+
+/**
+ * What is wrong with a discovery source: its last run failed, or its periodic
+ * run has not happened although it is long due (the orchestrator is not
+ * syncing). null when it is fine or only runs on demand.
+ */
+export function sourceProblem(
+  src: { last_error?: string; last_run_at?: string; sync_interval: number; created_at: string },
+  now = Date.now(),
+): 'failed' | 'overdue' | null {
+  if (src.last_error) return 'failed';
+  if (src.sync_interval <= 0) return null;
+  const last = Date.parse(src.last_run_at ?? src.created_at);
+  const interval = src.sync_interval * 1000;
+  return Number.isFinite(last) && now - last > interval + Math.max(interval, OVERDUE_GRACE_MS) ? 'overdue' : null;
 }
 
 /** Where a server came from, read from the note the import or suggestion wrote. */

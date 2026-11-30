@@ -93,6 +93,15 @@ export function prettyContent(s: string): string {
   }
 }
 
+/**
+ * Whether two config texts say the same: equal after formatting, so compact
+ * and indented JSON of the same route count as one. Used to refuse restoring
+ * a version that is already in effect.
+ */
+export function sameConfig(a: string, b: string): boolean {
+  return prettyContent(a).trim() === prettyContent(b).trim();
+}
+
 /** A diff entry for display: a line, or a run of unchanged lines folded away. */
 export type DiffHunkItem = { kind: 'line'; line: DiffLine } | { kind: 'fold'; count: number; from: number };
 

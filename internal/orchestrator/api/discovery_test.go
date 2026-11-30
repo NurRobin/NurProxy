@@ -162,6 +162,46 @@ func TestDiscoveryRunImportAndResync(t *testing.T) {
 		t.Fatalf("duplicate import: %d %+v", w.code, imp)
 	}
 
+	// A name that already exists on the agent, or twice in one import, is
+	// refused for the whole request, naming every such row.
+	if err := database.CreateServer(&models.Server{ID: "srv-manual", AgentID: "agent-1", Name: "Manual", Address: "10.0.0.88"}); err != nil {
+		t.Fatal(err)
+	}
+	nameTests := []struct {
+		name          string
+		items         []map[string]string
+		wantConflicts []discoverysvc.NameConflict
+	}{
+		{
+			name:          "name of an existing server, any case",
+			items:         []map[string]string{{"external_id": "pve/n1/qemu/102", "name": " manual "}},
+			wantConflicts: []discoverysvc.NameConflict{{ExternalID: "pve/n1/qemu/102", Name: "manual"}},
+		},
+		{
+			name:          "name of an earlier import",
+			items:         []map[string]string{{"external_id": "pve/n1/qemu/102", "name": "desktop"}},
+			wantConflicts: []discoverysvc.NameConflict{{ExternalID: "pve/n1/qemu/102", Name: "desktop"}},
+		},
+	}
+	for _, tc := range nameTests {
+		before := len(mustServers(t, database, "agent-1"))
+		w = call("POST", "/api/v1/agents/agent-1/servers/import", map[string]any{"source_id": src.ID, "items": tc.items})
+		got := decode[struct {
+			Reason    string                      `json:"reason"`
+			Conflicts []discoverysvc.NameConflict `json:"conflicts"`
+		}](t, w)
+		if w.code != http.StatusConflict || got.Reason != serverNameTaken || len(got.Conflicts) != len(tc.wantConflicts) || got.Conflicts[0] != tc.wantConflicts[0] {
+			t.Fatalf("%s: %d %s", tc.name, w.code, w.body)
+		}
+		if after := len(mustServers(t, database, "agent-1")); after != before {
+			t.Fatalf("%s: a refused import created %d servers", tc.name, after-before)
+		}
+	}
+
+	if err := database.DeleteServer("srv-manual"); err != nil {
+		t.Fatal(err)
+	}
+
 	// Another agent (e.g. a failover edge) gets its own server for the machine,
 	// and the view lists both imports.
 	w = call("POST", "/api/v1/agents/agent-2/servers/import", map[string]any{

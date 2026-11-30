@@ -4,7 +4,8 @@ import { api, ApiError, type HealthResponse } from './api.ts';
 import { agentHealth, cannotApply, domainServing, proxyDown } from './status.ts';
 import { matchesCertFilter, type CertificateView } from './certificates.ts';
 import type { TFunction } from 'i18next';
-import type { Agent, CertificateInfo, ConfigArtifact, Domain, Server } from './types';
+import { sourceProblem } from './discovery.ts';
+import type { Agent, CertificateInfo, ConfigArtifact, DiscoverySource, Domain, Server } from './types';
 
 /**
  * Everything that needs a look, counted once for the whole dashboard. The
@@ -64,6 +65,8 @@ export interface Attention {
    * released domain records). The chip names the records; they count as one problem.
    */
   dnsCleanupFailing: number;
+  /** Discovery sources whose last run failed or whose periodic run is overdue. */
+  discoveryFailing: number;
   /** Agents waiting for approval: an action, not a fault, so not part of `total`. */
   pendingAgents: number;
   /** The single pending agent, so the overview can offer "Approve edge9". */
@@ -74,6 +77,13 @@ export interface Attention {
   total: number;
   /** Problems the viewer acknowledged for now: listed, but not in `total`. */
   acknowledged: number;
+  /** The problem kinds (attentionParts keys) that are acknowledged right now. */
+  ackedKeys: string[];
+  /**
+   * Per problem kind, the objects it is about (agents, domains, hosts, ...).
+   * An acknowledgement is bound to these, not to how many there are.
+   */
+  refs: Record<string, string[]>;
   /** At least one problem means something is down or failing (red), not only limited (amber). */
   severe: boolean;
   /** The last poll failed: the counts are from an older snapshot and may be wrong. */
@@ -94,8 +104,10 @@ export interface AttentionInput {
   certificates?: CertificateInfo[];
   /** Servers with their latest backend probes (all approved agents). */
   servers?: Server[];
-  /** Problem keys (see attentionKeys) the viewer acknowledged; they leave `total` and `severe`. */
-  acked?: ReadonlySet<string>;
+  /** Discovery sources, for failed or overdue runs. */
+  discoverySources?: DiscoverySource[];
+  /** What the viewer acknowledged (see Acks); those problems leave `total` and `severe`. */
+  acked?: Acks;
   /** agent id → number of open error/critical recovery diagnostics. */
   diagnostics?: Record<string, number>;
   failing?: boolean;
@@ -194,7 +206,7 @@ export function downBackends(servers: Pick<Server, 'id' | 'probes'>[]): { server
 }
 
 export function computeAttention({
-  agents, domains, artifacts, serverAgent = {}, health, acmeEmailSet, certificates = [], servers = [], diagnostics = {}, acked, failing = false,
+  agents, domains, artifacts, serverAgent = {}, health, acmeEmailSet, certificates = [], servers = [], discoverySources = [], diagnostics = {}, acked, failing = false,
 }: AttentionInput): Attention {
   const live = domains.filter((d) => d.status !== 'deleting');
   const health_ = agents.map(agentHealth);
@@ -209,18 +221,30 @@ export function computeAttention({
   const cantApply = agents.filter(cannotApply);
   const certs = certProblemCounts(certificates);
   const backends = downBackends(servers);
+  const discovery = discoverySources.filter((src) => sourceProblem(src) !== null);
+  const domainErrors = live.filter((d) => d.status === 'error');
+  const limited = live.filter((d, i) => d.status === 'degraded' && serving[i] === 'served');
+  const agentErrors = agents.filter((ag, i) => health_[i] === 'error' && !proxyDown(ag));
+  const agentsLimited = agents.filter((ag, i) => health_[i] === 'degraded' && !cannotApply(ag));
+  const driftedArts = enabled.filter((x) => x.drifted || x.apply_state === 'drifted');
+  const certProblemHosts = certificates.filter((c) => matchesCertFilter(c as CertificateView, 'problems')).map((c) => c.host);
+  const expiring = certificates.filter((c) => c.state === 'expiring');
+  const cleanup = dnsCleanupFailures(health);
+  // The domains an agent outage takes down belong to that problem: one more
+  // domain on a dead agent is news even when the agent was acknowledged.
+  const domainsWhere = (state: string) => live.filter((_, i) => serving[i] === state).map((d) => `domain:${d.id}`);
 
   const a: Attention = {
-    domainErrors: live.filter((d) => d.status === 'error').length,
-    domainDegraded: live.filter((d, i) => d.status === 'degraded' && serving[i] === 'served').length,
+    domainErrors: domainErrors.length,
+    domainDegraded: limited.length,
     agentsOffline: offline.length,
     offlineAgentId: offline.length === 1 ? offline[0].id : undefined,
     affectedDomains: serving.filter((s) => s === 'agent_offline').length,
     agentsProxyDown: down.length,
     proxyDownAgentId: down.length === 1 ? down[0].id : undefined,
     proxyDownDomains: serving.filter((s) => s === 'proxy_down').length,
-    agentErrors: agents.filter((ag, i) => health_[i] === 'error' && !proxyDown(ag)).length,
-    agentsDegraded: agents.filter((ag, i) => health_[i] === 'degraded' && !cannotApply(ag)).length,
+    agentErrors: agentErrors.length,
+    agentsDegraded: agentsLimited.length,
     agentsCantApply: cantApply.length,
     cantApplyAgentId: cantApply.length === 1 ? cantApply[0].id : undefined,
     notAppliedDomains: live.filter((d, i) => serving[i] === 'not_applied' && d.status === 'active').length,
@@ -229,21 +253,44 @@ export function computeAttention({
     agentsWithIssues: withIssues.length,
     issues: withIssues.reduce((n, ag) => n + (diagnostics[ag.id] ?? 0), 0),
     issueAgentId: withIssues.length === 1 ? withIssues[0].id : undefined,
-    drifted: enabled.filter((x) => x.drifted || x.apply_state === 'drifted').length,
+    drifted: driftedArts.length,
     applyFailed: failed.length,
     applyFailedId: failed.length === 1 ? failed[0].id : undefined,
     certProblems: certs.problems,
     certsBroken: certs.broken,
-    certsExpiring: certificates.filter((c) => c.state === 'expiring').length,
+    certsExpiring: expiring.length,
     caUnreachable: !!caFailure(health),
     // Simulated ACME issues without an email, so only a real CA makes this a problem.
     noAcmeEmail: acmeEmailSet === false && !!health && !health.acme_dry_run && live.some(usesCentralTLS),
-    dnsCleanupFailing: dnsCleanupFailures(health),
+    dnsCleanupFailing: cleanup,
+    discoveryFailing: discovery.length,
     pendingAgents: health_.filter((h) => h === 'pending').length,
     pendingAgentId: undefined,
     notSetUp: !agents.some((ag) => ag.status !== 'pending'),
     total: 0,
     acknowledged: 0,
+    ackedKeys: [],
+    refs: {
+      ca: ['ca'],
+      'agents-offline': [...offline.map((ag) => ag.id), ...domainsWhere('agent_offline')],
+      'proxy-down': [...down.map((ag) => ag.id), ...domainsWhere('proxy_down')],
+      'domain-errors': domainErrors.map((d) => String(d.id)),
+      'agent-errors': agentErrors.map((ag) => ag.id),
+      // With the count: a further diagnostic on the same agent is a new problem.
+      'agent-problems': withIssues.map((ag) => `${ag.id}#${diagnostics[ag.id] ?? 0}`),
+      certs: certProblemHosts,
+      'apply-failed': failed.map((x) => x.id),
+      'backends-down': backends.map((b) => `${b.serverId}:${b.port}`),
+      'cant-apply': cantApply.map((ag) => ag.id),
+      'acme-email': ['acme-email'],
+      'certs-expiring': expiring.map((c) => c.host),
+      'domains-limited': limited.map((d) => String(d.id)),
+      'agents-limited': agentsLimited.map((ag) => ag.id),
+      drifted: driftedArts.map((x) => x.id),
+      // /health names no records, only how many fail.
+      'dns-cleanup': [`failing#${cleanup}`],
+      discovery: discovery.map((src) => src.id),
+    },
     severe: false,
     unknown: failing,
   };
@@ -252,7 +299,11 @@ export function computeAttention({
   // Each kind of problem with how many it counts and whether it is severe; an
   // acknowledged kind drops out of the headline, the badges and the title.
   for (const p of attentionParts(a)) {
-    if (acked?.has(ackKey(p))) { a.acknowledged += p.count; continue; }
+    if (isAcked(p, acked)) {
+      a.acknowledged += p.count;
+      a.ackedKeys.push(p.key);
+      continue;
+    }
     a.total += p.count;
     if (p.severe) a.severe = true;
   }
@@ -260,12 +311,22 @@ export function computeAttention({
 }
 
 /**
- * What an acknowledgement is bound to: the kind and its count. When the count
- * changes (another agent goes offline, one more certificate fails) the
- * problem is new and shows again.
+ * What the viewer acknowledged: per problem kind, the objects that were
+ * affected at that moment.
  */
-export function ackKey(p: Pick<AttentionPart, 'key' | 'count'>): string {
-  return `${p.key}:${p.count}`;
+export type Acks = Readonly<Record<string, readonly string[]>>;
+
+/**
+ * An acknowledgement holds while every object the problem is about now was
+ * already part of it when it was acknowledged. Acknowledging "edge3 offline"
+ * therefore never covers edge1 going offline later, nor a further domain on
+ * edge3; a problem that shrinks stays acknowledged.
+ */
+export function isAcked(p: Pick<AttentionPart, 'key' | 'ids'>, acked?: Acks): boolean {
+  const known = acked?.[p.key];
+  if (!known) return false;
+  const set = new Set(known);
+  return p.ids.every((id) => set.has(id));
 }
 
 export interface AttentionPart {
@@ -273,6 +334,8 @@ export interface AttentionPart {
   key: string;
   count: number;
   severe: boolean;
+  /** The objects the problem is about; see isAcked. */
+  ids: string[];
 }
 
 /**
@@ -281,7 +344,7 @@ export interface AttentionPart {
  * alone is amber. Failing DNS cleanups are one problem, whatever the record count.
  */
 export function attentionParts(a: Attention): AttentionPart[] {
-  const parts: AttentionPart[] = [
+  const parts: Omit<AttentionPart, 'ids'>[] = [
     { key: 'ca', count: a.caUnreachable ? 1 : 0, severe: true },
     { key: 'agents-offline', count: a.agentsOffline, severe: true },
     { key: 'proxy-down', count: a.agentsProxyDown, severe: true },
@@ -290,7 +353,8 @@ export function attentionParts(a: Attention): AttentionPart[] {
     { key: 'agent-problems', count: a.agentsWithIssues, severe: true },
     { key: 'certs', count: a.certProblems, severe: a.certsBroken > 0 },
     { key: 'apply-failed', count: a.applyFailed, severe: true },
-    { key: 'backends-down', count: a.backendsDown, severe: false },
+    // A backend the proxy cannot connect to answers visitors with 502: down, not limited.
+    { key: 'backends-down', count: a.backendsDown, severe: true },
     { key: 'cant-apply', count: a.agentsCantApply, severe: false },
     { key: 'acme-email', count: a.noAcmeEmail ? 1 : 0, severe: false },
     { key: 'certs-expiring', count: a.certsExpiring, severe: false },
@@ -298,8 +362,9 @@ export function attentionParts(a: Attention): AttentionPart[] {
     { key: 'agents-limited', count: a.agentsDegraded, severe: false },
     { key: 'drifted', count: a.drifted, severe: false },
     { key: 'dns-cleanup', count: a.dnsCleanupFailing > 0 ? 1 : 0, severe: false },
+    { key: 'discovery', count: a.discoveryFailing, severe: false },
   ];
-  return parts.filter((p) => p.count > 0);
+  return parts.filter((p) => p.count > 0).map((p) => ({ ...p, ids: a.refs[p.key] ?? [] }));
 }
 
 /**
@@ -349,9 +414,10 @@ export interface AttentionSnapshot {
   certificates?: CertificateInfo[];
   /** Servers of every approved agent, with their backend probes. */
   servers: Server[];
+  discoverySources: DiscoverySource[];
   diagnostics: Record<string, number>;
-  /** Problem kinds this viewer acknowledged (see acknowledge()). */
-  acked: ReadonlySet<string>;
+  /** What this viewer acknowledged (see acknowledge()). */
+  acked: Acks;
   attention: Attention;
   /** At least one poll has finished (successfully or not). */
   loaded: boolean;
@@ -367,7 +433,7 @@ const VISIBLE_MS = 30_000;
 const HIDDEN_MS = 60_000;
 
 let snapshot: AttentionSnapshot = {
-  agents: [], domains: [], artifacts: [], serverAgent: {}, servers: [], health: null, diagnostics: {}, acked: new Set(),
+  agents: [], domains: [], artifacts: [], serverAgent: {}, servers: [], discoverySources: [], health: null, diagnostics: {}, acked: {},
   attention: computeAttention({ agents: [], domains: [], artifacts: [] }),
   loaded: false, lastOk: null, failing: false, error: null,
 };
@@ -411,11 +477,12 @@ async function loadDiagnostics(agents: Agent[]): Promise<Record<string, number>>
 
 /** Best effort: an extra source that fails keeps its last value instead of failing the whole status. */
 async function extras(agents: Agent[]): Promise<Partial<AttentionSnapshot>> {
-  const [health, settings, certs, diagnostics] = await Promise.allSettled([
+  const [health, settings, certs, diagnostics, sources] = await Promise.allSettled([
     api.health(),
     api.getSettings(),
     api.listCertificates(),
     loadDiagnostics(agents),
+    api.listDiscoverySources(),
   ]);
   const out: Partial<AttentionSnapshot> = {};
   if (health.status === 'fulfilled') out.health = health.value;
@@ -424,6 +491,7 @@ async function extras(agents: Agent[]): Promise<Partial<AttentionSnapshot>> {
   // An orchestrator without the certificates endpoint has nothing to report there.
   else if (certs.reason instanceof ApiError && certs.reason.status === 404) out.certificates = undefined;
   if (diagnostics.status === 'fulfilled') out.diagnostics = diagnostics.value;
+  if (sources.status === 'fulfilled' && Array.isArray(sources.value)) out.discoverySources = sources.value;
   return out;
 }
 
@@ -478,38 +546,45 @@ const ACK_STORAGE = 'nurproxy-acked';
 /** How long an acknowledgement holds. */
 export const ACK_MS = 24 * 60 * 60 * 1000;
 
-function readAcks(): Record<string, number> {
+interface StoredAck { ids: string[]; until: number }
+
+function liveAcks(acks: Record<string, StoredAck>): Record<string, StoredAck> {
+  const now = Date.now();
+  return Object.fromEntries(Object.entries(acks).filter(([, v]) =>
+    !!v && typeof v === 'object' && Array.isArray(v.ids) && typeof v.until === 'number' && v.until > now));
+}
+
+function readAcks(): Record<string, StoredAck> {
   try {
-    const raw = JSON.parse(localStorage.getItem(ACK_STORAGE) || '{}') as Record<string, number>;
-    const now = Date.now();
-    return Object.fromEntries(Object.entries(raw).filter(([, until]) => typeof until === 'number' && until > now));
+    // Entries of the earlier format (a bare expiry per "kind:count") are dropped by liveAcks().
+    return liveAcks(JSON.parse(localStorage.getItem(ACK_STORAGE) || '{}') as Record<string, StoredAck>);
   } catch { return {}; }
 }
 
-function writeAcks(acks: Record<string, number>) {
+function writeAcks(acks: Record<string, StoredAck>) {
   try { localStorage.setItem(ACK_STORAGE, JSON.stringify(acks)); } catch { /* storage blocked: the ack lasts until reload */ }
 }
 
-let memoryAcks: Record<string, number> = {};
+let memoryAcks: Record<string, StoredAck> = {};
 
-function currentAcks(): ReadonlySet<string> {
-  const stored = readAcks();
-  const now = Date.now();
-  const all = { ...Object.fromEntries(Object.entries(memoryAcks).filter(([, u]) => u > now)), ...stored };
-  return new Set(Object.keys(all));
+function currentAcks(): Acks {
+  const all = { ...liveAcks(memoryAcks), ...readAcks() };
+  return Object.fromEntries(Object.entries(all).map(([key, v]) => [key, v.ids]));
 }
 
-/** Acknowledges a problem kind for this viewer for 24 h (or until its count changes). */
-export function acknowledge(part: Pick<AttentionPart, 'key' | 'count'>) {
-  const until = Date.now() + ACK_MS;
-  memoryAcks = { ...memoryAcks, [ackKey(part)]: until };
-  writeAcks({ ...readAcks(), [ackKey(part)]: until });
+/**
+ * Acknowledges a problem kind for this viewer for 24 h: exactly the objects
+ * it is about right now. Anything that joins later shows the problem again.
+ */
+export function acknowledge(key: string) {
+  const ack: StoredAck = { ids: snapshot.attention.refs[key] ?? [], until: Date.now() + ACK_MS };
+  memoryAcks = { ...memoryAcks, [key]: ack };
+  writeAcks({ ...readAcks(), [key]: ack });
   publish({ acked: currentAcks() });
 }
 
 /** Takes an acknowledgement back. */
-export function unacknowledge(part: Pick<AttentionPart, 'key' | 'count'>) {
-  const key = ackKey(part);
+export function unacknowledge(key: string) {
   memoryAcks = Object.fromEntries(Object.entries(memoryAcks).filter(([k]) => k !== key));
   writeAcks(Object.fromEntries(Object.entries(readAcks()).filter(([k]) => k !== key)));
   publish({ acked: currentAcks() });

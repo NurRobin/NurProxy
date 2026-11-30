@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ackKey, attentionParts, clockTime, computeAttention, attentionTitle, caCause, dnsCleanupFailures, openProblemRefs } from '../src/lib/attention.ts';
+import { attentionParts, clockTime, computeAttention, attentionTitle, caCause, dnsCleanupFailures, openProblemRefs } from '../src/lib/attention.ts';
 import type { Agent, ConfigArtifact, Domain } from '../src/lib/types.ts';
 
 const agent = (id: string, status: Agent['status'], extra: Partial<Agent> = {}) =>
@@ -211,20 +211,62 @@ test('unreachable backends count per server port', () => {
   assert.equal(a.backendsDown, 1);
   assert.equal(a.backendDownServerId, 's1');
   assert.equal(a.total, 1);
+  assert.equal(a.severe, true);
 });
 
-test('an acknowledged problem leaves total and severe, and comes back when its count changes', () => {
+test('an acknowledged problem leaves total and severe, and comes back when another object joins', () => {
   const offline = { ...healthy, agents: [agent('a1', 'offline'), agent('a2', 'adopted')] };
   const parts = attentionParts(computeAttention(offline));
   assert.deepEqual(parts.map((p) => p.key), ['agents-offline']);
-  const acked = new Set([ackKey(parts[0])]);
+  assert.deepEqual(parts[0].ids, ['a1']);
+  const acked = { 'agents-offline': parts[0].ids };
   const a = computeAttention({ ...offline, acked });
   assert.equal(a.total, 0);
   assert.equal(a.acknowledged, 1);
+  assert.deepEqual(a.ackedKeys, ['agents-offline']);
   assert.equal(a.severe, false);
   const worse = computeAttention({ ...offline, agents: [agent('a1', 'offline'), agent('a2', 'offline')], acked });
   assert.equal(worse.total, 2);
   assert.equal(worse.severe, true);
+});
+
+test('acknowledging one outage never hides another one of the same size', () => {
+  // edge3 was offline and acknowledged; later edge3 is back and edge1 is down.
+  const acked = { 'agents-offline': ['a3'] };
+  const other = computeAttention({ ...healthy, agents: [agent('a1', 'offline'), agent('a3', 'adopted')], acked });
+  assert.equal(other.total, 1);
+  assert.equal(other.acknowledged, 0);
+  assert.equal(other.severe, true);
+  assert.deepEqual(other.ackedKeys, []);
+});
+
+test('an acknowledged outage shows again when it takes down a further domain', () => {
+  const now = new Date().toISOString();
+  const dom = (id: number) => ({ id, subdomain: `d${id}`, zone_id: 'z', server_id: 's1', port: 80, status: 'active', created_at: now }) as never;
+  const base = { ...healthy, agents: [agent('a1', 'offline')], serverAgent: { s1: 'a1' }, domains: [dom(1)] };
+  const first = attentionParts(computeAttention(base))[0];
+  assert.deepEqual(first.ids, ['a1', 'domain:1']);
+  const acked = { 'agents-offline': first.ids };
+  assert.equal(computeAttention({ ...base, acked }).total, 0);
+  // A second domain on the dead agent is news.
+  assert.equal(computeAttention({ ...base, domains: [dom(1), dom(2)], acked }).total, 1);
+  // The outage shrinking is not: nothing new to look at.
+  assert.equal(computeAttention({ ...base, domains: [], acked }).total, 0);
+});
+
+test('discovery sources that fail or are overdue count as one warning each', () => {
+  const now = Date.now();
+  const src = (id: string, extra: object) => ({ id, type: 'proxmox', type_name: 'Proxmox VE', name: id, summary: '', settings: {}, sync_interval: 0, created_at: new Date(now - 864e5).toISOString(), candidates: 0, imported: 0, missing: 0, ...extra });
+  const a = computeAttention({ ...healthy, discoverySources: [
+    src('ok', { sync_interval: 900, last_run_at: new Date(now - 600e3).toISOString() }),
+    src('failed', { last_error: 'connection refused', last_run_at: new Date(now - 60e3).toISOString() }),
+    src('overdue', { sync_interval: 900, last_run_at: new Date(now - 3 * 3600e3).toISOString() }),
+    src('manual', { last_run_at: new Date(now - 30 * 864e5).toISOString() }),
+  ] });
+  assert.equal(a.discoveryFailing, 2);
+  assert.equal(a.total, 2);
+  assert.equal(a.severe, false);
+  assert.deepEqual(a.refs.discovery, ['failed', 'overdue']);
 });
 
 test('clock time follows the given locale, not the browser', () => {

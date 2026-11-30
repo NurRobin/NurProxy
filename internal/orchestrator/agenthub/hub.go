@@ -50,6 +50,9 @@ const (
 	// EventUpgrade asks the agent to upgrade itself (#73). The payload is a
 	// models.UpgradeCommand; progress comes back on the upgrade report endpoint.
 	EventUpgrade = "upgrade"
+	// EventProxyRestart asks the agent to restart its built-in proxy. It has no
+	// payload. Only sent to agents that announced models.AgentFeatureProxyRestart.
+	EventProxyRestart = "proxy_restart"
 )
 
 // maxStreamsPerAgent caps how many concurrent SSE streams a single agent may

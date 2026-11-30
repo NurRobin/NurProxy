@@ -8,6 +8,8 @@ import { apiRequest } from './api.ts';
 export interface CertificateView extends CertificateInfo {
   /** Signed by itself (not the dry-run CA): browsers warn. */
   self_signed?: boolean;
+  /** A staging certificate left over while the instance orders from production. */
+  staging_leftover?: boolean;
   /** Neither staging nor self-signed. */
   trusted?: boolean;
   /** Uploaded/adopted certificate the operator keeps; renewal leaves it alone. */
@@ -61,9 +63,18 @@ export function isImported(c: Pick<CertificateInfo, 'source'>): boolean {
   return c.source === 'imported' || c.source === 'adopted';
 }
 
-/** Served, but browsers will not trust it (self-signed). Staging has its own pill. */
+/** Served, but browsers will not trust it (self-signed). Staging has its own pill and rule (isStagingLeftover). */
 export function isUntrusted(c: Pick<CertificateView, 'self_signed' | 'state'>): boolean {
   return !!c.self_signed && c.state !== 'none' && c.state !== 'missing';
+}
+
+/**
+ * A staging certificate that is still served although the instance is on
+ * production: browsers warn, and nothing replaces it before its renewal.
+ * While the instance itself runs on staging, such certificates are intended.
+ */
+export function isStagingLeftover(c: Pick<CertificateView, 'staging_leftover' | 'state'>): boolean {
+  return !!c.staging_leftover && c.state !== 'none' && c.state !== 'missing';
 }
 
 // Urgency order of the certificate list: what breaks HTTPS now first, then
@@ -117,7 +128,7 @@ export type CertFilter = 'all' | 'problems' | 'expiring' | 'staging' | 'valid';
 export function matchesCertFilter(c: CertificateView, f: CertFilter): boolean {
   switch (f) {
     case 'all': return true;
-    case 'problems': return c.state === 'failed' || c.state === 'backoff' || c.state === 'expired' || c.state === 'missing' || isUntrusted(c);
+    case 'problems': return c.state === 'failed' || c.state === 'backoff' || c.state === 'expired' || c.state === 'missing' || isUntrusted(c) || isStagingLeftover(c);
     case 'expiring': return c.state === 'expiring';
     case 'staging': return c.staging;
     case 'valid': return c.state === 'valid' && !c.staging && !isUntrusted(c);

@@ -225,6 +225,8 @@ export interface Agent {
   open_issues?: number;
   /** Set while the agent keeps retrying to start its built-in proxy. */
   proxy_retry?: { attempts: number; next_at?: string; last_error?: string } | null;
+  /** What the agent announced it can do ("backend_probes", "proxy_restart"); absent for older agents. */
+  features?: string[];
   created_at: string;
   updated_at: string;
   servers?: Server[];
@@ -441,7 +443,11 @@ export interface Server {
   discovery_missing_since?: string;
   /** List response only: a cascade delete of this server is in progress. */
   removing?: boolean;
-  /** The agent's latest TCP reachability check per backend port. */
+  /**
+   * The agent's latest TCP reachability check per backend port in use. Absent
+   * when unknown (older agent, agent not reporting, not checked yet); an empty
+   * list when nothing sends traffic to the server.
+   */
   probes?: { port: number; ok: boolean; since?: string; checked_at: string; error?: string }[];
 }
 

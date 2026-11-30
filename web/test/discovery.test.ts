@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { importItems, initialRows, rowsMissingAddress } from '../src/lib/discovery.ts';
+import { importItems, initialRows, rowsMissingAddress, rowsWithTakenName, sourceProblem } from '../src/lib/discovery.ts';
 import type { DiscoveryCandidate } from '../src/lib/types.ts';
 
 const candidates: DiscoveryCandidate[] = [
@@ -110,4 +110,30 @@ test('serverOrigin reads the notes NurProxy writes, nothing else', async () => {
     [undefined, null],
   ];
   for (const [notes, want] of cases) assert.deepEqual(serverOrigin(notes), want, String(notes));
+});
+
+test('import rows with a name that is not free on the agent are found', () => {
+  const row = (id: string, name: string, selected = true) => ({ external_id: id, selected, name, address: '10.0.0.1' });
+  const taken = rowsWithTakenName([
+    row('1', ' Web '),      // an existing server, other case and spaces
+    row('2', 'cache'),
+    row('3', 'CACHE'),      // the same name as row 2
+    row('4', 'web', false), // not selected: not checked
+    row('5', ''),           // falls back to the machine name on the server
+    row('6', 'queue'),
+  ], ['web', 'db']);
+  assert.deepEqual([...taken.entries()], [['1', 'exists'], ['3', 'twice']]);
+});
+
+test('a discovery source is a problem when its run failed or is long overdue', () => {
+  const now = Date.UTC(2026, 10, 30, 12, 0, 0);
+  const ago = (min: number) => new Date(now - min * 60_000).toISOString();
+  const src = (extra: object) => ({ sync_interval: 0, created_at: ago(10_000), ...extra });
+  assert.equal(sourceProblem(src({ last_run_at: ago(5), last_error: 'connection refused' }), now), 'failed');
+  assert.equal(sourceProblem(src({ last_run_at: ago(100_000) }), now), null, 'on demand only: never overdue');
+  assert.equal(sourceProblem(src({ sync_interval: 900, last_run_at: ago(20) }), now), null, 'a little late is fine');
+  assert.equal(sourceProblem(src({ sync_interval: 900, last_run_at: ago(31) }), now), 'overdue');
+  assert.equal(sourceProblem(src({ sync_interval: 300, last_run_at: ago(14) }), now), null, 'short intervals get ten minutes of grace');
+  assert.equal(sourceProblem(src({ sync_interval: 300, last_run_at: ago(16) }), now), 'overdue');
+  assert.equal(sourceProblem(src({ sync_interval: 900, created_at: ago(5) }), now), null, 'a new source has not had its turn yet');
 });

@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { Download, KeyRound, MoreHorizontal, RefreshCw, Search, ShieldCheck } from 'lucide-react';
 import { api } from '../lib/api';
 import {
-  canRenew, certNeedsAttention, daysLeft, formatDay, formatWhen, isImported, isUntrusted, matchesCertFilter, renewDue, sortCertificates,
+  canRenew, certNeedsAttention, daysLeft, formatDay, formatWhen, isImported, isStagingLeftover, isUntrusted, matchesCertFilter, renewDue, sortCertificates,
   type CertFilter, type CertificateView,
 } from '../lib/certificates';
 import { describeReason } from '../lib/reasons';
@@ -123,6 +123,22 @@ function RenewButton({ cert, busy, onRenew }: { cert: CertificateView; busy: str
       {!loading && <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
       {labelled && label}
     </Button>
+  );
+}
+
+/**
+ * One line under a certificate browsers warn about (self-signed, or staging
+ * left over on a production instance). It carries the way out only when the
+ * row's renew button is the unlabelled icon; next to a labelled "Renew now"
+ * the link would be the same action twice.
+ */
+function TrustLine({ cert, onRenew }: { cert: CertificateView; onRenew: (cert: CertificateView) => void }) {
+  const staging = isStagingLeftover(cert);
+  if (cert.last_error || !(staging || isUntrusted(cert))) return null;
+  const buttonSaysIt = renewDue(cert) && !isImported(cert);
+  return (
+    <UntrustedLine staging={staging} className={staging ? 'text-xs text-danger-fg' : 'text-xs text-warning-fg'}
+      onReplace={canRenew(cert) && !buttonSaysIt ? () => onRenew(cert) : undefined} />
   );
 }
 
@@ -274,9 +290,7 @@ export default function Certificates() {
                   <CertificateChip cert={c} compact />
                 </div>
                 <DetailsToggle cert={c} open={expanded === c.host} onToggle={() => setExpanded(expanded === c.host ? null : c.host)} />
-                {isUntrusted(c) && !c.last_error && (
-                  <UntrustedLine className="text-xs text-warning-fg" onReplace={canRenew(c) ? () => renew(c) : undefined} />
-                )}
+                <TrustLine cert={c} onRenew={renew} />
                 {(c.expires_at || canRenew(c)) && (
                   <div className="flex items-center justify-between gap-2 text-sm">
                     <span className="min-w-0">{c.expires_at && <Expiry cert={c} />}</span>
@@ -315,9 +329,7 @@ export default function Certificates() {
                         <Domains cert={c} />
                         <div className="mt-1 empty:hidden">
                           <DetailsToggle cert={c} open={open} onToggle={() => setExpanded(open ? null : c.host)} />
-                          {isUntrusted(c) && !c.last_error && (
-                            <UntrustedLine className="text-xs text-warning-fg" onReplace={canRenew(c) ? () => renew(c) : undefined} />
-                          )}
+                          <TrustLine cert={c} onRenew={renew} />
                         </div>
                       </td>
                       <td className="px-4 py-3"><CertificateChip cert={c} compact /></td>

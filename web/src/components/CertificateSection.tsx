@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom';
 import { Copy, Download, KeyRound, RefreshCw, Upload } from 'lucide-react';
 import { api } from '../lib/api';
 import {
-  canRenew, daysLeft, formatDay, formatWhen, isFuture, isImported, isUntrusted, renewProminent, uploadCertificate, uploadToast,
+  canRenew, daysLeft, formatDay, formatWhen, isFuture, isImported, isStagingLeftover, isUntrusted, renewProminent, uploadCertificate, uploadToast,
   type CertificateView,
 } from '../lib/certificates';
 import { describeReason } from '../lib/reasons';
@@ -45,20 +45,21 @@ function CopyPath({ path }: { path: string }) {
 }
 
 /**
- * Why a self-signed certificate is a problem and the way out, in one line.
- * onReplace is left out where renewing is not possible right now.
+ * Why a self-signed (or left-over staging) certificate is a problem and the
+ * way out, in one line. onReplace is left out where renewing is not possible
+ * right now, and where the same action already sits right next to the line.
  */
-export function UntrustedLine({ onReplace, className }: { onReplace?: () => void; className?: string }) {
+export function UntrustedLine({ onReplace, className, staging = false }: { onReplace?: () => void; className?: string; staging?: boolean }) {
   const { t } = useTranslation();
   return (
     <p className={className}>
-      {t('certs.selfSignedWarning')}
+      {t(staging ? 'certs.stagingLeftoverWarning' : 'certs.selfSignedWarning')}
       {onReplace && (
         <>
           {' '}
           <button type="button" onClick={onReplace}
             className="font-semibold underline decoration-current/60 underline-offset-2 hover:decoration-2">
-            {t('certs.untrustedFix')} →
+            {t(staging ? 'certs.stagingLeftoverFix' : 'certs.untrustedFix')} →
           </button>
         </>
       )}
@@ -167,6 +168,7 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
   const [loadError, setLoadError] = useState<unknown>(null);
   const [uploading, setUploading] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
+  const [diskOffers, setDiskOffers] = useState(false);
 
   const load = useCallback(() => {
     api.getDomainCertificate(domainId)
@@ -224,6 +226,10 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
     : !cert.expires_at ? t('certs.issueNow')
       : prominent ? t('certs.renewNow') : t('certs.renewQuiet');
   const hasCert = !!cert.expires_at;
+  // While issuance waits for the operator to pick a certificate found on a
+  // host, the list of those certificates carries the one "order a new one
+  // instead" action; a second issue button up here would do the same.
+  const waitsForAdoption = !wildcardConsumer && cert.state === 'pending' && !!cert.adoption_hold_until && diskOffers;
 
   return (
     <div className="space-y-4">
@@ -235,20 +241,21 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
               <Upload className="h-3.5 w-3.5" aria-hidden="true" />{t('certs.upload')}
             </Button>
           )}
-          <Button variant={prominent ? 'secondary' : 'ghost'} size="sm" loading={busy === cert.host} disabled={!canRenew(cert)}
-            title={cert.next_attempt_at ? t('certs.renewBlocked', { time: formatWhen(cert.next_attempt_at, i18n.language) }) : undefined}
-            onClick={() => renew(cert)}>
-            {busy !== cert.host && prominent && <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}{renewLabel}
-          </Button>
+          {!waitsForAdoption && (
+            <Button variant={prominent ? 'secondary' : 'ghost'} size="sm" loading={busy === cert.host} disabled={!canRenew(cert)}
+              title={cert.next_attempt_at ? t('certs.renewBlocked', { time: formatWhen(cert.next_attempt_at, i18n.language) }) : undefined}
+              onClick={() => renew(cert)}>
+              {busy !== cert.host && prominent && <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}{renewLabel}
+            </Button>
+          )}
         </div>
       </div>
 
       <CertErrorCallout cert={cert} />
-      {cert.staging && <Callout tone="warning">{t('certs.stagingWarning')}</Callout>}
+      {/* The way out of both states is the renew button in the header above. */}
+      {cert.staging && <Callout tone="warning">{t(isStagingLeftover(cert) ? 'certs.stagingLeftoverWarning' : 'certs.stagingWarning')}</Callout>}
       {isUntrusted(cert) && (
-        <Callout tone="warning">
-          <UntrustedLine onReplace={canRenew(cert) ? () => renew(cert) : undefined} />
-        </Callout>
+        <Callout tone="warning"><UntrustedLine /></Callout>
       )}
       {cert.state === 'pending' && (
         <p className="text-sm text-fg-muted">
@@ -319,7 +326,7 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
 
       {!wildcardConsumer && (
         <DiskCertificates domainId={domainId} adoptedFrom={cert.adopted_from} reloadKey={reloadKey}
-          holdUntil={cert.state === 'pending' ? cert.adoption_hold_until : undefined} onChanged={changed} />
+          holdUntil={cert.state === 'pending' ? cert.adoption_hold_until : undefined} onChanged={changed} onOffers={setDiskOffers} />
       )}
     </div>
   );

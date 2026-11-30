@@ -2,10 +2,12 @@ package api
 
 import (
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -39,9 +41,17 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// Reachability of each server's ports in use, as the agent last checked
+	// it. A failure to work out the ports leaves every server "unknown".
+	ports, err := s.usedBackendPorts()
+	if err != nil {
+		log.Printf("listing servers: backend checks unavailable: %v", err)
+	}
+	live, known := s.live.get(agentID, time.Now())
+	known = known && err == nil
 	out := make([]serverResponse, 0, len(servers))
 	for _, srv := range servers {
-		out = append(out, serverResponse{Server: srv, Removing: pending[srv.ID]})
+		out = append(out, serverResponse{Server: srv, Removing: pending[srv.ID], Probes: serverProbes(live, known, srv, ports[srv.ID])})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -51,6 +61,11 @@ type serverResponse struct {
 	models.Server
 	// Removing is set while a cascade delete of the server is in progress.
 	Removing bool `json:"removing,omitempty"`
+	// Probes is the agent's latest reachability check of each port a domain
+	// or path route uses on this server. Absent when unknown (the agent is
+	// too old to check, has not reported in the last two minutes, or has not
+	// checked this server yet); an empty list when nothing uses the server.
+	Probes *[]models.ServerProbe `json:"probes,omitempty"`
 }
 
 // POST /api/v1/agents/{id}/servers
@@ -132,7 +147,11 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "name must not be empty")
 			return
 		}
-		if s.guardServerName(w, srv.AgentID, name, srv.ID) {
+		// Only a new name has to be free. A server whose name is left alone
+		// stays editable even when a duplicate from before the uniqueness
+		// rule shares it; otherwise changing its address would be blocked
+		// until some other server is renamed.
+		if !strings.EqualFold(name, strings.TrimSpace(srv.Name)) && s.guardServerName(w, srv.AgentID, name, srv.ID) {
 			return
 		}
 		srv.Name = name

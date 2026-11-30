@@ -14,6 +14,7 @@ import (
 
 	"github.com/NurRobin/NurProxy/internal/agent/adoption"
 	"github.com/NurRobin/NurProxy/internal/agent/api"
+	"github.com/NurRobin/NurProxy/internal/agent/backendprobe"
 	"github.com/NurRobin/NurProxy/internal/agent/caddy"
 	"github.com/NurRobin/NurProxy/internal/agent/certdiscover"
 	agentconfig "github.com/NurRobin/NurProxy/internal/agent/config"
@@ -27,6 +28,7 @@ import (
 	_ "github.com/NurRobin/NurProxy/internal/agent/proxy/generic" // registers the custom (template) backend in the proxy registry
 	_ "github.com/NurRobin/NurProxy/internal/agent/proxy/nginx"   // registers the nginx backend in the proxy registry
 	"github.com/NurRobin/NurProxy/internal/agent/proxy/permcheck"
+	"github.com/NurRobin/NurProxy/internal/agent/proxywatch"
 	"github.com/NurRobin/NurProxy/internal/agent/recovery"
 	"github.com/NurRobin/NurProxy/internal/agent/recoverycontrol"
 	"github.com/NurRobin/NurProxy/internal/agent/runtimeenv"
@@ -307,6 +309,13 @@ func main() {
 		caddyClient = caddy.NewClient(cfg.CaddyAdminPort)
 	}
 	caddyClient.WithListen(cfg.CaddyListenHost, cfg.CaddyHTTPPort, cfg.CaddyHTTPSPort)
+	// Dry-run stand-in for the Caddy process (see simulatedProxy). While it is
+	// "stopped", the mock client refuses to create its server, as a real Caddy
+	// without its ports would.
+	simProxy := newSimulatedProxy()
+	if cfg.DryRun {
+		caddyClient.WithMockGate(simProxy.gate)
+	}
 
 	// Drive the bundled Caddy through the proxy.Proxy interface: the agent
 	// reconciles routes via the admin-API caddy backend (§5) instead of the raw
@@ -379,8 +388,9 @@ func main() {
 	// the ports would only fail against the host proxy; skip it entirely.
 	if cfg.DryRun {
 		// Dry-run: nothing binds. The mock backend ensures its virtual server when
-		// the stream applies routes; report the simulated proxy as running.
-		hs.SetCaddyRunning(true)
+		// the stream applies routes; report the simulated proxy as running (unless
+		// the sandbox asked for a proxy that fails to start first).
+		hs.SetCaddyRunning(simProxy.Running())
 		hs.SetError("")
 	} else if existingMode {
 		hs.SetCaddyRunning(false)
@@ -623,6 +633,35 @@ func main() {
 		hb.SetRecoveryCapabilityFn(func() *recoverymodel.Capability { capability := recoveryCoordinator.Capability(); return &capability })
 		hb.SetRecoveryPolicyFn(recoveryCoordinator.SetPolicy)
 	}
+
+	// Backend checks: the orchestrator names the server:port pairs its domains
+	// use in the heartbeat answer; the prober connects to each from here and the
+	// next beat carries the results. A result that flips is sent at once.
+	prober := backendprobe.New(backendDialer(cfg.DryRun))
+	prober.OnChange(hb.Kick)
+	hb.SetBackendProbes(prober.Snapshot, prober.SetTargets)
+	go prober.Run(ctx, probeInterval(cfg.DryRun))
+
+	// Keep the built-in proxy running: a failed or exited Caddy is started
+	// again with a growing pause, and the routes are put back on it. Existing
+	// mode has no bundled proxy to supervise (Active is false there).
+	var supervised proxywatch.Process = &supervisedCaddy{proc: caddyProc, client: caddyClient, adminPort: cfg.CaddyAdminPort}
+	if cfg.DryRun {
+		supervised = simProxy
+	}
+	supervisor := &proxywatch.Supervisor{
+		Process:  supervised,
+		Ensure:   holder.EnsureServer,
+		Health:   hs,
+		Active:   func() bool { return holder.Mode() != "existing" },
+		OnUp:     func(ctx context.Context) { streamClient.Reapply(ctx) },
+		OnChange: hb.Kick,
+	}
+	hb.SetProxyRetryFn(supervisor.Status)
+	streamClient.WithProxyRestart(supervisor.RestartNow)
+	hb.SetFeatures(models.AgentFeatureBackendProbes, models.AgentFeatureProxyRestart)
+	go supervisor.Run(ctx)
+
 	hb.Start(ctx)
 
 	// Open the stream. Runs until shutdown, reconnecting as needed.

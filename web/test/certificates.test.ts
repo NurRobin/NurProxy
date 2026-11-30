@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { sortCertificates, daysLeft, matchesCertFilter, canRenew, renewDue, renewEarlyDays, renewProminent, isImported, uploadToast, type CertificateView } from '../src/lib/certificates.ts';
+import { sortCertificates, daysLeft, matchesCertFilter, canRenew, renewDue, renewEarlyDays, renewProminent, isImported, isStagingLeftover, uploadToast, type CertificateView } from '../src/lib/certificates.ts';
 import { reasonKey, cleanReason, describeReason } from '../src/lib/reasons.ts';
 
 const now = Date.UTC(2026, 10, 29, 12, 0, 0);
@@ -53,7 +53,7 @@ test('backend reasons map to known causes', () => {
     ['orchestrator cannot reach the ACME CA: dial tcp 172.65.32.248:443: i/o timeout', 'caUnreachable'],
     ['Get "https://acme-v02.api.letsencrypt.org/directory": dial tcp: i/o timeout', 'caUnreachable'],
     ['cloudflare: creating TXT record: 403 Forbidden', 'dnsAuth'],
-    ['acme: error: 403 :: urn:ietf:params:acme:error:unauthorized :: Incorrect TXT record', 'challenge'],
+    ['acme: error: 403 :: urn:ietf:params:acme:error:unauthorized :: Incorrect TXT record', 'wrongTxt'],
     ['tls: dryrun: simulated DNS-01 challenge failure for a.x', 'challenge'],
     ['a DNS record for a.x already exists that does not match the desired CNAME', 'recordExists'],
     ['route generation failed: bad upstream', 'applyFailed'],
@@ -125,4 +125,22 @@ test('the tab labels Renew only when it is due or something failed', () => {
   assert.equal(renewProminent({ ...ok, staging: true }, now), true);
   assert.equal(renewProminent({ ...ok, source: 'imported', self_signed: true }, now), true);
   assert.equal(renewProminent({ ...ok, source: 'imported', keep_imported: true, renew_after: undefined }, now), false);
+});
+
+test('a staging certificate is a problem only once the instance is on production', () => {
+  const intended = cert('s', { staging: true, expires_at: inDays(80) });
+  assert.ok(!matchesCertFilter(intended, 'problems'));
+  assert.ok(matchesCertFilter(intended, 'staging'));
+  const leftover = cert('s', { staging: true, staging_leftover: true, expires_at: inDays(80) });
+  assert.ok(matchesCertFilter(leftover, 'problems'));
+  assert.ok(matchesCertFilter(leftover, 'staging'));
+  assert.ok(!matchesCertFilter(leftover, 'valid'));
+  // Nothing is served for a missing certificate, so there is nothing to distrust.
+  assert.ok(!isStagingLeftover({ staging_leftover: true, state: 'none' }));
+});
+
+test('a wrong TXT value is told apart from a record that was not visible in time', () => {
+  assert.equal(reasonKey('acme: error: 403 :: urn:ietf:params:acme:error:unauthorized :: Incorrect TXT record "x" found at _acme-challenge.app.example.com'), 'wrongTxt');
+  assert.equal(reasonKey('acme: error: 400 :: urn:ietf:params:acme:error:dns :: No TXT record found at _acme-challenge.app.example.com'), 'challenge');
+  assert.equal(reasonKey('dns-01 propagation timed out'), 'challenge');
 });

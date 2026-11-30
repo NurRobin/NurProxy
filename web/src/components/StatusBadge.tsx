@@ -2,7 +2,7 @@ import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { Link } from 'react-router-dom';
 import { Bell, BellOff } from 'lucide-react';
-import { ackKey, acknowledge as acknowledgeProblem, unacknowledge, useAttention, type Attention } from '../lib/attention';
+import { acknowledge as acknowledgeProblem, unacknowledge, type Attention } from '../lib/attention';
 import { cn } from '../lib/cn';
 import { statusMeta, agentHealth, healthMeta, isKnownStatus } from '../lib/status';
 import type { Agent } from '../lib/types';
@@ -97,7 +97,7 @@ function attentionChipList(a: Attention, t: TFunction): Chip[] {
     a.agentsWithIssues === 1 ? t('attention.issues', { count: a.issues }) : t('attention.agentsWithIssues', { count: a.agentsWithIssues }));
   add('certs', a.certProblems, '/certificates?filter=problems', a.certsBroken > 0 ? 'danger' : 'warning', t('attention.certProblems', { count: a.certProblems }));
   add('apply-failed', a.applyFailed, a.applyFailedId ? `/config?artifact=${encodeURIComponent(a.applyFailedId)}` : '/config', 'danger', t('attention.applyFailed', { count: a.applyFailed }));
-  add('backends-down', a.backendsDown, '/servers?status=unreachable', 'warning', t('attention.backendsDown', { count: a.backendsDown }));
+  add('backends-down', a.backendsDown, '/servers?status=unreachable', 'danger', t('attention.backendsDown', { count: a.backendsDown }));
   add('cant-apply', a.agentsCantApply, agentLink(a.cantApplyAgentId, '/agents?status=degraded'), 'warning', t('attention.cantApply', { count: a.agentsCantApply }));
   add('acme-email', a.noAcmeEmail ? 1 : 0, '/settings#tls', 'warning', t('attention.noAcmeEmail'));
   add('certs-expiring', a.certsExpiring, '/certificates?filter=expiring', 'warning', t('attention.certsExpiring', { count: a.certsExpiring }));
@@ -105,6 +105,7 @@ function attentionChipList(a: Attention, t: TFunction): Chip[] {
   add('agents-limited', a.agentsDegraded, '/agents?status=degraded', 'warning', t('attention.agentsDegraded', { count: a.agentsDegraded }));
   add('drifted', a.drifted, '/config?drift=1', 'warning', t('attention.drifted', { count: a.drifted }));
   add('dns-cleanup', a.dnsCleanupFailing > 0 ? 1 : 0, '/settings#system', 'warning', t('attention.dnsCleanupFailing', { count: a.dnsCleanupFailing }));
+  add('discovery', a.discoveryFailing, '/servers', 'warning', t('attention.discoveryFailing', { count: a.discoveryFailing }));
   return chips;
 }
 
@@ -117,13 +118,12 @@ function attentionChipList(a: Attention, t: TFunction): Chip[] {
  */
 export function AttentionChips({ attention: a, dim = false, size = 'md', acknowledge = false }: { attention: Attention; dim?: boolean; size?: keyof typeof CHIP_SIZE; acknowledge?: boolean }) {
   const { t } = useTranslation();
-  const { acked } = useAttention();
   const chips = attentionChipList(a, t);
   if (chips.length === 0) return null;
   return (
     <ul className={cn('flex flex-wrap gap-2', dim && 'opacity-60')}>
       {chips.map((c) => {
-        const isAcked = acked.has(ackKey(c));
+        const isAcked = a.ackedKeys.includes(c.key);
         return (
           <li key={c.key} className="inline-flex">
             <Link
@@ -139,7 +139,7 @@ export function AttentionChips({ attention: a, dim = false, size = 'md', acknowl
             {acknowledge && (
               <button
                 type="button"
-                onClick={() => (isAcked ? unacknowledge(c) : acknowledgeProblem(c))}
+                onClick={() => (isAcked ? unacknowledge(c.key) : acknowledgeProblem(c.key))}
                 title={isAcked ? t('attention.ackUndo') : t('attention.ack')}
                 aria-label={`${isAcked ? t('attention.ackUndo') : t('attention.ack')}: ${c.label}`}
                 className={cn('inline-flex min-h-9 w-9 items-center justify-center rounded-r-lg border border-l-0 hover:brightness-105', CHIP_TONE[isAcked ? 'acked' : c.tone])}

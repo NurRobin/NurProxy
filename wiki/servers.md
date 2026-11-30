@@ -12,13 +12,32 @@ The form refuses an address with a port (`10.0.0.5:8080`) or a URL (`http://10.0
 
 After adding, the confirmation offers **Create domain**, which opens the new-domain dialog with this server already picked. Closing the dialog with Esc after typing something asks before it throws the input away.
 
+When you came from the new-domain dialog (**+ New server…** in its server list), saving brings you back there with the new server picked. Cancelling brings you back too, with the subdomain, zone and port you had entered, just without a server.
+
 ## Editing a server
 
-Click **Edit** on the server's row to change its name, address or notes. The agent cannot be changed; add the backend on the other agent instead. When the address changes, the dialog says how many domains follow it, and the agent gets the new routes right away: the domains, their certificates and DNS records stay as they are. This is the way to handle a VM that got a new IP.
+Click **Edit** on the server's row to change its name, address or notes. The agent cannot be changed; add the backend on the other agent instead. When the address changes, the dialog says how many domains follow it, and the agent gets the new routes right away: the domains, their certificates and DNS records stay as they are. This is the way to handle a VM that got a new IP. A name you leave as it is is never checked, so a duplicate name from an earlier import cannot block the edit; only a *new* name has to be free on the agent.
+
+## Is the backend reachable
+
+Every agent opens a TCP connection to each of its servers on every port in use (the port of a domain, a path route or a failover standby) about every 30 seconds, from the host the proxy runs on. Each row shows the result:
+
+| Badge | Meaning |
+|---|---|
+| **Reachable** | Every port in use accepted the connection. |
+| **:8080 unreachable · since 12:04** | The agent cannot connect to that port. Hover for the reason (*connection refused*, *timed out*, *no route to host*, *name does not resolve*). The row turns red, the Overview shows **1 backend unreachable** and the Servers entry in the navigation gets a badge. |
+| **Unknown** | Nobody knows: the agent is older than this check (upgrade it), is offline or stopped reporting more than two minutes ago, or has not checked the server yet. Unknown is never shown as reachable. |
+| *(no badge)* | Nothing sends traffic to the server, so there is no port to check. |
+
+**Unreachable N** above the list keeps only the affected servers; `/servers?status=unreachable` opens the page that way. The check says whether a connection can be opened, not whether the application behind it answers correctly.
+
+`GET /api/v1/agents/{id}/servers` returns the result per server as `probes`: a list of `{ "port", "ok", "since", "checked_at", "error" }`. The field is absent while the state is unknown and an empty list when nothing uses the server. The results travel in the agent's heartbeat (`backend_probes`); the heartbeat answer names what to check (`probe_targets`). An agent without the check sends no results and ignores the targets.
+
+In [dry-run](getting-started) the backends are made-up addresses, so the agent reports them as reachable instead of painting the sandbox red. Loopback addresses are really checked (start and stop a listener on `127.0.0.1` to see a server turn red and back), and `NP_DRY_RUN_PROBE_DOWN=10.0.0.5:9000,10.0.0.9` makes the agent report those targets as down.
 
 ## Which domains use a server
 
-Each row shows **N domains**; the count links to the domain list filtered to that server. When some of them have a problem, the row turns red and says so, for example **5 domains · 1 error** (also *not served* when the agent or its proxy is down, and *limited*); that part links to the domain list filtered to the server and that status. A server with the same address on other agents shows **also on edge2**. From ten servers on, a search field filters by name, address or notes. Domains that only send a path route to the server, or keep it as a failover backup, are shown as **+N path route** / **+N as backup**; click it for the list, each entry opens that domain on its Path routes or Failover tab.
+Each row shows **N domains**; the count links to the domain list filtered to that server. When some of them have a problem, the row turns red and says so, for example **5 domains · 1 error** (also *not served* when the agent or its proxy is down, and *limited*); that part links to the domain list filtered to the server and that status. A server with the same address on other agents shows **also on edge2**. From ten servers on, a search field filters by name, address or notes; while it filters, each agent's card says **1 of 15 servers**. Domains that only send a path route to the server, or keep it as a failover backup, are shown as **+N path route** / **+N as backup**; click it for the list, each entry opens that domain on its Path routes or Failover tab.
 
 ## Removing a server
 
@@ -52,6 +71,8 @@ The scan resolves both direct `proxy_pass http://host:port` targets and named `u
 
 ## Importing from Proxmox VE
 
-If your backends run as Proxmox VMs or containers, add the cluster under **Settings → Server discovery**, then use **Discover from Proxmox VE** at the top of **Servers**: pick the agent and the source, run the discovery and tick the machines to import (nothing is ticked at first). Each address is checked like in the add form before you import: a row with a port or URL turns red and Import stays off until it is fixed. A machine can be imported once per agent, so a failover agent gets its own server for the same VM. After the import, **Create domain** continues with the new server. See [Server discovery](server-discovery).
+If your backends run as Proxmox VMs or containers, add the cluster under **Settings → Server discovery**, then use **Discover from Proxmox VE** at the top of **Servers**: pick the agent and the source, run the discovery and tick the machines to import (nothing is ticked at first). Each address is checked like in the add form before you import: a row with a port or URL turns red and Import stays off until it is fixed. Names are checked the same way: a name that a server on the agent already has, or that is used twice in the selection, marks its row red. The API enforces it too: `POST /api/v1/agents/{id}/servers/import` answers 409 with `reason: "name_taken"` and `conflicts` (one `{ "external_id", "name", "in_selection" }` per row), and imports nothing. A machine can be imported once per agent, so a failover agent gets its own server for the same VM. After the import, **Create domain** continues with the new server. See [Server discovery](server-discovery).
+
+When a discovery source's last run failed, or its periodic run is long overdue, the Servers page says so above the list with **Run now** and a link to the source; the Overview counts it as **1 discovery source failing**.
 
 See also: [Domains](domains), [Failover](failover), [Server discovery](server-discovery), [Managing existing proxies](existing-proxies).

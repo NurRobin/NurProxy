@@ -19,6 +19,9 @@ const RULES: Rule[] = [
   { key: 'caUnreachable', test: /cannot reach the acme ca|i\/o timeout|dial tcp|connection refused|no route to host|tls handshake timeout|no such host|network is unreachable/i, helpHref: '/help/certificates#ca-unreachable' },
   // The CA's own verdicts on the challenge, before the provider-auth rule
   // (an ACME "unauthorized" is not a token problem).
+  // A wrong value needs a different fix (delete the stale record) than a
+  // record that was not visible in time (wait, check the zone).
+  { key: 'wrongTxt', test: /incorrect txt/i, helpHref: '/help/certificates#challenge-failed' },
   { key: 'challenge', test: /incorrect txt|no txt record|acme:error:unauthorized|acme:error:dns/i, helpHref: '/help/certificates#challenge-failed' },
   { key: 'noTxt', test: /does not support txt/i },
   { key: 'dnsAuth', test: /\b40[13]\b|forbidden|authentication error|invalid api token|unauthorized|permission/i, helpHref: '/settings#providers' },

@@ -17,7 +17,7 @@ serves it.
 | Rate limited | Let's Encrypt refused more orders for this name. | Wait for the time shown. NurProxy retries by itself. |
 | Being issued | A new domain's first order is on its way, or it waits for you to adopt a certificate found on the agent. | Usually done within a minute. |
 | No certificate | The domain is served over plain HTTP. | See [No certificate yet](#no-certificate-yet). |
-| Staging | Issued by the Let's Encrypt test environment. Browsers do not trust it. | Switch to production in Settings. NurProxy offers to replace them all. |
+| Staging | Issued by the Let's Encrypt test environment. Browsers do not trust it. While NurProxy itself is set to staging this is expected and not counted. Once it is set to production, a staging certificate that is still served counts under Problems. | Switch to production in Settings; NurProxy offers to replace them all. For a single one: **Renew now**. |
 | Not trusted | A self-signed certificate (usually an upload). Browsers warn. Counted under Problems. | Upload one from a trusted CA, or replace it with a Let's Encrypt certificate. |
 
 **Source** says where a certificate came from: *ACME* (ordered by NurProxy),
@@ -57,6 +57,11 @@ proxy and firewall.
 Let's Encrypt checks a TXT record at `_acme-challenge.<name>`. It fails when the
 record never shows up: the zone is served by a different DNS provider than the
 one NurProxy writes to, or a CAA record forbids Let's Encrypt.
+
+"Let's Encrypt found a different TXT value" is another cause: a record is
+there, but with an old or foreign value (a leftover from certbot or another
+tool, or a second system writing the same name). Delete that
+`_acme-challenge` record at the DNS provider, then **Renew now**.
 
 ## Your own certificate
 
@@ -106,7 +111,7 @@ web server at those files; NurProxy keeps them current.
 
 | Method | Path | Does |
 |---|---|---|
-| GET | `/api/v1/certificates` | Every certificate host: state, expiry, `renew_after` (absent for a kept upload), issuer, `staging`, `self_signed`, `trusted` (neither staging nor self-signed), `keep_imported`, source, domains, last error, next attempt. Hosts of central-TLS domains without a certificate are listed as `missing` or `pending`. |
+| GET | `/api/v1/certificates` | Every certificate host: state, expiry, `renew_after` (absent for a kept upload), issuer, `staging`, `staging_leftover` (a staging certificate although `acme_directory` is not a staging CA), `self_signed`, `trusted` (neither staging nor self-signed), `keep_imported`, source, domains, last error, next attempt. Hosts of central-TLS domains without a certificate are listed as `missing` or `pending`. |
 | GET | `/api/v1/domains/{id}/certificate` | The same entry for the certificate that serves one domain; `state: "none"` when NurProxy provides none. |
 | POST | `/api/v1/certificates/renew` | Body `{"host": "..."}`. Orders now. Answers `done: true` when finished within 20 seconds, `202` with `done: false` while it still runs, `409` during a rate-limit hold. For an uploaded or adopted certificate it answers `409` with `code: "imported"` unless the body has `"replace_imported": true`, which also ends **Keep**. |
 | POST | `/api/v1/certificates/reissue-staging` | Re-orders every staging certificate in the background. Answers `{"count": n}`. |
@@ -118,4 +123,6 @@ web server at those files; NurProxy keeps them current.
 
 Every failed order is kept per host until the next success, so the last error
 survives restarts. The first certificate of a host is logged as
-`cert_issued`, later ones as `renewed`.
+`cert_issued`, later ones as `renewed`. Points in time inside audit details
+(`expires …`, `takes over from …`) are full UTC timestamps; the Activity page
+shows them as days in the reader's time zone.

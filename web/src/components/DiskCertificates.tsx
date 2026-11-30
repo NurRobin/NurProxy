@@ -19,7 +19,7 @@ function inUse(c: CertCandidate, adoptedFrom?: string): boolean {
  * renews it instead of ordering a duplicate. Renders nothing when no agent
  * reports a matching certificate.
  */
-export default function DiskCertificates({ domainId, adoptedFrom, holdUntil, reloadKey, onChanged }: {
+export default function DiskCertificates({ domainId, adoptedFrom, holdUntil, reloadKey, onChanged, onOffers }: {
   domainId: number;
   /** "agent:path" of the adopted certificate in use, from the certificate info. */
   adoptedFrom?: string;
@@ -27,6 +27,8 @@ export default function DiskCertificates({ domainId, adoptedFrom, holdUntil, rel
   holdUntil?: string;
   reloadKey?: number;
   onChanged: () => void;
+  /** Told whether the panel shows anything (and with it its own "issue instead" action). */
+  onOffers?: (shown: boolean) => void;
 }) {
   const { t, i18n } = useTranslation();
   const toast = useToast();
@@ -39,7 +41,10 @@ export default function DiskCertificates({ domainId, adoptedFrom, holdUntil, rel
   }, [domainId]);
   useEffect(() => { load(); }, [load, reloadKey]);
 
-  if (!data || (data.candidates.length === 0 && data.hints.length === 0)) return null;
+  const shown = !!data && (data.candidates.length > 0 || data.hints.length > 0);
+  useEffect(() => { onOffers?.(shown); }, [shown, onOffers]);
+
+  if (!data || !shown) return null;
 
   const adopt = async (c: CertCandidate) => {
     setAdopting(c.fingerprint ?? '');

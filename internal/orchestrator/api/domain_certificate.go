@@ -78,17 +78,24 @@ func (s *Server) handleImportDomainCertificate(w http.ResponseWriter, r *http.Re
 	}
 	resp["keep"] = kept[host]
 	detail := fmt.Sprintf("domain %d, %d name(s), expires %s; ACME renewal takes over from %s",
-		dom.ID, len(bundle.Names), bundle.NotAfter.UTC().Format("2006-01-02"), resp["renewal_after"].(time.Time).Format("2006-01-02"))
+		dom.ID, len(bundle.Names), auditTime(bundle.NotAfter), auditTime(resp["renewal_after"].(time.Time)))
 	if kept[host] {
 		delete(resp, "renewal_after")
 		delete(resp, "warning")
 		detail = fmt.Sprintf("domain %d, %d name(s), expires %s; kept, automatic renewal will not replace it",
-			dom.ID, len(bundle.Names), bundle.NotAfter.UTC().Format("2006-01-02"))
+			dom.ID, len(bundle.Names), auditTime(bundle.NotAfter))
 	}
 	s.audit(r, "certificate", host, "cert_imported", detail)
 	s.triggerAgentPush(dom.ServerID)
 	resp["message"] = "certificate imported; pushing to the serving agent"
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// auditTime writes an instant into an audit detail as a full UTC timestamp, so
+// a reader can show it in their own time zone. A bare UTC date would name the
+// previous or next day for anyone east or west of Greenwich.
+func auditTime(t time.Time) string {
+	return t.UTC().Format(time.RFC3339)
 }
 
 // certificateDomain resolves the {id} domain for a certificate import or

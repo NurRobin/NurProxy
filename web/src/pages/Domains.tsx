@@ -1172,6 +1172,9 @@ export default function Domains() {
     if (!d.cert_only && d.dns_record_id) {
       msg += ' ' + (d.dns_managed ? t('domains.deleteMsgDnsManaged') : t('domains.deleteMsgDnsKept'));
     }
+    // The versions go with the domain; one generated version is nothing to miss.
+    const versions = artifactByDomain.get(d.id)?.live_version ?? 0;
+    if (versions > 1) msg += ' ' + t('domains.deleteMsgHistory', { count: versions });
     return msg + ' ' + t('domains.deleteUndoHint');
   }
 
@@ -1228,6 +1231,7 @@ export default function Domains() {
     ].filter(Boolean).join(' ');
     lines.push('');
     if (dns) lines.push(dns);
+    if (selectedRows.some((d) => (artifactByDomain.get(d.id)?.live_version ?? 0) > 1)) lines.push(t('domains.bulkMsgHistory'));
     lines.push(t('domains.deleteUndoHint'));
     return lines.join('\n');
   }

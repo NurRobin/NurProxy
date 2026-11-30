@@ -360,9 +360,16 @@ type Agent struct {
 	// SelfUpdate is the agent's last report on whether it can self-update.
 	SelfUpdate *SelfUpdateStatus `json:"self_update,omitempty"`
 	// Upgrade is the latest upgrade attempt for this agent.
-	Upgrade   *AgentUpgrade `json:"upgrade,omitempty"`
-	CreatedAt time.Time     `json:"created_at"`
-	UpdatedAt time.Time     `json:"updated_at"`
+	Upgrade *AgentUpgrade `json:"upgrade,omitempty"`
+	// ProxyRetry and Features come from the agent's latest heartbeat and are
+	// kept in memory only: ProxyRetry while the built-in proxy is down and
+	// being restarted, Features as the list of AgentFeature* it announced.
+	// Both are absent for an agent that predates them or has not reported
+	// since the orchestrator started.
+	ProxyRetry *ProxyRetry `json:"proxy_retry,omitempty"`
+	Features   []string    `json:"features,omitempty"`
+	CreatedAt  time.Time   `json:"created_at"`
+	UpdatedAt  time.Time   `json:"updated_at"`
 }
 
 // Server represents a backend server managed by an agent.

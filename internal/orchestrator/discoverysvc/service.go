@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -293,10 +294,58 @@ type InvalidImportError struct{ Msg string }
 
 func (e *InvalidImportError) Error() string { return e.Msg }
 
+// NameConflict is one import row whose server name is not free on the agent.
+type NameConflict struct {
+	ExternalID string `json:"external_id"`
+	Name       string `json:"name"`
+	// InSelection: the name is used twice within the import itself rather
+	// than by a server that already exists.
+	InSelection bool `json:"in_selection,omitempty"`
+}
+
+// NameTakenError lists every import row whose name already exists on the
+// agent or is used by an earlier row of the same import. Server names are
+// unique per agent (case-insensitive): two servers with one name cannot be
+// told apart in any server picker.
+type NameTakenError struct{ Conflicts []NameConflict }
+
+func (e *NameTakenError) Error() string {
+	names := make([]string, 0, len(e.Conflicts))
+	for _, c := range e.Conflicts {
+		names = append(names, c.Name)
+	}
+	return "server name already exists on this agent: " + strings.Join(names, ", ")
+}
+
+// nameConflicts checks the servers about to be created against the agent's
+// existing ones and against each other.
+func nameConflicts(existing []models.Server, toCreate []*models.Server) []NameConflict {
+	key := func(name string) string { return strings.ToLower(strings.TrimSpace(name)) }
+	taken := map[string]bool{}
+	for _, srv := range existing {
+		taken[key(srv.Name)] = true
+	}
+	var out []NameConflict
+	picked := map[string]bool{}
+	for _, srv := range toCreate {
+		k := key(srv.Name)
+		switch {
+		case taken[k]:
+			out = append(out, NameConflict{ExternalID: srv.ExternalID, Name: srv.Name})
+		case picked[k]:
+			out = append(out, NameConflict{ExternalID: srv.ExternalID, Name: srv.Name, InSelection: true})
+		}
+		picked[k] = true
+	}
+	return out
+}
+
 // Import creates servers under agentID for the selected candidates of the
 // source's last result. Candidates already imported under this agent are
 // skipped; one imported under another agent is imported again, so each agent
-// that proxies to the machine has its own server. Every item is checked before anything is created.
+// that proxies to the machine has its own server. Every item is checked before
+// anything is created; a name that is not free on the agent fails the whole
+// import with a NameTakenError naming every such row.
 func (s *Service) Import(agentID, sourceID string, items []ImportItem, audit Auditor) (*ImportResult, error) {
 	if len(items) == 0 {
 		return nil, &InvalidImportError{"select at least one machine to import"}
@@ -353,7 +402,15 @@ func (s *Service) Import(agentID, sourceID string, items []ImportItem, audit Aud
 		if srv.Address == "" {
 			return nil, &InvalidImportError{fmt.Sprintf("no address was detected for %s (%s): enter one", c.Name, c.ExternalID)}
 		}
+		srv.Name = strings.TrimSpace(srv.Name)
 		toCreate = append(toCreate, srv)
+	}
+	onAgent, err := s.db.ListServersByAgent(agentID)
+	if err != nil {
+		return nil, err
+	}
+	if conflicts := nameConflicts(onAgent, toCreate); len(conflicts) > 0 {
+		return nil, &NameTakenError{Conflicts: conflicts}
 	}
 	for _, srv := range toCreate {
 		if err := s.db.CreateServer(srv); err != nil {

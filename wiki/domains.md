@@ -202,16 +202,16 @@ A hand-written config replaces the generated one entirely. Edit it on the
 Config page (**Config & history** in the dialog header → **Edit raw**). It is an
 expert escape hatch: the editor checks the config before saving (valid JSON,
 one route object, handlers with a name, `dial` as `"host:port"` and so on) and
-says where the problem is. While the route is pinned, the dialog says so above
-its tabs and the domain list marks the domain **Pinned**: changes in the other
+says where the problem is. While the route is manual, the dialog says so above
+its tabs and the domain list marks the domain **Manual**: changes in the other
 tabs are stored but do not take effect. **Reset to settings** (it asks first)
-regenerates the route from the settings; the pinned version stays in the config
+regenerates the route from the settings; the manual version stays in the config
 history.
 
 `PUT /api/v1/domains/{id}/config` with `{"config": …}` (route JSON for Caddy, a
 JSON string for nginx/Apache) does the same from scripts. It runs the Config
 page's check, so `"dial": 3001` is refused with `400`, and the result becomes a
-pinned version of the domain's `dom-<id>` config, the one the Config page
+manual version of the domain's `dom-<id>` config, the one the Config page
 lists. A domain whose agent has not applied it yet has no such entry; the
 config is then kept on the domain until the first apply.
 `POST /api/v1/domains/{id}/config/reset` returns to the generated config.
@@ -309,7 +309,7 @@ active agent goes offline. See [Failover to a second agent](failover).
 
 The **HTTPS** column shows the certificate state (valid, expires soon, missing,
 failed); the **Certificate** tab of a domain has the details and *Renew now*.
-A **Pinned** chip means the route is served from a hand-edited config (see
+A **Manual** chip means the route is served from a hand-edited config (see
 [Config](config)); the target column then shows where that config really
 sends traffic. A **Drift** chip means someone changed the route on the host:
 pushes for it are paused until the change is reviewed on the Config page.

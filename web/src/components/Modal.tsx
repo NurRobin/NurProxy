@@ -44,6 +44,10 @@ export default function Modal({ open, onClose, title, description, children, wid
     const handler = (e: KeyboardEvent) => {
       if (openStack[openStack.length - 1] !== id) return;
       if (e.key === 'Escape') {
+        // Mark the key as used: closing can re-enable a page-level Escape
+        // handler (the config editor's "cancel edit") that would otherwise
+        // see this same event on its way up and act on it again.
+        e.preventDefault();
         onCloseRef.current();
         return;
       }

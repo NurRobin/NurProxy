@@ -59,6 +59,10 @@ type certificateInfo struct {
 	Staging    bool     `json:"staging"`
 	SelfSigned bool     `json:"self_signed"`
 	Trusted    bool     `json:"trusted"`
+	// StagingLeftover: a staging certificate still served although the
+	// instance orders from a production CA now. Browsers warn for it and
+	// nothing replaces it before its renewal, so the views count it as a problem.
+	StagingLeftover bool `json:"staging_leftover,omitempty"`
 	// KeepImported: the operator keeps this uploaded or adopted certificate,
 	// so central renewal never replaces it (RenewAfter is then omitted).
 	KeepImported  bool       `json:"keep_imported,omitempty"`
@@ -95,6 +99,16 @@ type certSnapshot struct {
 	statuses  map[string]db.CertStatus
 	kept      map[string]bool
 	acmeEmail bool
+	// stagingCA: the configured ACME directory is a CA's test environment,
+	// so staging certificates are what the operator asked for.
+	stagingCA bool
+}
+
+// isStagingDirectory reports whether an ACME directory URL is a CA's test
+// environment (Let's Encrypt staging and the like). Empty means the default,
+// Let's Encrypt production.
+func isStagingDirectory(directory string) bool {
+	return strings.Contains(strings.ToLower(directory), "staging")
 }
 
 func (s *Server) loadCertSnapshot() (*certSnapshot, error) {
@@ -123,6 +137,7 @@ func (s *Server) loadCertSnapshot() (*certSnapshot, error) {
 		return nil, err
 	}
 	email, _ := s.db.GetSetting("acme_email")
+	directory, _ := s.db.GetSetting("acme_directory")
 	snap := &certSnapshot{
 		now:       time.Now().UTC(),
 		zoneNames: make(map[string]string, len(zones)),
@@ -133,6 +148,7 @@ func (s *Server) loadCertSnapshot() (*certSnapshot, error) {
 		kept:      kept,
 		// The dry-run ACME client issues without a contact email.
 		acmeEmail: strings.TrimSpace(email) != "" || s.acmeDryRun,
+		stagingCA: isStagingDirectory(directory),
 	}
 	for _, z := range zones {
 		snap.zoneNames[z.ID] = z.Name
@@ -217,6 +233,7 @@ func (s *Server) buildCertificates(snap *certSnapshot) []certificateInfo {
 		iss := tls.IssuerOf([]byte(c.CertPEM))
 		info.Issuer, info.Staging = iss.Name, iss.Staging
 		info.SelfSigned, info.Trusted = iss.SelfSigned, iss.Trusted()
+		info.StagingLeftover = iss.Staging && !snap.stagingCA
 		info.KeepImported = c.Source == models.CertSourceImported && snap.kept[c.Host]
 		if iss.DryRun && info.Source == models.CertSourceACME {
 			info.Source = "dryrun"

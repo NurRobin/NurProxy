@@ -1,13 +1,14 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
-import { api } from '../lib/api';
+import { api, ApiError } from '../lib/api';
 import { refreshAttention } from '../lib/attention';
 import { cn } from '../lib/cn';
+import { formatDateTime } from '../lib/utils';
 import type { Agent, DiscoverySource, DiscoveryView } from '../lib/types';
 import {
   candidateImports, cleanPastedAddress, importedOn, importItems, initialRows, isUsableAddress,
-  rowsMissingAddress, rowsWithBadAddress, serverAddressProblem, type ImportRow,
+  rowsMissingAddress, rowsWithBadAddress, rowsWithTakenName, serverAddressProblem, type ImportRow,
 } from '../lib/discovery';
 import Modal from './Modal';
 import Button from './Button';
@@ -35,7 +36,7 @@ interface Props {
  * server). Each address is checked like in the add form before the import.
  */
 export default function DiscoverImportModal({ open, onClose, agent, agents, sources, sourceId: initialSource, onImported }: Props) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const toast = useToast();
   const navigate = useNavigate();
   // The parent mounts the modal only while it is open, so state starts fresh.
@@ -49,6 +50,17 @@ export default function DiscoverImportModal({ open, onClose, agent, agents, sour
   const [running, setRunning] = useState(false);
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState('');
+  // Names of the servers the target agent already has: an import must not
+  // add a second server with one of them.
+  const [existingNames, setExistingNames] = useState<string[]>([]);
+  useEffect(() => {
+    if (!open || !agentId) return;
+    let cancelled = false;
+    setExistingNames([]);
+    // Without the list the API still refuses a taken name (409), row by row.
+    api.listServers(agentId).then((list) => { if (!cancelled) setExistingNames(list.map((sv) => sv.name)); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [open, agentId]);
 
   const show = useCallback((v: DiscoveryView) => { setView(v); setRows(initialRows(v.candidates)); }, []);
 
@@ -91,7 +103,10 @@ export default function DiscoverImportModal({ open, onClose, agent, agents, sour
       void refreshAttention();
       onClose();
     } catch (err) {
-      setError(errMessage(err, t('discovery.importFailed')));
+      // The API names every row whose name is taken; mark those rows.
+      const data = err instanceof ApiError && err.status === 409 ? (err.data as { reason?: string; conflicts?: { name: string; in_selection?: boolean }[] } | undefined) : undefined;
+      if (data?.reason === 'name_taken') setExistingNames((names) => [...names, ...(data.conflicts ?? []).filter((c) => !c.in_selection).map((c) => c.name)]);
+      else setError(errMessage(err, t('discovery.importFailed')));
     } finally { setImporting(false); }
   }
 
@@ -102,12 +117,14 @@ export default function DiscoverImportModal({ open, onClose, agent, agents, sour
   const selected = rows.filter((r) => r.selected && selectable.some((c) => c.external_id === r.external_id));
   const missingAddr = rowsMissingAddress(selected);
   const badAddr = rowsWithBadAddress(selected);
+  const takenNames = rowsWithTakenName(selected, existingNames);
   const allSelected = selectable.length > 0 && selected.length === selectable.length;
-  const canImport = !!target && !!view?.has_result && selected.length > 0 && missingAddr.length === 0 && badAddr.length === 0;
+  const canImport = !!target && !!view?.has_result && selected.length > 0 && missingAddr.length === 0 && badAddr.length === 0 && takenNames.size === 0;
   // Shown next to a disabled Import button so the reason is visible, not only implied.
   const blockedReason = !view?.has_result || canImport ? ''
     : selected.length === 0 ? t('discovery.selectSome')
       : badAddr.length > 0 ? t('discovery.fixAddresses', { count: badAddr.length })
+        : takenNames.size > 0 ? t('discovery.fixNames', { count: takenNames.size })
         : t('discovery.needAddress', { count: missingAddr.length });
 
   return (
@@ -118,7 +135,7 @@ export default function DiscoverImportModal({ open, onClose, agent, agents, sour
       wide
       footer={
         <>
-          {blockedReason && <span className={cn('mr-auto text-xs', badAddr.length > 0 ? 'text-danger-fg' : 'text-fg-muted')}>{blockedReason}</span>}
+          {blockedReason && <span className={cn('mr-auto text-xs', badAddr.length > 0 || takenNames.size > 0 ? 'text-danger-fg' : 'text-fg-muted')}>{blockedReason}</span>}
           <Button variant="secondary" onClick={onClose}>{t('common.cancel')}</Button>
           <Button onClick={handleImport} loading={importing} disabled={!canImport}>
             {t('discovery.importButton', { count: selected.length })}
@@ -146,7 +163,7 @@ export default function DiscoverImportModal({ open, onClose, agent, agents, sour
             <p className="min-w-0 text-sm text-fg">{sources[0]?.name} <span className="font-mono text-xs text-fg-muted [overflow-wrap:anywhere]">{sources[0]?.summary}</span></p>
           )}
           <div className="flex flex-wrap items-center gap-3">
-            {view?.last_run_at && <span className="text-xs text-fg-muted">{t('discovery.lastRunShort', { when: new Date(view.last_run_at).toLocaleString(i18n.resolvedLanguage) })}</span>}
+            {view?.last_run_at && <span className="text-xs text-fg-muted">{t('discovery.lastRunShort', { when: formatDateTime(view.last_run_at) })}</span>}
             <Button size="sm" variant="secondary" onClick={handleRun} loading={running} disabled={!sourceId}>{t('discovery.runNow')}</Button>
           </div>
         </div>
@@ -186,10 +203,12 @@ export default function DiscoverImportModal({ open, onClose, agent, agents, sour
                 const listId = `addrs-${c.external_id.replace(/[^a-zA-Z0-9]/g, '-')}`;
                 const problem = row.selected && !imported ? serverAddressProblem(row.address) : null;
                 const errId = `addr-err-${c.external_id.replace(/[^a-zA-Z0-9]/g, '-')}`;
+                const nameProblem = imported ? undefined : takenNames.get(c.external_id);
+                const nameErrId = `name-err-${c.external_id.replace(/[^a-zA-Z0-9]/g, '-')}`;
                 return (
                   <li
                     key={c.external_id}
-                    className={cn('flex gap-3 px-3 py-2.5', imported && 'opacity-60', problem && 'bg-danger-soft/40 shadow-[inset_3px_0_0_var(--danger)]')}
+                    className={cn('flex gap-3 px-3 py-2.5', imported && 'opacity-60', (problem || nameProblem) && 'bg-danger-soft/40 shadow-[inset_3px_0_0_var(--danger)]')}
                   >
                     <input
                       type="checkbox"
@@ -201,6 +220,7 @@ export default function DiscoverImportModal({ open, onClose, agent, agents, sour
                     />
                     <div className="min-w-0 flex-1 space-y-1.5">
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-muted">
+                        <span className="text-sm font-medium text-fg">{c.name}</span>
                         <span className="rounded bg-surface-3 px-1.5 py-0.5 font-medium uppercase">{c.kind}</span>
                         <span className="break-all font-mono">{c.external_id}</span>
                         {c.status && <span>{c.status}</span>}
@@ -212,7 +232,14 @@ export default function DiscoverImportModal({ open, onClose, agent, agents, sour
                       </div>
                       {!imported && (
                         <div className="grid gap-2 sm:grid-cols-2">
-                          <Input value={row.name} aria-label={t('common.name')} onChange={(e) => update(c.external_id, { name: e.target.value })} />
+                          <Input
+                            value={row.name}
+                            aria-label={t('common.name')}
+                            className={cn(nameProblem && 'border-danger focus:border-danger focus:ring-danger/30')}
+                            aria-invalid={nameProblem ? true : undefined}
+                            aria-describedby={nameProblem ? nameErrId : undefined}
+                            onChange={(e) => update(c.external_id, { name: e.target.value })}
+                          />
                           <Input
                             value={row.address}
                             aria-label={t('discovery.addressOf', { name: row.name || c.name })}
@@ -234,6 +261,13 @@ export default function DiscoverImportModal({ open, onClose, agent, agents, sour
                             {c.addresses.filter((a) => isUsableAddress(a.kind)).map((a) => <option key={a.ip} value={a.ip} />)}
                           </datalist>
                         </div>
+                      )}
+                      {nameProblem && (
+                        <p id={nameErrId} className="text-xs text-danger-fg">
+                          {nameProblem === 'exists'
+                            ? t('discovery.rowNameExists', { name: row.name.trim(), agent: target?.name ?? '' })
+                            : t('discovery.rowNameTwice', { name: row.name.trim() })}
+                        </p>
                       )}
                       {problem && (
                         <p id={errId} className="text-xs text-danger-fg">

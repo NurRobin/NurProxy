@@ -364,6 +364,10 @@ export default function Agents() {
   const problemCounts = Object.fromEntries(
     PROBLEM_FILTERS.map((f) => [f, agents.filter((a) => a.status !== 'pending' && agentProblem(a) === f).length]),
   ) as Record<AgentProblem, number>;
+  const limitedAgents = agents.filter((a) => a.status !== 'pending' && agentProblem(a) === 'degraded');
+  const onlyCantApply = limitedAgents.length > 0 && limitedAgents.every(cannotApply);
+  // Outdated agents the rollout cannot touch because they are updated on their host (package, container).
+  const outdatedOnHost = outdated.filter(updateOnHost).length;
   const showFilters = problemFilter !== null || PROBLEM_FILTERS.some((f) => problemCounts[f] > 0);
 
   if (loading) return <div className="py-12 text-center text-sm text-fg-muted">{t('common.loading')}</div>;
@@ -402,10 +406,13 @@ export default function Agents() {
           {!empty && (upgradable.length > 0 ? (
             <>
               {running && <span className="text-xs text-fg-muted">{t('agents.upgrade.rollout.busy')}</span>}
+              {outdatedOnHost > 0 && <OutdatedOnHost count={outdatedOnHost} onShow={() => setParam('status', 'outdated')} />}
               <Button variant="secondary" disabled={running} onClick={() => setConfirmRollout(true)}>
                 {t('agents.upgrade.rollout.buttonCount', { count: upgradable.length })}
               </Button>
             </>
+          ) : outdatedOnHost > 0 ? (
+            <OutdatedOnHost count={outdatedOnHost} onShow={() => setParam('status', 'outdated')} />
           ) : outdated.length === 0 && reachableCurrent && (
             <p className="flex items-center gap-1.5 text-sm text-fg-muted">
               <CircleCheck className="h-4 w-4 text-success-fg" aria-hidden="true" />
@@ -444,7 +451,8 @@ export default function Agents() {
                   </FilterChip>
                   {PROBLEM_FILTERS.filter((f) => problemCounts[f] > 0 || problemFilter === f).map((f) => (
                     <FilterChip key={f} active={problemFilter === f} tone={f === 'offline' || f === 'error' ? 'danger' : 'warning'} onClick={() => setParam('status', problemFilter === f ? null : f)}>
-                      {t(`agents.filter.${f}`, { count: problemCounts[f] })}
+                      {/* When every limited agent is limited for the same reason, the chip names it like the rows do. */}
+                      {t(f === 'degraded' && onlyCantApply ? 'agents.filter.cantApply' : `agents.filter.${f}`, { count: problemCounts[f] })}
                     </FilterChip>
                   ))}
                 </div>
@@ -554,7 +562,7 @@ export default function Agents() {
                   <OfflineCallout agent={selected} domainCount={agentDomains(selected).length} />
                 )}
                 {proxyCalloutShown && (
-                  <ProxyProblemCallout agent={selected} down={selectedProxyDown} domainCount={agentDomains(selected).length} />
+                  <ProxyProblemCallout agent={selected} down={selectedProxyDown} domainCount={agentDomains(selected).length} onRestarted={fetchData} />
                 )}
                 {selected.status !== 'pending' && selected.dns_error && (
                   <div className="mt-4"><Callout tone="warning" title={t('agents.dnsProblem')}>{selected.dns_error}</Callout></div>
@@ -1030,48 +1038,86 @@ function OfflineCallout({ agent, domainCount }: { agent: Agent; domainCount: num
 // ProxyProblemCallout explains a connected agent whose local proxy fails: in
 // plain words, with the host command that finds the cause (who holds the port)
 // and the logs. The agent's raw message stays one click away.
-function ProxyProblemCallout({ agent, down, domainCount }: { agent: Agent; down: boolean; domainCount: number }) {
+function ProxyProblemCallout({ agent, down, domainCount, onRestarted }: { agent: Agent; down: boolean; domainCount: number; onRestarted: () => void }) {
   const { t } = useTranslation();
+  const toast = useToast();
+  const [restarting, setRestarting] = useState(false);
   const info = agentErrorInfo(agent.last_error);
   const retry = agent.proxy_retry ?? null;
   const ports = info.kind === 'port_in_use' || info.kind === 'port_denied' ? info.ports : [];
-  const body = info.kind === 'port_in_use' ? t('agents.proxyErr.portInUse', { ports: ports.map((p) => ':' + p).join(', ') })
+  const portInUse = info.kind === 'port_in_use';
+  const body = portInUse ? t('agents.proxyErr.portInUse', { ports: ports.map((p) => ':' + p).join(', ') })
     : info.kind === 'port_denied' ? t('agents.proxyErr.portDenied', { ports: ports.map((p) => ':' + p).join(', ') })
       : info.kind === 'caddy_missing' ? t('agents.proxyErr.caddyMissing')
         : info.kind === 'caddy_start' ? t('agents.proxyErr.caddyStart')
           : agent.last_error || '';
+  // Only an agent that announced it acts on the request gets the button.
+  const canRestart = down && agent.status === 'adopted' && !!agent.features?.includes('proxy_restart');
+
+  async function restartProxy() {
+    setRestarting(true);
+    try {
+      await api.restartAgentProxy(agent.id);
+      toast.success(t('agents.proxyErr.restartRequested', { name: agent.name }));
+      // The agent reports the outcome with its next heartbeat, a moment later.
+      window.setTimeout(onRestarted, 2500);
+    } catch (err) {
+      const reason = err instanceof ApiError && err.status === 409 ? (err.data as { reason?: string } | undefined)?.reason : undefined;
+      toast.error(reason === 'unsupported' ? t('agents.proxyErr.restartUnsupported')
+        : reason === 'agent_disconnected' ? t('agents.proxyErr.restartDisconnected')
+          : errMessage(err, t('agents.proxyErr.restartFailed')));
+    } finally {
+      setRestarting(false);
+    }
+  }
+
+  const disclosure = 'flex min-h-8 cursor-pointer list-none items-center gap-1 text-sm font-medium [&::-webkit-details-marker]:hidden';
+  const chevron = <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />;
   return (
     <div className="mt-4">
       <Callout tone="danger" title={down ? t('agents.proxyErr.title') : t('agents.agentError')}>
         {down && domainCount > 0 && <p>{t('agents.proxyErr.domains', { count: domainCount })}</p>}
         {body && <p className={down && domainCount > 0 ? 'mt-1' : undefined}>{body}</p>}
         {down && retry && <RetryLine retry={retry} />}
-        {/* While the agent retries on its own, the host commands are the fallback, folded away. */}
-        {(info.kind === 'port_in_use' || down) && (retry ? (
+        {canRestart && (
+          <div className="mt-3">
+            <Button variant="secondary" size="sm" loading={restarting} onClick={restartProxy}>
+              {!restarting && <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />}{t('agents.proxyErr.restartProxy')}
+            </Button>
+          </div>
+        )}
+        {/* Without a known cause, the log is the first place to look, before any command. */}
+        {down && !portInUse && (
+          <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
+            {/* "Caddy could not start" already points at the log. */}
+            {info.kind !== 'caddy_start' && <span className="text-sm">{t('agents.proxyErr.seeLog')}</span>}
+            <LogLinks agent={agent} className="inline-flex flex-wrap gap-2" />
+          </div>
+        )}
+        {/* While the agent retries on its own (or can be told to), the host commands are the fallback, folded away. */}
+        {(portInUse || down) && (retry || canRestart ? (
           <details className="group mt-3">
-            <summary className="flex min-h-8 cursor-pointer list-none items-center gap-1 text-sm font-medium [&::-webkit-details-marker]:hidden">
-              <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
-              {t('agents.proxyErr.fixByHand')}
-            </summary>
-            <HostCommands ports={ports} portInUse={info.kind === 'port_in_use'} down={down} retrying />
+            <summary className={disclosure}>{chevron}{t('agents.proxyErr.fixByHand')}</summary>
+            <HostCommands ports={ports} portInUse={portInUse} down={down} />
           </details>
         ) : (
-          <HostCommands ports={ports} portInUse={info.kind === 'port_in_use'} down={down} />
+          <HostCommands ports={ports} portInUse={portInUse} down={down} />
         ))}
         {info.kind !== 'unknown' && agent.last_error && (
-          <details className="mt-2 text-xs">
-            <summary className="cursor-pointer font-medium">{t('agents.proxyErr.raw')}</summary>
-            <p className="mt-1 break-words font-mono">{agent.last_error}</p>
+          <details className="group mt-1">
+            <summary className={disclosure}>{chevron}{t('agents.proxyErr.raw')}</summary>
+            <p className="mt-1 break-words font-mono text-xs">{agent.last_error}</p>
           </details>
         )}
-        <LogLinks agent={agent} className="mt-3 flex flex-wrap gap-2" />
+        {(!down || portInUse) && <LogLinks agent={agent} className="mt-3 flex flex-wrap gap-2" />}
       </Callout>
     </div>
   );
 }
 
-// HostCommands are the SSH way back: who holds the port, then restart the agent.
-function HostCommands({ ports, portInUse, down, retrying = false }: { ports: number[]; portInUse: boolean; down: boolean; retrying?: boolean }) {
+// HostCommands are the SSH way back: who holds the port, then restart the
+// agent. "Then" only where a step comes before it.
+function HostCommands({ ports, portInUse, down }: { ports: number[]; portInUse: boolean; down: boolean }) {
   const { t } = useTranslation();
   return (
     <>
@@ -1079,9 +1125,19 @@ function HostCommands({ ports, portInUse, down, retrying = false }: { ports: num
         <div className="mt-3"><CommandBlock text={portCheckCommand(ports)} label={t('agents.proxyErr.whoHoldsPort')} /></div>
       )}
       {down && (
-        <div className="mt-3"><CommandBlock text={AGENT_RESTART_COMMAND} label={t(retrying ? 'agents.proxyErr.restartNow' : 'agents.proxyErr.thenRestart')} /></div>
+        <div className="mt-3"><CommandBlock text={AGENT_RESTART_COMMAND} label={t(portInUse ? 'agents.proxyErr.thenRestart' : 'agents.proxyErr.restart')} /></div>
       )}
     </>
+  );
+}
+
+/** Outdated agents the rollout leaves alone: they are upgraded on their host. Opens the filtered list. */
+function OutdatedOnHost({ count, onShow }: { count: number; onShow: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <button type="button" onClick={onShow} className="text-sm text-fg-muted underline decoration-border-strong underline-offset-2 hover:text-fg">
+      {t('agents.outdatedOnHost', { count })}
+    </button>
   );
 }
 

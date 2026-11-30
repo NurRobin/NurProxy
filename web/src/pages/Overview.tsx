@@ -169,7 +169,8 @@ export function HealthSummary({ hideWhenEmpty = false }: { hideWhenEmpty?: boole
   const healthy = !failing && a.total === 0;
   // Only acknowledged problems left: quiet, but not "all normal".
   const onlyAcked = healthy && a.acknowledged > 0;
-  const tone = failing || onlyAcked ? 'bg-surface-2 text-fg-muted' : healthy ? 'bg-success-soft text-success-fg' : a.severe ? 'bg-danger-soft text-danger-fg' : 'bg-warning-soft text-warning-fg';
+  // Acknowledged is amber, not neutral: the problem is still there.
+  const tone = failing ? 'bg-surface-2 text-fg-muted' : onlyAcked ? 'bg-warning-soft text-warning-fg' : healthy ? 'bg-success-soft text-success-fg' : a.severe ? 'bg-danger-soft text-danger-fg' : 'bg-warning-soft text-warning-fg';
   const Icon = failing ? CloudOff : onlyAcked ? BellOff : healthy ? CircleCheck : TriangleAlert;
 
   return (

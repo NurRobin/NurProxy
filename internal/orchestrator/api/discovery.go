@@ -398,6 +398,17 @@ func (s *Server) handleImportServers(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, invalid.Msg)
 		return
 	}
+	var taken *discoverysvc.NameTakenError
+	if errors.As(err, &taken) {
+		// Same reason as a manual create, plus every conflicting row, so the
+		// dialog can mark them all at once.
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":     taken.Error(),
+			"reason":    serverNameTaken,
+			"conflicts": taken.Conflicts,
+		})
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to import servers")
 		return

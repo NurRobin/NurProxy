@@ -7,7 +7,9 @@ import { api } from '../lib/api';
 import { effectiveAction, groupActivity, isAccess, severityOf, sinceFor, type ActivityGroup, type Severity } from '../lib/activity';
 import type { AuditLogEntry } from '../lib/types';
 import { usePolling, useTick } from '../lib/usePolling';
-import { formatRelativeTime } from '../lib/utils';
+import { formatDateTime, formatRelativeTime } from '../lib/utils';
+import { formatDay } from '../lib/certificates';
+import i18n from '../lib/i18n';
 import { cn } from '../lib/cn';
 import { Input, Select } from '../components/Field';
 import { buttonClass } from '../components/button-styles';
@@ -123,18 +125,38 @@ function subjectText(t: TFunction, e: AuditLogEntry, name: string | undefined): 
   return name;
 }
 
-/** A date from the details ("2027-01-08") in the reader's format. */
-function day(iso: string): string {
-  const d = new Date(`${iso}T00:00:00Z`);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString(undefined, { timeZone: 'UTC' });
+/**
+ * A point in time from the details, as a day in the reader's own time zone
+ * (the same day the Certificate tab shows). Entries written before details
+ * carried full timestamps hold a bare UTC date, shown as that date.
+ */
+function day(stamp: string): string {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(stamp)) {
+    const d = new Date(`${stamp}T00:00:00Z`);
+    return Number.isNaN(d.getTime()) ? stamp : d.toLocaleDateString(i18n.language, { timeZone: 'UTC' });
+  }
+  return Number.isNaN(Date.parse(stamp)) ? stamp : formatDay(stamp, i18n.language);
 }
 
+const STAMP = '(\\d{4}-\\d{2}-\\d{2}(?:T[0-9:.]+(?:Z|[+-]\\d{2}:\\d{2}))?)';
+const EXPIRES_RE = new RegExp(`expires ${STAMP}`);
+const TAKEOVER_RE = new RegExp(`takes over from ${STAMP}`);
+
 /**
- * What a certificate user action's details add, in the UI language; '' when
- * the line already says everything; undefined for other entries.
+ * What a certificate entry's details add, in the UI language; '' when the
+ * line already says everything; undefined for entries this does not know
+ * (their raw details are shown as they are).
  */
 function certDetailText(t: TFunction, e: AuditLogEntry): string | undefined {
   const d = e.details ?? '';
+  const validity = () => {
+    const expires = EXPIRES_RE.exec(d)?.[1];
+    const from = TAKEOVER_RE.exec(d)?.[1];
+    return [
+      expires ? t('activity.detail.expires', { date: day(expires) }) : '',
+      from ? t('activity.detail.replacedFrom', { date: day(from) }) : /kept/.test(d) ? t('activity.detail.kept') : '',
+    ];
+  };
   switch (e.action) {
     case 'cert_downloaded':
     case 'cert_keep':
@@ -142,13 +164,26 @@ function certDetailText(t: TFunction, e: AuditLogEntry): string | undefined {
       return '';
     case 'cert_renew_requested':
       return /replacing the uploaded/.test(d) ? t('activity.detail.replacesUpload') : '';
-    case 'cert_imported': {
-      const expires = /expires (\d{4}-\d{2}-\d{2})/.exec(d)?.[1];
-      const from = /takes over from (\d{4}-\d{2}-\d{2})/.exec(d)?.[1];
+    case 'cert_imported':
+      return validity().filter(Boolean).join(' · ');
+    case 'cert_adopted': {
+      const agent = /adopted from agent (\S+)/.exec(d)?.[1];
+      return [agent ? t('activity.detail.adoptedFrom', { agent }) : '', ...validity()].filter(Boolean).join(' · ');
+    }
+    case 'cert_issued':
+    case 'renewed': {
+      const m = /^(re-issued|issued) (\d+) name\(s\), pushing to serving agent/.exec(d);
+      if (!m) return undefined;
       return [
-        expires ? t('activity.detail.expires', { date: day(expires) }) : '',
-        from ? t('activity.detail.replacedFrom', { date: day(from) }) : /kept/.test(d) ? t('activity.detail.kept') : '',
+        t(m[1] === 'issued' ? 'activity.detail.issued' : 'activity.detail.reissued', { count: Number(m[2]) }),
+        /wildcard certificate:/.test(d) ? t('activity.detail.wildcardKey') : '',
       ].filter(Boolean).join(' · ');
+    }
+    case 'deleted': {
+      if (e.entity_type !== 'certificate') return undefined;
+      const renamed = /^domain renamed to ([^;]+);/.exec(d)?.[1];
+      if (renamed) return t('activity.detail.removedAfterRename', { name: renamed });
+      return /^removed with domain teardown/.test(d) ? t('activity.detail.removedWithDomain') : undefined;
     }
   }
   return undefined;
@@ -206,7 +241,7 @@ function SeverityIcon({ severity }: { severity: Severity }) {
 }
 
 function absTime(iso: string) {
-  return new Date(iso).toLocaleString();
+  return formatDateTime(iso);
 }
 
 /** One single entry behind a group: what happened, to what, when, from where, and the raw details. */

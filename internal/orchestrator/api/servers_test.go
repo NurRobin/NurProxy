@@ -298,3 +298,35 @@ func TestServerAudit_namesAgent(t *testing.T) {
 		}
 	}
 }
+
+// A duplicate name left over from before names were unique (or from an old
+// import) must not block editing either server: only a changed name is checked.
+func TestUpdateServer_unchangedNameIsNotChecked(t *testing.T) {
+	tests := []struct {
+		name     string
+		body     map[string]any
+		wantCode int
+	}{
+		{"new address, name sent unchanged", map[string]any{"name": "Backend", "address": "10.0.0.99"}, http.StatusOK},
+		{"new address, only the case of the name differs", map[string]any{"name": "backend", "address": "10.0.0.99"}, http.StatusOK},
+		{"new address, no name", map[string]any{"address": "10.0.0.99"}, http.StatusOK},
+		{"rename onto another taken name is still refused", map[string]any{"name": "Same agent"}, http.StatusConflict},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, database := testServer(t)
+			h := srv.Handler()
+			cookie := setupAdmin(t, h)
+			seedDomainTopology(t, srv, cookie)
+			seedMoveTargets(t, srv)
+			// The duplicate of srv-1 ("Backend") on the same agent.
+			if err := database.CreateServer(&models.Server{ID: "srv-dup", AgentID: "agent-1", Name: "Backend", Address: "192.168.10.21"}); err != nil {
+				t.Fatal(err)
+			}
+			w := doRequest(t, h, http.MethodPut, "/api/v1/servers/srv-1", tc.body, cookie)
+			if w.Code != tc.wantCode {
+				t.Fatalf("PUT = %d %s, want %d", w.Code, w.Body.String(), tc.wantCode)
+			}
+		})
+	}
+}
