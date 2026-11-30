@@ -39,6 +39,7 @@ import (
 	"github.com/NurRobin/NurProxy/internal/shared/crypto"
 	"github.com/NurRobin/NurProxy/internal/shared/logging"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
+	"github.com/NurRobin/NurProxy/internal/shared/pprofserver"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 	"github.com/NurRobin/NurProxy/internal/shared/recoverymodel"
 )
@@ -170,6 +171,13 @@ func main() {
 	log.Printf("  Proxy mode:   %s", cfg.ProxyMode)
 	if cfg.DryRun {
 		log.Printf("  DRY-RUN:      proxy simulated in-memory — no Caddy process, no :80/:443, no privileged file ops")
+	}
+
+	// Optional loopback-only pprof endpoint (NP_PPROF_ADDR, off by default).
+	// Only the agent daemon gets one; the root helper and other subcommands
+	// return before this point.
+	if _, err := pprofserver.StartFromEnv(os.Getenv); err != nil {
+		log.Fatalf("pprof: %v", err)
 	}
 
 	// Set up context with graceful shutdown.

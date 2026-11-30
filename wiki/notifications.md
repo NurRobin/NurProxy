@@ -205,3 +205,32 @@ somewhere else:
   Create a key of its own for the monitor (**Settings → API & tools**, or
   `nurproxy apikey create --name prometheus`), so you can revoke it without
   touching your scripts.
+
+  The same scrape also carries the orchestrator's own process: the standard
+  Go runtime metrics (`go_goroutines`, `go_memstats_heap_alloc_bytes`,
+  `go_gc_duration_seconds`, …) and process metrics (`process_resident_memory_bytes`,
+  `process_cpu_seconds_total`, `process_open_fds`). Agents have no `/metrics`.
+
+## Profiling (pprof)
+
+For a closer look at CPU or memory, the orchestrator and the agent can serve
+Go's `net/http/pprof` on a second port. It is off unless you set
+`NP_PPROF_ADDR`, and it only accepts a loopback address (`127.0.0.1:<port>`,
+`[::1]:<port>` or `localhost:<port>`). Anything else (`:6060`, `0.0.0.0:6060`,
+a LAN address) stops the process at startup with an error naming
+`NP_PPROF_ADDR`. The endpoint has no login: loopback plus a shell on the host
+is the barrier. The API port never serves `/debug/pprof`, and the agent's root
+helper has no pprof endpoint.
+
+```bash
+# systemd: add to the unit's environment file, then restart the service
+NP_PPROF_ADDR=127.0.0.1:6060
+
+# from your machine, through SSH
+ssh -L 6060:127.0.0.1:6060 <host>
+go tool pprof http://127.0.0.1:6060/debug/pprof/heap
+go tool pprof 'http://127.0.0.1:6060/debug/pprof/profile?seconds=60'
+```
+
+Orchestrator and agent on the same host need two different ports. Remove the
+variable again when you are done.
