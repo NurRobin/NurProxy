@@ -114,14 +114,15 @@ type pushInput struct {
 //
 //	a) the agent sent no fresh revision report (it predates the feature,
 //	   or has not beaten since the orchestrator started)
-//	b) its reported revision is not the desired one
+//	b) the desired state changed since the last push, or the agent's
+//	   reported revision is not the desired one
 //	c) it asked for a resync
 //	d) dirty
 //	e) not every route is healthy (as before revisions)
 //	f) no push for resyncEvery
 //
-// b, c and e wait while a failing desired state backs off; b and c also wait
-// pushSettle after a push for its answer.
+// b, c and e wait while a failing desired state backs off; a report that
+// differs and c also wait pushSettle after a push for its answer.
 func needPush(st agentSync, in pushInput) (bool, string) {
 	switch {
 	case in.resyncEvery <= 0:
@@ -138,6 +139,11 @@ func needPush(st agentSync, in pushInput) (bool, string) {
 	}
 	if in.unhealthy {
 		return true, "not all routes healthy"
+	}
+	if st.pushedRev != "" && in.desiredRev != st.pushedRev {
+		// Changed since the last push without anyone asking for a push
+		// (detection landed, a time-based certificate choice).
+		return true, "desired state changed"
 	}
 	if in.now.Sub(st.pushedAt) < pushSettle {
 		return false, "push settling"
@@ -206,8 +212,9 @@ func (r *Reconciler) cycleWantsPush(agent *models.Agent) bool {
 		}
 		push, why = needPush(*st, pushInput{now: now, desiredRev: rev, unhealthy: len(b.writes) > 0 || unhealthy(snap), resyncEvery: every})
 	})
-	if push && strings.HasPrefix(why, "agent asked for resync") {
-		log.Printf("reconciler: pushing agent %s: %s", agent.ID, why)
+	// Routine reasons stay quiet; these are rare and worth a line.
+	if push && (strings.HasPrefix(why, "agent asked for resync") || why == "agent runs another revision") {
+		log.Printf("reconciler: pushing agent %s: %s (reported %q, desired %q)", agent.ID, why, st.reportedRev, rev)
 	}
 	return push
 }

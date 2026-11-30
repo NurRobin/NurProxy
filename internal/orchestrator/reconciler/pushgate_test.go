@@ -36,6 +36,7 @@ func TestNeedPush(t *testing.T) {
 		{"a: no report for 2 min", with(func(s *agentSync) { s.reportAt = now.Add(-3 * time.Minute) }), pushInput{desiredRev: "r1"}, true},
 		{"b: desired state changed", healthy, pushInput{desiredRev: "r2"}, true},
 		{"b: agent restarted, reports none", with(func(s *agentSync) { s.reportedRev = "" }), pushInput{desiredRev: "r1"}, true},
+		{"b: changed while a push settles", with(func(s *agentSync) { s.pushedAt = now.Add(-20 * time.Second) }), pushInput{desiredRev: "r2"}, true},
 		{"b: waits while a push settles", with(func(s *agentSync) { s.pushedRev, s.pushedAt = "r2", now.Add(-20*time.Second) }), pushInput{desiredRev: "r2"}, false},
 		{"b: clean ACK newer than the beat confirms", with(func(s *agentSync) {
 			s.pushedRev, s.pushedAt = "r2", now.Add(-time.Minute)
