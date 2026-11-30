@@ -125,6 +125,88 @@ func (d *Dir) OpenOrCreateRegular(name string) (*os.File, bool, error) {
 	}
 }
 
+// OpenOrCreateRegularWith opens name, or creates it with the bytes generate
+// returns. Creation is atomic and durable: the bytes go to a staging file that
+// is fsynced and then linked under name, and the directory is fsynced, so a
+// power loss leaves either no file or the complete one, never an empty one.
+// The link never replaces an entry that appeared meanwhile; that entry is
+// opened instead. created reports whether this call wrote the file.
+func (d *Dir) OpenOrCreateRegularWith(name string, generate func() ([]byte, error)) (*os.File, bool, error) {
+	for {
+		file, err := d.openRegularRW(name)
+		if err == nil {
+			return file, false, nil
+		}
+		if err != unix.ENOENT {
+			return nil, false, err
+		}
+		data, err := generate()
+		if err != nil {
+			return nil, false, err
+		}
+		file, err = d.createDurable(name, data)
+		if err == unix.EEXIST {
+			continue
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		return file, true, nil
+	}
+}
+
+func (d *Dir) openRegularRW(name string) (*os.File, error) {
+	fd, err := unix.Openat(d.fd, name, unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("%s is not a unique regular file", name)
+	}
+	if err := unix.Fchmod(fd, FileMode); err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
+// createDurable returns unix.EEXIST when name already exists.
+func (d *Dir) createDurable(name string, data []byte) (*os.File, error) {
+	tmp, tmpName, err := d.CreateTemp("create")
+	if err != nil {
+		return nil, err
+	}
+	fail := func(err error) (*os.File, error) {
+		_ = tmp.Close()
+		_ = unix.Unlinkat(d.fd, tmpName, 0)
+		return nil, err
+	}
+	if _, err := tmp.WriteAt(data, 0); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := unix.Linkat(d.fd, tmpName, d.fd, name, 0); err != nil {
+		return fail(err)
+	}
+	if err := unix.Unlinkat(d.fd, tmpName, 0); err != nil {
+		_ = tmp.Close()
+		return nil, err
+	}
+	if err := unix.Fsync(d.fd); err != nil {
+		_ = tmp.Close()
+		return nil, err
+	}
+	return tmp, nil
+}
+
 func BoundFilePath(file *os.File) (string, error) {
 	for _, root := range []string{"/proc/self/fd", "/dev/fd"} {
 		if info, err := os.Stat(root); err == nil && info.IsDir() {

@@ -15,6 +15,13 @@ func openAuthorityFile(t *testing.T, path string) (*os.File, bool) {
 	t.Helper()
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err == nil {
+		seed, err := GenerateSeed()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.WriteAt(seed, 0); err != nil {
+			t.Fatal(err)
+		}
 		return file, true
 	}
 	if !os.IsExist(err) {
@@ -27,10 +34,13 @@ func openAuthorityFile(t *testing.T, path string) (*os.File, bool) {
 	return file, false
 }
 
-func TestLoadOrGenerateAuthorityPersistsSeedAndIdentity(t *testing.T) {
+func TestLoadAuthorityPersistsSeedAndIdentity(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "recovery-authority.key")
 	firstFile, created := openAuthorityFile(t, path)
-	first, err := LoadOrGenerate(firstFile, created)
+	if !created {
+		t.Fatal("fresh authority key was treated as existing")
+	}
+	first, err := Load(firstFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +49,7 @@ func TestLoadOrGenerateAuthorityPersistsSeedAndIdentity(t *testing.T) {
 	if created {
 		t.Fatal("existing authority key was treated as new")
 	}
-	second, err := LoadOrGenerate(secondFile, created)
+	second, err := Load(secondFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +70,7 @@ func TestLoadOrGenerateAuthorityPersistsSeedAndIdentity(t *testing.T) {
 	}
 }
 
-func TestLoadOrGenerateAuthorityRejectsMalformedExistingKey(t *testing.T) {
+func TestLoadAuthorityRejectsMalformedExistingKey(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "recovery-authority.key")
 	if err := os.WriteFile(path, []byte("short"), 0o600); err != nil {
 		t.Fatal(err)
@@ -70,7 +80,7 @@ func TestLoadOrGenerateAuthorityRejectsMalformedExistingKey(t *testing.T) {
 	if created {
 		t.Fatal("malformed existing key was treated as new")
 	}
-	if _, err := LoadOrGenerate(file, false); err == nil {
+	if _, err := Load(file); err == nil {
 		t.Fatal("malformed authority key was accepted")
 	}
 }

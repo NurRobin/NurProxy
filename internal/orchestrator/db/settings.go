@@ -23,6 +23,7 @@ func (d *DB) GetSetting(key string) (string, error) {
 
 // SetSetting upserts a setting value.
 func (d *DB) SetSetting(key, value string) error {
+	defer d.flushCritical("setting")
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, err := d.sql.Exec(`
 		INSERT INTO settings (key, value, updated_at)
@@ -42,6 +43,7 @@ func (d *DB) SetSetting(key, value string) error {
 // statement, so concurrent orchestrator requests or connections cannot both
 // initialize the password.
 func (d *DB) InitializeAdminPassword(hash string) (bool, error) {
+	defer d.flushCritical("admin password")
 	if hash == "" {
 		return false, fmt.Errorf("initializing admin password: hash is required")
 	}
@@ -70,6 +72,7 @@ func (d *DB) InitializeAdminPassword(hash string) (bool, error) {
 // The write and read-back share one transaction, so callers on different
 // database handles cannot retain different locally generated values.
 func (d *DB) CompareAndSwapSetting(key, expected, newValue string) (actual string, swapped bool, err error) {
+	defer d.flushCritical("setting")
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return "", false, fmt.Errorf("beginning setting compare-and-swap: %w", err)

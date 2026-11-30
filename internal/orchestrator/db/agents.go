@@ -13,6 +13,7 @@ import (
 
 // CreateAgent inserts a new agent record.
 func (d *DB) CreateAgent(a *models.Agent) error {
+	defer d.flushCritical("agent registration")
 	now := time.Now().UTC()
 	a.CreatedAt = now
 	a.UpdatedAt = now
@@ -419,6 +420,7 @@ func (d *DB) ListAgents() ([]models.Agent, error) {
 // the reconciler builds fresh records at the new name. Both happen in the same
 // transaction as the FQDN change.
 func (d *DB) UpdateAgent(a *models.Agent) error {
+	defer d.flushCritical("agent")
 	a.UpdatedAt = time.Now().UTC()
 
 	var lastSeen *string
@@ -508,6 +510,7 @@ func (d *DB) UpdateAgent(a *models.Agent) error {
 // transaction, so the reconciler deletes the owned ones at the provider after
 // the row is gone.
 func (d *DB) DeleteAgent(id string) error {
+	defer d.flushCritical("agent deletion")
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return fmt.Errorf("beginning agent deletion: %w", err)
@@ -809,6 +812,7 @@ func (d *DB) SetAgentDNSError(id, dnsError string) error {
 // the orchestrator must present on inbound agent-API calls; only its hash would
 // be pass-equivalent and defeat hashing entirely. Narrow UPDATE: token_enc only.
 func (d *DB) SetAgentToken(id, token string) error {
+	defer d.flushCritical("agent token")
 	enc, err := crypto.EncryptString(d.cryptoKey, token)
 	if err != nil {
 		return fmt.Errorf("encrypting agent token: %w", err)

@@ -108,6 +108,7 @@ func (d *DB) getAPIKeyByName(name string) (*APIKey, error) {
 // CreateAPIKey stores a new named key by its hash. A duplicate name returns
 // ErrAPIKeyNameTaken.
 func (d *DB) CreateAPIKey(name, keyHash, hint string) (*APIKey, error) {
+	defer d.flushCritical("api key")
 	now := time.Now().UTC().Truncate(time.Second)
 	res, err := d.sql.Exec(
 		"INSERT INTO api_keys (name, key_hash, hint, created_at) VALUES (?, ?, ?, ?)",
@@ -125,6 +126,7 @@ func (d *DB) CreateAPIKey(name, keyHash, hint string) (*APIKey, error) {
 // ReplaceAPIKey creates the named key or gives it a new secret (rotation): the
 // old secret stops working at once, created_at restarts and last use clears.
 func (d *DB) ReplaceAPIKey(name, keyHash, hint string) (*APIKey, error) {
+	defer d.flushCritical("api key")
 	now := time.Now().UTC().Truncate(time.Second)
 	if _, err := d.sql.Exec(`
 		INSERT INTO api_keys (name, key_hash, hint, created_at) VALUES (?, ?, ?, ?)
@@ -138,6 +140,7 @@ func (d *DB) ReplaceAPIKey(name, keyHash, hint string) (*APIKey, error) {
 
 // DeleteAPIKey revokes the key with that id and returns what it was.
 func (d *DB) DeleteAPIKey(id int64) (*APIKey, error) {
+	defer d.flushCritical("api key")
 	k, err := scanAPIKey(d.sql.QueryRow("DELETE FROM api_keys WHERE id = ? RETURNING "+apiKeyColumns, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrAPIKeyNotFound

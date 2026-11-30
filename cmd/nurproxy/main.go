@@ -132,12 +132,12 @@ func main() {
 	}
 
 	// Load or generate encryption key
-	encryptionFile, encryptionCreated, err := dataRoot.OpenOrCreateRegular("encryption.key")
+	encryptionFile, _, err := dataRoot.OpenOrCreateRegularWith("encryption.key", crypto.GenerateKey)
 	if err != nil {
 		log.Fatalf("failed to securely open encryption key: %v", err)
 	}
 	defer encryptionFile.Close()
-	cryptoKey, err := crypto.LoadOrGenerateKeyFile(encryptionFile, encryptionCreated)
+	cryptoKey, err := crypto.LoadKeyFile(encryptionFile)
 	if err != nil {
 		log.Fatalf("failed to load encryption key: %v", err)
 	}
@@ -147,12 +147,12 @@ func main() {
 
 	// The helper grant authority is distinct from both database encryption and
 	// session signing. Only its public key is provisioned onto agent hosts.
-	recoveryAuthorityFile, recoveryAuthorityCreated, err := dataRoot.OpenOrCreateRegular("recovery-authority.key")
+	recoveryAuthorityFile, _, err := dataRoot.OpenOrCreateRegularWith("recovery-authority.key", recoveryauth.GenerateSeed)
 	if err != nil {
 		log.Fatalf("failed to securely open recovery authority key: %v", err)
 	}
 	defer recoveryAuthorityFile.Close()
-	recoveryAuthority, err := recoveryauth.LoadOrGenerate(recoveryAuthorityFile, recoveryAuthorityCreated)
+	recoveryAuthority, err := recoveryauth.Load(recoveryAuthorityFile)
 	if err != nil {
 		log.Fatalf("failed to load recovery authority: %v", err)
 	}
@@ -239,7 +239,7 @@ func main() {
 	// inbound; certs ride the agent-initiated stream (§7). Started only when an
 	// ACME account can be constructed; failures here are non-fatal (the built-in
 	// Caddy self-ACME fallback keeps hosts served).
-	accountFile, accountCreated, accountErr := dataRoot.OpenOrCreateRegular("acme-account.key")
+	accountFile, _, accountErr := dataRoot.OpenOrCreateRegularWith("acme-account.key", orchtls.GenerateAccountKeyPEM)
 	if accountErr != nil {
 		log.Printf("tls: renewal disabled: securely opening account key: %v", accountErr)
 	}
@@ -248,7 +248,7 @@ func main() {
 	}
 	var accountKey any
 	if accountFile != nil {
-		accountKey, accountErr = orchtls.LoadOrGenerateAccountKeyFile(accountFile, accountCreated)
+		accountKey, accountErr = orchtls.LoadAccountKeyFile(accountFile)
 		if accountErr == nil {
 			if same, err := dataRoot.SameFile("acme-account.key", accountFile); err != nil || !same {
 				accountErr = fmt.Errorf("account key name changed during startup")
