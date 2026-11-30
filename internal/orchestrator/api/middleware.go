@@ -187,14 +187,40 @@ func corsMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// loggingMiddleware logs requests.
-func loggingMiddleware(next http.Handler) http.Handler {
+// loggingMiddleware logs requests. Requests agents make on a timer are logged
+// only when they fail or are slow, unless logAll is set (NP_LOG_REQUESTS=all).
+func loggingMiddleware(next http.Handler, logAll bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rw := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 		next.ServeHTTP(rw, r)
-		log.Printf("%s %s %d %s", r.Method, r.URL.Path, rw.statusCode, time.Since(start))
+		d := time.Since(start)
+		if logAll || !routineAgentRequest(r.Method, r.URL.Path) || rw.statusCode >= 400 || d > slowRequest {
+			log.Printf("%s %s %d %s", r.Method, r.URL.Path, rw.statusCode, d)
+		}
 	})
+}
+
+// slowRequest is the duration above which a routine agent request is logged.
+const slowRequest = time.Second
+
+// routineAgentRequest reports whether the request is one an agent repeats on a
+// timer or after every route push: heartbeat, adoption status, recovery plan
+// poll, recovery report, route ACK, stream.
+func routineAgentRequest(method, path string) bool {
+	rest, ok := strings.CutPrefix(path, "/api/v1/agents/")
+	if !ok {
+		return false
+	}
+	_, tail, ok := strings.Cut(rest, "/")
+	if !ok {
+		return false
+	}
+	switch method + " " + tail {
+	case "POST heartbeat", "GET status", "GET recovery/plans", "POST recovery/report", "POST routes/ack", "GET stream":
+		return true
+	}
+	return false
 }
 
 // bearerToken extracts the token from the Authorization header.

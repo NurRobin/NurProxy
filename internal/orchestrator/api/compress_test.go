@@ -206,7 +206,7 @@ func TestCompressMiddlewareInChainKeepsFlusher(t *testing.T) {
 	var ok bool
 	h := loggingMiddleware(compressMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, ok = w.(http.Flusher)
-	})))
+	})), false)
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/v1/agents/a1/stream", nil))
 	if !ok {
 		t.Fatal("handler behind the middleware chain lost http.Flusher")

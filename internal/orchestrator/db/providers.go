@@ -13,6 +13,7 @@ import (
 // CreateProvider inserts a new provider. The Config field is encrypted before
 // being stored.
 func (d *DB) CreateProvider(p *models.Provider) error {
+	defer d.flushCritical("provider")
 	enc, err := crypto.EncryptString(d.cryptoKey, p.Config)
 	if err != nil {
 		return fmt.Errorf("encrypting provider config: %w", err)
@@ -103,6 +104,7 @@ func (d *DB) ListProviders() ([]models.Provider, error) {
 
 // UpdateProvider updates an existing provider. The Config field is re-encrypted.
 func (d *DB) UpdateProvider(p *models.Provider) error {
+	defer d.flushCritical("provider")
 	enc, err := crypto.EncryptString(d.cryptoKey, p.Config)
 	if err != nil {
 		return fmt.Errorf("encrypting provider config: %w", err)
@@ -136,6 +138,7 @@ var ErrProviderNotFound = errors.New("provider not found")
 // DeleteProvider removes a provider by ID. It fails while zones still belong
 // to the provider (foreign key); callers check that first to explain it.
 func (d *DB) DeleteProvider(id string) error {
+	defer d.flushCritical("provider deletion")
 	res, err := d.sql.Exec("DELETE FROM providers WHERE id = ?", id)
 	if err != nil {
 		return fmt.Errorf("deleting provider: %w", err)

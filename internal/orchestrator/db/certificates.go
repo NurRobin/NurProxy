@@ -25,6 +25,7 @@ var ErrDomainDeleting = errors.New("domain is missing or being deleted")
 // the leaf certificate is public and stored as-is. One certificate per host
 // (UNIQUE(host)); re-issuance overwrites in place and bumps updated_at.
 func (d *DB) UpsertCertificate(c *models.Certificate) error {
+	defer d.flushCritical("certificate")
 	return d.upsertCertificate(d.sql, c)
 }
 
@@ -33,6 +34,7 @@ func (d *DB) UpsertCertificate(c *models.Certificate) error {
 // when the row changed in between, e.g. an operator import (#80) landed while an
 // ACME order for the same host was running.
 func (d *DB) ReplaceCertificateIfUnchanged(c *models.Certificate, prior string) (bool, error) {
+	defer d.flushCritical("certificate")
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return false, fmt.Errorf("beginning certificate replace: %w", err)
@@ -62,6 +64,7 @@ func (d *DB) ReplaceCertificateIfUnchanged(c *models.Certificate, prior string) 
 // check-then-write could store the cert just after teardown cleaned up the host,
 // leaving an orphan row that nothing removes.
 func (d *DB) ImportCertificateForDomain(domainID int64, c *models.Certificate) error {
+	defer d.flushCritical("certificate import")
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return fmt.Errorf("beginning certificate import: %w", err)
@@ -156,6 +159,25 @@ func (d *DB) GetCertificate(host string) (*models.Certificate, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// CertificateHosts returns the hosts that have a certificate on file. Unlike
+// ListCertificates it decrypts nothing.
+func (d *DB) CertificateHosts() (map[string]bool, error) {
+	rows, err := d.read.Query(`SELECT host FROM certificates`)
+	if err != nil {
+		return nil, fmt.Errorf("listing certificate hosts: %w", err)
+	}
+	defer rows.Close()
+	hosts := map[string]bool{}
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, fmt.Errorf("scanning certificate host: %w", err)
+		}
+		hosts[h] = true
+	}
+	return hosts, rows.Err()
 }
 
 // ListCertificates returns all stored certificates with private keys decrypted.

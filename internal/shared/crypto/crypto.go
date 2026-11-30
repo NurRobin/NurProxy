@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 )
 
 const keySize = 32 // AES-256
@@ -23,9 +24,44 @@ func GenerateKey() ([]byte, error) {
 	return key, nil
 }
 
-// SaveKey writes the key to path with file mode 0600.
+// SaveKey writes the key to path with file mode 0600. The write is atomic and
+// durable: a staging file in the same directory is fsynced, renamed over path,
+// and the directory is fsynced, so a power loss never leaves a partial key.
 func SaveKey(key []byte, path string) error {
-	return os.WriteFile(path, key, 0600)
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := tmp.Write(key); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	renamed = true
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // LoadKey reads a key from the given file path.
@@ -64,37 +100,25 @@ func LoadOrGenerateKey(path string) ([]byte, error) {
 	return key, nil
 }
 
-func LoadOrGenerateKeyFile(file *os.File, created bool) ([]byte, error) {
+// LoadKeyFile reads the key from an already opened file. The orchestrator
+// creates that file atomically (dataperms.Dir.OpenOrCreateRegularWith) and
+// reads it back through the held descriptor, so a later rename of the name
+// cannot swap the key.
+func LoadKeyFile(file *os.File) ([]byte, error) {
 	if err := file.Chmod(0o600); err != nil {
 		return nil, err
 	}
-	if !created {
-		key := make([]byte, keySize)
-		n, err := file.ReadAt(key, 0)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("loading key descriptor: %w", err)
-		}
-		info, statErr := file.Stat()
-		if statErr != nil {
-			return nil, statErr
-		}
-		if n != keySize || info.Size() != keySize {
-			return nil, fmt.Errorf("invalid key size: got %d bytes, want %d", info.Size(), keySize)
-		}
-		return key, nil
+	key := make([]byte, keySize)
+	n, err := file.ReadAt(key, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("loading key descriptor: %w", err)
 	}
-	key, err := GenerateKey()
-	if err != nil {
-		return nil, err
+	info, statErr := file.Stat()
+	if statErr != nil {
+		return nil, statErr
 	}
-	if _, err := file.WriteAt(key, 0); err != nil {
-		return nil, fmt.Errorf("saving generated key: %w", err)
-	}
-	if err := file.Truncate(int64(len(key))); err != nil {
-		return nil, err
-	}
-	if err := file.Sync(); err != nil {
-		return nil, err
+	if n != keySize || info.Size() != keySize {
+		return nil, fmt.Errorf("invalid key size: got %d bytes, want %d", info.Size(), keySize)
 	}
 	return key, nil
 }

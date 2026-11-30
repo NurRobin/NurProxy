@@ -3,11 +3,14 @@ package adoption
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // New must generate a token + agent id on first run and then REUSE the persisted
@@ -229,5 +232,85 @@ func TestRegister_sendsDetectedIPs(t *testing.T) {
 	}
 	if got.Token == "" || got.ID == "" {
 		t.Error("register request must carry the generated token + agent id")
+	}
+}
+
+// TestRegister_status maps the orchestrator's answer: 409 means this agent is
+// already known and is reported as ErrAlreadyRegistered, not as a failure.
+func TestRegister_status(t *testing.T) {
+	tests := []struct {
+		name      string
+		code      int
+		wantErr   bool
+		wantKnown bool
+	}{
+		{name: "created", code: http.StatusCreated},
+		{name: "ok", code: http.StatusOK},
+		{name: "already registered", code: http.StatusConflict, wantErr: true, wantKnown: true},
+		{name: "server error", code: http.StatusInternalServerError, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.code)
+			}))
+			defer srv.Close()
+			m, err := New(srv.URL, "edge.example.com", t.TempDir(), 8780)
+			if err != nil {
+				t.Fatal(err)
+			}
+			noIP := func(context.Context) (string, error) { return "", nil }
+			m.WithIPDetectors(noIP, noIP)
+			err = m.Register(context.Background())
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Register err = %v, want error %v", err, tc.wantErr)
+			}
+			if errors.Is(err, ErrAlreadyRegistered) != tc.wantKnown {
+				t.Errorf("errors.Is(%v, ErrAlreadyRegistered) = %v, want %v", err, !tc.wantKnown, tc.wantKnown)
+			}
+		})
+	}
+}
+
+// TestWaitForAdoption_checksImmediately: an adopted agent returns without
+// waiting a poll interval; a pending one returns once the status flips.
+func TestWaitForAdoption_checksImmediately(t *testing.T) {
+	tests := []struct {
+		name     string
+		statuses []string
+		wantReqs int
+	}{
+		{name: "already adopted", statuses: []string{"active"}, wantReqs: 1},
+		{name: "adopted on second poll", statuses: []string{"pending", "active"}, wantReqs: 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var reqs atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				n := int(reqs.Add(1)) - 1
+				if n >= len(tc.statuses) {
+					n = len(tc.statuses) - 1
+				}
+				_ = json.NewEncoder(w).Encode(statusResponse{Status: tc.statuses[n]})
+			}))
+			defer srv.Close()
+			m, err := New(srv.URL, "edge.example.com", t.TempDir(), 8780)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A long interval: only the immediate check can finish in time.
+			m.pollInterval = time.Hour
+			if len(tc.statuses) > 1 {
+				m.pollInterval = 10 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := m.WaitForAdoption(ctx); err != nil {
+				t.Fatalf("WaitForAdoption: %v", err)
+			}
+			if got := int(reqs.Load()); got != tc.wantReqs {
+				t.Errorf("status requests = %d, want %d", got, tc.wantReqs)
+			}
+		})
 	}
 }

@@ -18,6 +18,7 @@ const discoverySourceColumns = `id, type, name, config, sync_interval, last_run_
 // CreateDiscoverySource inserts a source. Config is encrypted before it is
 // stored.
 func (d *DB) CreateDiscoverySource(s *models.DiscoverySource) error {
+	defer d.flushCritical("discovery source")
 	enc, err := crypto.EncryptString(d.cryptoKey, s.Config)
 	if err != nil {
 		return fmt.Errorf("encrypting discovery config: %w", err)
@@ -91,6 +92,7 @@ func (d *DB) ListDiscoverySources() ([]models.DiscoverySource, error) {
 
 // UpdateDiscoverySource stores name, config (re-encrypted) and sync interval.
 func (d *DB) UpdateDiscoverySource(s *models.DiscoverySource) error {
+	defer d.flushCritical("discovery source")
 	enc, err := crypto.EncryptString(d.cryptoKey, s.Config)
 	if err != nil {
 		return fmt.Errorf("encrypting discovery config: %w", err)

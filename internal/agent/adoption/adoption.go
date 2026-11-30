@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -37,6 +38,8 @@ type Manager struct {
 	// live detectors.
 	detectIP  func(context.Context) (string, error)
 	detectIP6 func(context.Context) (string, error)
+	// pollInterval overrides the adoption poll interval (tests); 0 means 5 s.
+	pollInterval time.Duration
 }
 
 // WithIPDetectors overrides the public-IP detectors used by Register (tests;
@@ -137,6 +140,10 @@ func (m *Manager) AgentID() string {
 	return m.agentID
 }
 
+// ErrAlreadyRegistered is returned by Register when the orchestrator already
+// knows an agent with this ID or FQDN (HTTP 409), the normal case on restart.
+var ErrAlreadyRegistered = errors.New("agent already registered")
+
 // Register sends a registration request to the orchestrator.
 func (m *Manager) Register(ctx context.Context) error {
 	publicIP, _ := m.detectIP(ctx)
@@ -179,6 +186,9 @@ func (m *Manager) Register(ctx context.Context) error {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusConflict {
+		return ErrAlreadyRegistered
+	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return fmt.Errorf("registration failed with status %d", resp.StatusCode)
 	}
@@ -187,33 +197,39 @@ func (m *Manager) Register(ctx context.Context) error {
 	return nil
 }
 
-// WaitForAdoption polls the orchestrator until the agent is adopted.
+// WaitForAdoption polls the orchestrator until the agent is adopted. It checks
+// once right away, so an already adopted agent does not wait a full interval.
 func (m *Manager) WaitForAdoption(ctx context.Context) error {
 	url := fmt.Sprintf("%s/api/v1/agents/%s/status", m.orchestratorURL, m.agentID)
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(m.adoptionPoll())
 	defer ticker.Stop()
 
-	log.Printf("Waiting for adoption... (agent ID: %s)", m.agentID)
-
+	logged := false
 	for {
+		status, err := m.checkStatus(ctx, url)
+		switch {
+		case err != nil && ctx.Err() == nil:
+			log.Printf("Error checking adoption status: %v", err)
+		case err == nil && status != "pending":
+			log.Printf("Agent adopted (status: %s)", status)
+			return nil
+		case err == nil && !logged:
+			log.Printf("Waiting for adoption... (agent ID: %s)", m.agentID)
+			logged = true
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			status, err := m.checkStatus(ctx, url)
-			if err != nil {
-				log.Printf("Error checking adoption status: %v", err)
-				continue
-			}
-
-			if status != "pending" {
-				log.Printf("Agent adopted (status: %s)", status)
-				return nil
-			}
-
-			log.Printf("Waiting for adoption...")
 		}
 	}
+}
+
+func (m *Manager) adoptionPoll() time.Duration {
+	if m.pollInterval > 0 {
+		return m.pollInterval
+	}
+	return 5 * time.Second
 }
 
 func (m *Manager) checkStatus(ctx context.Context, url string) (string, error) {
