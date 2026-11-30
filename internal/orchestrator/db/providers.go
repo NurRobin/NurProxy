@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -129,7 +130,11 @@ func (d *DB) UpdateProvider(p *models.Provider) error {
 	return nil
 }
 
-// DeleteProvider removes a provider by ID.
+// ErrProviderNotFound is returned when no provider has the given ID.
+var ErrProviderNotFound = errors.New("provider not found")
+
+// DeleteProvider removes a provider by ID. It fails while zones still belong
+// to the provider (foreign key); callers check that first to explain it.
 func (d *DB) DeleteProvider(id string) error {
 	res, err := d.sql.Exec("DELETE FROM providers WHERE id = ?", id)
 	if err != nil {
@@ -138,7 +143,7 @@ func (d *DB) DeleteProvider(id string) error {
 
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return fmt.Errorf("provider not found: %s", id)
+		return fmt.Errorf("%w: %s", ErrProviderNotFound, id)
 	}
 	return nil
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { importItems, initialRows, rowsMissingAddress } from '../src/lib/discovery.ts';
+import { importItems, initialRows, rowsMissingAddress, rowsWithTakenName, sourceProblem } from '../src/lib/discovery.ts';
 import type { DiscoveryCandidate } from '../src/lib/types.ts';
 
 const candidates: DiscoveryCandidate[] = [
@@ -9,15 +9,16 @@ const candidates: DiscoveryCandidate[] = [
   { external_id: 'pve/pve1/qemu/103', name: 'win-desktop', addresses: [] },
 ];
 
-test('new machines with an address start selected; imported and address-less ones do not', () => {
+test('nothing starts selected; detected addresses are prefilled', () => {
   const rows = initialRows(candidates);
-  assert.deepEqual(rows.map((r) => r.selected), [true, false, false]);
+  assert.deepEqual(rows.map((r) => r.selected), [false, false, false]);
   assert.equal(rows[0].address, '192.168.10.21');
   assert.equal(rows[2].address, '');
 });
 
 test('only edited fields are sent and imported machines are never sent', () => {
   const rows = initialRows(candidates);
+  rows[0].selected = true;
   rows[1].selected = true;
   rows[2].selected = true;
   rows[2].address = ' 10.0.0.9 ';
@@ -34,4 +35,105 @@ test('a selected machine without an address blocks the import', () => {
   assert.deepEqual(rowsMissingAddress(rows).map((r) => r.external_id), ['pve/pve1/qemu/103']);
   rows[2].address = '10.0.0.9';
   assert.equal(rowsMissingAddress(rows).length, 0);
+});
+
+test('a machine imported under another agent can be imported again', async () => {
+  const { importItems: items, importedOn } = await import('../src/lib/discovery.ts');
+  const cands: DiscoveryCandidate[] = [
+    { external_id: 'a', name: 'web', addresses: [], suggested_address: '10.0.0.1', imports: [{ server_id: 's1', server_name: 'web', agent_id: 'edge3' }] },
+  ];
+  const rows = initialRows(cands).map((r) => ({ ...r, selected: true }));
+  assert.equal(importedOn(cands[0], 'edge1'), undefined);
+  assert.equal(importedOn(cands[0], 'edge3')?.server_id, 's1');
+  assert.deepEqual(items(rows, cands, 'edge1'), [{ external_id: 'a' }]);
+  assert.deepEqual(items(rows, cands, 'edge3'), []);
+});
+
+test('server addresses: port and URL are refused, pasted URLs are cleaned', async () => {
+  const { serverAddressProblem, cleanPastedAddress, rowsWithBadAddress } = await import('../src/lib/discovery.ts');
+  const cases: [string, 'port' | 'url' | null][] = [
+    ['10.0.0.5', null], ['app.internal', null], ['::1', null], ['', null],
+    ['10.0.0.5:8080', 'port'], ['[::1]:80', 'port'],
+    ['http://10.0.0.5', 'url'], ['10.0.0.5/app', 'url'], ['10.0.0.5 x', 'url'],
+  ];
+  for (const [addr, want] of cases) assert.equal(serverAddressProblem(addr), want, addr);
+  assert.deepEqual(cleanPastedAddress('http://10.0.0.88/app'), { host: '10.0.0.88', port: 80 });
+  assert.deepEqual(cleanPastedAddress('https://grafana.lan:3000/d/x?y=1'), { host: 'grafana.lan', port: 3000 });
+  assert.deepEqual(cleanPastedAddress('10.0.0.5:8080'), { host: '10.0.0.5', port: 8080 });
+  assert.equal(cleanPastedAddress('10.0.0.5'), null);
+  assert.equal(cleanPastedAddress('not an address'), null);
+  const rows = [
+    { external_id: 'a', selected: true, name: 'a', address: '192.168.10.21:8080' },
+    { external_id: 'b', selected: true, name: 'b', address: '192.168.10.22' },
+    { external_id: 'c', selected: false, name: 'c', address: 'http://x' },
+  ];
+  assert.deepEqual(rowsWithBadAddress(rows).map((r) => r.external_id), ['a']);
+});
+
+test('bridges and virtual links sort after LAN interfaces', async () => {
+  const { sortNetworks } = await import('../src/lib/discovery.ts');
+  const nets = [
+    { interface: 'incusbr0', network: '10.10.0.0/24' },
+    { interface: 'docker0', network: '172.17.0.0/16' },
+    { interface: 'eth0', network: 'fd00::/64' },
+    { interface: 'eth0', network: '192.168.1.0/24' },
+    { interface: 'wg0', network: '10.8.0.0/24' },
+  ];
+  assert.deepEqual(sortNetworks(nets).map((n) => `${n.interface} ${n.network}`), [
+    'eth0 192.168.1.0/24', 'wg0 10.8.0.0/24', 'eth0 fd00::/64', 'incusbr0 10.10.0.0/24', 'docker0 172.17.0.0/16',
+  ]);
+});
+
+test('private IPv4 LANs come before VPN ranges and IPv6', async () => {
+  const { sortNetworks, isPrivateIPv4 } = await import('../src/lib/discovery.ts');
+  const nets = [
+    { interface: 'wt0', network: '100.92.0.0/16' },
+    { interface: 'eth0', network: 'fd00::/64' },
+    { interface: 'nurlearn0', network: '10.246.0.0/24' },
+    { interface: 'wlan0', network: '192.168.178.0/24' },
+  ];
+  assert.deepEqual(sortNetworks(nets).map((n) => n.interface), ['nurlearn0', 'wlan0', 'wt0', 'eth0']);
+  const cases: [string, boolean][] = [
+    ['10.0.0.0/8', true], ['172.16.5.0/24', true], ['172.32.0.0/16', false], ['192.168.1.4', true], ['100.64.0.0/10', false], ['fd00::/64', false],
+  ];
+  for (const [addr, want] of cases) assert.equal(isPrivateIPv4(addr), want, addr);
+});
+
+test('serverOrigin reads the notes NurProxy writes, nothing else', async () => {
+  const { serverOrigin, nginxNote } = await import('../src/lib/discovery.ts');
+  const cases: [string | undefined, unknown][] = [
+    ['Proxmox VM 101 on pve1', { kind: 'proxmox', guest: 'vm', id: '101', node: 'pve1' }],
+    ['Proxmox container 200 on pve1', { kind: 'proxmox', guest: 'container', id: '200', node: 'pve1' }],
+    [nginxNote(['grafana.example.com', 'g.example.com']), { kind: 'nginx', names: 'grafana.example.com, g.example.com' }],
+    ['my own note', null],
+    ['', null],
+    [undefined, null],
+  ];
+  for (const [notes, want] of cases) assert.deepEqual(serverOrigin(notes), want, String(notes));
+});
+
+test('import rows with a name that is not free on the agent are found', () => {
+  const row = (id: string, name: string, selected = true) => ({ external_id: id, selected, name, address: '10.0.0.1' });
+  const taken = rowsWithTakenName([
+    row('1', ' Web '),      // an existing server, other case and spaces
+    row('2', 'cache'),
+    row('3', 'CACHE'),      // the same name as row 2
+    row('4', 'web', false), // not selected: not checked
+    row('5', ''),           // falls back to the machine name on the server
+    row('6', 'queue'),
+  ], ['web', 'db']);
+  assert.deepEqual([...taken.entries()], [['1', 'exists'], ['3', 'twice']]);
+});
+
+test('a discovery source is a problem when its run failed or is long overdue', () => {
+  const now = Date.UTC(2026, 10, 30, 12, 0, 0);
+  const ago = (min: number) => new Date(now - min * 60_000).toISOString();
+  const src = (extra: object) => ({ sync_interval: 0, created_at: ago(10_000), ...extra });
+  assert.equal(sourceProblem(src({ last_run_at: ago(5), last_error: 'connection refused' }), now), 'failed');
+  assert.equal(sourceProblem(src({ last_run_at: ago(100_000) }), now), null, 'on demand only: never overdue');
+  assert.equal(sourceProblem(src({ sync_interval: 900, last_run_at: ago(20) }), now), null, 'a little late is fine');
+  assert.equal(sourceProblem(src({ sync_interval: 900, last_run_at: ago(31) }), now), 'overdue');
+  assert.equal(sourceProblem(src({ sync_interval: 300, last_run_at: ago(14) }), now), null, 'short intervals get ten minutes of grace');
+  assert.equal(sourceProblem(src({ sync_interval: 300, last_run_at: ago(16) }), now), 'overdue');
+  assert.equal(sourceProblem(src({ sync_interval: 900, created_at: ago(5) }), now), null, 'a new source has not had its turn yet');
 });

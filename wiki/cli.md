@@ -7,7 +7,12 @@ servers, CI, and automation.
 
 The CLI is a thin client over the orchestrator's REST API. It does not touch the
 database directly, so it works against a local *or* remote orchestrator, and
-every change still lands in the audit log.
+every change still lands in the audit log. The exceptions are the host-side
+commands (`backup`, `restore`, `db version`, `auth reset-password`): they work
+on the data directory and need no running server.
+
+`nurproxy help` (or `--help`) lists every command; `nurproxy <command>` without
+an action lists that command's actions, and each action takes `-h`.
 
 ## Connecting
 
@@ -24,6 +29,9 @@ Authentication resolves in this order:
 1. An **API key** (`NP_API_KEY` / `--key`) is sent as `Authorization: Bearer …`.
 2. Otherwise a **password** (`NP_API_PASSWORD` / `--password`) is used to log in,
    and the CLI rides the returned session cookie for that command.
+
+A flag wins over its env var. The usage text only says whether `NP_API_KEY` or
+`NP_API_PASSWORD` is set, never the value.
 
 Add `--json` to any command to print the raw API response instead of a table —
 useful for piping into `jq`.
@@ -42,6 +50,34 @@ nurproxy apikey create --password 'choose-a-strong-one' # prints the API key ONC
 export NP_API_KEY=np_ak_...   # paste the key from the previous command
 ```
 
+Setting the first password always needs the one-time
+[setup token](security.md#first-launch-the-setup-token). `auth setup` looks for
+it in this order:
+
+1. `--setup-token <token>`
+2. `NP_SETUP_TOKEN`
+3. the file `setup-token` in the orchestrator's data directory, taken from
+   `--data-dir`, then `NP_DATA_DIR`, then `./data`
+
+On the orchestrator's host the third way needs nothing extra as long as the
+command can read the data directory (run it as the service user or with `sudo`,
+the file is mode 0600):
+
+```bash
+sudo nurproxy auth setup --password 'choose-a-strong-one' --data-dir /var/lib/nurproxy
+```
+
+From another machine, or against Docker, copy the token from the orchestrator
+log and pass it:
+
+```bash
+docker logs nurproxy 2>&1 | grep "setup token"
+nurproxy auth setup --password 'choose-a-strong-one' --setup-token ABCD-EFGH-IJKL-MNOP
+```
+
+Without a token the orchestrator answers `403 setup token required` and names
+the file.
+
 From here on, the exported `NP_API_KEY` authenticates every command.
 
 ## Command reference
@@ -49,9 +85,22 @@ From here on, the exported `NP_API_KEY` authenticates every command.
 ### auth
 
 ```bash
-nurproxy auth status                       # is setup required? are we authed?
-nurproxy auth setup --password <pw>        # one-time admin password bootstrap
+nurproxy auth status [--key k | --password p]  # do these credentials work?
+nurproxy auth setup --password <pw>            # one-time admin password bootstrap
+              [--setup-token T | --data-dir DIR]   #   setup token: flag, NP_SETUP_TOKEN, or <data-dir>/setup-token
+nurproxy auth reset-password [--data-dir DIR] [--password new]
+                                               # on the orchestrator host: forgotten password
 ```
+
+`auth status` signs in with the given key or password and says whether that
+worked (exit code 1 if not). Without credentials it only checks that the
+orchestrator answers and whether setup is still open.
+
+`auth reset-password` writes a new admin password straight into the database
+in the data directory (default `$NP_DATA_DIR` or `./data`), signs out every
+session and logs `reset_password` in the activity log. It asks twice with
+hidden input unless `--password` is given. See
+[Security → Forgot the password](security#forgot-the-password).
 
 ### apikey
 
@@ -68,7 +117,9 @@ nurproxy provider list
 nurproxy provider add --type cloudflare --name "CF" --config '{"api_token":"..."}'
 nurproxy provider add --type cloudflare --name "CF" --config-file ./cf.json   # or - for stdin
 nurproxy provider zones <provider-id>       # zones the provider can manage
-nurproxy provider delete <provider-id>
+nurproxy provider update <provider-id> --name "Home CF"                       # rename
+nurproxy provider update <provider-id> --config '{"api_token":"..."}'         # rotate the token (tested before it is saved)
+nurproxy provider delete <provider-id>      # refused while the provider still has zones; remove them first
 ```
 
 ### zone
@@ -83,7 +134,7 @@ nurproxy zone delete <zone-id>
 
 ```bash
 nurproxy agent list
-nurproxy agent status <agent-id>
+nurproxy agent status <agent-id|name|fqdn>  # status, last seen, version, last error
 nurproxy agent adopt  <agent-id> [--name n] [--fqdn f] [--zones id,id] [--dns-mode m] [--ddns-interval s]
 nurproxy agent update <agent-id> [--name n] [--fqdn f] [--zones id,id] [--dns-mode m] [--ddns-interval s]
 nurproxy agent reject <agent-id>            # only while pending
@@ -103,10 +154,22 @@ point of view.
 
 ```bash
 nurproxy server list   <agent-id>
-nurproxy server add    <agent-id> --name app --address 10.0.0.5:8080 [--notes "..."]
+nurproxy server add    <agent-id> --name app --address 10.0.0.5 [--notes "..."]
 nurproxy server update <server-id> [--name n] [--address a] [--notes "..."]
-nurproxy server delete <server-id>
+nurproxy server delete <server-id> [--cascade]
 ```
+
+A server that is still in use is not deleted. The CLI prints why and which
+domains hold it, for example:
+
+```text
+error: server still has 1 domain(s); delete them first
+  domain app1.example.com (id 1)
+to delete those domains too: nurproxy server delete --cascade <server-id>
+```
+
+Path routes that point at the server block the delete too; `--cascade` does not
+remove those, so take the routes off first (`nurproxy domain route remove`).
 
 ### discovery
 
@@ -127,7 +190,85 @@ nurproxy discovery import <source-id> --agent <agent-id> (--id <external-id> ...
 nurproxy discovery delete <source-id>       # imported servers are kept
 ```
 
+### cert
+
+```bash
+nurproxy cert list                      # every certificate: state, expiry, source, issuer, domains, last error
+nurproxy cert renew <host> [--replace]  # order a new certificate now
+nurproxy cert download <host> [--private-key] [--out FILE|-]
+nurproxy cert keep <host> [--off]       # keep an uploaded certificate (or hand it back to renewal)
+nurproxy cert reissue-staging           # replace Let's Encrypt staging certificates with trusted ones
+```
+
+`STATE` is `valid`, `expiring` (under 14 days, or 30 for a kept upload),
+`expired`, `failed`, `backoff` (with the next try), `pending` or `missing`.
+`SOURCE` is `acme`, `acme staging`, `uploaded`, `adopted` or `dry-run`, with
+`kept` for an upload that renewal leaves alone. Staging and self-signed
+certificates are marked "untrusted" in `ISSUER`.
+
+`cert renew` waits up to 20 seconds for the order. Before a certificate is due
+it notes that early renewals count against Let's Encrypt's weekly limit. An
+uploaded or adopted certificate is only replaced with `--replace`.
+
+`cert download` writes `<host>-fullchain.pem` to the current directory, or
+`<host>-privkey.pem` (mode 0600) with `--private-key`; it never overwrites a
+file. `--out -` prints to stdout. Both downloads are logged. (`--key` is the
+API key on every command, hence `--private-key`.)
+
+### config
+
+Stored proxy configs, their history and host changes. See
+[Config, history and drift](config.md).
+
+```bash
+nurproxy config list [--agent <id|name>] [--drifted]
+nurproxy config show <config> [--version N | --host]
+nurproxy config history <config>
+nurproxy config rollback <config> <version>   # restore; the config turns manual
+nurproxy config accept <config>               # keep the change made on the host
+nurproxy config overwrite <config>            # replace it with the live version
+nurproxy config reset <config>                # generate from the domain's settings again
+```
+
+`<config>` is a config ID (`dom-3`), a domain name or a domain ID. A domain
+with configs on several agents needs the config ID.
+
+### settings
+
+```bash
+nurproxy settings list
+nurproxy settings get <key>
+nurproxy settings set <key> <value>       # - reads the value from stdin
+```
+
+Only the keys the dashboard can change are accepted, with the same checks
+(for example `reconciler_interval` between 5 and 86400 seconds). Secrets such
+as `webhook_secret` are listed as set or not set, never shown; pass them via
+stdin so they stay out of the shell history.
+
+### audit
+
+```bash
+nurproxy audit [--problems] [--type agent,domain] [--entity <id|name|fqdn>] [--q text]
+               [--since 24h|7d|<RFC 3339>] [--until …] [--source ui|api|mcp|agent|system]
+               [--limit 50]
+```
+
+Lists the activity log, newest first, with the object's name. `--problems`
+keeps failures and warnings only. `--entity` takes an ID, an agent name or
+FQDN, a domain's full name, or a server, zone or provider name; when a name
+fits objects of several types, add `--type`. Examples:
+
+```bash
+nurproxy audit --problems --since 24h      # what went wrong today
+nurproxy audit --type domain --entity 3    # history of domain 3
+nurproxy audit --entity edge2 --since 7d   # what happened to agent edge2 this week
+nurproxy audit --q token --since 7d        # who touched a token this week
+```
+
 ### domain
+
+`domain list` shows the full domain name and the server's name.
 
 ```bash
 nurproxy domain list [--agent <id>] [--server <id>] [--status <s>]
@@ -140,7 +281,16 @@ nurproxy domain update <domain-id> [--subdomain s] [--port n] [--websocket] [--f
 nurproxy domain delete <domain-id>          # marks for deletion; reconciler cleans up
 nurproxy domain backups <domain-id> [--set <server-id>,<server-id> | --clear]
 nurproxy domain failover <domain-id>        # candidates, their health, the active agent
+nurproxy domain set-cert <domain-id> --cert fullchain.pem --key-file privkey.pem [--keep]
+nurproxy domain cert-candidates <domain-id> # certificates agents found on disk
+nurproxy domain adopt-cert <domain-id> [--fingerprint FP [--from-agent <agent-id>]]
+nurproxy domain issue-cert <domain-id>      # order now instead of waiting to adopt
 ```
+
+`set-cert` uploads your own certificate (`--privkey` is an alias for
+`--key-file`). Let's Encrypt replaces it 30 days before it expires unless you
+add `--keep`; `--keep=false` hands a kept one back to renewal. See
+[Certificates](certificates.md#your-own-certificate).
 
 `domain backups` without flags shows the same view as `domain failover`. With
 `--set` it replaces the backup servers (most preferred first, each on its own
@@ -197,7 +347,7 @@ ZID=$(nurproxy zone add --provider "$PID" --name example.com --json | jq -r .id)
 # 2. Adopt the edge agent and give it a backend
 AID=$(nurproxy agent list --json | jq -r '.[0].id')
 nurproxy agent adopt "$AID" --name edge1 --zones "$ZID"
-SID=$(nurproxy server add "$AID" --name app --address 10.0.0.5:8080 --json | jq -r .id)
+SID=$(nurproxy server add "$AID" --name app --address 10.0.0.5 --json | jq -r .id)
 
 # 3. Publish a domain
 nurproxy domain add --subdomain api --zone "$ZID" --server "$SID" --port 8080

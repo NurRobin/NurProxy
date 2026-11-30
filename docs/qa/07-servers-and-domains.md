@@ -92,9 +92,10 @@
 
 - **Must:** creates a server bound to the agent. Required: `name`, `address`
   (both non-empty → else `400 name and address are required`). `notes` optional.
-  `address` is the backend `host:port` **from the agent's point of view** (it is
-  stored as a free string; no host:port parse/validation server-side —
-  `servers.go:42-73`). New ID is a UUID. Audited as `server / create`.
+  `address` is the backend IP address or hostname **from the agent's point of
+  view**, without a port (the port is set per domain). An address with a port,
+  scheme, path or spaces is refused with `400` (`validateServerAddress` in
+  `servers.go`). New ID is a UUID. Audited as `server / create`.
 - **Access:**
   - REST: `POST /api/v1/agents/{id}/servers` body `{"name","address","notes"}`.
   - CLI: `nurproxy server add <agent-id> --name --address [--notes]`
@@ -105,7 +106,7 @@
 - **Steps:**
   ```bash
   SRV=$(curl -s "${AUTH[@]}" -X POST "$NP_API/api/v1/agents/$AGENT/servers" \
-    -d '{"name":"app","address":"127.0.0.1:8081","notes":"qa"}' \
+    -d '{"name":"app","address":"127.0.0.1","notes":"qa"}' \
     | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
   echo "$SRV"
   curl -s -o /dev/null -w '%{http_code}\n' "${AUTH[@]}" -X POST \
@@ -166,7 +167,7 @@
   ```bash
   # create a server + a domain on it, then delete the server
   S2=$(curl -s "${AUTH[@]}" -X POST "$NP_API/api/v1/agents/$AGENT/servers" \
-    -d '{"name":"victim","address":"127.0.0.1:9000"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+    -d '{"name":"victim","address":"127.0.0.2"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
   curl -s "${AUTH[@]}" -X POST "$NP_API/api/v1/domains" \
     -d "{\"subdomain\":\"leak\",\"zone_id\":\"$ZONE\",\"server_id\":\"$S2\",\"port\":80}" >/dev/null
   curl -s -o /dev/null -w 'delete-server: %{http_code}\n' "${AUTH[@]}" -X DELETE "$NP_API/api/v1/servers/$S2"

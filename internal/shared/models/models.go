@@ -360,9 +360,16 @@ type Agent struct {
 	// SelfUpdate is the agent's last report on whether it can self-update.
 	SelfUpdate *SelfUpdateStatus `json:"self_update,omitempty"`
 	// Upgrade is the latest upgrade attempt for this agent.
-	Upgrade   *AgentUpgrade `json:"upgrade,omitempty"`
-	CreatedAt time.Time     `json:"created_at"`
-	UpdatedAt time.Time     `json:"updated_at"`
+	Upgrade *AgentUpgrade `json:"upgrade,omitempty"`
+	// ProxyRetry and Features come from the agent's latest heartbeat and are
+	// kept in memory only: ProxyRetry while the built-in proxy is down and
+	// being restarted, Features as the list of AgentFeature* it announced.
+	// Both are absent for an agent that predates them or has not reported
+	// since the orchestrator started.
+	ProxyRetry *ProxyRetry `json:"proxy_retry,omitempty"`
+	Features   []string    `json:"features,omitempty"`
+	CreatedAt  time.Time   `json:"created_at"`
+	UpdatedAt  time.Time   `json:"updated_at"`
 }
 
 // Server represents a backend server managed by an agent.
@@ -400,7 +407,22 @@ type DiscoverySource struct {
 // BasicAuthConfig holds credentials for HTTP basic authentication.
 type BasicAuthConfig struct {
 	Username string `json:"username"`
-	Password string `json:"password"` // bcrypt hash
+	// Password is the bcrypt hash once stored. A request may carry the
+	// plaintext, which the API hashes; responses never carry it.
+	Password string `json:"password,omitempty"`
+	// PasswordSet is set in API responses instead of the hash. It is never
+	// stored.
+	PasswordSet bool `json:"password_set,omitempty"`
+}
+
+// Redacted returns the domain as every outward surface (REST, MCP) shows it:
+// the basic-auth hash is replaced by password_set. The receiver is a copy and
+// the stored domain is not changed.
+func (d Domain) Redacted() Domain {
+	if ba := d.ProxyConfig.BasicAuth; ba != nil {
+		d.ProxyConfig.BasicAuth = &BasicAuthConfig{Username: ba.Username, PasswordSet: ba.Password != ""}
+	}
+	return d
 }
 
 // RawConfig is the per-backend escape hatch for a domain's proxy config (§6).
@@ -618,10 +640,14 @@ type Domain struct {
 	Port         int         `json:"port"`
 	ProxyConfig  ProxyConfig `json:"proxy_config"`
 	ManualConfig bool        `json:"manual_config"`
-	WebSocket    bool        `json:"websocket"`
-	ForceHTTPS   bool        `json:"force_https"`
-	SSLMode      SSLMode     `json:"ssl_mode"`
-	DNSRecordID  string      `json:"dns_record_id,omitempty"`
+	// ManualArtifact is filled in by the domain list API, never stored: the
+	// domain's config artifact is pinned manual (raw edit, kept host change,
+	// pinned rollback), so like ManualConfig its settings do not take effect.
+	ManualArtifact bool    `json:"manual_artifact,omitempty"`
+	WebSocket      bool    `json:"websocket"`
+	ForceHTTPS     bool    `json:"force_https"`
+	SSLMode        SSLMode `json:"ssl_mode"`
+	DNSRecordID    string  `json:"dns_record_id,omitempty"`
 	// DNSManaged reports whether NurProxy created this domain's DNS record (true)
 	// or adopted a matching pre-existing one (false). On delete, only created
 	// records are removed from the provider — an adopted record predates NurProxy
@@ -775,6 +801,14 @@ type AuditLogEntry struct {
 	Source    string    `json:"source,omitempty"`
 	Details   string    `json:"details,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+	// Severity is derived from the action when listing: info, warn or error.
+	Severity string `json:"severity,omitempty"`
+	// EntityName is the subject's readable name (FQDN, agent or server name),
+	// resolved when listing; empty when it cannot be resolved.
+	EntityName string `json:"entity_name,omitempty"`
+	// EntityGone reports that the subject no longer exists, so the dashboard
+	// shows the name without a link.
+	EntityGone bool `json:"entity_gone,omitempty"`
 }
 
 // ArtifactSource records whether a managed config artifact is model-backed
@@ -804,6 +838,10 @@ const (
 	// ArtifactStateDrifted means the on-disk content diverged from the accepted
 	// state and is awaiting operator review (§11).
 	ArtifactStateDrifted ArtifactApplyState = "drifted"
+	// ArtifactStateApplying means an operator change (edit, rollback, reject,
+	// reset) is stored but the agent has not confirmed applying it yet. The
+	// next apply-ACK moves it to live or apply_failed.
+	ArtifactStateApplying ArtifactApplyState = "applying"
 )
 
 // TargetKind names where an artifact lives on the host (§4).
@@ -856,7 +894,7 @@ type ConfigArtifact struct {
 	// Drifted is true when on-disk content diverges from the accepted state and
 	// the artifact awaits review (§11). Mirrors ApplyState == drifted.
 	Drifted bool `json:"drifted"`
-	// ApplyState is the lifecycle status (live | apply_failed | drifted).
+	// ApplyState is the lifecycle status (live | applying | apply_failed | drifted).
 	ApplyState ArtifactApplyState `json:"apply_state"`
 	// LastError is the most recent apply/validate/reload error, if any.
 	LastError string `json:"last_error,omitempty"`

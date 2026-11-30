@@ -41,7 +41,10 @@ curl -v https://your-dashboard-url/api/v1/health
 - The orchestrator URL resolves and responds **from the edge server**.
 - Outbound HTTPS (or your chosen port) isn't blocked by a firewall or security group.
 - If you used a hostname, its DNS resolves on the edge server.
-- Check the agent's logs for the exact connection error.
+- Check the agent's logs for the exact connection error:
+  `sudo journalctl -u nurproxy-agent -n 50 --no-pager` (or
+  `<data-dir>/logs/nurproxy-agent.log`). Once the agent is connected, the same log
+  opens from **Agent log** on its page.
 
 Once the agent can reach the orchestrator, it registers within a few seconds and
 appears under **Agents** for approval.

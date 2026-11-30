@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/recoverymodel"
 )
 
@@ -185,5 +186,82 @@ func TestHeartbeatPolicyRemainsFailClosedForMissingOrMalformedResponse(t *testin
 	h.sendHeartbeat(context.Background())
 	if called {
 		t.Fatal("malformed policy response changed fail-closed state")
+	}
+}
+
+// The probe results ride the beat, and the orchestrator's answer names what
+// to check next. An orchestrator that predates the feature names nothing, and
+// an agent that was never asked sends no results (not an empty list).
+func TestHeartbeatBackendProbes(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name        string
+		results     []models.BackendProbe // nil = not asked yet
+		response    string
+		wantSent    string // the backend_probes JSON the orchestrator receives, "" = field absent
+		wantTargets []models.ProbeTarget
+		wantCalled  bool
+	}{
+		{
+			name:       "old orchestrator names no targets",
+			response:   `{"status":"adopted"}`,
+			wantCalled: false,
+		},
+		{
+			name:        "targets arrive, nothing checked yet",
+			response:    `{"probe_targets":[{"address":"10.0.0.5","port":3000}]}`,
+			wantTargets: []models.ProbeTarget{{Address: "10.0.0.5", Port: 3000}},
+			wantCalled:  true,
+		},
+		{
+			name:       "asked with nothing to check sends an empty list",
+			results:    []models.BackendProbe{},
+			response:   `{"probe_targets":[]}`,
+			wantSent:   `[]`,
+			wantCalled: true,
+		},
+		{
+			name:       "results are sent",
+			results:    []models.BackendProbe{{Address: "10.0.0.5", Port: 3000, OK: false, CheckedAt: now, Error: "connection refused"}},
+			response:   `{"probe_targets":[]}`,
+			wantSent:   `[{"address":"10.0.0.5","port":3000,"ok":false,"checked_at":"2026-11-30T12:00:00Z","error":"connection refused"}]`,
+			wantCalled: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var body map[string]json.RawMessage
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/ip" {
+					_, _ = w.Write([]byte("203.0.113.4"))
+					return
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode: %v", err)
+				}
+				_, _ = w.Write([]byte(tc.response))
+			}))
+			defer server.Close()
+			old4, old6 := defaultServices, defaultServices6
+			defaultServices, defaultServices6 = []string{server.URL + "/ip"}, nil
+			defer func() { defaultServices, defaultServices6 = old4, old6 }()
+
+			called := false
+			var got []models.ProbeTarget
+			h := New(server.URL, "agent-1", "token", "v1", time.Hour, nil)
+			h.SetFeatures(models.AgentFeatureBackendProbes)
+			h.SetBackendProbes(func() []models.BackendProbe { return tc.results }, func(ts []models.ProbeTarget) { called, got = true, ts })
+			h.sendHeartbeat(context.Background())
+
+			if sent := string(body["backend_probes"]); sent != tc.wantSent {
+				t.Errorf("backend_probes sent = %s, want %s", sent, tc.wantSent)
+			}
+			if string(body["features"]) != `["backend_probes"]` {
+				t.Errorf("features sent = %s", body["features"])
+			}
+			if called != tc.wantCalled || len(got) != len(tc.wantTargets) || (len(got) > 0 && got[0] != tc.wantTargets[0]) {
+				t.Errorf("targets callback: called=%v got=%v, want called=%v %v", called, got, tc.wantCalled, tc.wantTargets)
+			}
+		})
 	}
 }

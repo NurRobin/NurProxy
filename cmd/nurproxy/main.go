@@ -57,6 +57,9 @@ func main() {
 		case "version":
 			fmt.Printf("nurproxy %s\n", version)
 			return
+		case "help", "-h", "-help", "--help":
+			fmt.Print(usageText)
+			return
 		case "backup":
 			cmdBackup(os.Args[2:])
 			return
@@ -180,7 +183,7 @@ func main() {
 	// Webhook notifier (#72 MVP): mirror a curated subset of audit events to an
 	// operator-configured webhook. Config lives in settings (webhook_url,
 	// optional webhook_secret for HMAC signing, optional webhook_events filter
-	// as comma-separated actions) and is resolved per delivery, so setting a
+	// as comma-separated actions, optional webhook_format for chat services) and is resolved per delivery, so setting a
 	// URL post-boot enables delivery without restart. The dispatcher consumes
 	// the audit insert — the one choke point every subsystem's lifecycle events
 	// already flow through — asynchronously and best-effort.
@@ -188,6 +191,9 @@ func main() {
 		url, _ := database.GetSetting("webhook_url")
 		secret, _ := database.GetSetting("webhook_secret")
 		return url, secret
+	}).WithFormat(func() string {
+		format, _ := database.GetSetting("webhook_format")
+		return format
 	})
 	dispatcher := notifier.New(webhookSink, func() []string {
 		raw, _ := database.GetSetting("webhook_events")
@@ -195,7 +201,7 @@ func main() {
 			return nil // dispatcher falls back to its curated defaults
 		}
 		return strings.Split(raw, ",")
-	}, nil)
+	}, nil).WithEnrich(api.NotificationEnricher(database))
 	dispatcher.Start(rootCtx)
 	database.SetAuditNotify(func(e models.AuditLogEntry) {
 		dispatcher.Publish(notifier.Event{
@@ -364,16 +370,28 @@ func main() {
 	}
 }
 
-// usageText is the brief command overview printed for a typo'd subcommand.
+// usageText is the command overview printed by `nurproxy help` and for a
+// typo'd subcommand.
 const usageText = `usage: nurproxy [command] [flags]
 
-Commands:
-  install, uninstall                                manage the system service
-  backup, restore                                   back up / restore the data directory
-  permissions                                       safely restrict orchestrator data files
-  version                                           print the version
-  provider, zone, agent, server, domain, apikey, auth
-                                                    management CLI (each supports -h)
+Run on the orchestrator host (no running server needed):
+  install, uninstall      manage the system service
+  backup, restore         back up / restore the data directory
+  auth reset-password     set a new admin password (forgotten password)
+  db version              show the database schema version
+  permissions             safely restrict orchestrator data files
+  version                 print the version
+
+Talk to a running orchestrator (--url, --key or --password; each supports -h):
+  agent      list, status, adopt, update, upgrade, delete agents
+  server     list, add, update, delete backend servers
+  domain     list, get, add, update, delete domains, certificates, routes
+  cert       list certificates with expiry and state
+  provider   DNS providers; zone: their zones
+  discovery  server discovery sources
+  audit      what happened, who did it (filters: --problems, --entity, --since)
+  apikey     show, create, revoke the admin API key
+  auth       setup, status
 
 Running nurproxy without a command starts the orchestrator
 (flags: -port, -data-dir, -dry-run).

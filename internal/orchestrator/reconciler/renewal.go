@@ -107,6 +107,11 @@ func (s *CertRenewalStore) DueForRenewal(_ context.Context, window time.Duration
 		return ok
 	}
 
+	kept, kErr := s.db.KeptImportedHosts()
+	if kErr != nil {
+		return nil, fmt.Errorf("listing kept certificates: %w", kErr)
+	}
+
 	var targets []tls.RenewTarget
 	seen := make(map[string]bool)
 
@@ -120,9 +125,18 @@ func (s *CertRenewalStore) DueForRenewal(_ context.Context, window time.Duration
 	//    operator's CA and may span zones NurProxy cannot solve DNS-01 for. Central
 	//    renewal takes it over for the one host it is stored under, which is all
 	//    the consuming domain needs; the renewed cert is an ordinary ACME cert.
+	//    Unless the operator chose to keep it: then it is never replaced here,
+	//    and the certificate views warn as it nears expiry. It also counts as
+	//    covered for the first-issuance pass below.
 	for i := range certs {
 		c := &certs[i]
 		prior := c.CertPEM
+		if c.Source == models.CertSourceImported && kept[c.Host] {
+			log.Printf("reconciler: renewal: keeping the uploaded certificate for %q (expires %s); not replacing it",
+				c.Host, c.ExpiresAt.UTC().Format(time.RFC3339))
+			seen[c.Host] = true
+			continue
+		}
 		if c.Source == models.CertSourceImported {
 			c = &models.Certificate{Host: c.Host, Names: []string{c.Host}}
 		}

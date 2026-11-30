@@ -58,11 +58,15 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		agents = []models.Agent{}
 	}
 	s.attachUpgradeInfo(agents)
+	s.attachLive(agents)
 
 	// Build response with zones included
 	type agentResponse struct {
 		models.Agent
 		Zones []models.Zone `json:"zones"`
+		// OpenIssues counts unresolved error/critical recovery diagnostics, so the
+		// list can color an agent that is online but has something broken.
+		OpenIssues int `json:"open_issues"`
 	}
 	resp := make([]agentResponse, len(agents))
 	for i, a := range agents {
@@ -75,11 +79,29 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		}
 		a.VersionStatus = s.agentVersionStatus(a.Version)
 		resp[i] = agentResponse{
-			Agent: a,
-			Zones: zones,
+			Agent:      a,
+			Zones:      zones,
+			OpenIssues: s.openIssueCount(a.ID),
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// openIssueCount returns how many unresolved diagnostics of an agent are
+// error or critical. Warnings and info do not count: they never mean that
+// something is not served. A lookup failure counts as zero.
+func (s *Server) openIssueCount(agentID string) int {
+	diags, err := s.db.ListDiagnostics(agentID, false)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, d := range diags {
+		if d.Severity == recoverymodel.SeverityError || d.Severity == recoverymodel.SeverityCritical {
+			n++
+		}
+	}
+	return n
 }
 
 // POST /api/v1/agents/register — called BY the agent during adoption.
@@ -352,6 +374,7 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.live.forget(id)
 	s.audit(r, "agent", id, "delete", "")
 
 	writeJSON(w, http.StatusOK, map[string]string{"message": "agent deleted"})
@@ -492,6 +515,15 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		// SelfUpdate is the agent's verdict on whether it can self-update (#73).
 		// Nil (older agent) leaves the stored report as it is.
 		SelfUpdate *models.SelfUpdateStatus `json:"self_update"`
+		// BackendProbes are the agent's checks of the backends named in the
+		// last heartbeat answer. Nil (older agent, or not asked yet) means
+		// unknown; an empty list means there was nothing to check.
+		BackendProbes *[]models.BackendProbe `json:"backend_probes"`
+		// ProxyRetry is set while the built-in proxy is down and the agent
+		// keeps trying to start it.
+		ProxyRetry *models.ProxyRetry `json:"proxy_retry"`
+		// Features are the models.AgentFeature* the agent supports.
+		Features []string `json:"features"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -610,10 +642,17 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// overwriting the stored/accepted content); a match clears any prior drift.
 	s.reconcileArtifactChecksums(r, id, req.ArtifactChecksums)
 
+	// Backend checks and the proxy's restart state are kept in memory: they
+	// describe the last minute and mean nothing after a restart.
+	s.live.record(id, time.Now(), req.BackendProbes, req.ProxyRetry, req.Features)
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":                     agent.Status,
 		"last_seen":                  agent.LastSeen,
 		"safe_auto_repair_effective": agent.SafeAutoRepairEffective,
+		// The backends this agent should check from its host. An agent that
+		// predates backend checks ignores the field.
+		"probe_targets": s.probeTargets(id),
 	})
 }
 

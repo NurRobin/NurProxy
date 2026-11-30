@@ -48,7 +48,19 @@ type Coordinator struct {
 	operations  map[string]recoverymodel.OperationReport
 	sequence    uint64
 	lastNow     time.Time
+	// certSeen holds the cert hosts whose bundle has been on disk at least once.
+	// certPendingSince records when a host first showed up without its bundle.
+	// Together they tell a first install still in flight apart from a bundle
+	// that went missing later.
+	certSeen         map[string]struct{}
+	certPendingSince map[string]time.Time
 }
+
+// certInstallGrace is how long a newly desired cert host may lack its bundle
+// before the missing bundle is reported. The orchestrator pushes a new host's
+// bundle together with the route, and the agent inspects before it installs
+// the push's certs, so a brand-new host is briefly "missing" on every push.
+const certInstallGrace = 2 * time.Minute
 
 func NewCoordinator(agentID string, backend CoordinatorBackend, store *SnapshotStore, breaker *Breaker, reporter ReportQueue, guard *PathGuard, clock func() time.Time) *Coordinator {
 	if clock == nil {
@@ -57,7 +69,7 @@ func NewCoordinator(agentID string, backend CoordinatorBackend, store *SnapshotS
 	if breaker == nil {
 		breaker = NewBreaker()
 	}
-	return &Coordinator{agentID: agentID, backend: backend, store: store, breaker: breaker, reporter: reporter, guard: guard, clock: clock, diagnostics: make(map[string]recoverymodel.Diagnostic), candidates: make(map[string]proxy.RecoveryCandidate), operations: make(map[string]recoverymodel.OperationReport)}
+	return &Coordinator{agentID: agentID, backend: backend, store: store, breaker: breaker, reporter: reporter, guard: guard, clock: clock, diagnostics: make(map[string]recoverymodel.Diagnostic), certSeen: make(map[string]struct{}), certPendingSince: make(map[string]time.Time), candidates: make(map[string]proxy.RecoveryCandidate), operations: make(map[string]recoverymodel.OperationReport)}
 }
 
 func (c *Coordinator) SetDesired(desired func() DesiredState) {
@@ -175,11 +187,17 @@ func (c *Coordinator) inspectLocked(ctx context.Context) ([]recoverymodel.Diagno
 	if err != nil {
 		return nil, err
 	}
+	pendingFirstInstall := c.trackCertInstalls(desired.Recovery.KeepCertHosts, candidates)
 	diagnostics := make([]recoverymodel.Diagnostic, 0, len(candidates))
 	seen := make(map[string]struct{}, len(candidates))
 	for _, candidate := range candidates {
 		if err := candidate.Validate(); err != nil {
 			continue
+		}
+		if candidate.Action == recoverymodel.ActionRematerializeCertBundle {
+			if _, pending := pendingFirstInstall[candidate.Host]; pending {
+				continue
+			}
 		}
 		diagnostic := diagnosticForCandidate(c.agentID, candidate, c.now())
 		if candidate.Action == recoverymodel.ActionRematerializeCertBundle {
@@ -201,6 +219,52 @@ func (c *Coordinator) inspectLocked(ctx context.Context) ([]recoverymodel.Diagno
 	}
 	c.emitDiagnosticSnapshot()
 	return diagnostics, nil
+}
+
+// trackCertInstalls updates which desired cert hosts have had their bundle on
+// disk and returns the hosts whose missing bundle is a first install still
+// within certInstallGrace. Hosts that are no longer desired are forgotten, so a
+// host that is removed and added again gets a fresh grace window.
+func (c *Coordinator) trackCertInstalls(keep []string, candidates []proxy.RecoveryCandidate) map[string]struct{} {
+	missing := make(map[string]struct{})
+	for _, candidate := range candidates {
+		if candidate.Action == recoverymodel.ActionRematerializeCertBundle {
+			missing[candidate.Host] = struct{}{}
+		}
+	}
+	desired := make(map[string]struct{}, len(keep))
+	pending := make(map[string]struct{})
+	now := c.now()
+	for _, host := range keep {
+		desired[host] = struct{}{}
+		if _, isMissing := missing[host]; !isMissing {
+			c.certSeen[host] = struct{}{}
+			delete(c.certPendingSince, host)
+			continue
+		}
+		if _, installedBefore := c.certSeen[host]; installedBefore {
+			continue
+		}
+		since, ok := c.certPendingSince[host]
+		if !ok {
+			since = now
+			c.certPendingSince[host] = now
+		}
+		if now.Sub(since) < certInstallGrace {
+			pending[host] = struct{}{}
+		}
+	}
+	for host := range c.certSeen {
+		if _, ok := desired[host]; !ok {
+			delete(c.certSeen, host)
+		}
+	}
+	for host := range c.certPendingSince {
+		if _, ok := desired[host]; !ok {
+			delete(c.certPendingSince, host)
+		}
+	}
+	return pending
 }
 
 func (c *Coordinator) rollbackFailedDiagnostic(id string) bool {

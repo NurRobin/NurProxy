@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -33,7 +35,55 @@ func parseClient(name string, args []string, positional string, setup func(*flag
 	if err != nil {
 		fatalf("%s: %v", name, err)
 	}
-	return newClient(*u, *k, *p, *j), fs, arg
+	return clientFromFlags(*u, *k, *p, *j), fs, arg
+}
+
+// parseClientArgs is parseClient for commands with several positional
+// arguments, named in order by positionals; all of them are required.
+func parseClientArgs(name string, args []string, positionals []string, setup func(*flag.FlagSet)) (*client, *flag.FlagSet, []string) {
+	fs := flag.NewFlagSet(name, flag.ExitOnError)
+	u, k, p, j := registerClientFlags(fs)
+	if setup != nil {
+		setup(fs)
+	}
+	pos, err := parseInterspersed(fs, args)
+	if err == nil {
+		err = checkPositionals(pos, positionals)
+	}
+	if err != nil {
+		fatalf("%s: %v", name, err)
+	}
+	return clientFromFlags(*u, *k, *p, *j), fs, pos
+}
+
+// checkPositionals reports a missing or surplus positional argument.
+func checkPositionals(pos, names []string) error {
+	if len(pos) < len(names) {
+		return fmt.Errorf("missing %s", names[len(pos)])
+	}
+	if len(pos) > len(names) {
+		return fmt.Errorf("unexpected argument %q", pos[len(names)])
+	}
+	return nil
+}
+
+// flagSet reports whether the flag name was given on the command line.
+func flagSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+// day shortens an RFC 3339 time from the API to its local date.
+func day(s string) string {
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.Local().Format("2006-01-02")
+	}
+	return s
 }
 
 // parseArgs parses args with interspersed flags and checks that exactly the
@@ -122,6 +172,31 @@ func cmdProvider(args []string) {
 		}
 		c.emit(raw, "provider created: "+gjson(raw, "id"))
 
+	case "update":
+		var name, config, configFile string
+		c, fs, id := parseClient("provider update", rest, "provider id", func(fs *flag.FlagSet) {
+			fs.StringVar(&name, "name", "", "New display name")
+			fs.StringVar(&config, "config", "", "New provider config as JSON (e.g. a rotated token); checked before it is saved")
+			fs.StringVar(&configFile, "config-file", "", "Path to a JSON config file (or - for stdin)")
+		})
+		body := map[string]interface{}{}
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "name" {
+				body["name"] = name
+			}
+		})
+		if config != "" || configFile != "" {
+			body["config"] = json.RawMessage(readConfigArg(config, configFile))
+		}
+		if len(body) == 0 {
+			fatalf("provider update: nothing to change (use --name and/or --config)")
+		}
+		raw, err := c.do(http.MethodPut, "/api/v1/providers/"+id, body)
+		if err != nil {
+			fatalf("%v", err)
+		}
+		c.emit(raw, "provider updated: "+id)
+
 	case "delete":
 		c, _, id := parseClient("provider delete", rest, "provider id", nil)
 		raw, err := c.del("/api/v1/providers/" + id)
@@ -139,8 +214,56 @@ func cmdProvider(args []string) {
 		printZones(c, zones)
 
 	default:
-		usage("provider", "list", "add", "delete <id>", "zones <id>")
+		usage("provider", "list", "add", "update <id> [--name] [--config]", "delete <id>", "zones <id>")
 	}
+}
+
+// findAgent picks one agent by exact ID, then by name or FQDN
+// (case-insensitive). An ambiguous name is an error rather than a guess.
+func findAgent(agents []models.Agent, ref string) (models.Agent, error) {
+	for _, a := range agents {
+		if a.ID == ref {
+			return a, nil
+		}
+	}
+	var matches []models.Agent
+	for _, a := range agents {
+		if strings.EqualFold(a.Name, ref) || strings.EqualFold(a.FQDN, ref) {
+			matches = append(matches, a)
+		}
+	}
+	switch len(matches) {
+	case 1:
+		return matches[0], nil
+	case 0:
+		return models.Agent{}, fmt.Errorf("no agent with id, name or FQDN %q", ref)
+	}
+	return models.Agent{}, fmt.Errorf("%d agents are called %q; use the agent id", len(matches), ref)
+}
+
+// formatAgentStatus renders the fields an operator checks first.
+func formatAgentStatus(a models.Agent) string {
+	lastSeen := "-"
+	if a.LastSeen != nil && !a.LastSeen.IsZero() {
+		lastSeen = a.LastSeen.Local().Format(time.RFC3339)
+	}
+	rows := [][2]string{
+		{"ID", a.ID},
+		{"Name", dash(a.Name)},
+		{"FQDN", dash(a.FQDN)},
+		{"Status", string(a.Status)},
+		{"Last seen", lastSeen},
+		{"Public IP", dash(a.PublicIP)},
+		{"Version", dash(a.Version)},
+		{"Proxy mode", dash(string(a.ProxyMode))},
+		{"Proxy running", boolStr(a.CaddyRunning)},
+		{"Last error", dash(a.LastError)},
+	}
+	var b strings.Builder
+	for _, r := range rows {
+		fmt.Fprintf(&b, "%-14s %s\n", r[0]+":", r[1])
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // --- zone ----------------------------------------------------------------
@@ -216,12 +339,19 @@ func cmdAgent(args []string) {
 		printTable([]string{"ID", "NAME", "FQDN", "STATUS", "VERSION", "PROXY"}, rows)
 
 	case "status":
-		c, _, id := parseClient("agent status", rest, "agent id", nil)
-		raw, err := c.get("/api/v1/agents/" + id + "/status")
+		// GET /agents/{id}/status is the agent's own endpoint (agent token
+		// only), so the admin CLI reads the agent list and picks one out. That
+		// also lets the operator name the agent instead of pasting its UUID.
+		c, _, ref := parseClient("agent status", rest, "agent id, name or FQDN", nil)
+		var agents []models.Agent
+		if err := c.getInto("/api/v1/agents", &agents); err != nil {
+			fatalf("%v", err)
+		}
+		a, err := findAgent(agents, ref)
 		if err != nil {
 			fatalf("%v", err)
 		}
-		c.emit(raw, prettyJSON(raw))
+		c.emit(mustJSON(a), formatAgentStatus(a))
 
 	case "adopt":
 		var name, fqdn, zones, dnsMode string
@@ -463,7 +593,7 @@ func cmdServer(args []string) {
 		var name, address, notes string
 		c, _, agentID := parseClient("server add", rest, "agent id", func(fs *flag.FlagSet) {
 			fs.StringVar(&name, "name", "", "Server name")
-			fs.StringVar(&address, "address", "", "Backend address (host:port from the agent's view)")
+			fs.StringVar(&address, "address", "", "Backend IP address or hostname as the agent reaches it, without a port (the port is set per domain)")
 			fs.StringVar(&notes, "notes", "", "Notes (optional)")
 		})
 		if name == "" || address == "" {
@@ -504,6 +634,14 @@ func cmdServer(args []string) {
 			url += "?cascade=true"
 		}
 		raw, err := c.del(url)
+		var conflict *apiStatusError
+		if errors.As(err, &conflict) && conflict.Status == http.StatusConflict {
+			if c.asJSON {
+				fmt.Println(strings.TrimSpace(string(conflict.Body)))
+				os.Exit(1)
+			}
+			fatalf("%s", serverDeleteConflict(conflict.Body, id))
+		}
 		if err != nil {
 			fatalf("%v", err)
 		}
@@ -553,14 +691,23 @@ func cmdDomain(args []string) {
 			c.emit(mustJSON(domains), "")
 			return
 		}
+		servers, zones := serverNames(c), zoneNames(c)
 		rows := make([][]string, len(domains))
 		for i, d := range domains {
+			name := d.Subdomain
+			if z, ok := zones[d.ZoneID]; ok {
+				name = d.FQDN(z)
+			}
+			server := d.ServerID
+			if n, ok := servers[d.ServerID]; ok {
+				server = n
+			}
 			rows[i] = []string{
-				strconv.FormatInt(d.ID, 10), d.Subdomain, d.ServerID,
+				strconv.FormatInt(d.ID, 10), name, server,
 				strconv.Itoa(d.Port), proxiedCell(d.Proxied), dnsCell(d), string(d.Status), dash(d.ErrorMsg),
 			}
 		}
-		printTable([]string{"ID", "SUBDOMAIN", "SERVER", "PORT", "PROXIED", "DNS", "STATUS", "REASON"}, rows)
+		printTable([]string{"ID", "DOMAIN", "SERVER", "PORT", "PROXIED", "DNS", "STATUS", "REASON"}, rows)
 
 	case "get":
 		c, _, id := parseClient("domain get", rest, "domain id", nil)
@@ -709,21 +856,34 @@ func cmdDomain(args []string) {
 
 	case "set-cert":
 		var certFile, keyFile string
-		c, _, id := parseClient("domain set-cert", rest, "domain id", func(fs *flag.FlagSet) {
+		var keep bool
+		c, fs, id := parseClient("domain set-cert", rest, "domain id", func(fs *flag.FlagSet) {
 			fs.StringVar(&certFile, "cert", "", "PEM file with the certificate, leaf first, chain optional (e.g. fullchain.pem)")
-			fs.StringVar(&keyFile, "key", "", "PEM file with the unencrypted private key (e.g. privkey.pem)")
+			// --key is the API key (shared client flag), so the key file has its own name.
+			fs.StringVar(&keyFile, "key-file", "", "PEM file with the unencrypted private key (e.g. privkey.pem)")
+			fs.StringVar(&keyFile, "privkey", "", "Alias for --key-file")
+			fs.BoolVar(&keep, "keep", false, "Keep this certificate: automatic renewal does not replace it with a Let's Encrypt one (--keep=false hands it back)")
 		})
 		if certFile == "" || keyFile == "" {
-			fatalf("domain set-cert: --cert and --key are required")
+			fatalf("domain set-cert: --cert and --key-file are required")
 		}
-		raw, err := c.do(http.MethodPut, "/api/v1/domains/"+id+"/certificate", map[string]string{
+		body := map[string]any{
 			"cert_pem": string(readFileArg(certFile)),
 			"key_pem":  string(readFileArg(keyFile)),
-		})
+		}
+		if flagSet(fs, "keep") {
+			body["keep"] = keep
+		}
+		raw, err := c.do(http.MethodPut, "/api/v1/domains/"+id+"/certificate", body)
 		if err != nil {
 			fatalf("%v", err)
 		}
-		msg := "certificate imported for domain " + id + ", expires " + gjson(raw, "expires_at")
+		msg := "certificate imported for domain " + id + ", expires " + day(gjson(raw, "expires_at"))
+		if gjson(raw, "keep") == "true" {
+			msg += "; kept, automatic renewal will not replace it"
+		} else if after := gjson(raw, "renewal_after"); after != "" {
+			msg += "; Let's Encrypt replaces it from " + day(after) + "\nto keep it instead: nurproxy cert keep " + gjson(raw, "host")
+		}
 		if warning := gjson(raw, "warning"); warning != "" {
 			msg += "\nwarning: " + warning
 		}
@@ -826,7 +986,7 @@ func cmdDomain(args []string) {
 		cmdDomainRoute(rest)
 
 	default:
-		usage("domain", "list", "get <id>", "add", "update <id>", "delete <id>", "dns-takeover [--dry-run] <id>", "set-cert <id> --cert FILE --key FILE",
+		usage("domain", "list", "get <id>", "add", "update <id>", "delete <id>", "dns-takeover [--dry-run] <id>", "set-cert <id> --cert FILE --key-file FILE [--keep]",
 			"route list <id>", "route add <id> --path P --server S --port N [--match prefix|exact]", "route remove <id> --path P [--match prefix|exact]",
 			"backups <id> [--set srv-a,srv-b | --clear]", "failover <id>",
 			"cert-candidates <id>", "adopt-cert <id> [--fingerprint FP [--from-agent ID]]", "issue-cert <id>")
@@ -1092,12 +1252,21 @@ func cmdAuth(args []string) {
 	case "setup":
 		// Bootstrap: sets the admin password on a fresh install. Needs no
 		// credentials, so it bypasses the client's auth flow. The password comes
-		// from the shared --password / NP_API_PASSWORD flag.
-		c, _, _ := parseClient("auth setup", rest, "", nil)
+		// from the shared --password / NP_API_PASSWORD flag. The orchestrator
+		// asks every setup request for its one-time setup token.
+		var token, dataDir *string
+		c, _, _ := parseClient("auth setup", rest, "", func(fs *flag.FlagSet) {
+			token = fs.String("setup-token", "", "Setup token from the orchestrator log "+envHint("NP_SETUP_TOKEN")+"; left out, it is read from <data-dir>/setup-token")
+			dataDir = fs.String("data-dir", "", "Orchestrator data directory to read the setup token from (default: $NP_DATA_DIR or ./data)")
+		})
 		if c.password == "" {
 			fatalf("--password (or NP_API_PASSWORD) is required")
 		}
-		raw, err := c.postNoAuth("/api/v1/auth/setup", map[string]string{"password": c.password})
+		tok, err := resolveSetupToken(*token, os.Getenv("NP_SETUP_TOKEN"), resolveDataDir(*dataDir))
+		if err != nil {
+			fatalf("auth setup: %v", err)
+		}
+		raw, err := c.postNoAuth("/api/v1/auth/setup", setupBody(c.password, tok))
 		if err != nil {
 			fatalf("%v", err)
 		}
@@ -1105,15 +1274,56 @@ func cmdAuth(args []string) {
 
 	case "status":
 		c, _, _ := parseClient("auth status", rest, "", nil)
-		raw, err := c.postNoAuthGet("/api/v1/auth/status")
+		st, err := authStatus(c)
 		if err != nil {
 			fatalf("%v", err)
 		}
-		c.emit(raw, prettyJSON(raw))
+		printAuthStatus(c, st)
+
+	case "reset-password":
+		cmdResetPassword(rest)
 
 	default:
-		usage("auth", "setup", "status")
+		usage("auth", "setup [--setup-token T | --data-dir DIR]   first-run admin password; the token is read from <data-dir>/setup-token when left out", "status", "reset-password [--data-dir DIR]   on the orchestrator host: set a new admin password")
 	}
+}
+
+// setupTokenFileName is the file the orchestrator writes its one-time setup
+// token to, inside its data directory.
+const setupTokenFileName = "setup-token"
+
+// resolveSetupToken picks the setup token for auth setup: the flag, then
+// NP_SETUP_TOKEN, then <dataDir>/setup-token. That file is there when the
+// command runs on the orchestrator's host as a user who may read it, which is
+// what keeps first-run setup on the host a single command. No token at all is
+// not an error here: an orchestrator that is already set up answers 409
+// either way, and one that wants a token says where to find it.
+func resolveSetupToken(flagVal, envVal, dataDir string) (string, error) {
+	if v := strings.TrimSpace(flagVal); v != "" {
+		return v, nil
+	}
+	if v := strings.TrimSpace(envVal); v != "" {
+		return v, nil
+	}
+	path := filepath.Join(dataDir, setupTokenFileName)
+	raw, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		return strings.TrimSpace(string(raw)), nil
+	case errors.Is(err, os.ErrNotExist):
+		return "", nil
+	default:
+		return "", fmt.Errorf("reading %s: %w (pass --setup-token or NP_SETUP_TOKEN instead)", path, err)
+	}
+}
+
+// setupBody is the auth setup request; setup_token is left out when empty.
+func setupBody(password, token string) map[string]string {
+	body := map[string]string{"password": password}
+	if token != "" {
+		body["setup_token"] = token
+	}
+	return body
 }
 
 // postNoAuth performs an unauthenticated POST (for the setup bootstrap).

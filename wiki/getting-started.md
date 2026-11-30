@@ -4,7 +4,18 @@ NurProxy gives you one place to manage reverse proxies and DNS across your own
 servers. You run a small **agent** on each edge server; this dashboard (the
 **orchestrator**) tells those agents what to serve and keeps DNS in sync.
 
-The whole setup is two steps.
+The first run walks you through it. After you set the admin password, the setup
+assistant has three steps (each can be skipped and done later), and then you add
+your first server and domain:
+
+1. Connect a DNS provider
+2. Set the TLS email
+3. Connect and approve an agent
+4. Add a server and your first domain
+
+The links in the assistant open this guide in a side panel, so you keep your
+place. If you reload the page, the assistant continues at the first step that
+is not done yet; connecting the same token again does not add its zones twice.
 
 ## 1. Connect a DNS provider
 
@@ -18,9 +29,18 @@ your DNS provider. Today that's **Cloudflare**.
 See [Creating a Cloudflare API token](cloudflare-token) for the exact clicks and
 permissions.
 
-## 2. Connect an agent
+## 2. Set the TLS email
 
-Install the agent on the server that will actually serve your traffic:
+Let's Encrypt asks for a contact email before it issues certificates. **Without
+it, NurProxy issues no HTTPS certificates** and your domains stay on plain HTTP.
+The address only goes to Let's Encrypt. You can skip the step and add it later
+under **Settings → TLS certificates** (`/settings#tls`).
+
+## 3. Connect an agent
+
+Install the agent on the server that will actually serve your traffic. The
+assistant builds this command for you from the dashboard URL and the edge
+server's hostname (FQDN):
 
 ```
 curl -fsSL https://raw.githubusercontent.com/NurRobin/NurProxy/main/scripts/install.sh | sh -s -- agent \
@@ -31,12 +51,29 @@ curl -fsSL https://raw.githubusercontent.com/NurRobin/NurProxy/main/scripts/inst
 This single command downloads the agent, installs it, and registers it as a
 hardened service (systemd on most Linux, OpenRC on Alpine, launchd on macOS,
 rc.d on FreeBSD — auto-detected). The agent then registers itself with the
-orchestrator and shows up here for **approval** (we also call this "adoption").
-Approving it lets NurProxy manage its proxy and DNS.
+orchestrator and shows up for **approval** (we also call this "adoption").
+
+When you approve it, pick the DNS zones it may use. The assistant preselects the
+zone its FQDN lies in (`edge1.example.com` → `example.com`), or the only zone
+you have. An agent without a zone gets no DNS record, and its domains would not
+resolve; the assistant warns before you approve it that way.
 
 > The `--orchestrator` address must be reachable **from the edge server** — it is
 > often different from the URL you use in your browser. If your agent never shows
 > up, that's almost always why. See [Agent can't connect](agent-reachability).
+
+## 4. Add a server and your first domain
+
+The last screen of the assistant offers **Create first domain**:
+
+- A **server** is the backend the agent forwards to, such as `192.168.1.10`: an
+  IP address or hostname, without a port. See [Servers](servers).
+- A **domain** is the public name (`app.example.com`) plus the port on that
+  server. NurProxy creates the DNS record, gets the certificate and configures
+  the proxy.
+
+Without a server yet, the button opens **Add server** first and continues into
+the new domain with that server picked.
 
 ## Managing the service
 
@@ -58,8 +95,15 @@ for `.deb`/`.rpm`, Homebrew, and Docker Compose instructions.
 
 - **Domains** — point a subdomain at a server and port. NurProxy creates the DNS
   record and configures the proxy.
-- **Agents** — add backend servers, review status, change DNS mode.
-- **Settings** — add more providers, change the admin password, manage API keys.
+- **Servers** — add, edit or remove the backends your agents forward to.
+- **Agents** — review status, change DNS mode, upgrade.
+- **Settings** — add more providers, notifications, the admin password, the API
+  key. Open problems (no TLS email, Let's Encrypt unreachable) are listed at the
+  top.
+- **Back up** the orchestrator once it holds real data: [Backup & restore](backup).
+
+Press **Ctrl+K** (⌘K on macOS) anywhere to jump to a domain, agent or server by
+name or IP address.
 
 New terms? Every unfamiliar word in the UI has a small **?** you can hover, and
 the [Glossary](glossary) explains them all in one place.

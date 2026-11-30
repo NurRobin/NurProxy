@@ -1,0 +1,153 @@
+import { createElement, useCallback, useEffect, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { api, ApiError } from '../lib/api';
+import { formatWhen, isImported, renewEarlyDays, type CertificateView } from '../lib/certificates';
+import { describeReason } from '../lib/reasons';
+import ConfirmDialog from './ConfirmDialog';
+import { useToast, errMessage } from './toast-context';
+
+type RenewTarget = Pick<CertificateView, 'host' | 'source' | 'state' | 'expires_at' | 'renew_after' | 'staging' | 'self_signed' | 'keep_imported'>;
+
+interface Pending { cert: RenewTarget; replace: boolean; early: number | null }
+
+/**
+ * "Renew now" for one certificate, with the result as a toast in plain words.
+ * An uploaded certificate is only replaced after a confirmation, and so is a
+ * renewal before the renewal window (it counts against the Let's Encrypt
+ * limit). busy is the host being renewed ('' when idle), renewed the host that
+ * was just renewed (for a short highlight), dialog the confirmation to render.
+ * onDone runs after every attempt so the caller reloads what it shows.
+ */
+export function useRenewCertificate(onDone: () => void) {
+  const { t, i18n } = useTranslation();
+  const toast = useToast();
+  const [busy, setBusy] = useState('');
+  const [renewed, setRenewed] = useState('');
+  const [pending, setPending] = useState<Pending | null>(null);
+  // The highlight of a renewed row fades after a few seconds.
+  useEffect(() => {
+    if (!renewed) return;
+    const id = window.setTimeout(() => setRenewed(''), 4000);
+    return () => window.clearTimeout(id);
+  }, [renewed]);
+
+  const run = useCallback(async (cert: RenewTarget, replace: boolean) => {
+    const host = cert.host;
+    setBusy(host);
+    try {
+      const res = await api.renewCertificate(host, replace);
+      if (res.done) {
+        toast.success(t('certs.renewDone', { host }));
+        setRenewed(host);
+      } else {
+        toast.push(t('certs.renewRunning', { host }), 'info');
+      }
+    } catch (err) {
+      const data = err instanceof ApiError ? (err.data as { next_attempt_at?: string; code?: string } | undefined) : undefined;
+      if (err instanceof ApiError && err.status === 409 && data?.code === 'imported') {
+        // The certificate became an upload since the page loaded: ask now.
+        setPending({ cert: { ...cert, source: 'imported' }, replace: true, early: null });
+      } else if (err instanceof ApiError && err.status === 409) {
+        toast.push(data?.next_attempt_at
+          ? t('certs.renewBlocked', { time: formatWhen(data.next_attempt_at, i18n.language) })
+          : t('certs.renewNothing', { host }), 'info');
+      } else {
+        const msg = errMessage(err, '');
+        if (msg) toast.error(`${t('certs.renewFailed', { host })}: ${describeReason(t, msg, 'cert').text}`);
+      }
+    } finally {
+      setBusy('');
+      onDone();
+    }
+  }, [t, i18n.language, toast, onDone]);
+
+  const renew = useCallback((cert: RenewTarget) => {
+    const replace = isImported(cert);
+    const early = renewEarlyDays(cert);
+    if (replace || early !== null) {
+      setPending({ cert, replace, early });
+      return;
+    }
+    void run(cert, false);
+  }, [run]);
+
+  const confirm = () => {
+    if (!pending) return;
+    const { cert, replace } = pending;
+    setPending(null);
+    void run(cert, replace);
+  };
+
+  const message = pending
+    ? [pending.replace ? t('certs.replaceText', { host: pending.cert.host }) : '',
+      pending.early !== null ? t('certs.renewEarlyText', { count: pending.early }) : '']
+      .filter(Boolean).join('\n\n')
+    : '';
+
+  const dialog = createElement(ConfirmDialog, {
+    open: pending !== null,
+    onClose: () => setPending(null),
+    onConfirm: confirm,
+    title: pending?.replace ? t('certs.replaceTitle') : t('certs.renewEarlyTitle', { host: pending?.cert.host ?? '' }),
+    message,
+    confirmLabel: pending?.replace ? t('certs.replaceConfirm') : t('certs.renewConfirm'),
+  });
+
+  return { renew, busy, renewed, dialog };
+}
+
+/** Saves blob under filename through a temporary link. */
+function saveBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * Download of the PEM serving a domain. The full chain saves right away; the
+ * private key only after a confirmation. Render dialog once.
+ */
+export function useCertificateDownload() {
+  const { t } = useTranslation();
+  const toast = useToast();
+  const [keyFor, setKeyFor] = useState<{ domainId: number; host: string } | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const fetchAndSave = useCallback(async (domainId: number, part: 'fullchain' | 'key') => {
+    try {
+      const { blob, filename } = await api.downloadDomainCertificate(domainId, part);
+      saveBlob(blob, filename);
+    } catch (err) {
+      const msg = errMessage(err, '');
+      if (msg) toast.error(`${t('certs.downloadFailed')}: ${describeReason(t, msg, 'cert').text}`);
+    }
+  }, [t, toast]);
+
+  const download = useCallback((domainId: number, host: string, part: 'fullchain' | 'key') => {
+    if (part === 'key') setKeyFor({ domainId, host });
+    else void fetchAndSave(domainId, 'fullchain');
+  }, [fetchAndSave]);
+
+  const dialog = createElement(ConfirmDialog, {
+    open: keyFor !== null,
+    onClose: () => setKeyFor(null),
+    onConfirm: async () => {
+      if (!keyFor) return;
+      setLoading(true);
+      await fetchAndSave(keyFor.domainId, 'key');
+      setLoading(false);
+      setKeyFor(null);
+    },
+    title: t('certs.downloadKeyTitle'),
+    message: t('certs.downloadKeyText', { host: keyFor?.host ?? '' }),
+    confirmLabel: t('certs.downloadKeyConfirm'),
+    loading,
+  });
+
+  return { download, dialog };
+}

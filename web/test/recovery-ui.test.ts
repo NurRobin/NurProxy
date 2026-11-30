@@ -15,6 +15,18 @@ import {
   repairAvailability,
   hardPlanAvailability,
   newestHardPlan,
+  parseHelperHello,
+  helperBootstrapCommand,
+  agentLogPaths,
+  agentErrorInfo,
+  portCheckCommand,
+  agentProblem,
+  problemRank,
+  proxyDown,
+  diagnosticHostPath,
+  helperEnrollmentNeeded,
+  resolveAgentRef,
+  agentRef,
 } from '../src/lib/recovery-ui.ts';
 import { pollingActive } from '../src/lib/usePolling.ts';
 import type { Agent, HardRecoveryPlan, RecoveryDiagnostic, RecoveryOperation } from '../src/lib/types.ts';
@@ -176,4 +188,105 @@ test('hidden polling continues only while a recovery operation is active', () =>
   assert.equal(pollingActive('hidden', true), true);
   assert.equal(pollingActive('hidden', false), false);
   assert.equal(pollingActive('visible', false), true);
+});
+
+test('parseHelperHello accepts one JSON object and says what is wrong otherwise', () => {
+  assert.deepEqual(parseHelperHello('  {"envelope":{}} '), { ok: true, value: { envelope: {} } });
+  assert.equal((parseHelperHello('   ') as { reason: string }).reason, 'empty');
+  const broken = parseHelperHello('{"envelope":');
+  assert.equal(broken.ok, false);
+  assert.equal((broken as { reason: string }).reason, 'invalid_json');
+  assert.notEqual((broken as { detail: string }).detail, '');
+  assert.equal((parseHelperHello('[1,2]') as { reason: string }).reason, 'not_object');
+  assert.equal((parseHelperHello('"text"') as { reason: string }).reason, 'not_object');
+});
+
+test('helperBootstrapCommand pins the detected proxy or leaves a placeholder', () => {
+  assert.equal(
+    helperBootstrapCommand('https://np.example.com ', 'nginx'),
+    'sudo nurproxy-agent helper-bootstrap --orchestrator https://np.example.com --proxy-kind nginx',
+  );
+  assert.match(helperBootstrapCommand('https://np.example.com', 'caddy'), /--proxy-kind <nginx\|apache>$/);
+});
+
+test('agentLogPaths separates the agent log, the bundled Caddy log and host logs', () => {
+  const builtIn = agentLogPaths({ proxy_mode: 'built-in', proxy_detection: { installed: false, log_paths: ['/var/log/caddy/access.log', '/var/lib/a/logs/nurproxy-agent.log', '/var/lib/a/logs/caddy.log'] } });
+  assert.deepEqual(builtIn, { agent: '/var/lib/a/logs/nurproxy-agent.log', proxy: '/var/lib/a/logs/caddy.log' });
+  const existing = agentLogPaths({ proxy_mode: 'existing', proxy_detection: { installed: true, log_paths: ['/var/log/nginx/access.log', '/var/log/nginx/error.log', '/d/logs/nurproxy-agent.log', '/d/logs/caddy.log'] } });
+  assert.deepEqual(existing, { agent: '/d/logs/nurproxy-agent.log', proxy: '/var/log/nginx/error.log' });
+  assert.deepEqual(agentLogPaths({ proxy_mode: 'built-in' }), { agent: undefined, proxy: undefined });
+});
+
+test('agentErrorInfo recognises port conflicts and missing Caddy', () => {
+  const cases: [string | undefined, ReturnType<typeof agentErrorInfo>][] = [
+    ['caddy: listen tcp :443: bind: address already in use', { kind: 'port_in_use', ports: [443] }],
+    ['Caddy could not bind :80/:443 — are the ports already in use (nginx/apache)? loading config: x', { kind: 'port_in_use', ports: [80, 443] }],
+    ['listen tcp 0.0.0.0:80: bind: permission denied', { kind: 'port_denied', ports: [80] }],
+    ['Caddy binary not found — no local reverse proxy (install caddy on this host)', { kind: 'caddy_missing' }],
+    ['failed to start Caddy: exec: permission denied', { kind: 'caddy_start' }],
+    ['something else', { kind: 'unknown' }],
+    [undefined, { kind: 'unknown' }],
+  ];
+  for (const [raw, want] of cases) assert.deepEqual(agentErrorInfo(raw), want, String(raw));
+});
+
+test('portCheckCommand builds a valid ss filter', () => {
+  assert.equal(portCheckCommand([443]), "sudo ss -ltnp 'sport = :443'");
+  assert.equal(portCheckCommand([80, 443]), "sudo ss -ltnp '( sport = :80 or sport = :443 )'");
+  assert.equal(portCheckCommand([]), "sudo ss -ltnp '( sport = :80 or sport = :443 )'");
+});
+
+test('agentProblem ranks offline, proxy down and open issues above limited and outdated', () => {
+  const base = { status: 'adopted', proxy_mode: 'built-in', caddy_running: true } as Agent;
+  const cases: [Partial<Agent>, string | null][] = [
+    [{}, null],
+    [{ status: 'offline' }, 'offline'],
+    [{ caddy_running: false }, 'error'],
+    [{ caddy_running: false, proxy_mode: 'existing' }, null],
+    [{ open_issues: 2 }, 'error'],
+    [{ last_error: 'x' }, 'degraded'],
+    [{ proxy_mode: 'existing', caddy_running: false, proxy_permissions: { checked: true, ok: false } as Agent['proxy_permissions'] }, 'degraded'],
+    [{ version_status: 'outdated' }, 'outdated'],
+    [{ status: 'pending' }, null],
+  ];
+  for (const [patch, want] of cases) assert.equal(agentProblem({ ...base, ...patch } as Agent), want, JSON.stringify(patch));
+  assert.ok(problemRank({ ...base, status: 'offline' } as Agent) < problemRank({ ...base, open_issues: 1 } as Agent));
+  assert.ok(problemRank({ ...base, open_issues: 1 } as Agent) < problemRank(base));
+  assert.ok(problemRank({ ...base, caddy_running: false } as Agent) < problemRank({ ...base, open_issues: 1 } as Agent));
+  assert.equal(proxyDown({ status: 'offline', caddy_running: false, proxy_mode: 'built-in' }), false);
+});
+
+test('diagnosticHostPath prefers the evidence line, then the first path', () => {
+  const d = { ...diagnostic, affected_paths: ['/etc/nginx/sites-enabled/shop.conf'], evidence: 'nginx: [emerg] x in /etc/nginx/sites-enabled/shop.conf:12' } as RecoveryDiagnostic;
+  assert.equal(diagnosticHostPath(d), '/etc/nginx/sites-enabled/shop.conf:12');
+  assert.equal(diagnosticHostPath({ ...d, evidence: '' }), '/etc/nginx/sites-enabled/shop.conf');
+  assert.equal(diagnosticHostPath({ ...d, evidence: '', affected_paths: [] }), null);
+  assert.equal(helperEnrollmentNeeded([d]), false);
+  assert.equal(helperEnrollmentNeeded([{ ...d, hard_change: true, repair_eligible: false }]), false);
+  assert.equal(helperEnrollmentNeeded([{ ...d, hard_change: true, repair_eligible: true }]), true);
+});
+
+test('resolveAgentRef finds agents by id, name or hostname; agentRef prefers a unique name', () => {
+  const agents = [
+    { id: 'id-1', name: 'edge1', fqdn: 'edge1.sandbox.test' },
+    { id: 'id-2', name: 'edge2', fqdn: 'edge2.sandbox.test' },
+    { id: 'id-3', name: 'edge2', fqdn: 'other.sandbox.test' },
+  ];
+  assert.equal(resolveAgentRef(agents, 'id-2')?.id, 'id-2');
+  assert.equal(resolveAgentRef(agents, 'EDGE1')?.id, 'id-1');
+  assert.equal(resolveAgentRef(agents, 'other.sandbox.test.')?.id, 'id-3');
+  assert.equal(resolveAgentRef(agents, 'nope'), undefined);
+  assert.equal(resolveAgentRef(agents, null), undefined);
+  assert.equal(agentRef(agents[0], agents), 'edge1');
+  assert.equal(agentRef(agents[1], agents), 'id-2');
+});
+
+test('pending agents are named by the first label of their hostname, and approve links open the dialog', async () => {
+  const { pendingName, approveLink, secondsUntil } = await import('../src/lib/recovery-ui.ts');
+  assert.equal(pendingName({ name: '', fqdn: 'zz-onb-edge9.sandbox.test' }), 'zz-onb-edge9');
+  assert.equal(pendingName({ name: 'edge9', fqdn: 'x.test' }), 'edge9');
+  assert.equal(approveLink('a b'), '/agents?agent=a%20b&approve=1');
+  assert.equal(secondsUntil('2026-01-01T00:00:20Z', Date.parse('2026-01-01T00:00:00Z')), 20);
+  assert.equal(secondsUntil('2026-01-01T00:00:00Z', Date.parse('2026-01-01T00:00:20Z')), 0);
+  assert.equal(secondsUntil(undefined), null);
 });

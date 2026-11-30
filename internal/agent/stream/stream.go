@@ -143,6 +143,15 @@ type Client struct {
 	lastApplyFP    string
 	lastApplyClean bool
 	lastFullApply  time.Time
+	// lastSet is the most recent route set the orchestrator pushed, kept so it
+	// can be applied again after the built-in proxy was restarted (Reapply).
+	lastSet *proxymodel.IntentSet
+	// applyMu serializes applies: one runs per pushed set on the stream's read
+	// loop, and Reapply may ask for another from the proxy supervisor.
+	applyMu sync.Mutex
+	// proxyRestart is called for a "proxy_restart" event (operator asked to
+	// restart the built-in proxy). Nil ignores the event.
+	proxyRestart func()
 
 	// logPaths is the operator-configured proxy_log_paths allowlist (§9). An
 	// on-demand tail (§15) is refused unless its path is within this set, so a
@@ -159,6 +168,29 @@ type Client struct {
 	managedApply   ManagedApplier
 	certLoader     CertLoader
 	upgrades       UpgradeHandler
+}
+
+// WithProxyRestart wires the handler of the operator's "restart the proxy
+// now" request. It must not block the stream.
+func (c *Client) WithProxyRestart(fn func()) *Client {
+	c.proxyRestart = fn
+	return c
+}
+
+// Reapply applies the last pushed route set again, whether or not it changed.
+// A restarted built-in proxy starts without routes, and the change
+// suppression would otherwise skip an identical set. It reports false when
+// the orchestrator has not pushed a set yet (its next push fills the proxy).
+func (c *Client) Reapply(ctx context.Context) bool {
+	c.applyStateMu.Lock()
+	set := c.lastSet
+	c.lastApplyClean = false
+	c.applyStateMu.Unlock()
+	if set == nil {
+		return false
+	}
+	c.applyIntents(ctx, *set)
+	return true
 }
 
 // UpgradeHandler acts on an operator-requested self-update pushed down the
@@ -456,6 +488,12 @@ func (c *Client) handleEvent(ctx context.Context, eventType, data string) {
 			log.Printf("Stream: rejected repair request %q: %v", envelope.Request.OperationID, err)
 		}
 		c.syncRecoveryHealth()
+	case "proxy_restart":
+		if c.proxyRestart == nil {
+			log.Printf("Stream: ignoring proxy_restart (no built-in proxy to restart)")
+			return
+		}
+		c.proxyRestart()
 	case "upgrade":
 		if c.upgrades == nil {
 			log.Printf("Stream: ignoring upgrade request (self-update not wired)")
@@ -827,6 +865,12 @@ func (c *Client) sendLogChunk(ctx context.Context, sessionID, path string, ch lo
 // (which can self-ACME as a fallback, §7); file backends that hard-require the
 // cert will fail their own validate, attributed per-artifact.
 func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
+	c.applyMu.Lock()
+	defer c.applyMu.Unlock()
+	c.applyStateMu.Lock()
+	kept := set
+	c.lastSet = &kept
+	c.applyStateMu.Unlock()
 	desired := recovery.DesiredState{Recovery: proxy.RecoveryDesired{KeepCertHosts: append([]string(nil), set.CertKeep...)}, Bundles: recoveryBundles(set.Certs)}
 	if infoProvider, ok := c.caddy.(interface{ Info() proxy.Info }); ok {
 		desired.Classification.ProxyInfo = infoProvider.Info()

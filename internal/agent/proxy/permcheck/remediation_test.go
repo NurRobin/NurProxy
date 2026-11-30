@@ -36,9 +36,8 @@ func TestBuildRemediation_table(t *testing.T) {
 				"sudo chmod g+s /etc/nginx/sites-available",
 				"sudo chgrp -R nurproxy /etc/nginx/sites-enabled",
 				"sudo chmod g+s /etc/nginx/sites-enabled",
-				"echo 'nurproxy ALL=(root) NOPASSWD: /usr/sbin/nginx -t, /usr/sbin/nginx -s reload' | sudo tee /etc/sudoers.d/nurproxy-agent",
-				"sudo chmod 0440 /etc/sudoers.d/nurproxy-agent",
-				"sudo visudo -c",
+				"echo 'nurproxy ALL=(root) NOPASSWD: /usr/sbin/nginx -t, /usr/sbin/nginx -s reload' > \"$f\"",
+				"sudo visudo -cf \"$f\" && sudo install -m 0440 -o root -g root \"$f\" /etc/sudoers.d/nurproxy-agent",
 			},
 			wantNotContains: []string{"# note:"},
 		},
@@ -184,11 +183,12 @@ func TestBuildRemediation_sudoersInstallIsScopedAndValidated(t *testing.T) {
 	if strings.Contains(rem.SudoersLine, "ALL=(ALL)") || strings.Contains(rem.SudoersLine, "NOPASSWD: ALL") {
 		t.Fatalf("sudoers line must be scoped, not blanket: %q", rem.SudoersLine)
 	}
-	if !strings.Contains(cmds, "visudo -c") {
-		t.Fatalf("install must validate with visudo -c: %s", cmds)
+	// The file is checked before it lands in /etc/sudoers.d, never after.
+	if !strings.Contains(cmds, `sudo visudo -cf "$f" && sudo install -m 0440 -o root -g root "$f" /etc/sudoers.d/nurproxy-agent`) {
+		t.Fatalf("install must validate with visudo -cf before installing with mode 0440: %s", cmds)
 	}
-	if !strings.Contains(cmds, "chmod 0440 /etc/sudoers.d/nurproxy-agent") {
-		t.Fatalf("install must lock down the drop-in file mode: %s", cmds)
+	if strings.Contains(cmds, "tee /etc/sudoers.d") {
+		t.Fatalf("the drop-in must not be written before visudo accepts it: %s", cmds)
 	}
 }
 
@@ -268,7 +268,7 @@ func TestBuildRemediation_systemdNonRoot(t *testing.T) {
 		"mkdir -p /etc/systemd/system/nurproxy-agent.service.d", // .service appended
 		"sudo groupadd -f nurproxy",
 		"sudo chgrp -R nurproxy /etc/nginx/sites-available",
-		"sudo tee /etc/sudoers.d/nurproxy-agent",
+		"install -m 0440 -o root -g root \"$f\" /etc/sudoers.d/nurproxy-agent",
 	} {
 		if !strings.Contains(all, want) {
 			t.Errorf("non-root systemd remediation missing %q\n%s", want, all)

@@ -1,0 +1,162 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { adoptZonePreselection, agentInstallCommand, agentInstallInvalid, existingManagedDirs, existingPermBlock, firstLabel, fqdnInZone, fqdnTaken, localHostname, proxyBinary, shellQuote } from '../src/lib/install.ts';
+
+test('existingManagedDirs mirrors the agent layouts and never returns the whole config root', () => {
+  const cases: [string, string, string[]][] = [
+    ['nginx', '/etc/nginx', ['/etc/nginx/sites-available', '/etc/nginx/sites-enabled']],
+    ['nginx', '/etc/nginx/', ['/etc/nginx/sites-available', '/etc/nginx/sites-enabled']],
+    ['nginx', '/etc/nginx/sites-available', ['/etc/nginx/sites-available', '/etc/nginx/sites-enabled']],
+    ['nginx', '/etc/nginx/sites-enabled', ['/etc/nginx/sites-available', '/etc/nginx/sites-enabled']],
+    ['nginx', '/etc/nginx/conf.d', ['/etc/nginx/conf.d']],
+    ['apache', '/etc/httpd', ['/etc/httpd/conf.d']],
+    ['apache', '/etc/apache2', ['/etc/apache2/sites-available', '/etc/apache2/sites-enabled']],
+    ['nginx', '', ['/etc/nginx/sites-available', '/etc/nginx/sites-enabled']],
+    ['caddy', '/etc/caddy', ['/etc/caddy']],
+  ];
+  for (const [kind, dir, want] of cases) assert.deepEqual(existingManagedDirs(kind, dir), want, `${kind} ${dir}`);
+});
+
+test('existingPermBlock checks the sudoers line with visudo before installing it', () => {
+  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: '/usr/sbin/nginx -t', reloadCmd: '/usr/sbin/nginx -s reload', user: 'nurproxy' });
+  assert.match(block, /printf '%s\\n' 'nurproxy ALL=\(root\) NOPASSWD: \/usr\/sbin\/nginx -t, \/usr\/sbin\/nginx -s reload' > "\$f"/);
+  assert.match(block, /sudo visudo -cf "\$f" && sudo install -m 0440 -o root -g root "\$f" \/etc\/sudoers.d\/nurproxy-agent/);
+  assert.doesNotMatch(block, /chgrp -R/);
+  assert.doesNotMatch(block, /chgrp nurproxy \/etc\/nginx( |$)/m);
+  assert.doesNotMatch(block, /\| sudo tee \/etc\/sudoers/);
+});
+
+test('existingPermBlock resolves bare binaries on the host and drops a leading sudo', () => {
+  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: 'nginx -t', reloadCmd: 'sudo nginx -s reload' });
+  assert.ok(block.includes(`printf '%s\\n' 'nurproxy ALL=(root) NOPASSWD: '"$(command -v nginx)"' -t, '"$(command -v nginx)"' -s reload' > "$f"`), block);
+});
+
+test('existingPermBlock without commands only grants the directories', () => {
+  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx/conf.d', testCmd: '', reloadCmd: ' ' });
+  assert.doesNotMatch(block, /sudoers/);
+  assert.match(block, /sudo chgrp nurproxy \/etc\/nginx\/conf.d$/m);
+});
+
+test('proxyBinary prefers the detected path only when it is the same binary', () => {
+  assert.equal(proxyBinary('nginx', '/usr/local/sbin/nginx'), '/usr/local/sbin/nginx');
+  assert.equal(proxyBinary('nginx', undefined), '/usr/sbin/nginx');
+  assert.equal(proxyBinary('nginx', 'nginx'), '/usr/sbin/nginx');
+  assert.equal(proxyBinary('apache', '/usr/sbin/apache2'), '/usr/sbin/apachectl');
+  assert.equal(proxyBinary('caddy', '/usr/bin/caddy'), '/usr/bin/caddy');
+});
+
+test('localHostname flags loopback orchestrator URLs only', () => {
+  assert.equal(localHostname('http://localhost:8080'), 'localhost');
+  assert.equal(localHostname('http://127.0.0.1:8080'), '127.0.0.1');
+  assert.equal(localHostname('https://proxy.example.com'), null);
+  assert.equal(localHostname('not a url'), null);
+});
+
+test('firstLabel gives the short agent name', () => {
+  const cases: [string, string][] = [
+    ['edge9.sandbox.test', 'edge9'],
+    ['Edge1.Example.com.', 'edge1'],
+    ['localhost', 'localhost'],
+    ['  ', ''],
+  ];
+  for (const [input, want] of cases) assert.equal(firstLabel(input), want, input);
+});
+
+test('fqdnInZone matches the apex and names below it, not look-alikes', () => {
+  const cases: [string, string, boolean][] = [
+    ['edge1.sandbox.test', 'sandbox.test', true],
+    ['sandbox.test', 'sandbox.test', true],
+    ['EDGE1.SANDBOX.TEST.', 'sandbox.test', true],
+    ['edge9.local', 'sandbox.test', false],
+    ['edge1.notsandbox.test', 'sandbox.test', false],
+    ['', 'sandbox.test', false],
+  ];
+  for (const [host, zone, want] of cases) assert.equal(fqdnInZone(host, zone), want, `${host} in ${zone}`);
+});
+
+test('adoptZonePreselection picks containing zones, else the only zone', () => {
+  const zones = [{ id: 'z1', name: 'sandbox.test' }, { id: 'z2', name: 'other.test' }];
+  assert.deepEqual([...adoptZonePreselection('edge1.sandbox.test', zones)], ['z1']);
+  assert.deepEqual([...adoptZonePreselection('edge9.local', zones)], []);
+  assert.deepEqual([...adoptZonePreselection('edge9.local', [zones[0]])], ['z1']);
+});
+
+test('fqdnTaken ignores pending agents and the agent being edited', () => {
+  const agents = [
+    { id: 'a1', fqdn: 'edge1.sandbox.test', status: 'adopted' },
+    { id: 'a2', fqdn: 'edge2.sandbox.test', status: 'pending' },
+  ];
+  assert.equal(fqdnTaken('EDGE1.sandbox.test', agents), true);
+  assert.equal(fqdnTaken('edge1.sandbox.test', agents, 'a1'), false);
+  assert.equal(fqdnTaken('edge2.sandbox.test', agents), false);
+  assert.equal(fqdnTaken('', agents), false);
+});
+
+test('shellQuote leaves plain words alone and quotes everything else', () => {
+  const cases: [string, string][] = [
+    ['edge1.example.com', 'edge1.example.com'],
+    ['https://np.example.com:8443/x', 'https://np.example.com:8443/x'],
+    ['edge 1', "'edge 1'"],
+    ['a;rm -rf /', "'a;rm -rf /'"],
+    ['$(id)', "'$(id)'"],
+    ["it's", "'it'\\''s'"],
+    ['', "''"],
+  ];
+  for (const [input, want] of cases) assert.equal(shellQuote(input), want, input);
+});
+
+test('existingPermBlock keeps quotes and shell syntax in a command literal', () => {
+  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: "/usr/sbin/nginx -t -g 'daemon off;'", reloadCmd: 'nginx -s reload; $(id)', user: 'np-user' });
+  const printf = block.split('\n').find((l) => l.startsWith('printf'))!;
+  // The inner apostrophes are closed and reopened, so the word never ends early.
+  assert.ok(printf.includes(`-g '\\''daemon off;'\\'', `), printf);
+  // `$(id)` stays inside single quotes: text for sudoers, not a command for the shell.
+  assert.ok(printf.includes(`' -s reload; $(id)' > "$f"`), printf);
+  assert.match(block, /^sudo usermod -aG nurproxy np-user$/m);
+});
+
+test('existingPermBlock escapes what sudoers reads as its own syntax in arguments', () => {
+  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: '/usr/sbin/nginx -t -c /etc/nginx/a=b,c.conf', reloadCmd: '' });
+  assert.ok(block.includes('-c /etc/nginx/a\\=b\\,c.conf'), block);
+});
+
+test('existingPermBlock quotes a config directory with a space', () => {
+  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/my nginx/conf.d', testCmd: '', reloadCmd: '' });
+  assert.match(block, /^sudo chgrp nurproxy '\/etc\/my nginx\/conf.d'$/m);
+});
+
+test('agentInstallCommand quotes what was typed and keeps the placeholders bare', () => {
+  assert.match(agentInstallCommand('https://np.example.com', 'edge1.example.com'), /--orchestrator https:\/\/np\.example\.com \\\n {2}--fqdn edge1\.example\.com$/);
+  assert.match(agentInstallCommand('https://np.example.com', 'edge1; reboot'), /--fqdn 'edge1; reboot'$/);
+  assert.match(agentInstallCommand('', ''), /--orchestrator <ORCHESTRATOR_URL> \\\n {2}--fqdn <EDGE_FQDN>$/);
+});
+
+test('agentInstallInvalid names the input that cannot work', () => {
+  const cases: [string, string, ReturnType<typeof agentInstallInvalid>][] = [
+    ['https://np.example.com', 'edge1.example.com', null],
+    ['http://10.0.0.2:8080', 'Edge1.Example.com.', null],
+    ['', '', null],
+    ['np.example.com', 'edge1.example.com', 'url'],
+    ['ftp://np.example.com', 'edge1.example.com', 'url'],
+    ['https://np.example.com; id', 'edge1.example.com', 'url'],
+    ['https://np.example.com', 'edge 1.example.com', 'fqdn'],
+    ['https://np.example.com', 'edge1.example.com;id', 'fqdn'],
+    ['https://np.example.com', 'https://edge1.example.com', 'fqdn'],
+    ['https://np.example.com', '-edge.example.com', 'fqdn'],
+  ];
+  for (const [url, fqdn, want] of cases) assert.equal(agentInstallInvalid(url, fqdn), want, `${url} | ${fqdn}`);
+});
+
+test('existingPermBlock writes no sudoers line for a user or binary sudoers would parse', () => {
+  const cases = [
+    { user: 'x ALL=(ALL) NOPASSWD: ALL', testCmd: '/usr/sbin/nginx -t' },
+    { user: 'np user', testCmd: '/usr/sbin/nginx -t' },
+    { user: 'nurproxy', testCmd: '/usr/sbin/nginx,ALL -t' },
+    { user: 'nurproxy', testCmd: 'ngi:nx -t' },
+  ];
+  for (const c of cases) {
+    const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: c.testCmd, reloadCmd: '', user: c.user });
+    assert.ok(!block.includes('printf'), JSON.stringify(c));
+    assert.match(block, /^sudo chgrp nurproxy /m);
+  }
+});

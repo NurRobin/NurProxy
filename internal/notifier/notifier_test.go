@@ -91,3 +91,49 @@ func TestDispatcher_publishNeverBlocksOnFullQueue(t *testing.T) {
 		t.Fatal("Publish blocked on a full queue")
 	}
 }
+
+func TestActionAllowed(t *testing.T) {
+	tests := []struct {
+		name   string
+		filter []string
+		action string
+		want   bool
+	}{
+		{"default includes agent offline", nil, "status_change", true},
+		{"default includes failover", nil, "failover_all_down", true},
+		{"default includes dns failures", nil, "dns_create_failed", true},
+		{"default includes artifact drift", nil, "drifted", true},
+		{"default includes upgrade failure", nil, "upgrade_failed", true},
+		{"default skips routine apply", nil, "apply", false},
+		{"none marker delivers nothing", []string{NoEvents}, "status_change", false},
+		{"custom list", []string{"renewed"}, "renewed", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := New(&captureSink{}, func() []string { return tt.filter }, nil)
+			if got := d.actionAllowed(tt.action); got != tt.want {
+				t.Errorf("actionAllowed(%q) = %v, want %v", tt.action, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDispatcher_enrichBeforeDelivery(t *testing.T) {
+	sink := &captureSink{}
+	d := New(sink, nil, nil).WithEnrich(func(ev *Event) {
+		if ev.EntityType == "agent" && ev.EntityID == "1f63" {
+			ev.EntityName = "edge2"
+			ev.Link = "https://np.example.com/agents?agent=edge2"
+		}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d.Start(ctx)
+
+	d.Publish(Event{Action: "status_change", EntityType: "agent", EntityID: "1f63", Details: "marked offline"})
+	waitFor(t, func() bool { return len(sink.list()) >= 1 })
+	got := sink.list()[0]
+	if got.EntityName != "edge2" || got.Link == "" {
+		t.Errorf("delivered = %+v, want name and link filled in", got)
+	}
+}

@@ -17,6 +17,7 @@
 package logging
 
 import (
+	"io"
 	"log"
 	"log/slog"
 	"os"
@@ -34,10 +35,16 @@ import (
 // component is added as a stable attribute on every record (e.g. "orchestrator"
 // or "agent") so mixed log streams stay attributable.
 func Setup(component string) *slog.Logger {
+	return SetupTo(component, os.Stderr)
+}
+
+// SetupTo is Setup with an explicit destination instead of stderr, for example
+// an io.MultiWriter of stderr and a log file the dashboard can tail.
+func SetupTo(component string, w io.Writer) *slog.Logger {
 	level := levelFromEnv(os.Getenv("NP_LOG_LEVEL"))
 	json := strings.ToLower(strings.TrimSpace(os.Getenv("NP_LOG_FORMAT"))) == "json"
 
-	logger := slog.New(withComponent(newHandler(json, level), component))
+	logger := slog.New(withComponent(newHandler(w, json, level), component))
 
 	// Install logger for slog's top-level functions. This honors NP_LOG_LEVEL
 	// for all native slog calls.
@@ -50,7 +57,7 @@ func Setup(component string) *slog.Logger {
 	// and errors). To avoid that, route log.Default through an UNFILTERED handler
 	// (LevelDebug) so legacy lines always emit regardless of NP_LOG_LEVEL, while
 	// native slog above keeps its level filtering.
-	bridge := slog.New(withComponent(newHandler(json, slog.LevelDebug), component))
+	bridge := slog.New(withComponent(newHandler(w, json, slog.LevelDebug), component))
 	log.SetOutput(slog.NewLogLogger(bridge.Handler(), slog.LevelInfo).Writer())
 	log.SetFlags(0) // slog adds its own timestamp; avoid a duplicate from log.
 	log.SetPrefix("")
@@ -58,13 +65,13 @@ func Setup(component string) *slog.Logger {
 	return logger
 }
 
-// newHandler builds a text or JSON handler writing to stderr at the given level.
-func newHandler(json bool, level slog.Level) slog.Handler {
+// newHandler builds a text or JSON handler writing to w at the given level.
+func newHandler(w io.Writer, json bool, level slog.Level) slog.Handler {
 	opts := &slog.HandlerOptions{Level: level}
 	if json {
-		return slog.NewJSONHandler(os.Stderr, opts)
+		return slog.NewJSONHandler(w, opts)
 	}
-	return slog.NewTextHandler(os.Stderr, opts)
+	return slog.NewTextHandler(w, opts)
 }
 
 // withComponent attaches the component attribute to a handler when non-empty.

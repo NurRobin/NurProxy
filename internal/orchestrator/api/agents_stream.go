@@ -307,7 +307,9 @@ func (s *Server) storeArtifactReport(r *http.Request, agentID string, rep *proxy
 	}
 
 	prevVersion := existing.LiveVersion
-	ver, aErr := s.db.AppendConfigArtifactVersion(rep.ArtifactID, rep.Content, models.ArtifactSourceGenerated, "agent:"+agentID, "apply")
+	// An ACK reports what the host now runs; it never changes who owns the
+	// artifact. A manual (pinned) artifact stays manual.
+	ver, aErr := s.db.AppendConfigArtifactVersion(rep.ArtifactID, rep.Content, existing.Source, "agent:"+agentID, "apply")
 	if aErr != nil {
 		log.Printf("ack: failed to append artifact %s version: %v", rep.ArtifactID, aErr)
 		return

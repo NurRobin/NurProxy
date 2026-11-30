@@ -26,8 +26,14 @@ type Event struct {
 	// Actor is who triggered it; Source the channel (ui/api/mcp/agent/system).
 	Actor  string `json:"actor,omitempty"`
 	Source string `json:"source,omitempty"`
+	// EntityName is the subject as a person knows it (agent name, domain
+	// FQDN), filled in by the dispatcher's resolver; empty when unknown.
+	EntityName string `json:"entity_name,omitempty"`
 	// Details is the human-readable description.
 	Details string `json:"details,omitempty"`
+	// Link points at the subject in the dashboard; empty when no dashboard
+	// URL is known.
+	Link string `json:"link,omitempty"`
 	// Time is when the event happened (UTC).
 	Time time.Time `json:"time"`
 }
@@ -46,12 +52,23 @@ type Sink interface {
 // wants to hear about, WITHOUT the high-frequency routine noise (apply,
 // heartbeat-driven status flaps would drown a chat channel). Keep this list
 // boring: adding a noisy action here spams every default-configured webhook.
+//
+// status_change covers an agent going offline and coming back; failover and
+// DNS/route failures are included because they are exactly the events an
+// operator who is not looking at the dashboard needs to hear about.
 var DefaultEvents = []string{
-	"renewed", "renew_failed", "issue_failed",
+	"status_change", "failover", "failover_all_down", "upgrade_failed",
+	"cert_issued", "renewed", "renew_failed", "issue_failed",
 	"cert_rate_limited", "cert_ca_unreachable",
-	"apply_failed", "drift_detected",
-	"adopt", "delete", "dns_takeover",
+	"dns_create_failed", "dns_update_failed", "dns_takeover",
+	"apply_failed", "route_push_failed", "drift_detected", "drifted",
+	"adopt", "delete",
 }
+
+// NoEvents is the stored filter value meaning "deliver nothing". An empty
+// filter falls back to DefaultEvents, so switching every event off needs an
+// explicit marker; it matches no real action.
+const NoEvents = "none"
 
 // queueSize bounds the in-memory event buffer. A burst beyond it drops the
 // OLDEST queued events (the newest state is the interesting one) — an
@@ -67,6 +84,9 @@ type Dispatcher struct {
 	// DefaultEvents), so settings changes take effect without a restart.
 	filter func() []string
 	logger *slog.Logger
+	// enrich fills in EntityName and Link before delivery; nil leaves events
+	// as published.
+	enrich func(*Event)
 
 	mu     sync.Mutex
 	queue  chan Event
@@ -88,6 +108,14 @@ func New(sink Sink, filter func() []string, logger *slog.Logger) *Dispatcher {
 	}
 }
 
+// WithEnrich sets a resolver that fills in an event's EntityName and Link right
+// before delivery, off the publishing goroutine (it may query the database).
+// Returns the receiver for chaining.
+func (d *Dispatcher) WithEnrich(fn func(*Event)) *Dispatcher {
+	d.enrich = fn
+	return d
+}
+
 // Start launches the delivery worker until ctx is done.
 func (d *Dispatcher) Start(ctx context.Context) {
 	go func() {
@@ -99,6 +127,9 @@ func (d *Dispatcher) Start(ctx context.Context) {
 				// Per-event delivery timeout; the sink implements its own retries
 				// within it. A failure is logged and the event dropped — delivery
 				// is best-effort and must never wedge the queue.
+				if d.enrich != nil {
+					d.enrich(&ev)
+				}
 				dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 				if err := d.sink.Notify(dctx, ev); err != nil {
 					d.logger.WarnContext(ctx, "notifier: delivery failed (event dropped)",

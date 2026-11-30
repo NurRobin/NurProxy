@@ -153,13 +153,69 @@ func TestDiscoveryRunImportAndResync(t *testing.T) {
 		t.Fatalf("import result = %+v", imp)
 	}
 
-	// Importing the same machine again, even under another agent, is skipped.
-	w = call("POST", "/api/v1/agents/agent-2/servers/import", map[string]any{
+	// Importing the same machine again under the same agent is skipped.
+	w = call("POST", "/api/v1/agents/agent-1/servers/import", map[string]any{
 		"source_id": src.ID, "items": []map[string]string{{"external_id": "pve/n1/qemu/101"}},
 	})
 	imp = decode[discoverysvc.ImportResult](t, w)
 	if w.code != http.StatusOK || len(imp.Created) != 0 || len(imp.Skipped) != 1 {
 		t.Fatalf("duplicate import: %d %+v", w.code, imp)
+	}
+
+	// A name that already exists on the agent, or twice in one import, is
+	// refused for the whole request, naming every such row.
+	if err := database.CreateServer(&models.Server{ID: "srv-manual", AgentID: "agent-1", Name: "Manual", Address: "10.0.0.88"}); err != nil {
+		t.Fatal(err)
+	}
+	nameTests := []struct {
+		name          string
+		items         []map[string]string
+		wantConflicts []discoverysvc.NameConflict
+	}{
+		{
+			name:          "name of an existing server, any case",
+			items:         []map[string]string{{"external_id": "pve/n1/qemu/102", "name": " manual "}},
+			wantConflicts: []discoverysvc.NameConflict{{ExternalID: "pve/n1/qemu/102", Name: "manual"}},
+		},
+		{
+			name:          "name of an earlier import",
+			items:         []map[string]string{{"external_id": "pve/n1/qemu/102", "name": "desktop"}},
+			wantConflicts: []discoverysvc.NameConflict{{ExternalID: "pve/n1/qemu/102", Name: "desktop"}},
+		},
+	}
+	for _, tc := range nameTests {
+		before := len(mustServers(t, database, "agent-1"))
+		w = call("POST", "/api/v1/agents/agent-1/servers/import", map[string]any{"source_id": src.ID, "items": tc.items})
+		got := decode[struct {
+			Reason    string                      `json:"reason"`
+			Conflicts []discoverysvc.NameConflict `json:"conflicts"`
+		}](t, w)
+		if w.code != http.StatusConflict || got.Reason != serverNameTaken || len(got.Conflicts) != len(tc.wantConflicts) || got.Conflicts[0] != tc.wantConflicts[0] {
+			t.Fatalf("%s: %d %s", tc.name, w.code, w.body)
+		}
+		if after := len(mustServers(t, database, "agent-1")); after != before {
+			t.Fatalf("%s: a refused import created %d servers", tc.name, after-before)
+		}
+	}
+
+	if err := database.DeleteServer("srv-manual"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Another agent (e.g. a failover edge) gets its own server for the machine,
+	// and the view lists both imports.
+	w = call("POST", "/api/v1/agents/agent-2/servers/import", map[string]any{
+		"source_id": src.ID, "items": []map[string]string{{"external_id": "pve/n1/qemu/101"}},
+	})
+	imp = decode[discoverysvc.ImportResult](t, w)
+	if w.code != http.StatusCreated || len(imp.Created) != 1 || imp.Created[0].AgentID != "agent-2" {
+		t.Fatalf("import under a second agent: %d %+v", w.code, imp)
+	}
+	w = call("GET", "/api/v1/discovery/sources/"+src.ID+"/candidates", nil)
+	for _, c := range decode[discoverysvc.View](t, w).Candidates {
+		if c.ExternalID == "pve/n1/qemu/101" && len(c.Imports) != 2 {
+			t.Fatalf("imports of web = %+v, want one per agent", c.Imports)
+		}
 	}
 
 	// Imported servers stay editable.
@@ -169,7 +225,7 @@ func TestDiscoveryRunImportAndResync(t *testing.T) {
 			webID = s.ID
 		}
 	}
-	w = call("PUT", "/api/v1/servers/"+webID, map[string]string{"address": "192.168.1.21:8080", "name": "web-renamed"})
+	w = call("PUT", "/api/v1/servers/"+webID, map[string]string{"address": "192.168.1.121", "name": "web-renamed"})
 	if w.code != http.StatusOK {
 		t.Fatalf("edit imported server: %d %s", w.code, w.body)
 	}
@@ -224,7 +280,7 @@ func TestDiscoveryRunImportAndResync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if web.ExternalID != "pve/n2/qemu/101" || web.DiscoveryMissingSince != nil || web.Name != "web-renamed" || web.Address != "192.168.1.21:8080" {
+	if web.ExternalID != "pve/n2/qemu/101" || web.DiscoveryMissingSince != nil || web.Name != "web-renamed" || web.Address != "192.168.1.121" {
 		t.Fatalf("moved server = %+v; want the new node, not missing, operator edits kept", web)
 	}
 

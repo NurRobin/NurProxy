@@ -1,30 +1,53 @@
 import { useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
+import { ArrowDown, ArrowUp, ArrowUpDown, CloudOff, ExternalLink } from 'lucide-react';
 import { api } from '../lib/api';
 import type { Agent, Domain, Server, Zone } from '../lib/types';
 import { formatRelativeTime, domainFqdn } from '../lib/utils';
-import { usePolling } from '../lib/usePolling';
-import StatusBadge from '../components/StatusBadge';
+import { usePolling, useTick } from '../lib/usePolling';
+import { useAttention } from '../lib/attention';
+import { domainServing, domainUrgency, effectiveDomainStatus } from '../lib/status';
+import StatusBadge, { AttentionChips } from '../components/StatusBadge';
 import { buttonClass } from '../components/button-styles';
+import LoadError, { LoadErrorText } from '../components/LoadError';
 
-interface ServerWithAgent extends Server { agentName: string }
+interface ServerWithAgent extends Server { agentName: string; agentId: string }
 type SortKey = 'fqdn' | 'target' | 'agent' | 'status' | 'synced';
 
-function SortHeader({ label, sortKey, current, dir, onSort, right }: {
-  label: string; sortKey: SortKey; current: SortKey; dir: 1 | -1; onSort: (k: SortKey) => void; right?: boolean;
+function SortHeader({ label, sortKey, current, dir, onSort, right, wide }: {
+  label: string; sortKey: SortKey; current: SortKey; dir: 1 | -1; onSort: (k: SortKey) => void; right?: boolean; wide?: boolean;
 }) {
+  const active = current === sortKey;
+  const Icon = !active ? ArrowUpDown : dir === 1 ? ArrowUp : ArrowDown;
   return (
-    <th className={`px-4 py-2.5 font-semibold ${right ? 'text-right' : ''}`}>
-      <button onClick={() => onSort(sortKey)} className="inline-flex items-center gap-1 hover:text-fg">
+    <th
+      scope="col"
+      aria-sort={active ? (dir === 1 ? 'ascending' : 'descending') : 'none'}
+      className={`px-4 py-2 font-medium ${right ? 'text-right' : ''} ${wide ? 'hidden sm:table-cell' : ''}`}
+    >
+      <button onClick={() => onSort(sortKey)} className={`inline-flex items-center gap-1 rounded hover:text-fg ${active ? 'text-fg' : ''}`}>
         {label}
-        {current === sortKey && <span className="text-[10px]">{dir === 1 ? '▲' : '▼'}</span>}
+        <Icon aria-hidden="true" className={`h-3 w-3 ${active ? '' : 'opacity-60'}`} />
       </button>
     </th>
   );
 }
 
-const count = (arr: { status: string }[], s: string) => arr.filter((x) => x.status === s).length;
+
+/**
+ * host:port for a domain's upstream. Server addresses may already carry a port
+ * ("10.0.0.5:8080"); then the domain's port is not appended a second time.
+ * Bare IPv6 addresses get brackets.
+ */
+function formatTarget(address: string | undefined, port: number) {
+  if (!address) return `:${port}`;
+  const colons = (address.match(/:/g) ?? []).length;
+  const hasPort = address.startsWith('[') ? address.includes(']:') : colons === 1;
+  if (hasPort) return address;
+  return colons > 1 && !address.startsWith('[') ? `[${address}]:${port}` : `${address}:${port}`;
+}
+
 
 export default function SpreadsheetOverview() {
   const { t } = useTranslation();
@@ -33,7 +56,13 @@ export default function SpreadsheetOverview() {
   const [zones, setZones] = useState<Zone[]>([]);
   const [allServers, setAllServers] = useState<ServerWithAgent[]>([]);
   const [loaded, setLoaded] = useState(false);
-  const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: 'fqdn', dir: 1 });
+  const [lastOk, setLastOk] = useState<string | null>(null);
+  const [failing, setFailing] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const { attention } = useAttention();
+  useTick(failing ? 5000 : 30000);
+  // Most urgent first by default, so a problem never hides in the middle of a long list.
+  const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: 'status', dir: 1 });
 
   const fetchData = useCallback(async () => {
     try {
@@ -41,12 +70,18 @@ export default function SpreadsheetOverview() {
       setDomains(d); setAgents(a); setZones(z);
       const managed = a.filter((ag) => ag.status === 'adopted' || ag.status === 'offline');
       const entries = await Promise.all(managed.map(async (ag) => {
-        try { return (await api.listServers(ag.id)).map((s) => ({ ...s, agentName: ag.name })); }
+        try { return (await api.listServers(ag.id)).map((s) => ({ ...s, agentName: ag.name, agentId: ag.id })); }
         catch { return [] as ServerWithAgent[]; }
       }));
       setAllServers(entries.flat());
-    } catch { /* surfaced elsewhere */ }
-    finally { setLoaded(true); }
+      setLastOk(new Date().toISOString());
+      setFailing(false);
+      setError(null);
+    } catch (err) {
+      // Keep the last rows but say they are old; never let them pass for live data.
+      setFailing(true);
+      setError(err);
+    } finally { setLoaded(true); }
   }, []);
 
   usePolling(fetchData, 30000);
@@ -54,58 +89,102 @@ export default function SpreadsheetOverview() {
   const zoneName = (id: string) => zones.find((z) => z.id === id)?.name ?? '';
   const srvOf = (id: string) => allServers.find((s) => s.id === id);
   const fqdn = (d: Domain) => domainFqdn(d.subdomain, zoneName(d.zone_id));
-  const target = (d: Domain) => { const s = srvOf(d.server_id); return s ? `${s.address}:${d.port}` : `:${d.port}`; };
+  const target = (d: Domain) => (d.cert_only ? t('domains.modeCertOnly') : formatTarget(srvOf(d.server_id)?.address, d.port));
+  const agentOfServer = (sid: string) => agents.find((a) => a.id === srvOf(sid)?.agentId);
+  const serving = (d: Domain) => domainServing(d, agentOfServer);
+  const shown = (d: Domain) => effectiveDomainStatus(d, serving(d));
 
   const val = (d: Domain, k: SortKey): string => {
     switch (k) {
       case 'fqdn': return fqdn(d);
       case 'target': return target(d);
       case 'agent': return srvOf(d.server_id)?.agentName ?? '';
-      case 'status': return d.status;
+      case 'status': return String(domainUrgency(shown(d)));
       case 'synced': return d.last_synced ?? '';
     }
   };
-  const rows = [...domains].sort((a, b) => val(a, sort.key).localeCompare(val(b, sort.key)) * sort.dir);
+  const byName = (a: Domain, b: Domain) => fqdn(a).localeCompare(fqdn(b), undefined, { numeric: true });
+  const rows = [...domains].sort((a, b) => (val(a, sort.key).localeCompare(val(b, sort.key), undefined, { numeric: true }) * sort.dir) || byName(a, b));
   const toggleSort = (k: SortKey) => setSort((s) => (s.key === k ? { key: k, dir: (s.dir * -1) as 1 | -1 } : { key: k, dir: 1 }));
-  const th = (k: SortKey, label: string, right?: boolean) => (
-    <SortHeader label={label} sortKey={k} current={sort.key} dir={sort.dir} onSort={toggleSort} right={right} />
+  // `wide` columns only show from sm up; on phones their values move under the domain name.
+  const th = (k: SortKey, label: string, opts?: { right?: boolean; wide?: boolean }) => (
+    <SortHeader label={label} sortKey={k} current={sort.key} dir={sort.dir} onSort={toggleSort} right={opts?.right} wide={opts?.wide} />
   );
 
   if (!loaded) return <div className="py-12 text-center text-sm text-fg-muted">{t('common.loading')}</div>;
 
+  if (!lastOk) {
+    return <LoadError error={error} onRetry={() => void fetchData()} what={t('nav.domains')} />;
+  }
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-sm text-fg-muted">
-          <span className="font-medium text-fg">{t('counts.agents', { count: agents.length })}</span> ·{' '}
-          <span className="font-medium text-fg">{t('counts.domains', { count: domains.length })}</span> ·{' '}
-          {count(domains, 'active')} {t('status.active')}{count(domains, 'error') > 0 && <span className="text-danger-fg"> · {count(domains, 'error')} {t('status.error')}</span>}
-        </p>
-        <Link to="/domains" className={buttonClass('primary', 'sm')}>{t('domains.manageDomains')}</Link>
+        {failing ? (
+          <p role="status" className="inline-flex items-center gap-2 text-sm font-medium text-fg-muted">
+            <CloudOff aria-hidden="true" className="h-4 w-4 flex-shrink-0" />
+            <LoadErrorText error={error} /> · {t('attention.lastUpdate', { time: formatRelativeTime(lastOk) })}
+          </p>
+        ) : (
+          <p className="text-sm font-medium text-fg">
+            {t('counts.agents', { count: agents.length })} · {t('counts.domains', { count: domains.length })} · {t('spreadsheet.active', { count: domains.filter((d) => shown(d) === 'active' || shown(d) === 'not_applied').length })}
+          </p>
+        )}
+        <Link to="/domains" className={buttonClass('primary', 'sm')}>{t('nav.domains')}</Link>
       </div>
+      <AttentionChips attention={attention} dim={failing} />
 
       {domains.length === 0 ? (
         <div className="rounded-xl border border-dashed border-border py-12 text-center text-sm text-fg-muted">{t('domains.noneYet')}</div>
       ) : (
-        <div className="overflow-x-auto rounded-xl border border-border bg-surface shadow-card">
-          <table className="w-full text-left text-sm">
-            <thead className="border-b border-border text-xs uppercase tracking-wide text-fg-faint">
+        <div className={`overflow-x-auto rounded-xl border border-border bg-surface shadow-card ${failing ? 'opacity-60' : ''}`}>
+          <table className="w-full table-fixed text-left text-sm sm:min-w-[40rem]">
+            <colgroup>
+              <col className="w-[68%] sm:w-[32%]" />
+              <col className="hidden w-[22%] sm:table-column" />
+              <col className="hidden w-[14%] sm:table-column" />
+              <col className="w-[32%] sm:w-[16%]" />
+              <col className="hidden w-[16%] sm:table-column" />
+            </colgroup>
+            <thead className="border-b border-border text-xs text-fg-muted">
               <tr>
                 {th('fqdn', t('domains.colDomain'))}
-                {th('target', t('domains.colTarget'))}
-                {th('agent', t('domains.colAgent'))}
+                {th('target', t('domains.colTarget'), { wide: true })}
+                {th('agent', t('domains.colAgent'), { wide: true })}
                 {th('status', t('domains.colStatus'))}
-                {th('synced', t('domains.colSynced'), true)}
+                {th('synced', t('domains.colSynced'), { right: true, wide: true })}
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
               {rows.map((d) => (
-                <tr key={d.id} className="transition-colors hover:bg-surface-2">
-                  <td className="px-4 py-2.5 font-medium text-fg">{fqdn(d)}</td>
-                  <td className="px-4 py-2.5 font-mono text-xs text-fg-muted">{target(d)}</td>
-                  <td className="px-4 py-2.5 text-fg-muted">{srvOf(d.server_id)?.agentName ?? '—'}</td>
-                  <td className="px-4 py-2.5"><StatusBadge status={d.status} /></td>
-                  <td className="px-4 py-2.5 text-right text-xs text-fg-faint">{d.last_synced ? formatRelativeTime(d.last_synced) : t('time.neverLower')}</td>
+                <tr key={d.id}>
+                  <td className="truncate px-4 py-2 font-medium text-fg">
+                    <span className="inline-flex max-w-full items-center gap-1.5">
+                      <Link to={`/domains?edit=${encodeURIComponent(d.id)}`} className="truncate rounded hover:text-accent hover:underline">
+                        {fqdn(d)}
+                      </Link>
+                      <a
+                        href={`https://${fqdn(d)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={t('spreadsheet.openSite', { fqdn: fqdn(d) })}
+                        aria-label={t('spreadsheet.openSite', { fqdn: fqdn(d) })}
+                        className="flex-shrink-0 rounded p-0.5 text-fg-muted hover:text-accent"
+                      >
+                        <ExternalLink aria-hidden="true" className="h-3.5 w-3.5" />
+                      </a>
+                    </span>
+                    <span className="mt-0.5 block truncate font-mono text-xs font-normal text-fg-muted sm:hidden">
+                      {target(d)} · {srvOf(d.server_id)?.agentName ?? '—'}
+                    </span>
+                  </td>
+                  <td className="hidden truncate px-4 py-2 font-mono text-[13px] text-fg-muted sm:table-cell" title={target(d)}>{target(d)}</td>
+                  <td className="hidden truncate px-4 py-2 text-fg-muted sm:table-cell">{srvOf(d.server_id)?.agentName ?? '—'}</td>
+                  <td className="px-4 py-2">
+                    <StatusBadge status={shown(d)} />
+                    {serving(d) !== 'served' && <span className="mt-0.5 block text-xs font-medium text-danger-fg">{t(serving(d) === 'proxy_down' ? 'attention.proxyStopped' : 'attention.agentDown')}</span>}
+                  </td>
+                  <td className="hidden px-4 py-2 text-right text-xs text-fg-muted sm:table-cell">{d.last_synced ? formatRelativeTime(d.last_synced) : t('time.neverLower')}</td>
                 </tr>
               ))}
             </tbody>

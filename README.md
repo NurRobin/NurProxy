@@ -106,7 +106,7 @@ There is no extra proxy layer, no port conflict, and no TLS delegation chain. Th
 
 - **Central TLS issuance**: The orchestrator issues Let's Encrypt certificates via DNS-01, using the DNS provider credentials it already has. Certificates are stored encrypted at rest and pushed to agents, so you don't need port-80 challenge traffic.
 - **Automatic renewal**: A background loop renews certificates before expiry and re-pushes them to the serving agent.
-- **Certificate import**: Moving a host that already has a valid certificate? Upload it with `nurproxy domain set-cert <id> --cert fullchain.pem --key privkey.pem` (or `PUT /api/v1/domains/{id}/certificate`) instead of ordering a new one. NurProxy checks that the key matches, the certificate covers the host (wildcards included), the chain is in order and the certificate is currently valid, then stores it encrypted and pushes it to the agent. It is not renewed until it is 30 days from expiry; from then on central ACME renewal issues a regular certificate for that host and replaces it. Only domains on central TLS accept an import.
+- **Certificate import**: Moving a host that already has a valid certificate? Upload it with `nurproxy domain set-cert <id> --cert fullchain.pem --key-file privkey.pem` (or `PUT /api/v1/domains/{id}/certificate`) instead of ordering a new one. NurProxy checks that the key matches, the certificate covers the host (wildcards included), the chain is in order and the certificate is currently valid, then stores it encrypted and pushes it to the agent. It is not renewed until it is 30 days from expiry; from then on central ACME renewal issues a regular certificate for that host and replaces it. Only domains on central TLS accept an import.
 - **Adopting certificates already on the host**: The agent also looks for certificates it can reuse: certbot's `/etc/letsencrypt/live`, acme.sh homes, and the files the host's nginx or Apache vhosts point at. It reports only metadata (names, expiry, issuer, fingerprint, path). `nurproxy domain cert-candidates <id>` lists the ones that cover a domain, and `nurproxy domain adopt-cert <id>` (or the Adopt button in the domain's settings) has the agent upload that bundle, which is then checked and stored like an import. While a new domain's agent reports a usable certificate, NurProxy waits up to an hour before ordering one from the CA, so there is time to adopt it; `nurproxy domain issue-cert <id>` (or "Issue a new certificate instead") skips the wait. Certificates from another agent, such as the host you are moving away from, are only taken when you name that agent with `--from-agent` and `--fingerprint`. An agent that runs without root usually cannot read certbot's directories; it says so, and you can grant read access or fall back to `set-cert`.
 - **Backend-aware**: Built-in Caddy agents can also use self-managed ACME as fallback. Existing nginx/Apache agents receive centrally issued certificates with paths that match their config conventions.
 - **ACME email setup**: Configurable in the setup wizard or settings. Issuance stays inactive until an email is set, and the dashboard warns when central-TLS domains exist without one.
@@ -246,7 +246,9 @@ Everything the dashboard does is reachable from the built-in management CLI, whi
 ```bash
 export NP_API_URL=http://localhost:8080
 
-# Bootstrap a fresh install with nothing but the binary:
+# Bootstrap a fresh install with nothing but the binary. The one-time setup
+# token is read from <data-dir>/setup-token (--data-dir / NP_DATA_DIR), or pass
+# it with --setup-token / NP_SETUP_TOKEN:
 nurproxy auth setup --password 'choose-a-strong-one'
 nurproxy apikey create --password 'choose-a-strong-one'   # prints the key once
 
@@ -256,7 +258,7 @@ nurproxy provider add --type cloudflare --name "CF" --config '{"api_token":"..."
 nurproxy zone add --provider <provider-id> --name example.com
 nurproxy agent list
 nurproxy agent adopt <agent-id> --name edge1 --zones <zone-id>
-nurproxy server add <agent-id> --name app --address 10.0.0.5:8080
+nurproxy server add <agent-id> --name app --address 10.0.0.5
 nurproxy domain add --subdomain api --zone <zone-id> --server <server-id> --port 8080
 ```
 

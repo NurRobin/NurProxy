@@ -8,16 +8,110 @@ configures the agent's proxy (Caddy) to forward traffic to your backend.
 
 - **Subdomain** — the host part, like `app` for `app.example.com`.
 - **Zone** — the parent domain the record lives in.
-- **Server** — the backend address the agent forwards to (grouped by agent).
+- **Server** — the backend address the agent forwards to, shown as
+  `name · agent (address)`.
 - **Port** — the port your backend listens on.
+
+The server select ends with **+ New server…**: it opens the server form and
+comes back to this dialog with subdomain, zone and port filled in and the new
+server picked.
+
+Server, port and upstream scheme (http/https) stay editable in the domain's
+**General** tab under **Target**. Picking a server on another agent moves the
+domain: the DNS record and certificate follow, and the old agent removes the
+route.
+
+## Renaming a domain
+
+**Rename…** under the name in the domain's dialog changes subdomain and zone.
+The DNS record and the certificate move to the new name: NurProxy creates the
+new record, issues a certificate for the new name, removes the old record (if
+NurProxy created it) and the old route. The old name stops working. Imported
+and zone wildcard certificates stay, since they are not NurProxy's to drop.
+Unsaved edits on the dialog's tabs stay as they are.
+
+API: `PUT /api/v1/domains/{id}` with `subdomain` and/or `zone_id`. A name that
+another domain of the zone already has is refused with `409`.
 
 ## Proxy settings
 
-- **Force HTTPS** — redirect plain `http://` requests to `https://`. On by default.
+The **General** tab holds what most domains need: target server, port, scheme,
+WebSocket and Force HTTPS. Cloudflare proxy, the zone wildcard certificate, max
+body size and the log options are in **Advanced**, above the raw config.
+
+- **Force HTTPS** — redirect plain `http://` requests to `https://`. On by default
+  once a Let's Encrypt email is set; without one it starts off, because no
+  certificate can be issued yet.
 - **WebSocket** — allow long-lived connections (chat, live updates) to pass through.
-- **Max body size** — the largest request the proxy accepts, e.g. `100mb`. Raise it
-  for large uploads; leave blank for the default.
-- **Custom request headers** — extra headers added to requests sent upstream.
+- **Cloudflare proxy** — *DNS only* (grey cloud, the default for new domains) or
+  *Proxied* (orange cloud). Domains created before this setting existed show
+  *Not set* and keep whatever the record has on Cloudflare.
+- **Max body size** — the largest request the proxy accepts: a number with an
+  optional unit, e.g. `10m`, `1g`; `0` means unlimited. Raise it for large
+  uploads; leave blank for the default.
+
+The **Headers** tab has two parts: **Request** headers are added to every
+request sent to your server, **Response** headers (with **HSTS**) to every
+answer sent to visitors.
+
+## Access
+
+The **Access** tab protects a domain. Every option applies to the whole domain,
+path routes included, and is saved with the dialog's **Save** button.
+**Copy from domain…** fills the tab from another domain's access settings
+(password, IP lists, limits); its password is taken over on the server, the
+browser never sees it. Domains with a password or an *Allow only* list show a
+**Protected** chip in the list, and the **Protected** filter shows only those.
+
+- **Password protection** — visitors enter a user and password before the site
+  loads (HTTP basic auth). The password is stored only as a bcrypt hash and is
+  never shown again: the tab says *Password set · Change*. Leave it alone to keep
+  the current password; turn the checkbox off to remove the protection.
+- **IP access** — *Allow only*: one IP or CIDR range per line (`192.168.1.0/24`,
+  `10.0.0.5`, `fd00::/8`); when the list is not empty, everyone else gets `403`.
+  *Block*: these addresses get `403`, even when they are also allowed.
+- **Limits** — *Rate limit*: requests per second per visitor IP (built-in Caddy
+  needs the `rate_limit` module; without it the field is greyed out).
+  *Read / Write / Idle timeout*: seconds the proxy waits for the backend; empty
+  keeps the proxy default.
+
+Response headers sit on the **Headers** tab. **HSTS** sets
+`Strict-Transport-Security: max-age=31536000` (one year, this host only).
+Browsers then refuse plain HTTP for that time, so turn it on only once HTTPS
+works reliably.
+
+An option the agent's proxy cannot render is greyed out and marked *not
+supported*; a value that is already set stays editable so it can be removed.
+
+A field shows its error once you leave it, or when you press **Save**. An error
+on another tab marks that tab red, the footer says *Fix 1 error in Access*, and
+**Save** goes to the first error instead of saving.
+
+### API fields
+
+The same settings are `proxy_config` keys of `POST /api/v1/domains` and
+`PUT /api/v1/domains/{id}`. A PUT merges key by key: a key left out keeps its
+value, `null` clears it, and lists and header maps are replaced as a whole.
+
+| Key | Type | Rules |
+|---|---|---|
+| `basic_auth` | `{"username", "password"}` or `null` | Username required, no `:`. `password` is the plaintext (at most 72 bytes); the API stores its bcrypt hash. Leave `password` out to keep the stored one (also when renaming the user). A value that already is a bcrypt hash (`$2a$…`) is stored as is. |
+| `ip_allowlist`, `ip_blocklist` | list of strings | IPv4/IPv6 addresses or CIDR ranges, at most 512 each. Blanks are trimmed. |
+| `custom_response_headers` | object | Names: letters, digits, `-`, `_`. Values: no control characters or backslash. |
+| `rate_limit` | number | Requests per second, `0` (off) to `100000`. |
+| `timeout_read`, `timeout_write`, `timeout_idle` | integer | Seconds, `0` (proxy default) to `86400`. |
+
+`basic_auth_from` (top level of the PUT body, a domain id) copies that domain's
+stored password into a `basic_auth` sent without `password`; a source without a
+password is refused with `400` and `field: basic_auth.password`.
+
+Responses never contain the hash: `basic_auth` comes back as
+`{"username": "ops", "password_set": true}`. A refused value returns `400` with
+the message and the field it is about:
+
+```json
+{"error": "IP allowlist: \"10.0.0.300\" is not an IP address or CIDR range like 192.168.1.0/24", "field": "ip_allowlist"}
+```
 
 ## Path routes
 
@@ -104,10 +198,23 @@ shortcut. A refused combination returns `400` with a message that starts with
 
 ## Advanced: manual Caddy config
 
-The **Advanced** tab lets you edit the raw Caddy JSON for a domain. This overrides
-the automatic config entirely. It's an expert escape hatch — the editor validates
-the JSON before saving and tells you if it's malformed. Use **Reset to automatic**
-to drop your overrides and go back to the generated config.
+A hand-written config replaces the generated one entirely. Edit it on the
+Config page (**Config & history** in the dialog header → **Edit raw**). It is an
+expert escape hatch: the editor checks the config before saving (valid JSON,
+one route object, handlers with a name, `dial` as `"host:port"` and so on) and
+says where the problem is. While the route is manual, the dialog says so above
+its tabs and the domain list marks the domain **Manual**: changes in the other
+tabs are stored but do not take effect. **Reset to settings** (it asks first)
+regenerates the route from the settings; the manual version stays in the config
+history.
+
+`PUT /api/v1/domains/{id}/config` with `{"config": …}` (route JSON for Caddy, a
+JSON string for nginx/Apache) does the same from scripts. It runs the Config
+page's check, so `"dial": 3001` is refused with `400`, and the result becomes a
+manual version of the domain's `dom-<id>` config, the one the Config page
+lists. A domain whose agent has not applied it yet has no such entry; the
+config is then kept on the domain until the first apply.
+`POST /api/v1/domains/{id}/config/reset` returns to the generated config.
 
 ## Advanced: raw nginx config
 
@@ -192,5 +299,49 @@ active agent goes offline. See [Failover to a second agent](failover).
 
 - **Pending** — being created or synced.
 - **Active** — DNS and proxy are live.
+- **Limited** — served, but not as configured, e.g. no certificate yet so only
+  plain HTTP works.
+- **Not served** — the agent that serves the domain is offline or its proxy is
+  not running. Such domains never count as Active, on this page or on the
+  Overview.
 - **Error** — something failed; the domain's settings show the message.
 - **Deleting** — being torn down.
+
+The **HTTPS** column shows the certificate state (valid, expires soon, missing,
+failed); the **Certificate** tab of a domain has the details and *Renew now*.
+A **Manual** chip means the route is served from a hand-edited config (see
+[Config](config)); the target column then shows where that config really
+sends traffic. A **Drift** chip means someone changed the route on the host:
+pushes for it are paused until the change is reviewed on the Config page.
+
+## When something fails
+
+The domain dialog shows the reason with the fix next to it:
+
+- **Try again** runs the domain's work again right away instead of at the next
+  reconcile cycle: route push to its agent(s), DNS pass and, for central TLS,
+  certificate issuance.
+- A DNS record that already exists offers **Take over DNS…**.
+- A rejected DNS token (401/403) links to **Check DNS provider** in Settings
+  (see below).
+- A failed apply links to **View config** (the route's config and history).
+- An offline agent shows when it was last seen and links to it.
+
+API: `POST /api/v1/domains/{id}/retry` answers
+`{"message", "pushed": [agent names], "offline": [agent names], "dns": bool,
+"certificate": bool}`. Agents that are offline are listed in `offline` instead
+of being pushed; they get the change when they reconnect. A domain that is
+being deleted is refused with `409`. Every retry is written to the audit log
+(`retry`).
+
+### DNS provider refuses the token (401/403)
+
+The DNS provider answered *unauthorized* or *forbidden*: the API token was
+revoked, expired, or lacks a permission for this zone. A Cloudflare token needs
+**Zone → Read** and **DNS → Edit** on the zone (see
+[Cloudflare API token](cloudflare-token)). Create a new token, paste it under
+**Settings → DNS providers**, then press **Try again** on the domain.
+
+Links: `/domains?edit=<id>&tab=general|headers|routes|access|failover|certificate|advanced`
+opens a domain's dialog on that tab, and the URL keeps both while it is open.
+`/domains?protected=1` lists only protected domains.

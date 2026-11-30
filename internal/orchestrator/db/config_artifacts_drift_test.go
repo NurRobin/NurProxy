@@ -231,7 +231,8 @@ func TestRejectDrift_clearsDriftPreservesAcceptedContent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RejectConfigArtifactDrift: %v", err)
 	}
-	if art.Drifted || art.ApplyState != models.ArtifactStateLive {
+	// Applying until the agent confirms the re-apply of the accepted content.
+	if art.Drifted || art.ApplyState != models.ArtifactStateApplying {
 		t.Errorf("reject did not clear drift: %+v", art)
 	}
 	if art.Content != `{"handle":[]}` {

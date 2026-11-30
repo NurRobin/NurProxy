@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -80,9 +81,7 @@ func cmdSetup(args []string) {
 		}
 	}
 
-	fmt.Println()
-	fmt.Println("The agent is starting and will register with the orchestrator.")
-	fmt.Println("Open the dashboard and approve (adopt) it to finish.")
+	printApproveHint(os.Stdout)
 }
 
 // prompt reads a trimmed line from in after printing label.
@@ -95,17 +94,30 @@ func prompt(in *bufio.Reader, label string) string {
 // checkReachable does a best-effort HTTP probe of the orchestrator FROM THIS
 // host — the single most common setup mistake is an address only reachable from
 // the browser. Any HTTP response counts as reachable; failure only warns.
-func checkReachable(rawURL string) {
-	client := &http.Client{Timeout: 5 * time.Second}
+func checkReachable(rawURL string) bool {
+	return probeOrchestrator(os.Stdout, &http.Client{Timeout: 5 * time.Second}, rawURL)
+}
+
+// probeOrchestrator is checkReachable with the output and client injectable.
+func probeOrchestrator(w io.Writer, client *http.Client, rawURL string) bool {
 	resp, err := client.Get(rawURL)
 	if err != nil {
-		fmt.Printf("! could not reach %s from this server (%v)\n", rawURL, err)
-		fmt.Println("  The orchestrator URL must be reachable FROM THIS machine, not just your browser.")
-		fmt.Println("  Continuing anyway; if the agent never appears in the dashboard, this is why.")
-		return
+		_, _ = fmt.Fprintf(w, "! could not reach %s from this server (%v)\n", rawURL, err)
+		_, _ = fmt.Fprintln(w, "  The orchestrator URL must be reachable FROM THIS machine, not just your browser.")
+		_, _ = fmt.Fprintln(w, "  Continuing anyway; if the agent never appears in the dashboard, this is why.")
+		return false
 	}
 	_ = resp.Body.Close()
-	fmt.Printf("✓ reached %s (HTTP %d)\n", rawURL, resp.StatusCode)
+	_, _ = fmt.Fprintf(w, "✓ reached %s (HTTP %d)\n", rawURL, resp.StatusCode)
+	return true
+}
+
+// printApproveHint is the closing line of setup and install: the agent only
+// starts serving once an admin approves it in the dashboard.
+func printApproveHint(w io.Writer) {
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "The agent is starting and will register with the orchestrator.")
+	_, _ = fmt.Fprintln(w, "Open the dashboard and approve (adopt) it to finish.")
 }
 
 // unitInstalled reports whether a nurproxy-agent service unit already exists

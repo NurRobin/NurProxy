@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
-	"github.com/NurRobin/NurProxy/internal/shared/auth"
 	"github.com/NurRobin/NurProxy/internal/shared/caddygen"
 	"github.com/NurRobin/NurProxy/internal/shared/dnsname"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
@@ -53,25 +52,16 @@ func (h *Handler) enabled() bool {
 	return err == nil && v == "true"
 }
 
-// authorized checks the request's Bearer token against the admin API key. MCP is
-// unusable until an admin API key has been generated.
+// authorized checks the request's Bearer token against the named admin API
+// keys. MCP is unusable until an admin API key has been generated.
 func (h *Handler) authorized(r *http.Request) bool {
-	key, err := h.db.GetSetting("admin_api_key")
-	if err != nil || key == "" {
-		return false
-	}
 	authz := r.Header.Get("Authorization")
 	const prefix = "Bearer "
 	if !strings.HasPrefix(authz, prefix) {
 		return false
 	}
-	token := strings.TrimSpace(authz[len(prefix):])
-	// The stored key is the SHA-256 digest since the hashing change (a legacy
-	// plaintext row is accepted too). Comparing the raw token against the
-	// stored value locked MCP out on every hashed install — always use the
-	// shared helper.
-	ok, _ := auth.MatchesStoredAPIKey(key, token)
-	return ok
+	_, err := h.db.MatchAPIKey(strings.TrimSpace(authz[len(prefix):]))
+	return err == nil
 }
 
 // mcpClientIP returns the peer IP for rate-limiting. Like the REST side it keys
@@ -361,6 +351,10 @@ func toolListDomains(d *db.DB, args json.RawMessage) (any, error) {
 	if err := d.FillDomainFailover(domains); err != nil {
 		return nil, err
 	}
+	// Same redaction as REST: the basic-auth hash never leaves the orchestrator.
+	for i := range domains {
+		domains[i] = domains[i].Redacted()
+	}
 	return domains, nil
 }
 
@@ -601,10 +595,11 @@ type domainResult struct {
 }
 
 func domainWithWarnings(dom *models.Domain, warnings []string) any {
+	shown := dom.Redacted()
 	if len(warnings) == 0 {
-		return dom
+		return &shown
 	}
-	return domainResult{Domain: dom, Warnings: warnings}
+	return domainResult{Domain: &shown, Warnings: warnings}
 }
 
 func toolDeleteDomain(d *db.DB, args json.RawMessage) (any, error) {

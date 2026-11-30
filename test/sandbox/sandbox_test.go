@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"io/fs"
 	"math/big"
 	"net"
@@ -117,7 +118,7 @@ func TestSandboxEndToEnd(t *testing.T) {
 		ID string `json:"id"`
 	}
 	api.post("/api/v1/agents/"+agentID+"/servers", map[string]string{
-		"name": "app", "address": "10.0.0.5:8080",
+		"name": "app", "address": "10.0.0.5",
 	}, &server)
 	assertDiscoveryImport(t, api, agentID)
 
@@ -273,10 +274,10 @@ func TestSandboxEndToEnd(t *testing.T) {
 	api.get("/api/v1/audit-log?limit=200", &wildAudit)
 	issued := 0
 	for _, e := range wildAudit.Entries {
-		if e.Action == "renewed" && e.EntityID == "*.sandbox.test" {
+		if isIssuance(e.Action) && e.EntityID == "*.sandbox.test" {
 			issued++
 		}
-		if e.Action == "renewed" && (e.EntityID == "w1.sandbox.test" || e.EntityID == "w2.sandbox.test") {
+		if isIssuance(e.Action) && (e.EntityID == "w1.sandbox.test" || e.EntityID == "w2.sandbox.test") {
 			t.Fatalf("wildcard domain got a per-host certificate: %+v", e)
 		}
 	}
@@ -310,7 +311,7 @@ func TestSandboxEndToEnd(t *testing.T) {
 		if e.Source == "dryrun" && (e.Action == "dns_created" || e.Action == "a_record_created") {
 			sawDryRunDNS = true
 		}
-		if e.Source == "dryrun" && (e.Action == "renewed" || e.Action == "issue_failed") {
+		if e.Source == "dryrun" && (isIssuance(e.Action) || e.Action == "issue_failed") {
 			sawIssuance = true
 		}
 	}
@@ -599,7 +600,7 @@ func TestSandboxEndToEnd(t *testing.T) {
 			switch {
 			case e.Source == "dryrun" && e.Action == "dns_deleted" && e.EntityType == "domain" && e.EntityID == fmt.Sprint(apex.ID):
 				sawOldDeleted = true
-			case e.Source == "dryrun" && e.Action == "renewed" && e.EntityID == "www.sandbox.test":
+			case e.Source == "dryrun" && isIssuance(e.Action) && e.EntityID == "www.sandbox.test":
 				sawRenamedIssued = true
 			case e.Action == "deleted" && e.EntityType == "certificate" && e.EntityID == "sandbox.test":
 				sawOldCertDropped = true
@@ -916,7 +917,7 @@ func startDryOrchestrator(t *testing.T, bin binaries, dataRoot string) *sandboxS
 	// --- bootstrap auth + API key (cookie session) ---------------------------
 	jar, _ := cookiejar.New(nil)
 	cli := &http.Client{Jar: jar}
-	postJSON(t, cli, base+"/api/v1/auth/setup", map[string]string{"password": adminPassword}, nil)
+	setupAdmin(t, cli, base, filepath.Join(dataRoot, "orch"))
 	var keyResp struct {
 		APIKey string `json:"api_key"`
 	}
@@ -1174,6 +1175,33 @@ func postJSON(t *testing.T, cli *http.Client, url string, body, out any) {
 	}
 }
 
+// setupAdmin sets the admin password the way an operator on the host does:
+// with the one-time setup token from <data-dir>/setup-token. It first checks
+// that a loopback request without the token is refused, since a reverse proxy
+// on the same host would look just like this client.
+func setupAdmin(t *testing.T, cli *http.Client, base, dataDir string) {
+	t.Helper()
+	resp, err := cli.Post(base+"/api/v1/auth/setup", "application/json", strings.NewReader(`{"password":"`+adminPassword+`"}`))
+	if err != nil {
+		t.Fatalf("POST auth/setup: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("setup from loopback without the setup token = %d, want 403", resp.StatusCode)
+	}
+	raw, err := os.ReadFile(filepath.Join(dataDir, "setup-token"))
+	if err != nil {
+		t.Fatalf("reading the setup token: %v", err)
+	}
+	postJSON(t, cli, base+"/api/v1/auth/setup", map[string]string{
+		"password":    adminPassword,
+		"setup_token": strings.TrimSpace(string(raw)),
+	}, nil)
+	if _, err := os.Stat(filepath.Join(dataDir, "setup-token")); !os.IsNotExist(err) {
+		t.Fatalf("setup token file still there after setup: %v", err)
+	}
+}
+
 // apiClient is a tiny Bearer-authenticated REST helper for the seeding calls.
 type apiClient struct {
 	base string
@@ -1205,7 +1233,8 @@ func (c *apiClient) do(method, path string, body, out any) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		c.t.Fatalf("%s %s: status %d", method, path, resp.StatusCode)
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		c.t.Fatalf("%s %s: status %d: %s", method, path, resp.StatusCode, bytes.TrimSpace(msg))
 	}
 	if out != nil {
 		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
@@ -1296,4 +1325,10 @@ func findFileWithContent(root, name, want string) string {
 		return nil
 	})
 	return found
+}
+
+// isIssuance reports whether an audit action records a certificate being
+// issued: cert_issued for a host's first certificate, renewed afterwards.
+func isIssuance(action string) bool {
+	return action == "cert_issued" || action == "renewed"
 }

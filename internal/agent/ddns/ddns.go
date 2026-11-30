@@ -36,6 +36,10 @@ type Heartbeat struct {
 	recoveryPolicyFn     func(bool)
 	versionFn            func() string
 	selfUpdateFn         func() *models.SelfUpdateStatus
+	probesFn             func() []models.BackendProbe
+	probeTargetsFn       func([]models.ProbeTarget)
+	proxyRetryFn         func() *models.ProxyRetry
+	features             []string
 	onSuccess            func()
 	kick                 chan struct{}
 	client               *http.Client
@@ -79,6 +83,14 @@ type heartbeatPayload struct {
 	// SelfUpdate is the agent's verdict on whether it can replace its own
 	// binary on this host (and why not).
 	SelfUpdate *models.SelfUpdateStatus `json:"self_update,omitempty"`
+	// BackendProbes is the latest result per backend the orchestrator asked
+	// this agent to check. A pointer so that "asked, nothing to check" (an
+	// empty list) is sent while "not asked yet" is left out.
+	BackendProbes *[]models.BackendProbe `json:"backend_probes,omitempty"`
+	// ProxyRetry is set while the built-in proxy is down and being restarted.
+	ProxyRetry *models.ProxyRetry `json:"proxy_retry,omitempty"`
+	// Features lists the models.AgentFeature* this agent supports.
+	Features []string `json:"features,omitempty"`
 }
 
 // New creates a new Heartbeat sender. healthFn supplies the agent's current
@@ -156,6 +168,26 @@ func (h *Heartbeat) SetVersionFn(fn func() string) {
 // SetSelfUpdateFn sets the self-update capability reported each beat.
 func (h *Heartbeat) SetSelfUpdateFn(fn func() *models.SelfUpdateStatus) {
 	h.selfUpdateFn = fn
+}
+
+// SetBackendProbes wires backend reachability checks: results supplies the
+// latest results for each beat, targets receives the list of backends the
+// orchestrator names in its answer. An orchestrator that predates the feature
+// names none, and targets is then never called.
+func (h *Heartbeat) SetBackendProbes(results func() []models.BackendProbe, targets func([]models.ProbeTarget)) {
+	h.probesFn = results
+	h.probeTargetsFn = targets
+}
+
+// SetProxyRetryFn supplies the built-in proxy's restart state for each beat
+// (nil while the proxy runs).
+func (h *Heartbeat) SetProxyRetryFn(fn func() *models.ProxyRetry) {
+	h.proxyRetryFn = fn
+}
+
+// SetFeatures sets the models.AgentFeature* announced on every beat.
+func (h *Heartbeat) SetFeatures(features ...string) {
+	h.features = features
 }
 
 // SetOnSuccess registers a callback run after every heartbeat the orchestrator
@@ -284,6 +316,15 @@ func (h *Heartbeat) sendHeartbeat(ctx context.Context) {
 		ProxyPermissions:   permissions,
 		ArtifactChecksums:  checksums,
 		RecoveryCapability: recoveryCapability,
+		Features:           h.features,
+	}
+	if h.probesFn != nil {
+		if probes := h.probesFn(); probes != nil {
+			payload.BackendProbes = &probes
+		}
+	}
+	if h.proxyRetryFn != nil {
+		payload.ProxyRetry = h.proxyRetryFn()
 	}
 
 	data, err := json.Marshal(payload)
@@ -315,13 +356,21 @@ func (h *Heartbeat) sendHeartbeat(ctx context.Context) {
 	if h.onSuccess != nil {
 		h.onSuccess()
 	}
-	if h.recoveryPolicyFn != nil {
+	if h.recoveryPolicyFn != nil || h.probeTargetsFn != nil {
 		var response struct {
 			SafeAutoRepairEffective *bool `json:"safe_auto_repair_effective"`
+			// ProbeTargets is absent from an orchestrator that does not ask
+			// for backend checks, and a (possibly empty) list otherwise.
+			ProbeTargets *[]models.ProbeTarget `json:"probe_targets"`
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		if readErr == nil && len(bytes.TrimSpace(body)) > 0 && json.Unmarshal(body, &response) == nil && response.SafeAutoRepairEffective != nil {
-			h.recoveryPolicyFn(*response.SafeAutoRepairEffective)
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+		if readErr == nil && len(bytes.TrimSpace(body)) > 0 && json.Unmarshal(body, &response) == nil {
+			if h.recoveryPolicyFn != nil && response.SafeAutoRepairEffective != nil {
+				h.recoveryPolicyFn(*response.SafeAutoRepairEffective)
+			}
+			if h.probeTargetsFn != nil && response.ProbeTargets != nil {
+				h.probeTargetsFn(*response.ProbeTargets)
+			}
 		}
 	}
 

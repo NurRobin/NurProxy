@@ -1,0 +1,297 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { attentionParts, clockTime, computeAttention, attentionTitle, caCause, dnsCleanupFailures, missingSources, openProblemRefs } from '../src/lib/attention.ts';
+import type { Agent, ConfigArtifact, Domain } from '../src/lib/types.ts';
+
+const agent = (id: string, status: Agent['status'], extra: Partial<Agent> = {}) =>
+  ({ id, name: id, fqdn: `${id}.test`, status, ...extra }) as Agent;
+const domain = (id: number, status: Domain['status'], server_id = 's1', extra: Partial<Domain> = {}) =>
+  ({ id, subdomain: `d${id}`, zone_id: 'z', server_id, port: 80, status, ...extra }) as Domain;
+const artifact = (id: string, extra: Partial<ConfigArtifact>) =>
+  ({ id, agent_id: 'a1', enabled: true, drifted: false, apply_state: 'live', ...extra }) as ConfigArtifact;
+
+const healthy = { agents: [agent('a1', 'adopted')], domains: [domain(1, 'active')], artifacts: [artifact('x', {})] };
+
+test('a healthy fleet needs no attention', () => {
+  const a = computeAttention(healthy);
+  assert.equal(a.total, 0);
+  assert.equal(a.unknown, false);
+  assert.equal(attentionTitle(a), 'NurProxy');
+});
+
+test('each problem class alone makes the total non-zero', () => {
+  const cases: [string, Parameters<typeof computeAttention>[0], keyof ReturnType<typeof computeAttention>][] = [
+    ['degraded domain', { ...healthy, domains: [domain(1, 'degraded')] }, 'domainDegraded'],
+    ['domain error', { ...healthy, domains: [domain(1, 'error')] }, 'domainErrors'],
+    ['offline agent', { ...healthy, agents: [agent('a1', 'offline')] }, 'agentsOffline'],
+    ['agent error', { ...healthy, agents: [agent('a1', 'error')] }, 'agentErrors'],
+    ['limited agent', { ...healthy, agents: [agent('a1', 'adopted', { last_error: 'reload denied' })] }, 'agentsDegraded'],
+    ['drift flag', { ...healthy, artifacts: [artifact('x', { drifted: true })] }, 'drifted'],
+    ['drift state', { ...healthy, artifacts: [artifact('x', { apply_state: 'drifted' })] }, 'drifted'],
+    ['apply failed', { ...healthy, artifacts: [artifact('x', { apply_state: 'apply_failed' })] }, 'applyFailed'],
+  ];
+  for (const [name, input, key] of cases) {
+    const a = computeAttention(input);
+    assert.equal(a[key], 1, name);
+    assert.equal(a.total, 1, name);
+    assert.equal(attentionTitle(a), '(1) NurProxy', name);
+  }
+});
+
+test('pending agents, deleting domains and disabled artifacts are not problems', () => {
+  const a = computeAttention({
+    agents: [agent('a1', 'adopted'), agent('a2', 'pending')],
+    domains: [domain(1, 'deleting'), domain(2, 'pending')],
+    artifacts: [artifact('x', { enabled: false, drifted: true })],
+  });
+  assert.equal(a.total, 0);
+  assert.equal(a.pendingAgents, 1);
+});
+
+test('domains served by an offline agent are counted as affected, following failover', () => {
+  const a = computeAttention({
+    agents: [agent('a1', 'offline'), agent('a2', 'adopted')],
+    domains: [
+      domain(1, 'active', 's1'),
+      domain(2, 'active', 's1', { active_server_id: 's2' }), // failed over away
+      domain(3, 'active', 's2'),
+    ],
+    artifacts: [],
+    serverAgent: { s1: 'a1' },
+  });
+  assert.equal(a.agentsOffline, 1);
+  assert.equal(a.affectedDomains, 1);
+  assert.equal(a.total, 1);
+});
+
+test('a single failed artifact is linkable, several are not', () => {
+  assert.equal(computeAttention({ ...healthy, artifacts: [artifact('x', { apply_state: 'apply_failed' })] }).applyFailedId, 'x');
+  assert.equal(computeAttention({ ...healthy, artifacts: [
+    artifact('x', { apply_state: 'apply_failed' }), artifact('y', { apply_state: 'apply_failed' }),
+  ] }).applyFailedId, undefined);
+});
+
+test('a failed poll marks the state unknown, never green', () => {
+  const a = computeAttention({ ...healthy, failing: true });
+  assert.equal(a.unknown, true);
+  assert.equal(attentionTitle(a), '(?) NurProxy');
+});
+
+test('certificate, CA and ACME email problems count, and only where they block issuance', () => {
+  const cert = (state: string) => ({ host: 'h', state }) as unknown as import('../src/lib/types.ts').CertificateInfo;
+  const live = { status: 'ok', version: 'v', acme_dry_run: false };
+  const cases: [string, Parameters<typeof computeAttention>[0], keyof ReturnType<typeof computeAttention>, boolean][] = [
+    ['CA unreachable', { ...healthy, health: { ...live, checks: { acme_ca: 'dial tcp: i/o timeout' } } }, 'caUnreachable', true],
+    ['no ACME email with an auto-TLS domain', { ...healthy, health: live, acmeEmailSet: false }, 'noAcmeEmail', false],
+    ['failed cert', { ...healthy, certificates: [cert('failed')] }, 'certProblems', true],
+    ['backoff cert', { ...healthy, certificates: [cert('backoff')] }, 'certProblems', true],
+    ['expired cert', { ...healthy, certificates: [cert('expired')] }, 'certProblems', true],
+    ['missing cert', { ...healthy, certificates: [cert('missing')] }, 'certProblems', false],
+    ['expiring cert', { ...healthy, certificates: [cert('expiring')] }, 'certsExpiring', false],
+  ];
+  for (const [name, input, key, severe] of cases) {
+    const a = computeAttention(input);
+    assert.ok(a[key], name);
+    assert.equal(a.total, 1, name);
+    assert.equal(a.severe, severe, name);
+    assert.equal(attentionTitle(a), '(1) NurProxy', name);
+  }
+  const quiet: [string, Parameters<typeof computeAttention>[0]][] = [
+    ['simulated ACME needs no email', { ...healthy, health: { ...live, acme_dry_run: true }, acmeEmailSet: false }],
+    ['email unknown', { ...healthy, health: live }],
+    ['no domain needs a certificate', { ...healthy, domains: [domain(1, 'active', 's1', { ssl_mode: 'off' })], health: live, acmeEmailSet: false }],
+    ['CA fine, certs valid', { ...healthy, health: { ...live, checks: { acme_ca: 'ok' } }, certificates: [cert('valid'), cert('pending')] }],
+  ];
+  for (const [name, input] of quiet) assert.equal(computeAttention(input).total, 0, name);
+});
+
+test('a stopped built-in proxy is an agent error and its domains are not served', () => {
+  const a = computeAttention({
+    agents: [agent('a1', 'adopted', { caddy_running: false }), agent('a2', 'adopted', { caddy_running: false, proxy_mode: 'existing' })],
+    domains: [domain(1, 'active', 's1'), domain(2, 'degraded', 's1'), domain(3, 'active', 's2')],
+    artifacts: [],
+    serverAgent: { s1: 'a1' },
+  });
+  assert.equal(a.agentsProxyDown, 1, 'existing-mode agents report no Caddy');
+  assert.equal(a.proxyDownAgentId, 'a1');
+  assert.equal(a.proxyDownDomains, 2);
+  assert.equal(a.domainDegraded, 0, 'a not-served domain is not counted again as limited');
+  assert.equal(a.total, 1);
+  assert.equal(a.severe, true);
+});
+
+test('open error diagnostics count for reachable agents only', () => {
+  const a = computeAttention({ ...healthy, agents: [agent('a1', 'adopted'), agent('a2', 'offline')], diagnostics: { a1: 2, a2: 1 } });
+  assert.equal(a.agentsWithIssues, 1);
+  assert.equal(a.issues, 2);
+  assert.equal(a.issueAgentId, 'a1');
+});
+
+test('no agents: not set up, nothing to count', () => {
+  const a = computeAttention({ agents: [], domains: [], artifacts: [] });
+  assert.equal(a.notSetUp, true);
+  assert.equal(attentionTitle(a), 'NurProxy');
+});
+
+test('only pending agents is not set up, never "all normal"', () => {
+  const a = computeAttention({ agents: [agent('p1', 'pending')], domains: [], artifacts: [] });
+  assert.equal(a.notSetUp, true);
+  assert.equal(a.pendingAgents, 1);
+  assert.equal(a.pendingAgentId, 'p1');
+  const b = computeAttention({ agents: [agent('p1', 'pending'), agent('a1', 'adopted')], domains: [], artifacts: [] });
+  assert.equal(b.notSetUp, false);
+});
+
+test('failing DNS cleanups count as problems, queued ones do not', () => {
+  const health = (checks: Record<string, string>) => ({ status: 'ok', version: 'v', checks });
+  assert.equal(dnsCleanupFailures(health({ agent_dns_cleanup: 'ok (3 old agent DNS record(s) queued for deletion)' })), 0);
+  assert.equal(dnsCleanupFailures(health({
+    agent_dns_cleanup: '3 old agent DNS record(s) queued for deletion, 2 failing (see orchestrator log)',
+    domain_dns_cleanup: '1 old domain DNS record(s) queued for deletion, 1 failing (see orchestrator log)',
+  })), 3);
+  const a = computeAttention({ ...healthy, health: health({ agent_dns_cleanup: '3 old agent DNS record(s) queued for deletion, 2 failing (see orchestrator log)' }) });
+  assert.equal(a.dnsCleanupFailing, 2);
+  // Two records the orchestrator cannot delete are one problem to fix.
+  assert.equal(a.total, 1);
+  assert.equal(a.severe, false);
+});
+
+test('CA failures name their cause', () => {
+  const cases: [string, ReturnType<typeof caCause>][] = [
+    ['cannot reach ACME CA: Get "https://x": dial tcp 1.2.3.4:443: i/o timeout (orchestrator egress problem — agents are unaffected)', 'timeout'],
+    ['cannot reach ACME CA: Get "https://x": dial tcp: lookup acme-v02.api.letsencrypt.org: no such host', 'dns'],
+    ['cannot reach ACME CA: dial tcp 1.2.3.4:443: connect: connection refused', 'refused'],
+    ['cannot reach ACME CA: tls: failed to verify certificate: x509: certificate signed by unknown authority', 'tls'],
+    ['invalid ACME directory URL: parse "::": missing protocol scheme', 'config'],
+    ['cannot reach ACME CA: unexpected status 503', 'other'],
+  ];
+  for (const [raw, want] of cases) assert.equal(caCause(raw), want, raw);
+});
+
+test('open problem refs name the objects the way the audit log does', () => {
+  const refs = openProblemRefs({
+    agents: [agent('a1', 'offline'), agent('a2', 'adopted')],
+    domains: [domain(1, 'active', 's1'), domain(2, 'error', 's2'), domain(3, 'active', 's2')],
+    artifacts: [artifact('dom-3', { apply_state: 'apply_failed' })],
+    serverAgent: { s1: 'a1' },
+    certificates: [{ host: 'app1.test', state: 'expiring' } as never, { host: 'ok.test', state: 'valid' } as never],
+  });
+  assert.deepEqual([...refs].sort(), ['agent:a1', 'certificate:app1.test', 'config_artifact:dom-3', 'domain:1', 'domain:2']);
+});
+
+test('certificate problems use the Certificates page rule: missing and self-signed count', () => {
+  const cert = (state: string, extra: Record<string, unknown> = {}) => ({ host: `h-${state}`, state, ...extra }) as unknown as import('../src/lib/types.ts').CertificateInfo;
+  const a = computeAttention({ ...healthy, certificates: [cert('valid', { self_signed: true }), cert('missing'), cert('valid'), cert('expiring')] });
+  assert.equal(a.certProblems, 2);
+  assert.equal(a.certsBroken, 0);
+  assert.equal(a.certsExpiring, 1);
+  assert.equal(a.total, 3);
+  assert.equal(a.severe, false, 'untrusted or missing alone is amber');
+  const refs = openProblemRefs({ ...healthy, certificates: [cert('valid', { self_signed: true })] });
+  assert.ok(refs.has('certificate:h-valid'));
+});
+
+test('an existing agent without reload right: its domains are counted, the agent once', () => {
+  const noReload = agent('a1', 'adopted', { proxy_mode: 'existing', proxy_permissions: { checked: true, ok: false, can_write: true, can_reload: false } });
+  const a = computeAttention({ agents: [noReload], domains: [domain(1, 'active', 's1'), domain(2, 'active', 's1')], artifacts: [], serverAgent: { s1: 'a1' } });
+  assert.equal(a.agentsCantApply, 1);
+  assert.equal(a.cantApplyAgentId, 'a1');
+  assert.equal(a.agentsDegraded, 0, 'not counted again as limited');
+  assert.equal(a.notAppliedDomains, 2);
+  assert.equal(a.total, 1);
+  assert.equal(a.severe, false);
+});
+
+test('unreachable backends count per server port', () => {
+  const now = new Date().toISOString();
+  const servers = [
+    { id: 's1', agent_id: 'a1', name: 'x', address: '10.0.0.5', created_at: now, probes: [{ port: 9000, ok: false, checked_at: now }, { port: 80, ok: true, checked_at: now }] },
+  ];
+  const a = computeAttention({ ...healthy, servers });
+  assert.equal(a.backendsDown, 1);
+  assert.equal(a.backendDownServerId, 's1');
+  assert.equal(a.total, 1);
+  assert.equal(a.severe, true);
+});
+
+test('an acknowledged problem leaves total and severe, and comes back when another object joins', () => {
+  const offline = { ...healthy, agents: [agent('a1', 'offline'), agent('a2', 'adopted')] };
+  const parts = attentionParts(computeAttention(offline));
+  assert.deepEqual(parts.map((p) => p.key), ['agents-offline']);
+  assert.deepEqual(parts[0].ids, ['a1']);
+  const acked = { 'agents-offline': parts[0].ids };
+  const a = computeAttention({ ...offline, acked });
+  assert.equal(a.total, 0);
+  assert.equal(a.acknowledged, 1);
+  assert.deepEqual(a.ackedKeys, ['agents-offline']);
+  assert.equal(a.severe, false);
+  const worse = computeAttention({ ...offline, agents: [agent('a1', 'offline'), agent('a2', 'offline')], acked });
+  assert.equal(worse.total, 2);
+  assert.equal(worse.severe, true);
+});
+
+test('acknowledging one outage never hides another one of the same size', () => {
+  // edge3 was offline and acknowledged; later edge3 is back and edge1 is down.
+  const acked = { 'agents-offline': ['a3'] };
+  const other = computeAttention({ ...healthy, agents: [agent('a1', 'offline'), agent('a3', 'adopted')], acked });
+  assert.equal(other.total, 1);
+  assert.equal(other.acknowledged, 0);
+  assert.equal(other.severe, true);
+  assert.deepEqual(other.ackedKeys, []);
+});
+
+test('an acknowledged outage shows again when it takes down a further domain', () => {
+  const now = new Date().toISOString();
+  const dom = (id: number) => ({ id, subdomain: `d${id}`, zone_id: 'z', server_id: 's1', port: 80, status: 'active', created_at: now }) as never;
+  const base = { ...healthy, agents: [agent('a1', 'offline')], serverAgent: { s1: 'a1' }, domains: [dom(1)] };
+  const first = attentionParts(computeAttention(base))[0];
+  assert.deepEqual(first.ids, ['a1', 'domain:1']);
+  const acked = { 'agents-offline': first.ids };
+  assert.equal(computeAttention({ ...base, acked }).total, 0);
+  // A second domain on the dead agent is news.
+  assert.equal(computeAttention({ ...base, domains: [dom(1), dom(2)], acked }).total, 1);
+  // The outage shrinking is not: nothing new to look at.
+  assert.equal(computeAttention({ ...base, domains: [], acked }).total, 0);
+});
+
+test('discovery sources that fail or are overdue count as one warning each', () => {
+  const now = Date.now();
+  const src = (id: string, extra: object) => ({ id, type: 'proxmox', type_name: 'Proxmox VE', name: id, summary: '', settings: {}, sync_interval: 0, created_at: new Date(now - 864e5).toISOString(), candidates: 0, imported: 0, missing: 0, ...extra });
+  const a = computeAttention({ ...healthy, discoverySources: [
+    src('ok', { sync_interval: 900, last_run_at: new Date(now - 600e3).toISOString() }),
+    src('failed', { last_error: 'connection refused', last_run_at: new Date(now - 60e3).toISOString() }),
+    src('overdue', { sync_interval: 900, last_run_at: new Date(now - 3 * 3600e3).toISOString() }),
+    src('manual', { last_run_at: new Date(now - 30 * 864e5).toISOString() }),
+  ] });
+  assert.equal(a.discoveryFailing, 2);
+  assert.equal(a.total, 2);
+  assert.equal(a.severe, false);
+  assert.deepEqual(a.refs.discovery, ['failed', 'overdue']);
+});
+
+test('clock time follows the given locale, not the browser', () => {
+  const iso = '2026-11-30T22:42:00';
+  const now = new Date('2026-11-30T23:00:00');
+  assert.equal(clockTime(iso, now, 'de'), '22:42');
+  assert.match(clockTime(iso, now, 'en'), /10:42\s?PM/);
+});
+
+test('a source that did not load is named, in a fixed order, and never reads as all normal', () => {
+  const a = computeAttention({ ...healthy, missing: ['servers', 'certificates', 'health'] });
+  assert.equal(a.total, 0);
+  assert.deepEqual(a.missing, ['health', 'certificates', 'servers']);
+  assert.equal(attentionTitle({ ...a, incomplete: a.missing.length > 0 }), '(?) NurProxy');
+  assert.equal(missingSources(a, ((key: string) => key) as never), 'attention.source.health, attention.source.certificates, attention.source.servers');
+});
+
+test('known problems keep their count while a source is missing', () => {
+  const a = computeAttention({ ...healthy, agents: [agent('a1', 'offline')], missing: ['certificates'] });
+  assert.equal(a.total, 1);
+  assert.equal(attentionTitle({ ...a, incomplete: true }), '(1) NurProxy');
+  assert.deepEqual(a.missing, ['certificates']);
+});
+
+test('everything loaded is complete', () => {
+  const a = computeAttention(healthy);
+  assert.deepEqual(a.missing, []);
+});

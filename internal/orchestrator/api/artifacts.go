@@ -3,9 +3,11 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
+	"github.com/NurRobin/NurProxy/internal/shared/configeq"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
@@ -95,25 +97,32 @@ func (s *Server) handleAcceptArtifact(w http.ResponseWriter, r *http.Request) {
 
 	var body struct {
 		// Content is the reviewed on-disk content to accept as the new live state.
-		// When empty, Accept falls back to the on-disk bytes the agent captured on
-		// drift (DriftContent) — so the dashboard's one-click Accept persists the
-		// operator's actual edit. If no drift content was captured (e.g. the
-		// admin-API Caddy, whose route is its own live state), it falls back to the
-		// already-stored content, which just re-affirms the accepted state.
+		// When empty, Accept takes the on-disk bytes the agent captured on drift
+		// (DriftContent) — so the dashboard's one-click Accept persists the
+		// operator's actual edit.
 		Content string `json:"content"`
 	}
 	_ = readJSON(r, &body)
 
 	if body.Content == "" {
-		if art.DriftContent != "" {
+		switch {
+		case art.DriftContent != "":
 			body.Content = art.DriftContent
-		} else {
+		case art.Drifted:
+			// Only the checksum arrived (built-in Caddy, or a heartbeat that has not
+			// carried the bytes yet). Accepting the stored content here would clear
+			// the flag and pretend the host's change was kept, while the host's
+			// actual bytes stay unknown.
+			writeError(w, http.StatusConflict, "the host has not sent its changed content yet, so there is nothing to keep; overwrite the host change or wait for the next heartbeat")
+			return
+		default:
 			body.Content = art.Content
 		}
 	}
 
+	note := versionNote(noteAcceptDrift, nil, art.Source == models.ArtifactSourceGenerated && art.DomainID != nil)
 	ver, err := s.db.AppendConfigArtifactVersion(id, body.Content, models.ArtifactSourceManual,
-		actorFromCtx(r), "accept drift")
+		actorFromCtx(r), note)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to accept drift")
 		return
@@ -137,8 +146,15 @@ func (s *Server) handleRejectArtifact(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, art)
 }
 
+// artifactAlreadyCurrent is the 409 reason for restoring a version whose
+// content equals the config in effect.
+const artifactAlreadyCurrent = "already_current"
+
 // POST /api/v1/artifacts/{id}/rollback — promote a prior version to live (§11)
-// and re-apply it to the host. Body: {"version": N}.
+// and re-apply it to the host. Body: {"version": N}. The result is pinned as
+// manual (see db.RollbackConfigArtifact): a domain's settings stop applying to
+// it until "reset to model", so the next reconcile cannot silently undo it.
+// A version equal to the config in effect is refused with 409 "already_current".
 func (s *Server) handleRollbackArtifact(w http.ResponseWriter, r *http.Request) {
 	id := pathParam(r, "id")
 	var body struct {
@@ -153,13 +169,34 @@ func (s *Server) handleRollbackArtifact(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	ver, err := s.db.RollbackConfigArtifact(id, body.Version, actorFromCtx(r),
-		fmt.Sprintf("rollback to version %d", body.Version))
+	art, err := s.db.GetConfigArtifact(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "artifact not found")
+		return
+	}
+	target, err := s.db.GetConfigArtifactVersion(id, body.Version)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.audit(r, "config_artifact", id, "rollback", fmt.Sprintf("rolled back to version %d (new live version %d)", body.Version, ver.Version))
+	// Restoring what is already in effect would write no version and change
+	// nothing on the host, yet still pin the artifact as manual: the history
+	// would say "generated" while the domain's settings silently stop applying.
+	if configeq.Equal(art.Backend, art.Content, target.Content) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":  fmt.Sprintf("version %d is the same as the config in effect; nothing to restore", body.Version),
+			"reason": artifactAlreadyCurrent,
+		})
+		return
+	}
+	note := versionNote(noteRollback, map[string]string{"version": strconv.Itoa(body.Version)},
+		art.Source == models.ArtifactSourceGenerated && art.DomainID != nil)
+	ver, err := s.db.RollbackConfigArtifact(id, body.Version, actorFromCtx(r), note)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.audit(r, "config_artifact", id, "rollback", fmt.Sprintf("rolled back to version %d (new live version %d, pinned as manual)", body.Version, ver.Version))
 
 	if art, gErr := s.db.GetConfigArtifact(id); gErr == nil {
 		s.reapplyArtifact(art)
@@ -167,16 +204,19 @@ func (s *Server) handleRollbackArtifact(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, ver)
 }
 
-// POST /api/v1/artifacts/bulk — combined accept-all / reject-all over the set of
+// POST /api/v1/artifacts/bulk — combined accept / reject over the set of
 // currently-drifted artifacts, the >3-drift bulk review (§11). Body:
-// {"action": "accept"|"reject", "agent_id": "..."}. agent_id, when set, scopes
-// the bulk action to one agent; otherwise every drifted artifact is resolved.
-// accept-all accepts each artifact's already-stored content (the operator reviewed
-// the combined diff); reject-all reverts each to its accepted state and re-pushes.
+// {"action": "accept"|"reject", "agent_id": "...", "ids": ["..."]}. agent_id
+// scopes the action to one agent and ids to the artifacts the operator selected;
+// without either every drifted artifact is resolved. accept keeps each host's
+// captured on-disk bytes; an artifact whose bytes have not arrived yet (checksum
+// only) is skipped, not accepted blind. reject reverts each to its accepted
+// state and re-pushes.
 func (s *Server) handleBulkArtifacts(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Action  string `json:"action"`
-		AgentID string `json:"agent_id"`
+		Action  string   `json:"action"`
+		AgentID string   `json:"agent_id"`
+		IDs     []string `json:"ids"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -196,21 +236,32 @@ func (s *Server) handleBulkArtifacts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to list drifted artifacts")
 		return
 	}
+	if body.IDs != nil {
+		want := make(map[string]bool, len(body.IDs))
+		for _, id := range body.IDs {
+			want[id] = true
+		}
+		kept := arts[:0]
+		for _, a := range arts {
+			if want[a.ID] {
+				kept = append(kept, a)
+			}
+		}
+		arts = kept
+	}
 
-	resolved := 0
+	resolved, skipped := 0, 0
 	pushAgents := make(map[string]bool)
 	for i := range arts {
 		art := &arts[i]
 		switch body.Action {
 		case "accept":
-			// Accept the operator's on-disk bytes (captured on drift) as a fresh
-			// manual version, clearing drift. Falls back to the stored accepted
-			// content when no drift bytes were captured (e.g. admin-API Caddy).
-			content := art.DriftContent
-			if content == "" {
-				content = art.Content
+			if art.DriftContent == "" {
+				skipped++
+				continue
 			}
-			if _, aErr := s.db.AppendConfigArtifactVersion(art.ID, content, models.ArtifactSourceManual, actorFromCtx(r), "bulk accept drift"); aErr != nil {
+			if _, aErr := s.db.AppendConfigArtifactVersion(art.ID, art.DriftContent, models.ArtifactSourceManual, actorFromCtx(r),
+				versionNote(noteBulkAcceptDrift, nil, art.Source == models.ArtifactSourceGenerated && art.DomainID != nil)); aErr != nil {
 				continue
 			}
 			s.audit(r, "config_artifact", art.ID, "accept", "bulk accept drift")
@@ -225,7 +276,7 @@ func (s *Server) handleBulkArtifacts(w http.ResponseWriter, r *http.Request) {
 		resolved++
 	}
 
-	// Re-apply once per affected agent for reject-all (one push converges all of
+	// Re-apply once per affected agent for reject (one push converges all of
 	// that agent's artifacts).
 	for agentID := range pushAgents {
 		s.pushAgent(agentID)
@@ -234,6 +285,7 @@ func (s *Server) handleBulkArtifacts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"action":   body.Action,
 		"resolved": resolved,
+		"skipped":  skipped,
 		"total":    len(arts),
 	})
 }
@@ -289,4 +341,33 @@ func actorFromCtx(r *http.Request) string {
 		return a
 	}
 	return "unknown"
+}
+
+// Version notes are stored as a code plus query-style parameters
+// ("rollback?pinned=1&version=3") so the dashboard can show them in the
+// operator's language. Notes written before this scheme, and the agent's own
+// "apply" / "initial apply", stay plain text; the dashboard maps those too.
+const (
+	noteRawEdit         = "raw_edit"
+	noteAcceptDrift     = "accept_drift"
+	noteBulkAcceptDrift = "bulk_accept_drift"
+	noteRollback        = "rollback"
+	noteResetToModel    = "reset_to_model"
+	noteAdopted         = "adopted"
+)
+
+// versionNote encodes a note code with its parameters. pinned marks a change
+// that turned a domain's generated route into a pinned (manual) one.
+func versionNote(code string, params map[string]string, pinned bool) string {
+	v := url.Values{}
+	for k, p := range params {
+		v.Set(k, p)
+	}
+	if pinned {
+		v.Set("pinned", "1")
+	}
+	if len(v) == 0 {
+		return code
+	}
+	return code + "?" + v.Encode()
 }

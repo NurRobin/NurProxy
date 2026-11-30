@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"regexp"
 	"sort"
@@ -297,10 +298,13 @@ func (s *Server) handleAdoptDomainCertificate(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
+	if err := s.db.SetCertOrigin(host, agent.Name+":"+up.SourcePath); err != nil {
+		log.Printf("api: recording certificate origin for %s: %v", host, err)
+	}
 	s.audit(r, "certificate", host, "cert_adopted",
 		fmt.Sprintf("domain %d, adopted from agent %s (%s, %s, sha256 %s), %d name(s), expires %s; ACME renewal takes over from %s",
 			dom.ID, agent.Name, found.Source, up.SourcePath, fp[:16], len(bundle.Names),
-			bundle.NotAfter.UTC().Format("2006-01-02"), resp["renewal_after"].(time.Time).Format("2006-01-02")))
+			auditTime(bundle.NotAfter), auditTime(resp["renewal_after"].(time.Time))))
 	s.triggerAgentPush(dom.ServerID)
 
 	resp["message"] = "certificate adopted; pushing to the serving agent"

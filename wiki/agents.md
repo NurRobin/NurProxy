@@ -7,9 +7,11 @@ dashboard.
 ## Lifecycle
 
 1. **Register** — after install, the agent contacts the orchestrator and appears
-   as **Pending**.
-2. **Approve (adopt)** — you confirm the agent, give it a name, pick its DNS zones,
-   and choose a [DNS mode](dns-modes). Approving means NurProxy now trusts this
+   as **Pending**. **Agents → Add agent** (or step 3 of the setup wizard, which
+   shows the same panel) builds the install command and waits for it.
+2. **Approve (adopt)** — you confirm the agent, give it a name (the first label
+   of its hostname, e.g. `edge1`, is prefilled), pick its DNS zones (the zone that
+   contains the hostname is preselected), and choose a [DNS mode](dns-modes). Approving means NurProxy now trusts this
    server and manages it. (Older wording called this "adoption".)
 3. **Active** — the agent heartbeats regularly. If it stops, it goes **Offline**.
 
@@ -27,7 +29,9 @@ The FQDN **must be a hostname inside one of the agent's assigned zones** (e.g.
 the agent registered with a bare hostname like `edge1.local` — NurProxy can't
 create the A record, every CNAME pointing at it dangles, and the agent shows a
 **DNS problem** explaining this. Set the anchor at **approval** time, or later via
-**Edit** on the agent, to a name within an assigned zone.
+**Edit** on the agent, to a name within an assigned zone. Changing it moves every
+domain's CNAME to the new name; the dialog refuses a name another agent already
+uses.
 
 ## Connection model
 
@@ -42,8 +46,53 @@ not by reaching it inbound.
 An agent reports its own health on every heartbeat. If something is wrong but the
 agent itself is alive — most commonly its embedded Caddy can't bind ports 80/443
 because another service (nginx, Apache) already holds them — the agent **stays
-connected and online** and surfaces the problem on its detail page (**Agent
-problem** / **Local proxy: not running**), instead of silently failing to start.
+connected** and its detail page shows **Proxy not running** in red: its domains
+are listed as **Not served**, the error is said in plain words, and for a port
+conflict it offers the command that names the program holding the port
+(`sudo ss -ltnp 'sport = :443'`).
+
+A stopped built-in proxy does not stay down: the agent starts it again by
+itself, first after 10 seconds, then with a growing pause up to one minute, and
+puts the routes back once it runs. The callout shows **Retrying · attempt 3 ·
+next in 20 s**. **Restart proxy now** skips the wait (and restarts a running
+proxy); the SSH commands stay available under *Fix by hand*. The same happens
+when the Caddy process exits later, or when Caddy is installed after the agent
+was started without it.
+
+`POST /api/v1/agents/{id}/proxy/restart` sends that request down the agent's
+stream and answers `202`. It answers `409` with a `reason` when it cannot:
+`not_builtin` (the agent manages an existing proxy; restart that service on
+the host), `agent_disconnected` (no open stream) or `unsupported` (the agent is
+older than the feature). `GET /api/v1/agents` reports `proxy_retry`
+(`attempts`, `next_at`, `last_error`) while an agent is retrying, and
+`features` with what the agent announced (`backend_probes`, `proxy_restart`).
+Both come from the last heartbeat and are dropped two minutes after it. The
+request is logged as `proxy_restart`.
+
+To try it in dry-run, start an agent with `NP_DRY_RUN_PROXY_FAIL=3`: its
+simulated proxy starts stopped and the first three start attempts fail.
+
+Open **error** or **critical** findings under **Diagnosis & recovery**
+also turn an agent red (**N issues**, linking to the recovery section).
+`GET /api/v1/agents` reports them per agent as `open_issues`.
+
+The list has filter chips for **Offline**, **Problems**, **Limited** (named
+**Changes not applied** when that is the only reason) and **Outdated**; `/agents?status=offline|error|degraded|outdated` opens the list
+filtered with the worst matching agent selected. `/agents?agent=<name, hostname
+or id>` opens one agent and stays in the address bar while it is selected.
+
+## Logs without SSH
+
+A built-in agent writes its own log and its Caddy's output to rotating files
+under its data dir (`<data-dir>/logs/nurproxy-agent.log` and
+`<data-dir>/logs/caddy.log`, 5 MiB each, three old generations kept). Both are
+added to the agent's tail allowlist and reported with its detection, so the
+**Agent log** / **Proxy log** buttons on the agent page (and next to an agent
+problem, a rolled-back upgrade or a failed repair) tail them live. An agent in
+existing mode shows its host proxy's error log behind **Proxy log**. The tail
+runs only while the viewer is open and travels over the agent's own outbound
+connection. An offline agent cannot be tailed; use the `journalctl` command the
+offline notice shows.
 
 ## Version and upgrades
 
@@ -61,17 +110,24 @@ expanded row.
 
 ## Deleting an agent
 
-Deleting an agent also removes its servers and the domains that depend on them.
-The DNS records and proxy config are cleaned up.
+**Edit → Delete agent** opens one dialog that names everything that goes with
+it: the number of servers and the list of domains (their DNS records and
+certificates are removed too). Type the agent's name to confirm. Afterwards
+remove the service from the host:
+
+```bash
+sudo nurproxy-agent uninstall --purge
+```
 
 ## Troubleshooting
 
 - Agent never appears → [Agent can't connect](agent-reachability).
 - Agent went **Offline** → its heartbeats stopped arriving. Check the server is up
   and can still reach the orchestrator (outbound).
-- Agent **online** but showing an error → read the message on its detail page. A
-  **Local proxy: not running** with a bind error means ports 80/443 are taken on
-  the edge server; free them (or stop the conflicting service) and the agent
-  recovers on its own.
+- Agent shows **Proxy not running** → read the message on its detail page and open
+  **Proxy log**. A port conflict means ports 80/443 are taken on the edge server;
+  the page shows the `ss` command that names the program. Free the ports (or
+  switch the agent to [existing mode](existing-proxies)) and the agent recovers on
+  its own.
 - **DNS problem** about the FQDN → the anchor isn't inside an assigned zone; fix it
   via **Edit** (see [DNS anchor](#dns-anchor-fqdn)).

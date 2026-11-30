@@ -35,10 +35,20 @@ export const glossary: Record<string, GlossaryEntry> = {
     short: 'Approving a server that has registered itself, so NurProxy trusts it and starts managing its proxy + DNS.',
     doc: 'agents',
   },
+  notifications: {
+    term: 'Notifications',
+    short: 'NurProxy sends a message to your webhook, ntfy topic, Discord or Slack channel when a chosen event happens, also while nobody has the dashboard open.',
+    doc: 'notifications',
+  },
   reconciler: {
-    term: 'Reconciler',
-    short: 'The background loop that keeps DNS records and proxy configs matching your desired settings.',
+    term: 'Sync (reconciler)',
+    short: 'The background loop that keeps DNS records and proxy configs matching your settings. A shorter interval fixes drift sooner and calls your DNS provider more often.',
     doc: 'glossary',
+  },
+  'server-discovery': {
+    term: 'Server discovery',
+    short: 'NurProxy asks a source such as Proxmox VE which machines exist and suggests them as servers. Nothing is imported until you pick it.',
+    doc: 'server-discovery',
   },
   'proxy-detection': {
     term: 'Detected proxy',
@@ -67,7 +77,7 @@ export const glossary: Record<string, GlossaryEntry> = {
   },
   'admin-api-key': {
     term: 'Admin API key',
-    short: 'A Bearer token for NurProxy’s own API and the MCP server — programmatic access to this dashboard. Shown once when created. Not a DNS provider token.',
+    short: 'A Bearer token for NurProxy’s own API, the CLI and (when switched on) the MCP endpoint. Shown once when created. Not a DNS provider token.',
     doc: 'security',
   },
   'orchestrator-url': {
@@ -77,7 +87,7 @@ export const glossary: Record<string, GlossaryEntry> = {
   },
   server: {
     term: 'Server (upstream)',
-    short: 'A backend address an agent proxies to, like 192.168.1.10. Domains point at a server + port.',
+    short: 'A backend address one agent proxies to, like 192.168.1.10. No port here: each domain sets its own. If two agents reach the same backend, add it on both.',
     doc: 'servers',
   },
   agent: {

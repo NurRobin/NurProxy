@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { HelpCircle, ChevronDown, X } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
 import { HelpContext } from './help-context';
 import { TOPICS, getTopic, DEFAULT_SLUG } from '../lib/wiki';
 import Markdown from './Markdown';
@@ -23,6 +24,7 @@ function readWidth(): number {
  * full-screen overlay instead of a split.
  */
 export function HelpProvider({ children }: { children: ReactNode }) {
+  const { t: tr } = useTranslation();
   const [open, setOpen] = useState(false);
   const [slug, setSlug] = useState<string | null>(null);
   const [width, setWidth] = useState(readWidth);
@@ -45,13 +47,27 @@ export function HelpProvider({ children }: { children: ReactNode }) {
   const openHelp = useCallback((s?: string) => { setSlug(s ?? DEFAULT_SLUG); setOpen(true); }, []);
   const closeHelp = useCallback(() => setOpen(false), []);
 
-  // Escape closes the panel.
+  // Escape closes the panel, and only the panel: it is the top layer, so a
+  // dialog underneath must not see the same key and close with it.
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [open]);
+
+  // Dialogs centre themselves in what the panel leaves free (see Modal).
+  useEffect(() => {
+    if (!open) return;
+    const root = document.documentElement;
+    root.style.setProperty('--help-open-w', `${width}px`);
+    return () => { root.style.removeProperty('--help-open-w'); };
+  }, [open, width]);
 
   // Drag-to-resize.
   useEffect(() => {
@@ -88,15 +104,17 @@ export function HelpProvider({ children }: { children: ReactNode }) {
             <div
               role="separator"
               aria-orientation="vertical"
-              aria-label="Resize help panel"
+              aria-label={tr('help.resizePanel')}
               onPointerDown={(e) => { e.preventDefault(); setDragging(true); }}
-              className={`hidden w-1.5 shrink-0 cursor-col-resize transition-colors sm:block ${dragging ? 'bg-accent' : 'bg-border hover:bg-accent'}`}
+              className={`relative z-[60] hidden w-1.5 shrink-0 cursor-col-resize transition-colors sm:block ${dragging ? 'bg-accent' : 'bg-border hover:bg-accent'}`}
             />
             <aside
+              data-help-panel
               style={{ '--help-w': `${width}px` } as CSSProperties}
-              className="fixed inset-0 z-40 flex flex-col border-border bg-surface shadow-pop sm:static sm:inset-auto sm:z-auto sm:h-screen sm:w-[var(--help-w)] sm:shrink-0 sm:border-l sm:shadow-none sm:sticky sm:top-0"
+              // Above dialogs (z-50): help is opened from inside them too.
+              className="fixed inset-0 z-[60] flex flex-col border-border bg-surface shadow-pop sm:inset-auto sm:h-[calc(100dvh-var(--banner-h))] sm:w-[var(--help-w)] sm:shrink-0 sm:border-l sm:shadow-none sm:sticky sm:top-0"
             >
-              <header className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
+              <header className="flex items-center justify-between gap-3 border-b border-border py-2 pl-4 pr-2">
                 <div ref={menuRef} className="relative flex items-center gap-2">
                   <HelpCircle className="h-4 w-4 flex-shrink-0 text-accent" />
                   <button
@@ -104,11 +122,11 @@ export function HelpProvider({ children }: { children: ReactNode }) {
                     onClick={() => setMenuOpen((v) => !v)}
                     aria-haspopup="listbox"
                     aria-expanded={menuOpen}
-                    aria-label="Help topic"
-                    className="flex items-center gap-1 rounded-md px-2 py-1 text-sm font-semibold text-fg transition-colors hover:bg-surface-2"
+                    aria-label={tr('help.topicMenu')}
+                    className="flex min-h-10 items-center gap-1 rounded-md px-2 text-sm font-semibold text-fg transition-colors hover:bg-surface-2 sm:min-h-8"
                   >
                     {topic.title}
-                    <ChevronDown className={`h-4 w-4 text-fg-faint transition-transform ${menuOpen ? 'rotate-180' : ''}`} />
+                    <ChevronDown className={`h-4 w-4 text-fg-muted transition-transform ${menuOpen ? 'rotate-180' : ''}`} />
                   </button>
                   {menuOpen && (
                     <div role="listbox" className="absolute left-6 top-full z-10 mt-1 max-h-80 w-60 overflow-y-auto rounded-lg border border-border bg-surface p-1 shadow-pop">
@@ -120,7 +138,7 @@ export function HelpProvider({ children }: { children: ReactNode }) {
                           aria-selected={t.slug === topic.slug}
                           onClick={() => { setSlug(t.slug); setMenuOpen(false); }}
                           className={`block w-full rounded-md px-3 py-2 text-left text-sm transition-colors ${
-                            t.slug === topic.slug ? 'bg-accent-soft font-medium text-accent' : 'text-fg-muted hover:bg-surface-2 hover:text-fg'
+                            t.slug === topic.slug ? 'bg-accent-soft font-medium text-fg' : 'text-fg-muted hover:bg-surface-2 hover:text-fg'
                           }`}
                         >
                           {t.title}
@@ -129,11 +147,11 @@ export function HelpProvider({ children }: { children: ReactNode }) {
                     </div>
                   )}
                 </div>
-                <button onClick={closeHelp} aria-label="Close help" className="rounded-lg p-1.5 text-fg-faint transition-colors hover:bg-surface-2 hover:text-fg">
+                <button type="button" onClick={closeHelp} aria-label={tr('help.close')} className="inline-flex h-10 w-10 items-center justify-center rounded-lg text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg sm:h-8 sm:w-8">
                   <X className="h-5 w-5" />
                 </button>
               </header>
-              <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
+              <div lang="en" className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
                 <Markdown source={topic.content} onLink={(s) => setSlug(s)} />
               </div>
             </aside>

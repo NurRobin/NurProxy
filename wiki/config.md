@@ -1,0 +1,96 @@
+# Config, history and drift
+
+Every route NurProxy puts on an agent is stored centrally as a **config**: the
+Caddy route JSON for the built-in proxy, or the vhost file for nginx and Apache
+in existing mode. Each change is a new **version**; nothing is overwritten. The
+**Config** page lists them, shows the history and compares versions.
+
+## Generated and manual
+
+| Source | Where the content comes from | What a domain change does |
+|---|---|---|
+| **Generated** | Rendered from the domain's settings (server, port, HTTPS, headers …). | Renders a new version. |
+| **Manual** | Your own text: a raw edit, a restored older version, or a host change you kept. Shown as *Manual* on a domain. | Nothing. The settings stop applying until you reset. |
+
+A manual config stays exactly as you left it, so a later reconcile cannot undo
+a hand edit. **Reset to settings** (Config page, or the domain dialog's
+Advanced tab) renders it from the domain's settings again and makes it
+generated. The dialog shows the difference before you confirm.
+
+## Changed on the host (drift)
+
+The agent reports a checksum of every config it applied. When someone edits
+the file on the host (or Caddy's route via its admin API), the checksums
+differ and the config shows **Changed on the host**. NurProxy then pushes
+nothing to that route until you decide:
+
+- **Keep the host change**: the host's content becomes the next version and
+  the config turns manual.
+- **Overwrite**: the live version is pushed again and replaces the host's edit.
+
+Keeping needs the changed content. The built-in Caddy reports only a checksum;
+until the agent sends the content, only Overwrite is possible.
+
+With **Overwrite host changes automatically** on an agent, its host edits are
+replaced right away instead of waiting for you.
+
+## Restore an older version
+
+**Restore this version** in the history pushes that version's content again.
+It is saved as a new version (the history keeps everything) and the config
+turns manual, so the settings do not overwrite it on the next change. Reset to
+settings when you want them back.
+
+A version whose content is the same as the config in effect cannot be
+restored: there is nothing to change, and the config stays as it is.
+
+The history belongs to the domain. Deleting a domain deletes its config and
+every version with it; the delete dialog says how many.
+
+## Recovery from the host
+
+When the dashboard is unreachable, the same actions work from a shell on the
+orchestrator host (or anywhere that reaches its API, see [CLI](cli.md)):
+
+```bash
+export NP_API_URL=http://localhost:8080 NP_API_PASSWORD=...   # or NP_API_KEY
+
+nurproxy config list [--agent edge1] [--drifted]
+nurproxy config history app.example.com        # domain name, domain ID or config ID
+nurproxy config show app.example.com [--version 3 | --host]
+nurproxy config rollback app.example.com 3     # restore version 3
+nurproxy config accept app.example.com         # keep the host change
+nurproxy config overwrite app.example.com      # replace the host change
+nurproxy config reset app.example.com          # generate from the settings again
+```
+
+A domain served by several agents (failover) has one config per agent; name it
+by config ID (`dom-3`, see `config list`).
+
+Settings the dashboard can change are available as well:
+
+```bash
+nurproxy settings list
+nurproxy settings get reconciler_interval
+nurproxy settings set reconciler_interval 120
+printf '%s' "$SECRET" | nurproxy settings set webhook_secret -   # value from stdin
+```
+
+If the orchestrator itself will not start, see [Backup and restore](backup.md)
+and `nurproxy auth reset-password` for a lost password.
+
+## API
+
+| Method | Path | Does |
+|---|---|---|
+| GET | `/api/v1/artifacts` | Every config. Filters: `agent_id`, `domain_id`, `source`, `apply_state`, `drifted=true`. |
+| GET | `/api/v1/artifacts/{id}` | One config with its live content and, while drifted, `drift_content`. |
+| GET | `/api/v1/artifacts/{id}/versions` | The history, newest first. |
+| POST | `/api/v1/artifacts/{id}/rollback` | `{"version": n}` restores a version as a new manual one. A version equal to the config in effect is refused with `409` and `reason: "already_current"`; nothing changes then. |
+| POST | `/api/v1/artifacts/{id}/accept` | Keeps the host change (`409` while only a checksum arrived). |
+| POST | `/api/v1/artifacts/{id}/reject` | Overwrites the host change with the live version. |
+| POST | `/api/v1/artifacts/bulk` | `{"action": "accept"\|"reject", "agent_id"?, "ids"?}` for several drifted configs. |
+| PUT | `/api/v1/artifacts/{id}/content` | Raw edit; the config turns manual. |
+| POST | `/api/v1/artifacts/{id}/reset-to-model` | Generate from the domain's settings again; `?dry=1` previews the content. |
+| GET | `/api/v1/settings` | Stored settings (secrets only as `is_set`). |
+| PUT | `/api/v1/settings/{key}` | `{"value": "..."}`; only keys on the allow-list, each validated. |

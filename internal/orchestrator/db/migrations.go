@@ -974,6 +974,45 @@ var migrations = []string{
 	ALTER TABLE domains ADD COLUMN cert_adoption_skipped INTEGER NOT NULL DEFAULT 0
 		CHECK (cert_adoption_skipped IN (0, 1));
 	`,
+
+	// Migration 42: cert_status keeps the outcome of the last issuance or
+	// renewal per certificate host (F4), so the dashboard can show why a host
+	// has no current certificate instead of only an audit line. last_error and
+	// attempts are set on every failed order and cleared by the next success.
+	// adopted_from names the agent and path an adopted certificate came from;
+	// the certificates row only knows it was imported.
+	`
+	CREATE TABLE IF NOT EXISTS cert_status (
+		host          TEXT PRIMARY KEY,
+		last_error    TEXT NOT NULL DEFAULT '',
+		last_error_at TEXT NOT NULL DEFAULT '',
+		attempts      INTEGER NOT NULL DEFAULT 0,
+		adopted_from  TEXT NOT NULL DEFAULT '',
+		updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+	);
+	`,
+
+	// Migration 43: a discovered machine can be imported once per agent
+	// instead of once overall, so a failover agent gets its own server for the
+	// same VM (discovery "lock per agent and guest").
+	`
+	DROP INDEX IF EXISTS idx_servers_discovery_external;
+	CREATE UNIQUE INDEX idx_servers_discovery_external_agent
+		ON servers(discovery_source_id, external_id, agent_id) WHERE external_id <> '';
+	`,
+
+	// Migration 44: keep_imported marks an uploaded or adopted certificate the
+	// operator wants to keep. Central renewal then leaves it alone instead of
+	// replacing it with an ACME certificate once it enters the renew window.
+	// Storing any non-imported certificate for the host resets it.
+	`
+	ALTER TABLE certificates ADD COLUMN keep_imported INTEGER NOT NULL DEFAULT 0
+		CHECK (keep_imported IN (0, 1));
+	`,
+
+	// Migration 45: named admin API keys. Creates api_keys and moves the single
+	// admin_api_key setting into it as "default" (Go step, see api_keys.go).
+	migrationNamedAPIKeys,
 }
 
 // migrationRestrictParentFKs is the placeholder text of the migration that
@@ -987,6 +1026,7 @@ const migrationRestrictParentFKs = "-- migration 36: rebuildParentFKsRestrict (G
 // cannot attach a step to the wrong migration.
 var goMigrations = map[string]func(ctx context.Context, tx *sql.Tx) error{
 	migrationRestrictParentFKs: rebuildParentFKsRestrict,
+	migrationNamedAPIKeys:      migrateNamedAPIKeys,
 }
 
 // migrate applies any outstanding migrations. It uses a simple

@@ -1,5 +1,6 @@
 import type { Provider, Zone, Agent, Server, DiscoveryType, DiscoverySource, DiscoveryView, DiscoveryImportResult, Domain, DNSTakeoverPlan, DomainFailoverStatus, AuditLogEntry, Setting, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, LogTailPoll, AdminOpType, PreparedAdminOp, AdminOpView, RecoveryAction, RecoveryDiagnostic, RecoveryOperation, HardRecoveryPlan, RecoveryHelperInstance, RecoveryHelperStatus, AgentUpgrade, UpgradeRollout, CertCandidates } from './types';
 import type { ProxyConfigUpdate } from './proxy-config';
+import type { CertificateView } from './certificates';
 
 const BASE = '/api/v1';
 
@@ -61,9 +62,50 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   return res.json();
 }
 
+/**
+ * GETs a file. The session cookie authenticates it like any other request;
+ * errors come back as ApiError so callers can show the server's reason.
+ */
+async function requestFile(path: string): Promise<{ blob: Blob; filename: string }> {
+  const res = await fetch(`${BASE}${path}`);
+  if (!res.ok) {
+    const body = await res.text();
+    if (res.status === 401) {
+      window.setTimeout(() => unauthorizedHandler?.(), 0);
+      throw new UnauthorizedError(body);
+    }
+    throw new ApiError(res.status, body);
+  }
+  const disposition = res.headers.get('Content-Disposition') ?? '';
+  const filename = /filename="?([^";]+)"?/.exec(disposition)?.[1] ?? 'download';
+  return { blob: await res.blob(), filename };
+}
+
+/** The shared fetch helpers, for feature modules that keep their calls in their own lib file. */
+export const apiRequest = request;
+export const apiRequestFile = requestFile;
+
 export interface AuthStatus {
   setup_required: boolean;
   authenticated: boolean;
+  /** First-run setup from this client needs the one-time setup token. */
+  setup_token_required?: boolean;
+}
+
+/** One named admin API key; the secret itself is only in the create answer. */
+export interface APIKeyInfo {
+  id: number;
+  name: string;
+  hint: string;
+  created_at: string;
+  last_used_at?: string;
+}
+
+/** GET /system: host facts for commands run on the orchestrator. */
+export interface SystemInfo {
+  version: string;
+  /** Absolute data directory; empty for an in-memory database. */
+  data_dir: string;
 }
 
 export interface AuditLogResponse {
@@ -83,11 +125,30 @@ export interface HealthResponse {
   // checks carries subsystem states; "acme_ca" is "ok" or an unreachable
   // detail when the orchestrator cannot reach the ACME CA (#91).
   checks?: Record<string, string>;
+  /** When a failing check was first seen failing (RFC 3339), keyed like checks. */
+  since?: Record<string, string>;
 }
 
 export interface TestProviderZone {
   id: string;
   name: string;
+}
+
+/** A zone a provider's token can see; added = the provider already has it. */
+export interface ProviderZoneCandidate extends TestProviderZone {
+  added: boolean;
+}
+
+/** GET /notifications/webhook — the secret itself is never returned. */
+export interface WebhookConfig {
+  url: string;
+  format: 'generic' | 'ntfy' | 'discord' | 'slack';
+  secret_set: boolean;
+  events: string[];
+  custom: boolean;
+  default_events: string[];
+  /** Address alerts link back to; empty = no links. */
+  dashboard_url?: string;
 }
 
 export interface DomainConfig {
@@ -99,12 +160,19 @@ export interface DomainConfig {
   // true when the served bytes are the agent's applied artifact rather than a
   // fresh render (optional — older orchestrators don't send it).
   applied?: boolean;
+  // Set when manual: "domain" (the domain's own override) or "artifact" (raw
+  // edit, kept host change or pinned rollback on the Config page).
+  manual_source?: 'domain' | 'artifact';
+  // With manual_source "artifact": the artifact and its live version.
+  artifact_id?: string;
+  version?: number;
 }
 
 export const api = {
   // Auth
   authStatus: () => request<AuthStatus>('/auth/status'),
-  setup: (password: string) => request<{ message: string }>('/auth/setup', { method: 'POST', body: JSON.stringify({ password }) }),
+  setup: (password: string, setup_token?: string) =>
+    request<{ message: string }>('/auth/setup', { method: 'POST', body: JSON.stringify({ password, setup_token }) }),
   login: (password: string) => request<{ message: string }>('/auth/login', { method: 'POST', body: JSON.stringify({ password }) }),
   logout: () => request<{ message: string }>('/auth/logout', { method: 'POST' }),
   changePassword: (current_password: string, new_password: string) =>
@@ -118,6 +186,8 @@ export const api = {
   updateProvider: (id: string, data: Partial<Provider>) =>
     request<{ message: string }>(`/providers/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteProvider: (id: string) => request<{ message: string }>(`/providers/${id}`, { method: 'DELETE' }),
+  /** Deletes the provider and its zones; refused (409, zones_with_domains) while a zone still has domains. */
+  deleteProviderWithZones: (id: string) => request<{ message: string }>(`/providers/${id}?with_zones=true`, { method: 'DELETE' }),
   testProvider: (data: { type: string; config: unknown }) =>
     request<{ valid: boolean; message: string; zones?: TestProviderZone[] }>('/providers/test', { method: 'POST', body: JSON.stringify(data) }),
   listProviderZones: (id: string) => request<Zone[]>(`/providers/${id}/zones`),
@@ -153,6 +223,8 @@ export const api = {
   listAgentUpgrades: (id: string) => request<AgentUpgrade[]>(`/agents/${id}/upgrades`),
   setAgentAutoUpgrade: (id: string, enabled: boolean) =>
     request<{ auto_upgrade: boolean }>(`/agents/${id}/auto-upgrade`, { method: 'PUT', body: JSON.stringify({ enabled }) }),
+  setAgentAutoReconcile: (id: string, enabled: boolean) =>
+    request<{ enabled: boolean }>(`/agents/${id}/auto-reconcile`, { method: 'PUT', body: JSON.stringify({ enabled }) }),
   upgradeOutdatedAgents: (version?: string, allowPrerelease = false) =>
     request<UpgradeRollout>('/agents/upgrade-outdated', {
       method: 'POST',
@@ -218,12 +290,40 @@ export const api = {
     request<{ message: string }>(`/domains/${id}/config`, { method: 'PUT', body: JSON.stringify({ config }) }),
   resetDomainConfig: (id: number) =>
     request<{ message: string }>(`/domains/${id}/config/reset`, { method: 'POST' }),
+  /** Asks the agent to restart its built-in proxy now (409 with a reason when it cannot). */
+  restartAgentProxy: (id: string) => request<{ message: string }>(`/agents/${id}/proxy/restart`, { method: 'POST' }),
+  /** Runs the domain's push, DNS pass and certificate issuance again now. */
+  retryDomain: (id: number) =>
+    request<{ message: string; pushed: string[]; offline?: string[]; dns: boolean; certificate: boolean }>(`/domains/${id}/retry`, { method: 'POST' }),
   getCertCandidates: (id: number) => request<CertCandidates>(`/domains/${id}/certificate/candidates`),
   issueCertificateNow: (id: number) =>
     request<{ message: string }>(`/domains/${id}/certificate/issue-now`, { method: 'POST' }),
   adoptCertificate: (id: number, fingerprint: string, agentId: string) =>
     request<{ message: string; expires_at: string; source_path?: string; warning?: string }>(`/domains/${id}/certificate/adopt`, {
       method: 'POST', body: JSON.stringify({ fingerprint, agent_id: agentId }),
+    }),
+  // Certificates (F4)
+  listCertificates: () => request<CertificateView[]>('/certificates'),
+  getDomainCertificate: (id: number) => request<CertificateView>(`/domains/${id}/certificate`),
+  /** keep=true: renewal never replaces the domain's uploaded certificate. */
+  setCertificateKeep: (id: number, keep: boolean) =>
+    request<{ host: string; keep: boolean }>(`/domains/${id}/certificate/keep`, { method: 'PUT', body: JSON.stringify({ keep }) }),
+  /** The PEM serving the domain: the full chain, or the private key (audited). */
+  downloadDomainCertificate: (id: number, part: 'fullchain' | 'key') =>
+    requestFile(`/domains/${id}/certificate/download?part=${part}`),
+  /** Re-orders every staging certificate now (after switching to production). */
+  reissueStagingCertificates: () =>
+    request<{ count: number }>('/certificates/reissue-staging', { method: 'POST' }),
+  /** Renews (or first-issues) the certificate for host now. done=false: the order
+   *  is still running in the background. An uploaded certificate is only replaced
+   *  with replaceImported (409 code "imported" otherwise). */
+  renewCertificate: (host: string, replaceImported = false) =>
+    request<{ done: boolean; certificate?: CertificateView; message: string }>('/certificates/renew', {
+      method: 'POST', body: JSON.stringify({ host, replace_imported: replaceImported }),
+    }),
+  importDomainCertificate: (id: number, certPem: string, keyPem: string) =>
+    request<{ message: string; expires_at: string; warning?: string }>(`/domains/${id}/certificate`, {
+      method: 'PUT', body: JSON.stringify({ cert_pem: certPem, key_pem: keyPem }),
     }),
   /** Lists the records a DNS takeover would delete; changes nothing. */
   previewDnsTakeover: (id: number) =>
@@ -250,12 +350,22 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ action, agent_id: agentId ?? '' }),
     }),
+  // Bulk review over the artifacts the operator selected. Accept skips the
+  // ones whose host content has not arrived yet (counted in `skipped`).
+  bulkArtifactsSelected: (action: 'accept' | 'reject', ids: string[]) =>
+    request<{ action: string; resolved: number; skipped: number; total: number }>('/artifacts/bulk', {
+      method: 'POST',
+      body: JSON.stringify({ action, ids }),
+    }),
   // Config UX: structured "mask" + raw edit + reset-to-model (§6, Phase 6)
   artifactMask: (id: string) => request<ArtifactMask>(`/artifacts/${id}/mask`),
   editArtifactContent: (id: string, content: string) =>
     request<ConfigArtifactVersion>(`/artifacts/${id}/content`, { method: 'PUT', body: JSON.stringify({ content }) }),
   resetArtifactToModel: (id: string) =>
     request<ConfigArtifactVersion>(`/artifacts/${id}/reset-to-model`, { method: 'POST' }),
+  /** What reset-to-model would stage, nothing stored. exact=false: the agent renders it (nginx), no preview. */
+  previewResetArtifactToModel: (id: string) =>
+    request<{ content: string; exact: boolean }>(`/artifacts/${id}/reset-to-model?dry=1`, { method: 'POST' }),
 
   // System
   health: () => request<HealthResponse>('/health'),
@@ -293,7 +403,27 @@ export const api = {
     request<void>(`/agents/${agentId}/admin-ops/${opId}`, { method: 'DELETE' }),
 
   // Admin API key
-  getAPIKey: () => request<{ exists: boolean; masked?: string }>('/api-key'),
-  generateAPIKey: () => request<{ api_key: string }>('/api-key', { method: 'POST' }),
-  revokeAPIKey: () => request<{ message: string }>('/api-key', { method: 'DELETE' }),
+  listAPIKeys: () => request<APIKeyInfo[]>('/api-keys'),
+  createAPIKey: (name: string) =>
+    request<APIKeyInfo & { api_key: string }>('/api-keys', { method: 'POST', body: JSON.stringify({ name }) }),
+  deleteAPIKey: (id: number) => request<{ message: string }>(`/api-keys/${id}`, { method: 'DELETE' }),
+  systemInfo: () => request<SystemInfo>('/system'),
+
+  // Sessions: logout (above) ends this browser only; this ends every device.
+  logoutAll: () => request<{ message: string }>('/auth/logout-all', { method: 'POST' }),
+
+  // Provider maintenance: test the stored token (no config) or a candidate
+  // token (config) and list the zones it sees, marked when already added.
+  testExistingProvider: (id: string, config?: unknown) =>
+    request<{ valid: boolean; message: string; zones?: ProviderZoneCandidate[] }>(`/providers/${id}/test`, {
+      method: 'POST',
+      body: JSON.stringify(config === undefined ? {} : { config }),
+    }),
+  renameOrRotateProvider: (id: string, data: { name?: string; config?: unknown }) =>
+    request<{ message: string }>(`/providers/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+
+  // Webhook notifications
+  getWebhook: () => request<WebhookConfig>('/notifications/webhook'),
+  testWebhook: (data: { url?: string; secret?: string; format?: string }) =>
+    request<{ delivered: boolean; error?: string }>('/notifications/webhook/test', { method: 'POST', body: JSON.stringify(data) }),
 };

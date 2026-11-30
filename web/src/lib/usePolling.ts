@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 
 export function pollingActive(visibility: DocumentVisibilityState, keepAliveWhenHidden = false): boolean {
   return visibility === 'visible' || keepAliveWhenHidden;
@@ -27,4 +27,13 @@ export function usePolling(fn: () => void, intervalMs: number, options?: { keepA
     document.addEventListener('visibilitychange', onVisibility);
     return () => { stop(); document.removeEventListener('visibilitychange', onVisibility); };
   }, [fn, intervalMs, keepAliveWhenHidden]);
+}
+
+/** Re-renders every `ms` so relative times ("12s ago") keep moving between polls. */
+export function useTick(ms: number) {
+  const [, setN] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => setN((n) => n + 1), ms);
+    return () => clearInterval(id);
+  }, [ms]);
 }

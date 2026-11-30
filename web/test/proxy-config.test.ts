@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { pathRouteEdit, proxyConfigChanges, wildcardEligible, type ProxyConfigFormEdits } from '../src/lib/proxy-config.ts';
+import { pathRouteEdit, proxyConfigChanges, splitTypedName, wildcardEligible, type ProxyConfigFormEdits } from '../src/lib/proxy-config.ts';
 import type { ProxyConfig } from '../src/lib/types.ts';
 
 const stored = {
@@ -92,4 +92,15 @@ test('wildcard eligibility mirrors the orchestrator rules (#69)', () => {
   assert.equal(wildcardEligible('app', 'off'), false);
   assert.equal(wildcardEligible('app', 'off', 'central'), true);
   assert.equal(wildcardEligible('app', 'auto', 'self-acme'), false);
+});
+
+test('a typed full name picks its zone, longest match first', () => {
+  const zones = [{ id: 'z1', name: 'example.com' }, { id: 'z2', name: 'dev.example.com' }];
+  assert.deepEqual(splitTypedName('app.example.com', zones), { zoneId: 'z1', sub: 'app' });
+  assert.deepEqual(splitTypedName('App.Dev.Example.com', zones), { zoneId: 'z2', sub: 'App' });
+  assert.deepEqual(splitTypedName('example.com', zones), { zoneId: 'z1', sub: '@' });
+  assert.deepEqual(splitTypedName('a.b.example.com.', zones), { zoneId: 'z1', sub: 'a.b' });
+  assert.equal(splitTypedName('app', zones), null);
+  assert.equal(splitTypedName('app.example.co', zones), null);
+  assert.equal(splitTypedName('xexample.com', zones), null);
 });

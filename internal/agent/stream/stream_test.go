@@ -1177,3 +1177,48 @@ func TestApplyIntents_uncleanApplyDefeatsSuppression(t *testing.T) {
 		t.Error("a push after a failed apply must not be suppressed")
 	}
 }
+
+// A restarted built-in proxy starts without routes. Reapply puts the last
+// pushed set on it again although it is identical to the last clean apply,
+// which the change suppression would otherwise skip.
+func TestReapply_bypassesSuppression(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/agents/{id}/routes/ack", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	be := &fileBackend{path: t.TempDir() + "/app.conf", content: "server { listen 80; }"}
+	c := New(srv.URL, "agent-1", "tok", be, health.New())
+
+	if c.Reapply(context.Background()) {
+		t.Fatal("Reapply before any push must report that there is nothing to apply")
+	}
+	set := proxymodel.IntentSet{
+		Intents: []proxymodel.RouteIntent{{
+			ArtifactID: "dom-1", Backend: "nginx",
+			Route: proxymodel.Route{Host: "app.example.com", Upstream: proxymodel.Upstream{Addr: "10.0.0.1", Port: 80}},
+		}},
+	}
+	c.applyIntents(context.Background(), set)
+	be.applyHit = false
+	c.applyIntents(context.Background(), set)
+	if be.applyHit {
+		t.Fatal("precondition: an identical push is suppressed")
+	}
+	if !c.Reapply(context.Background()) || !be.applyHit {
+		t.Fatal("Reapply must apply the last set again")
+	}
+}
+
+func TestHandleEvent_proxyRestart(t *testing.T) {
+	c := New("http://unused", "agent-1", "tok", &fileBackend{}, health.New())
+	c.handleEvent(context.Background(), "proxy_restart", "") // no handler wired: ignored
+	called := 0
+	c.WithProxyRestart(func() { called++ })
+	c.handleEvent(context.Background(), "proxy_restart", "")
+	if called != 1 {
+		t.Fatalf("restart handler ran %d times, want once", called)
+	}
+}

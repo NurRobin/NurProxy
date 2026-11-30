@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -324,6 +326,80 @@ func TestDomainLoggingFlags(t *testing.T) {
 				got, sent := body[key]
 				if sent != expected || got != want {
 					t.Errorf("%s = %v (sent %v), want %v (sent %v)", key, got, sent, want, expected)
+				}
+			}
+		})
+	}
+}
+
+func TestResolveSetupToken(t *testing.T) {
+	withFile := t.TempDir()
+	if err := os.WriteFile(filepath.Join(withFile, setupTokenFileName), []byte("FILE-FILE-FILE-FILE\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	empty := t.TempDir()
+	unreadable := t.TempDir()
+	// A directory in the token's place cannot be read as a file.
+	if err := os.Mkdir(filepath.Join(unreadable, setupTokenFileName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name    string
+		flag    string
+		env     string
+		dataDir string
+		want    string
+		wantErr bool
+	}{
+		{"flag wins over env and file", "FLAG-FLAG-FLAG-FLAG", "ENV", withFile, "FLAG-FLAG-FLAG-FLAG", false},
+		{"env wins over file", "", " ENV-ENV-ENV-ENV ", withFile, "ENV-ENV-ENV-ENV", false},
+		{"file in the data dir", "", "", withFile, "FILE-FILE-FILE-FILE", false},
+		{"no file means no token", "", "", empty, "", false},
+		{"missing data dir means no token", "", "", filepath.Join(empty, "nope"), "", false},
+		{"unreadable file is an error", "", "", unreadable, "", true},
+		{"flag needs no readable file", "FLAG", "", unreadable, "FLAG", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := resolveSetupToken(tt.flag, tt.env, tt.dataDir)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Fatalf("token = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSetupBody(t *testing.T) {
+	tests := []struct {
+		name  string
+		token string
+		want  map[string]string
+	}{
+		{"with token", "ABCD-EFGH-IJKL-MNOP", map[string]string{"password": "longenough", "setup_token": "ABCD-EFGH-IJKL-MNOP"}},
+		{"without token", "", map[string]string{"password": "longenough"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, reqs := newTestServer(t, func(w http.ResponseWriter, r *http.Request, rec *capturedReq) {
+				_, _ = w.Write([]byte(`{"message":"setup complete"}`))
+			})
+			c := newClient(srv.URL, "", "", false)
+			if _, err := c.postNoAuth("/api/v1/auth/setup", setupBody("longenough", tt.token)); err != nil {
+				t.Fatal(err)
+			}
+			var sent map[string]string
+			if err := json.Unmarshal([]byte((*reqs)[0].body), &sent); err != nil {
+				t.Fatal(err)
+			}
+			if len(sent) != len(tt.want) {
+				t.Fatalf("body = %v, want %v", sent, tt.want)
+			}
+			for k, v := range tt.want {
+				if sent[k] != v {
+					t.Fatalf("body = %v, want %v", sent, tt.want)
 				}
 			}
 		})

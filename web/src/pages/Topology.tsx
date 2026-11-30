@@ -7,9 +7,13 @@ import { api } from '../lib/api';
 import type { Agent, Server, Domain, Zone } from '../lib/types';
 import { formatRelativeTime, domainFqdn } from '../lib/utils';
 import { usePolling } from '../lib/usePolling';
-import { statusMeta } from '../lib/status';
-import StatusBadge from '../components/StatusBadge';
+import { statusMeta, agentHealth, healthMeta, domainServing, effectiveDomainStatus } from '../lib/status';
+import { cn } from '../lib/cn';
+import { Input } from '../components/Field';
+import { HealthSummary } from './Overview';
+import StatusBadge, { AgentHealthBadge } from '../components/StatusBadge';
 import EmptyState from '../components/EmptyState';
+import LoadError from '../components/LoadError';
 import Button from '../components/Button';
 import { buttonClass } from '../components/button-styles';
 import ConfirmDialog from '../components/ConfirmDialog';
@@ -23,6 +27,19 @@ interface Edge { from: string; to: string; active: boolean }
 
 const seen = (t: TFunction, d?: string) => (d ? formatRelativeTime(d) : t('time.neverLower'));
 
+/**
+ * host:port for a domain's upstream. Server addresses may already carry a port
+ * ("10.0.0.5:8080"); then the domain's port is not appended a second time.
+ * Bare IPv6 addresses get brackets.
+ */
+function formatTarget(address: string | undefined, port: number) {
+  if (!address) return `:${port}`;
+  const colons = (address.match(/:/g) ?? []).length;
+  const hasPort = address.startsWith('[') ? address.includes(']:') : colons === 1;
+  if (hasPort) return address;
+  return colons > 1 && !address.startsWith('[') ? `[${address}]:${port}` : `${address}:${port}`;
+}
+
 export default function Topology() {
   const { t } = useTranslation();
   const toast = useToast();
@@ -34,6 +51,9 @@ export default function Topology() {
   const [domains, setDomains] = useState<Domain[]>([]);
   const [serversByAgent, setServersByAgent] = useState<Record<string, Server[]>>({});
   const [loading, setLoading] = useState(true);
+  const [stale, setStale] = useState(false);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const loadedOnce = useRef(false);
 
   const [selected, setSelected] = useState<Selection | null>(null);
   const [menu, setMenu] = useState<MenuState | null>(null);
@@ -51,18 +71,27 @@ export default function Topology() {
         catch { return [ag.id, [] as Server[]] as const; }
       }));
       setServersByAgent(Object.fromEntries(entries));
+      setStale(false);
+      setLoadError(null);
+      loadedOnce.current = true;
     } catch (err) {
-      toast.error(errMessage(err, t('topology.loadFailed')));
+      // No toast per failed poll: the error card (nothing loaded yet) or the
+      // summary above says what is wrong; an older graph is shown dimmed.
+      setLoadError(err);
+      setStale(loadedOnce.current);
     } finally {
       setLoading(false);
     }
-  }, [toast, t]);
+  }, []);
 
   usePolling(fetchData, 30000);
 
   const allServers = useMemo(() => Object.values(serversByAgent).flat(), [serversByAgent]);
   const zoneName = (id: string) => zones.find((z) => z.id === id)?.name ?? '';
   const fqdn = (d: Domain) => domainFqdn(d.subdomain, zoneName(d.zone_id));
+  const agentOfServer = (sid: string) => { const sv = allServers.find((x) => x.id === sid); return sv ? agents.find((a) => a.id === sv.agent_id) : undefined; };
+  // A domain on an agent that cannot serve it shows "not served", whatever its own status says.
+  const shownStatus = (d: Domain) => effectiveDomainStatus(d, domainServing(d, agentOfServer));
 
   // Ordered columns (grouped so connectors cross as little as possible).
   const orderedServers = useMemo(() => agents.flatMap((a) => serversByAgent[a.id] ?? []), [agents, serversByAgent]);
@@ -79,10 +108,12 @@ export default function Topology() {
 
   const edges = useMemo<Edge[]>(() => {
     const e: Edge[] = [];
-    for (const a of agents) e.push({ from: 'internet', to: `agent:${a.id}`, active: a.status === 'adopted' });
-    for (const a of agents) for (const s of serversByAgent[a.id] ?? []) e.push({ from: `agent:${a.id}`, to: `server:${s.id}`, active: a.status === 'adopted' });
-    for (const d of domains) { if (allServers.some((s) => s.id === d.server_id)) e.push({ from: `server:${d.server_id}`, to: `domain:${d.id}`, active: d.status === 'active' }); }
+    for (const a of agents) e.push({ from: 'internet', to: `agent:${a.id}`, active: agentHealth(a) === 'online' || agentHealth(a) === 'degraded' });
+    for (const a of agents) for (const s of serversByAgent[a.id] ?? []) e.push({ from: `agent:${a.id}`, to: `server:${s.id}`, active: agentHealth(a) === 'online' || agentHealth(a) === 'degraded' });
+    for (const d of domains) { if (allServers.some((s) => s.id === d.server_id)) e.push({ from: `server:${d.server_id}`, to: `domain:${d.id}`, active: shownStatus(d) === 'active' }); }
     return e;
+    // shownStatus only reads agents/allServers, which are listed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agents, serversByAgent, domains, allServers]);
 
   // ---- connector geometry ----
@@ -198,70 +229,73 @@ export default function Topology() {
     const a = s ? agentOf(s) : undefined;
     return mDomain(d) || (!!s && mServer(s)) || (!!a && mAgent(a));
   });
-  const errorCount = agents.filter((a) => a.status === 'error').length + domains.filter((d) => d.status === 'error').length;
 
   // Accessible names (the connector SVG is decorative, so relationships live here).
   const agentLabel = (a: Agent) => t('topology.agentAria', { name: a.name, status: t(`status.${a.status}`), count: serversOf(a.id).length });
-  const serverLabel = (s: Server) => { const a = agentOf(s); return t('topology.serverAria', { name: s.name, address: s.address, agent: a ? ` on agent ${a.name}` : '', count: domainsOfServer(s.id).length }); };
-  const domainLabel = (d: Domain) => { const s = allServers.find((x) => x.id === d.server_id); const a = s ? agentOf(s) : undefined; return t('topology.domainAria', { fqdn: fqdn(d), status: t(`status.${d.status}`), target: s ? `${s.address}:${d.port}` : `port ${d.port}`, agent: a ? ` on agent ${a.name}` : '' }); };
+  const serverLabel = (s: Server) => { const a = agentOf(s); return t('topology.serverAria', { name: s.name, address: s.address, agent: a ? t('topology.onAgent', { name: a.name }) : '', count: domainsOfServer(s.id).length }); };
+  const domainLabel = (d: Domain) => { const s = allServers.find((x) => x.id === d.server_id); const a = s ? agentOf(s) : undefined; return t('topology.domainAria', { fqdn: fqdn(d), status: t(`status.${shownStatus(d)}`), target: d.cert_only ? t('domains.modeCertOnly') : s ? formatTarget(s.address, d.port) : t('topology.portOnly', { port: d.port }), agent: a ? t('topology.onAgent', { name: a.name }) : '' }); };
 
   if (loading) return <div className="py-12 text-center text-sm text-fg-muted">{t('topology.loading')}</div>;
+  // Nothing ever loaded: an empty graph would read as "nothing set up".
+  if (loadError != null && !loadedOnce.current) {
+    return (
+      <div className="space-y-6">
+        <h1 className="font-display text-3xl font-bold tracking-tight text-fg">{t('overview.title')}</h1>
+        <LoadError error={loadError} onRetry={() => void fetchData()} what={t('topology.what')} />
+      </div>
+    );
+  }
 
   const hasAnything = agents.length > 0;
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="font-display text-3xl font-bold tracking-tight text-fg">{t('topology.title')}</h1>
-          <p className="mt-1 text-sm text-fg-muted">{t('topology.subtitle')}</p>
-        </div>
+        <h1 className="font-display text-3xl font-bold tracking-tight text-fg">{t('overview.title')}</h1>
         <button onClick={() => navigate('/domains')} className={buttonClass('primary')}>{t('topology.newDomain')}</button>
       </div>
+
+      <HealthSummary hideWhenEmpty />
 
       {!hasAnything ? (
         <EmptyState
           title={t('topology.nothing')}
           description={t('topology.nothingBody')}
-          action={<button onClick={() => navigate('/agents')} className={buttonClass('primary')}>{t('topology.connectAgent')}</button>}
+          action={<button onClick={() => navigate('/agents?add=1')} className={buttonClass('primary')}>{t('topology.connectAgent')}</button>}
         />
       ) : (
         <div className="flex gap-4">
           <div className="min-w-0 flex-1 space-y-3">
             {/* Aggregate health + filter */}
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <p className="text-sm text-fg-muted">
-                <span className="font-medium text-fg">{t('counts.agents', { count: agents.length })}</span> ·{' '}
-                <span className="font-medium text-fg">{t('counts.servers', { count: allServers.length })}</span> ·{' '}
-                <span className="font-medium text-fg">{t('counts.domains', { count: domains.length })}</span>
-                {errorCount > 0 && <> · <span className="font-medium text-danger-fg">{t('counts.errors', { count: errorCount })}</span></>}
-              </p>
+              {/* Counts, problems and a failed refresh live in the summary above. */}
+              <span />
               <div className="relative">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-faint" />
-                <input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder={t('topology.filter')} aria-label={t('topology.filterAria')}
-                  className="w-44 rounded-lg border border-border bg-surface py-1.5 pl-9 pr-3 text-sm text-fg placeholder:text-fg-faint focus:border-accent focus-visible:outline-none focus:ring-2 focus:ring-accent/30" />
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-muted" />
+                <Input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder={t('topology.filter')} aria-label={t('topology.filterAria')}
+                  className="w-52 pl-9" />
               </div>
             </div>
 
-            {/* Screen-reader summary — the connector lines are decorative. */}
+            {/* Screen-reader list of the routes; the connector lines are decorative. */}
             <div className="sr-only">
-              {t('topology.summaryAria', { agents: agents.length, servers: allServers.length, domains: domains.length })}
               <ul>{domains.map((d) => <li key={d.id}>{domainLabel(d)}</li>)}</ul>
             </div>
 
-            <div ref={containerRef} className="relative overflow-x-auto rounded-xl border border-border bg-surface/40 p-5">
+            <div ref={containerRef} className={cn('relative overflow-x-auto rounded-xl border border-border bg-surface-2/40 p-5', stale && 'opacity-60')}>
               <svg aria-hidden="true" width={size.w} height={size.h} className="pointer-events-none absolute left-0 top-0" style={{ overflow: 'visible' }}>
                 {paths.map((p) => (
-                  <path key={p.id} d={p.d} fill="none" strokeWidth={1.5} stroke={p.active ? 'var(--accent)' : 'var(--border-strong)'} strokeOpacity={p.active ? 0.7 : 0.9} />
+                  <path key={p.id} d={p.d} fill="none" strokeWidth={1.5} stroke={p.active ? 'var(--accent)' : 'var(--fg-faint)'} strokeDasharray={p.active ? undefined : '4 4'} />
                 ))}
               </svg>
 
-              <div className="relative z-10 flex min-w-[44rem] items-start gap-10">
-                <Column title={t('topology.colInternet')}>
+              <div className="relative z-10 grid min-w-[44rem] grid-cols-4 items-start gap-10">
+                {/* The node says "Internet"; a column heading would only repeat it. */}
+                <Column title="">
                   <NodeCard innerRef={setNodeRef('internet')} ariaLabel={t('topology.internetAria')} selected={selected?.kind === 'internet'}
                     onClick={() => setSelected({ kind: 'internet', id: 'internet' })}
                     onContextMenu={(e) => openMenu(e, { kind: 'internet', id: 'internet' })}
-                    icon={<GlobeIcon />} title={t('topology.internet')} sub={t('topology.inbound')} />
+                    icon={<GlobeIcon />} title={t('topology.colInternet')} />
                 </Column>
 
                 <Column title={t('topology.colAgents')}>
@@ -273,11 +307,11 @@ export default function Topology() {
                         <NodeCard innerRef={setNodeRef(`agent:${a.id}`)} ariaLabel={agentLabel(a)} selected={selected?.kind === 'agent' && selected.id === a.id}
                           onClick={() => setSelected({ kind: 'agent', id: a.id })}
                           onContextMenu={(e) => openMenu(e, { kind: 'agent', id: a.id })}
-                          status={a.status} title={a.name} sub={a.fqdn} />
+                          dotClass={cn(healthMeta(agentHealth(a)).dot, healthMeta(agentHealth(a)).pulse && 'animate-pulse')} title={a.name} sub={a.fqdn} hasToggle={hasChildren} />
                         {hasChildren && (
                           <button onClick={(e) => { e.stopPropagation(); toggleCollapse(a.id); }}
                             aria-label={isCollapsed ? t('topology.expand', { name: a.name }) : t('topology.collapse', { name: a.name })}
-                            className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-md text-fg-faint hover:bg-surface-2 hover:text-fg">
+                            className="absolute right-1 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-fg-muted hover:bg-surface-2 hover:text-fg">
                             <ChevronDown className={`h-3.5 w-3.5 transition-transform ${isCollapsed ? '-rotate-90' : ''}`} />
                           </button>
                         )}
@@ -286,7 +320,7 @@ export default function Topology() {
                   })}
                 </Column>
 
-                <Column title={t('topology.colUpstreams')}>
+                <Column title={t('nav.servers')}>
                   {visibleServers.length === 0 ? <Hint>{q ? t('topology.noMatches') : t('topology.noServers')}</Hint> : visibleServers.map((s) => (
                     <NodeCard key={s.id} innerRef={setNodeRef(`server:${s.id}`)} ariaLabel={serverLabel(s)} selected={selected?.kind === 'server' && selected.id === s.id}
                       onClick={() => setSelected({ kind: 'server', id: s.id })}
@@ -300,7 +334,7 @@ export default function Topology() {
                     <NodeCard key={d.id} innerRef={setNodeRef(`domain:${d.id}`)} ariaLabel={domainLabel(d)} selected={selected?.kind === 'domain' && selected.id === String(d.id)}
                       onClick={() => setSelected({ kind: 'domain', id: String(d.id) })}
                       onContextMenu={(e) => openMenu(e, { kind: 'domain', id: String(d.id) })}
-                      status={d.status} title={fqdn(d)} sub={`:${d.port}`} />
+                      status={shownStatus(d)} title={fqdn(d)} sub={d.cert_only ? t('domains.modeCertOnly') : `→ ${formatTarget(allServers.find((x) => x.id === d.server_id)?.address, d.port)}`} />
                   ))}
                 </Column>
               </div>
@@ -311,7 +345,7 @@ export default function Topology() {
             <Inspector
               onClose={() => setSelected(null)}
               title={labelFor(selected)}
-              body={renderInspector(selected, { agents, allServers, domains, serversByAgent, zoneName, fqdn, t })}
+              body={renderInspector(selected, { agents, allServers, domains, serversByAgent, zoneName, fqdn, shownStatus, t })}
               onManage={() => navigate(selected.kind === 'domain' ? '/domains' : selected.kind === 'server' ? '/domains' : '/agents')}
               manageLabel={selected.kind === 'internet' ? undefined : selected.kind === 'domain' ? t('topology.editInDomains') : selected.kind === 'server' ? t('topology.manageInDomains') : t('topology.manageInAgents')}
             />
@@ -340,6 +374,7 @@ interface InspectorCtx {
   agents: Agent[]; allServers: Server[]; domains: Domain[];
   serversByAgent: Record<string, Server[]>;
   zoneName: (id: string) => string; fqdn: (d: Domain) => string;
+  shownStatus: (d: Domain) => string;
   t: TFunction;
 }
 
@@ -353,7 +388,7 @@ function renderInspector(sel: Selection, ctx: InspectorCtx) {
     const servers = ctx.serversByAgent[a.id] ?? [];
     return (
       <div className="space-y-3">
-        <StatusBadge status={a.status} />
+        <AgentHealthBadge agent={a} />
         <Rows rows={[
           [t('topology.rowFqdn'), a.fqdn], [t('agents.dnsMode'), a.dns_mode === 'ddns' ? t('setup.ddns') : t('setup.static')], [t('agents.ip'), a.public_ip || '—'],
           [t('agents.version'), a.version || '—'], [t('agents.lastSeen'), seen(t, a.last_seen)], [t('nav.servers'), String(servers.length)],
@@ -375,10 +410,10 @@ function renderInspector(sel: Selection, ctx: InspectorCtx) {
   const srv = ctx.allServers.find((s) => s.id === d.server_id);
   return (
     <div className="space-y-3">
-      <StatusBadge status={d.status} />
+      <StatusBadge status={ctx.shownStatus(d)} />
       {d.error_msg && <div className="rounded-lg border border-danger/40 bg-danger-soft px-3 py-2 text-sm text-danger-fg">{d.error_msg}</div>}
       <Rows rows={[
-        [t('topology.target'), srv ? `${srv.address}:${d.port}` : `:${d.port}`], [t('domains.zone'), ctx.zoneName(d.zone_id) || '—'],
+        [t('topology.target'), d.cert_only ? t('domains.modeCertOnly') : formatTarget(srv?.address, d.port)], [t('domains.zone'), ctx.zoneName(d.zone_id) || '—'],
         [t('domains.forceHttps'), d.force_https ? t('topology.on') : t('topology.off')], [t('domains.websocket'), d.websocket ? t('topology.on') : t('topology.off')], [t('topology.lastSyncedRow'), seen(t, d.last_synced)],
       ]} />
     </div>
@@ -388,19 +423,24 @@ function renderInspector(sel: Selection, ctx: InspectorCtx) {
 // ---- presentational bits ----
 function Column({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <div className="flex min-w-44 flex-col gap-3">
-      <span className="px-1 text-xs font-semibold uppercase tracking-wide text-fg-faint">{title}</span>
+    <div className="flex min-w-0 flex-col gap-3">
+      {/* An empty title keeps the row height, so the nodes of all columns line up. */}
+      <span className="min-h-4 text-xs font-semibold uppercase tracking-wider text-fg-muted" aria-hidden={!title || undefined}>{title}</span>
       {children}
     </div>
   );
 }
 
-function NodeCard({ innerRef, title, sub, icon, status, selected, ariaLabel, onClick, onContextMenu }: {
+function NodeCard({ innerRef, title, sub, subMono = true, icon, status, dotClass, hasToggle, selected, ariaLabel, onClick, onContextMenu }: {
   innerRef: (el: HTMLElement | null) => void;
-  title: string; sub?: string; icon?: React.ReactNode; status?: string; ariaLabel?: string;
+  title: string; sub?: string; subMono?: boolean; icon?: React.ReactNode; ariaLabel?: string;
+  /** entity status for the leading dot; `dotClass` overrides it (agents show health) */
+  status?: string; dotClass?: string;
+  /** reserve room on the right for the collapse toggle laid over the card */
+  hasToggle?: boolean;
   selected?: boolean; onClick: () => void; onContextMenu: (e: React.MouseEvent) => void;
 }) {
-  const dot = status ? statusDot(status) : null;
+  const dot = dotClass ? <span className={cn('h-2.5 w-2.5 rounded-full', dotClass)} /> : status ? statusDot(status) : null;
   return (
     <button
       ref={innerRef as (el: HTMLButtonElement | null) => void}
@@ -408,14 +448,17 @@ function NodeCard({ innerRef, title, sub, icon, status, selected, ariaLabel, onC
       onContextMenu={onContextMenu}
       aria-label={ariaLabel}
       aria-pressed={selected}
-      className={`group flex w-full items-center gap-2.5 rounded-lg border bg-surface px-3 py-2.5 pr-7 text-left shadow-card transition-colors ${
-        selected ? 'border-accent ring-2 ring-accent/30' : 'border-border hover:border-border-strong'
-      }`}
+      className={cn(
+        'group flex w-full items-center gap-2.5 rounded-lg border bg-surface px-3 py-2.5 text-left shadow-card transition-colors',
+        hasToggle && 'pr-9',
+        selected ? 'border-accent ring-2 ring-accent/30' : 'border-border hover:border-border-strong',
+      )}
     >
-      <span aria-hidden="true" className="contents">{dot ?? (icon && <span className="flex h-4 w-4 items-center justify-center text-fg-faint">{icon}</span>)}</span>
+      {/* Fixed 16px leading slot, so titles line up whether a card leads with a dot or an icon. */}
+      <span aria-hidden="true" className="flex h-4 w-4 flex-shrink-0 items-center justify-center text-fg-muted">{dot ?? icon}</span>
       <span className="min-w-0">
         <span className="block truncate text-sm font-medium text-fg">{title}</span>
-        {sub && <span className="block truncate font-mono text-xs text-fg-faint">{sub}</span>}
+        {sub && <span className={cn('block truncate text-xs text-fg-muted', subMono && 'font-mono')}>{sub}</span>}
       </span>
     </button>
   );
@@ -423,7 +466,7 @@ function NodeCard({ innerRef, title, sub, icon, status, selected, ariaLabel, onC
 
 function statusDot(status: string) {
   const m = statusMeta(status);
-  return <span className={`h-2.5 w-2.5 flex-shrink-0 rounded-full ${m.dot} ${m.pulse ? 'animate-pulse' : ''}`} />;
+  return <span className={cn('h-2.5 w-2.5 flex-shrink-0 rounded-full', m.dot, m.pulse && 'animate-pulse')} />;
 }
 
 function Hint({ children }: { children: React.ReactNode }) {
@@ -436,7 +479,7 @@ function Rows({ rows, note }: { rows: [string, string][]; note?: string }) {
       <dl className="space-y-2 text-sm">
         {rows.map(([k, v]) => (
           <div key={k} className="flex justify-between gap-4">
-            <dt className="text-fg-faint">{k}</dt>
+            <dt className="text-fg-muted">{k}</dt>
             <dd className="min-w-0 truncate text-right text-fg">{v}</dd>
           </div>
         ))}
@@ -451,7 +494,7 @@ function Inspector({ title, body, onClose, onManage, manageLabel }: {
 }) {
   const { t } = useTranslation();
   return (
-    <div className="animate-pop-in flex flex-col border-border bg-surface fixed inset-y-0 right-0 z-40 w-full max-w-sm border-l shadow-pop lg:sticky lg:inset-auto lg:top-20 lg:z-auto lg:w-80 lg:max-w-none lg:shrink-0 lg:self-start lg:max-h-[calc(100vh-6rem)] lg:rounded-xl lg:border lg:shadow-card">
+    <div className="animate-pop-in flex flex-col border-border bg-surface fixed inset-y-0 right-0 z-40 w-full max-w-sm border-l shadow-pop lg:sticky lg:inset-auto lg:top-6 lg:z-auto lg:w-80 lg:max-w-none lg:shrink-0 lg:self-start lg:max-h-[calc(100dvh-var(--banner-h)-3rem)] lg:rounded-xl lg:border lg:shadow-card">
       <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-4">
         <h2 className="truncate font-display text-lg font-semibold text-fg">{title}</h2>
         <button onClick={onClose} aria-label={t('topology.closeAria')} className="rounded-lg p-1.5 text-fg-faint hover:bg-surface-2 hover:text-fg">
