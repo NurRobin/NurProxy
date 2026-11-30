@@ -206,7 +206,8 @@ const slowRequest = time.Second
 
 // routineAgentRequest reports whether the request is one an agent repeats on a
 // timer or after every route push: heartbeat, adoption status, recovery plan
-// poll, recovery report, route ACK, stream.
+// poll, recovery report, route ACK, stream, and the managed apply plan and
+// receipt the helper sends for every privileged apply.
 func routineAgentRequest(method, path string) bool {
 	rest, ok := strings.CutPrefix(path, "/api/v1/agents/")
 	if !ok {
@@ -219,6 +220,10 @@ func routineAgentRequest(method, path string) bool {
 	switch method + " " + tail {
 	case "POST heartbeat", "GET status", "GET recovery/plans", "POST recovery/report", "POST routes/ack", "GET stream":
 		return true
+	}
+	if op, ok := strings.CutPrefix(tail, "recovery/applies/"); ok && method == http.MethodPost {
+		id, step, ok := strings.Cut(op, "/")
+		return ok && id != "" && (step == "plan" || step == "receipt")
 	}
 	return false
 }

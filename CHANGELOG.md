@@ -104,6 +104,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Building from source now needs Go 1.26 (required by `golang.org/x/crypto`
   0.56+; Go 1.25 is out of support).
 
+### Fixed
+
+- A heartbeat or recovery report naming a recovery action the orchestrator
+  does not know (an agent newer than the orchestrator) is no longer rejected
+  with 400. The unknown action is dropped and logged once per agent and
+  action; the rest is stored as usual, so the agent no longer looks offline.
+  An unknown action is never offered or run. Invalid capabilities (stage
+  below 1, duplicate actions) are still rejected.
+- The request log no longer writes a line for every successful managed apply
+  plan and receipt (`POST .../recovery/applies/{id}/plan` and `/receipt`);
+  failed and slow ones are still logged.
+
 ## [0.6.0] - 2026-11-19
 
 ### Upgrade notes
