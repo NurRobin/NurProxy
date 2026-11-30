@@ -101,14 +101,22 @@ export function existingManagedDirs(kind: string, configDir: string): string[] {
 // the host shell still has to resolve.
 type Piece = { text: string } | { resolve: string };
 
+// What may stand in a sudoers line without being read as sudoers syntax: a
+// POSIX user name, an absolute binary path, a bare binary name for PATH lookup.
+const SUDOERS_USER = /^[A-Za-z_][A-Za-z0-9_.-]{0,31}$/;
+const SUDOERS_ABS_BIN = /^\/[A-Za-z0-9._/+-]+$/;
+const SUDOERS_BARE_BIN = /^[A-Za-z0-9._+-]+$/;
+
 function sudoersCommand(cmd: string): Piece[] {
   const fields = cmd.trim().split(/\s+/).filter(Boolean);
   if (fields[0] === 'sudo') fields.shift();
   if (fields.length === 0) return [];
   const [bin, ...args] = fields;
+  const absolute = bin.startsWith('/');
+  if (!(absolute ? SUDOERS_ABS_BIN : SUDOERS_BARE_BIN).test(bin)) return [];
   // sudoers reads , : = and \\ in arguments as its own syntax unless escaped.
   const rest = args.map((a) => ` ${a.replace(/[\\,:=]/g, '\\$&')}`).join('');
-  return [bin.startsWith('/') ? { text: bin } : { resolve: bin }, { text: rest }];
+  return [absolute ? { text: bin } : { resolve: bin }, { text: rest }];
 }
 
 // One shell word that prints the pieces: literal text single-quoted, a bare
@@ -142,7 +150,9 @@ export function existingPermBlock(opts: { kind: string; configDir: string; testC
     `sudo chgrp nurproxy ${dirs}`,
     `sudo chmod g+ws ${dirs}`,
   ];
-  if (cmds.length > 0) {
+  // A user name or binary that sudoers would parse as its own syntax gets no
+  // sudoers line at all rather than a line that grants more than asked.
+  if (cmds.length > 0 && SUDOERS_USER.test(user)) {
     const line: Piece[] = [{ text: `${user} ALL=(root) NOPASSWD: ` }];
     cmds.forEach((c, i) => line.push(...(i > 0 ? [{ text: ', ' }] : []), ...c));
     lines.push(

@@ -106,13 +106,13 @@ test('shellQuote leaves plain words alone and quotes everything else', () => {
 });
 
 test('existingPermBlock keeps quotes and shell syntax in a command literal', () => {
-  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: "/usr/sbin/nginx -t -g 'daemon off;'", reloadCmd: 'nginx -s reload; $(id)', user: 'np user' });
+  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: "/usr/sbin/nginx -t -g 'daemon off;'", reloadCmd: 'nginx -s reload; $(id)', user: 'np-user' });
   const printf = block.split('\n').find((l) => l.startsWith('printf'))!;
   // The inner apostrophes are closed and reopened, so the word never ends early.
   assert.ok(printf.includes(`-g '\\''daemon off;'\\'', `), printf);
   // `$(id)` stays inside single quotes: text for sudoers, not a command for the shell.
   assert.ok(printf.includes(`' -s reload; $(id)' > "$f"`), printf);
-  assert.match(block, /^sudo usermod -aG nurproxy 'np user'$/m);
+  assert.match(block, /^sudo usermod -aG nurproxy np-user$/m);
 });
 
 test('existingPermBlock escapes what sudoers reads as its own syntax in arguments', () => {
@@ -145,4 +145,18 @@ test('agentInstallInvalid names the input that cannot work', () => {
     ['https://np.example.com', '-edge.example.com', 'fqdn'],
   ];
   for (const [url, fqdn, want] of cases) assert.equal(agentInstallInvalid(url, fqdn), want, `${url} | ${fqdn}`);
+});
+
+test('existingPermBlock writes no sudoers line for a user or binary sudoers would parse', () => {
+  const cases = [
+    { user: 'x ALL=(ALL) NOPASSWD: ALL', testCmd: '/usr/sbin/nginx -t' },
+    { user: 'np user', testCmd: '/usr/sbin/nginx -t' },
+    { user: 'nurproxy', testCmd: '/usr/sbin/nginx,ALL -t' },
+    { user: 'nurproxy', testCmd: 'ngi:nx -t' },
+  ];
+  for (const c of cases) {
+    const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: c.testCmd, reloadCmd: '', user: c.user });
+    assert.ok(!block.includes('printf'), JSON.stringify(c));
+    assert.match(block, /^sudo chgrp nurproxy /m);
+  }
 });
