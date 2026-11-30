@@ -181,10 +181,8 @@ func TestSandboxPushOnChangeBuiltin(t *testing.T) {
 	if err := os.Remove(appCert); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 30*time.Second, func() bool { return fileContent(appCert) == appCertPEM })
-	if r.acks(edgeID) == acks {
-		t.Fatal("certificate came back without a push")
-	}
+	// The push puts the file back, then the agent ACKs it.
+	waitFor(t, 30*time.Second, func() bool { return fileContent(appCert) == appCertPEM && r.acks(edgeID) > acks })
 	if countLines([]string{r.orch.proc.logPath}, "certificate files missing or replaced: app1.sandbox.test") == 0 {
 		t.Fatal("orchestrator did not log the agent's resync request")
 	}
@@ -277,6 +275,23 @@ func TestSandboxPushOnChangeExistingNginx(t *testing.T) {
 	}, "NURPROXY_NO_SUDO=1", "PATH="+filepath.Dir(r.bin.proxy)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Cleanup(agent.stop)
 	agentID := r.stack.adoptAgent(t, "edge-nginx.sandbox.test", "edge-nginx")
+	// Until its detection arrives the agent counts as built-in; the switch to
+	// nginx is a change of its desired state and is pushed.
+	waitFor(t, 60*time.Second, func() bool {
+		var agents []struct {
+			ID             string `json:"id"`
+			ProxyDetection *struct {
+				Kind string `json:"kind"`
+			} `json:"proxy_detection"`
+		}
+		api.get("/api/v1/agents", &agents)
+		for _, a := range agents {
+			if a.ID == agentID {
+				return a.ProxyDetection != nil && a.ProxyDetection.Kind == "nginx"
+			}
+		}
+		return false
+	})
 	r.domain(agentID, "web", nil)
 
 	vhost := filepath.Join(confDir, "nurproxy-web.sandbox.test.conf")
