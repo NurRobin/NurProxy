@@ -245,6 +245,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Upgrading the agent package no longer prints "Finish setup with: sudo
+  nurproxy-agent setup" for an agent that is already set up. It prints
+  "nurproxy-agent upgraded to <version>, service restarted." instead; the
+  setup hint stays for fresh installs and agents without an orchestrator URL.
+  The orchestrator package likewise reports an upgrade instead of the
+  first-start text. Both read the deb and rpm postinst arguments.
+- `nurproxy permissions` now also restricts `recovery-authority.key`,
+  `setup-token` and the SQLite rollback journal `nurproxy.db-journal` in the
+  data directory instead of skipping them as "not managed".
 - An agent whose first registration failed (orchestrator, network or VPN not
   up yet at boot) now registers again while it waits for adoption, first
   after 30 s, then with a growing pause up to 5 minutes. Before, it never

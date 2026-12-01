@@ -384,7 +384,8 @@ func (d *Dir) harden(owner *[2]int) (Report, error) {
 
 func allowedName(name string) bool {
 	switch name {
-	case "nurproxy.db", "nurproxy.db-wal", "nurproxy.db-shm", "encryption.key", "acme-account.key":
+	case "nurproxy.db", "nurproxy.db-wal", "nurproxy.db-shm", "nurproxy.db-journal",
+		"encryption.key", "acme-account.key", "recovery-authority.key", "setup-token":
 		return true
 	}
 	return safeBackupName(name, "nurproxy.db.backup-") || safeBackupName(name, "nurproxy.db.bak-")
