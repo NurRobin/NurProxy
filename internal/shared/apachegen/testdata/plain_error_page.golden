@@ -1,0 +1,23 @@
+----
+<VirtualHost *:80>
+    ServerName app.example.com
+
+    ErrorDocument 502 /__nurproxy_error.html
+    ErrorDocument 503 /__nurproxy_error.html
+    ErrorDocument 504 /__nurproxy_error.html
+    Alias /__nurproxy_error.html /etc/apache2/nurproxy-auth/errorpage-app.example.com.html
+    <Directory /etc/apache2/nurproxy-auth>
+        <Files errorpage-app.example.com.html>
+            Require all granted
+            Header always set Cache-Control "no-store"
+        </Files>
+    </Directory>
+
+    RequestHeader set X-Forwarded-Proto http
+    ProxyPreserveHost On
+
+    ProxyPass /__nurproxy_error.html !
+
+    ProxyPass / http://10.0.0.4:8080/
+    ProxyPassReverse / http://10.0.0.4:8080/
+</VirtualHost>
