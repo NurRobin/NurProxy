@@ -149,6 +149,8 @@ Ohne Paketmanager: Tarball entpacken und `./nurproxy --port 8080` oder `./nurpro
 
 Entfernen: `sudo nurproxy uninstall` oder `sudo nurproxy-agent uninstall` (`--purge` löscht auch die Daten).
 
+Nightly-Builds aus `dev` zum Testen: apt-Suite `nightly` oder `install.sh --channel nightly`, siehe [Nightly builds](wiki/nightly-builds.md).
+
 </details>
 
 | System | amd64 | arm64 | armv7 | Hinweise |

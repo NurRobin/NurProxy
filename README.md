@@ -149,6 +149,8 @@ Without a package manager: unpack the tarball and run `./nurproxy --port 8080` o
 
 Remove a component with `sudo nurproxy uninstall` or `sudo nurproxy-agent uninstall` (`--purge` also deletes its data).
 
+Nightly builds from `dev` for testing: the apt suite `nightly`, or `install.sh --channel nightly`. See [Nightly builds](wiki/nightly-builds.md).
+
 </details>
 
 | OS | amd64 | arm64 | armv7 | Notes |

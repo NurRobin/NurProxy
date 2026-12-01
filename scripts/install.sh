@@ -24,18 +24,22 @@
 #
 # Options:
 #   --version <tag>   release to install (default: latest)
+#   --channel <c>     stable (default: the latest release) or nightly (the
+#                     newest nightly pre-release built from the dev branch;
+#                     for testing, not for production)
 #   --bin-dir <dir>   install location (default: /usr/local/bin)
 #   --repo <owner/r>  GitHub repo (default: NurRobin/NurProxy)
 #   --no-service      install the binary only, skip service registration
 #   --component <c>   deprecated alias for the positional component
 #   -h, --help        show this help
 #
-# Env overrides: REPO, VERSION, INSTALL_DIR.
+# Env overrides: REPO, VERSION, CHANNEL, INSTALL_DIR.
 
 set -eu
 
 REPO="${REPO:-NurRobin/NurProxy}"
 VERSION="${VERSION:-latest}"
+CHANNEL="${CHANNEL:-stable}"
 INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 COMPONENT=""
 NO_SERVICE=0
@@ -63,6 +67,8 @@ while [ $# -gt 0 ]; do
     --version=*) VERSION="${1#*=}"; shift ;;
     --bin-dir)   INSTALL_DIR="${2:-}"; shift 2 ;;
     --bin-dir=*) INSTALL_DIR="${1#*=}"; shift ;;
+    --channel)   CHANNEL="${2:-}"; shift 2 ;;
+    --channel=*) CHANNEL="${1#*=}"; shift ;;
     --repo)      REPO="${2:-}"; shift 2 ;;
     --repo=*)    REPO="${1#*=}"; shift ;;
     --no-service) NO_SERVICE=1; shift ;;
@@ -77,6 +83,11 @@ if [ "$COMPONENT" = "binary" ]; then COMPONENT="both"; NO_SERVICE=1; fi
 case "$COMPONENT" in
   orchestrator|agent|both) : ;;
   *) err "invalid component: ${COMPONENT} (agent|orchestrator|both|binary)" ;;
+esac
+case "$CHANNEL" in
+  stable) : ;;
+  nightly) [ "$VERSION" = "latest" ] || err "--channel nightly and --version exclude each other" ;;
+  *) err "invalid channel: ${CHANNEL} (stable|nightly)" ;;
 esac
 
 # --- requirements & platform ----------------------------------------------
@@ -107,6 +118,15 @@ case "$(uname -m)" in
 esac
 
 # --- resolve release -------------------------------------------------------
+if [ "$CHANNEL" = "nightly" ]; then
+  # The releases list is newest first; nightly tags carry "-nightly.".
+  info "looking up the newest nightly of ${REPO}"
+  VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=50" \
+    | grep -o '"tag_name": *"[^"]*-nightly\.[^"]*"' \
+    | head -n1 \
+    | sed -E 's/.*"([^"]*)"$/\1/')" || true
+  [ -n "$VERSION" ] || err "no nightly release found for ${REPO}"
+fi
 if [ "$VERSION" = "latest" ]; then
   api="https://api.github.com/repos/${REPO}/releases/latest"
 else

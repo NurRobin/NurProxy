@@ -93,7 +93,8 @@ curl -fsSL https://raw.githubusercontent.com/NurRobin/NurProxy/main/scripts/inst
 ```
 
 Prefer native packages or Docker? See the [README](https://github.com/NurRobin/NurProxy#installation)
-for `.deb`/`.rpm`, Homebrew, and Docker Compose instructions.
+for `.deb`/`.rpm`, Homebrew, and Docker Compose instructions. To test the
+development branch, see [Nightly builds](nightly-builds).
 
 ## After setup
 

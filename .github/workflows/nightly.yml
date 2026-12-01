@@ -1,0 +1,122 @@
+name: Nightly
+
+# Tags the head of dev as a nightly pre-release and hands it to release.yml.
+#
+# Runs every night and by hand. It only tags when dev moved since the last
+# nightly and the CI run for that exact commit succeeded. The tag itself is
+# pushed with GITHUB_TOKEN, which does not fire release.yml's tag trigger, so
+# release.yml is dispatched on the tag ref instead. That keeps the cosign
+# signing identity at .github/workflows/release.yml@refs/tags/v<version>, the
+# identity agent self-update pins (one release workflow for every channel).
+#
+# Version: <next minor>-nightly.<UTC date>.<run number>, e.g.
+# 0.7.0-nightly.20261201.42 after v0.6.0. That sorts above every 0.6.x release
+# and below 0.7.0-rc.N and 0.7.0, in semver and in dpkg (0.7.0~nightly...).
+#
+# Schedules and workflow_dispatch only run from the default branch, so this
+# workflow is active once it is on main.
+on:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Tag even if dev has not moved since the last nightly
+        type: boolean
+        default: false
+      skip_ci_check:
+        description: Tag even if CI on the dev head is not green
+        type: boolean
+        default: false
+
+permissions:
+  contents: write      # push the nightly tag, delete old nightly releases
+  actions: write       # read CI runs, dispatch release.yml
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+env:
+  KEEP: 7              # nightly releases (and tags) to keep
+
+jobs:
+  nightly:
+    name: Tag nightly
+    runs-on: ubuntu-latest
+    if: github.repository == 'NurRobin/NurProxy'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Decide
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force || false }}
+          SKIP_CI_CHECK: ${{ inputs.skip_ci_check || false }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          echo "dev head: $sha"
+
+          last="$(git tag -l 'v*-nightly.*' --sort=-creatordate | head -n1)"
+          if [ -n "$last" ] && [ "$(git rev-list -n1 "$last")" = "$sha" ] && [ "$FORCE" != "true" ]; then
+            echo "::notice::dev has not moved since $last, nothing to build"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$SKIP_CI_CHECK" != "true" ]; then
+            ci="$(gh run list --workflow ci.yml --branch dev --event push --commit "$sha" \
+              --json status,conclusion --jq '.[0] | "\(.status)/\(.conclusion)"')"
+            if [ "$ci" != "completed/success" ]; then
+              echo "::notice::CI on $sha is '${ci:-no run}', not building a nightly from it"
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          stable="$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"
+          [ -n "$stable" ] || { echo "::error::no final release tag found"; exit 1; }
+          IFS=. read -r major minor _ <<< "${stable#v}"
+          tag="v${major}.$((minor + 1)).0-nightly.$(date -u +%Y%m%d).${RUN_NUMBER}"
+          echo "last final release: $stable, nightly: $tag"
+          {
+            echo "build=true"
+            echo "tag=$tag"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Tag and release
+        if: steps.plan.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          SHA: ${{ steps.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -a "$TAG" "$SHA" -m "$TAG (nightly from dev at $SHA)"
+          git push origin "refs/tags/$TAG"
+          gh workflow run release.yml --ref "$TAG"
+          echo "::notice::dispatched release.yml for $TAG"
+
+      - name: Prune old nightlies
+        if: steps.plan.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          git tag -l 'v*-nightly.*' --sort=-creatordate | tail -n +"$((KEEP + 1))" | while read -r old; do
+            echo "removing $old"
+            # A nightly whose release run failed has a tag but no release.
+            gh release delete "$old" --yes --cleanup-tag \
+              || git push origin --delete "refs/tags/$old" \
+              || echo "::warning::could not remove $old"
+          done

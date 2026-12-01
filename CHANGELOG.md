@@ -69,6 +69,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Nightly builds from `dev`: when `dev` has new commits and green CI, a
+  nightly workflow tags `vX.Y.0-nightly.<date>.<run>` (next minor) and the
+  release workflow publishes it as a signed GitHub pre-release without
+  container images. The apt repository gets a `nightly` suite (all releases
+  plus the newest nightly), `install.sh` gets `--channel nightly`, and only the
+  last 7 nightlies are kept. Stable channels are unchanged. See the wiki page
+  "Nightly builds".
 - Setup token for first-run setup (see Upgrade notes); `nurproxy auth setup`
   takes it from `--setup-token`, `NP_SETUP_TOKEN` or the token file.
 - Access control per domain in the dashboard and API: basic auth with
