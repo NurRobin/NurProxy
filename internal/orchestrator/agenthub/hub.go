@@ -82,8 +82,9 @@ type subscriber struct {
 	seq uint64 // monotonic registration order; lower == older
 	// id names the connection to the agent (models.StreamIDHeader); since is
 	// when it was registered. Both serve CheckReport.
-	id    string
-	since time.Time
+	id     string
+	since  time.Time
+	origin Origin
 	// mu serializes publishers on this connection, so replacing a queued
 	// snapshot (offer) never interleaves with another publish.
 	mu sync.Mutex
@@ -164,11 +165,20 @@ type Hub struct {
 	mu      sync.RWMutex
 	subs    map[string]map[*subscriber]struct{} // agentID -> set of subscribers
 	nextSeq uint64                              // monotonic counter for subscriber ordering
+	// hist keeps per-agent stream history (reconnects, last disconnect) in
+	// memory only; it starts empty with every orchestrator start.
+	hist    map[string]*agentHistory
+	now     func() time.Time
+	started time.Time
 }
 
 // New creates an empty Hub.
 func New() *Hub {
-	return &Hub{subs: make(map[string]map[*subscriber]struct{})}
+	return newWithClock(time.Now)
+}
+
+func newWithClock(now func() time.Time) *Hub {
+	return &Hub{subs: make(map[string]map[*subscriber]struct{}), hist: make(map[string]*agentHistory), now: now, started: now()}
 }
 
 // Subscribe registers a new connection for agentID and returns its event channel
@@ -183,9 +193,16 @@ func (h *Hub) Subscribe(agentID string) (<-chan Event, func()) {
 
 // SubscribeStream is Subscribe for a connection the agent knows as streamID.
 func (h *Hub) SubscribeStream(agentID, streamID string) (<-chan Event, func()) {
-	sub := &subscriber{ch: make(chan Event, 16), id: streamID, since: time.Now()}
+	return h.SubscribeStreamFrom(agentID, streamID, Origin{})
+}
+
+// SubscribeStreamFrom is SubscribeStream for a connection that came from
+// origin (shown by Connection).
+func (h *Hub) SubscribeStreamFrom(agentID, streamID string, origin Origin) (<-chan Event, func()) {
+	sub := &subscriber{ch: make(chan Event, 16), id: streamID, since: h.now(), origin: origin}
 
 	h.mu.Lock()
+	h.noteOpenLocked(agentID, sub.since)
 	if h.subs[agentID] == nil {
 		h.subs[agentID] = make(map[*subscriber]struct{})
 	}
@@ -219,6 +236,7 @@ func (h *Hub) SubscribeStream(agentID, streamID string) (<-chan Event, func()) {
 				delete(set, sub)
 				if len(set) == 0 {
 					delete(h.subs, agentID)
+					h.noteGoneLocked(agentID, h.now())
 				}
 			}
 			h.mu.Unlock()
@@ -269,6 +287,9 @@ func (h *Hub) CheckReport(agentID string, connected bool, streamID string, now t
 	}
 	if len(set) == 0 {
 		delete(h.subs, agentID)
+		if closed > 0 {
+			h.noteGoneLocked(agentID, now)
+		}
 	}
 	return closed, connected && streamID != "" && !held && !young
 }

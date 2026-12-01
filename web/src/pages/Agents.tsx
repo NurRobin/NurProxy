@@ -29,6 +29,7 @@ import { useToast, errMessage } from '../components/toast-context';
 import ExistingSetup from './ExistingSetup';
 import LogTailViewer, { LogLinks } from '../components/LogTailViewer';
 import RecoveryPanel from '../components/RecoveryPanel';
+import { AgentConnectionRow, StreamMissingCallout } from '../components/AgentConnection';
 import { AgentUpgradePanel, UpgradeRolloutPanel } from '../components/AgentUpgrade';
 import AddAgentPanel, { ApproveAgentDialog, DdnsIntervalField, DnsModeToggle, ZonePicker } from '../components/AddAgentPanel';
 import { isPrerelease, outdatedAgents, rolloutRunning, updateOnHost } from '../lib/upgrade';
@@ -619,6 +620,7 @@ export default function Agents() {
                 {proxyCalloutShown && (
                   <ProxyProblemCallout agent={selected} down={selectedProxyDown} domainCount={agentDomains(selected).length} onRestarted={fetchData} />
                 )}
+                <StreamMissingCallout agent={selected} />
                 {selected.status !== 'pending' && selected.dns_error && (
                   <div className="mt-4"><Callout tone="warning" title={t('agents.dnsProblem')}>{selected.dns_error}</Callout></div>
                 )}
@@ -705,6 +707,7 @@ export default function Agents() {
                           />
                         )}
                         <Row label={t('agents.lastSeen')} value={seen(selected.last_seen)} />
+                        <AgentConnectionRow agent={selected} />
                         <Row label={t('agents.id')} value={<CopyId id={selected.id} />} />
                       </dl>
                       {/* The proxy callout above already offers the logs. */}

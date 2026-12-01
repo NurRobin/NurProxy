@@ -30,6 +30,9 @@ export interface Attention {
   agentErrors: number;
   /** Connected agents with an operational error or a failed permission self-test (except can't-apply, counted below). */
   agentsDegraded: number;
+  /** Agents whose heartbeats arrive while their stream has been down for STREAM_GRACE_MS: no change reaches them. */
+  agentsStreamDown: number;
+  streamDownAgentId?: string;
   /** Existing-mode agents that may not reload their host proxy: they serve, but no change arrives. */
   agentsCantApply: number;
   cantApplyAgentId?: string;
@@ -227,6 +230,22 @@ export function downBackends(servers: Pick<Server, 'id' | 'probes'>[]): { server
   return out;
 }
 
+/** How long a stream may be down while heartbeats arrive before it is a problem (a reconnect takes seconds). */
+export const STREAM_GRACE_MS = 60_000;
+
+/**
+ * The agent's heartbeats arrive, but its stream has been down for at least
+ * STREAM_GRACE_MS: it looks online, yet no change is pushed to it. Both times
+ * come from the orchestrator's clock (a heartbeat refreshes last_seen, a
+ * connected stream does too), so a wrong browser clock cannot raise it.
+ */
+export function streamMissing(agent: Pick<Agent, 'status' | 'last_seen' | 'connection'>): boolean {
+  const c = agent.connection;
+  if (!c || c.stream_connected || !agent.last_seen) return false;
+  if (agent.status === 'pending' || agent.status === 'offline') return false;
+  return Date.parse(agent.last_seen) - Date.parse(c.since) >= STREAM_GRACE_MS;
+}
+
 export function computeAttention({
   agents, domains, artifacts, serverAgent = {}, health, acmeEmailSet, certificates = [], servers = [], discoverySources = [], diagnostics = {}, acked, failing = false, missing = [],
 }: AttentionInput): Attention {
@@ -241,6 +260,7 @@ export function computeAttention({
   const serving = live.map((d) => domainServing(d, agentOfServer));
   const withIssues = agents.filter((ag) => ag.status !== 'offline' && (diagnostics[ag.id] ?? 0) > 0);
   const cantApply = agents.filter(cannotApply);
+  const streamDown = agents.filter(streamMissing);
   const certs = certProblemCounts(certificates);
   const backends = downBackends(servers);
   const serverById = new Map(servers.map((srv) => [srv.id, srv]));
@@ -270,6 +290,8 @@ export function computeAttention({
     proxyDownDomains: serving.filter((s) => s === 'proxy_down').length,
     agentErrors: agentErrors.length,
     agentsDegraded: agentsLimited.length,
+    agentsStreamDown: streamDown.length,
+    streamDownAgentId: streamDown.length === 1 ? streamDown[0].id : undefined,
     agentsCantApply: cantApply.length,
     cantApplyAgentId: cantApply.length === 1 ? cantApply[0].id : undefined,
     notAppliedDomains: live.filter((d, i) => serving[i] === 'not_applied' && d.status === 'active').length,
@@ -309,6 +331,7 @@ export function computeAttention({
       'apply-failed': failed.map((x) => x.id),
       'backends-down': [...backends.map((b) => `${b.serverId}:${b.port}`), ...backendDomains.map((d) => `domain:${d.id}`)],
       'cant-apply': cantApply.map((ag) => ag.id),
+      'stream-down': streamDown.map((ag) => ag.id),
       'acme-email': ['acme-email'],
       'certs-expiring': expiring.map((c) => c.host),
       'domains-limited': limited.map((d) => String(d.id)),
@@ -386,6 +409,8 @@ export function attentionParts(a: Attention): AttentionPart[] {
     // A backend the proxy cannot connect to answers visitors with 502: down, not limited.
     { key: 'backends-down', count: a.backendsDown, severe: true },
     { key: 'cant-apply', count: a.agentsCantApply, severe: false },
+    // Served as before, but changes wait until the stream is back.
+    { key: 'stream-down', count: a.agentsStreamDown, severe: false },
     { key: 'acme-email', count: a.noAcmeEmail ? 1 : 0, severe: false },
     { key: 'certs-expiring', count: a.certsExpiring, severe: false },
     { key: 'domains-limited', count: a.domainDegraded, severe: false },

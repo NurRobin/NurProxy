@@ -68,7 +68,8 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		Zones []models.Zone `json:"zones"`
 		// OpenIssues counts unresolved error/critical recovery diagnostics, so the
 		// list can color an agent that is online but has something broken.
-		OpenIssues int `json:"open_issues"`
+		OpenIssues int              `json:"open_issues"`
+		Connection *agentConnection `json:"connection,omitempty"`
 	}
 	resp := make([]agentResponse, len(agents))
 	for i, a := range agents {
@@ -84,6 +85,7 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 			Agent:      a,
 			Zones:      zones,
 			OpenIssues: s.openIssueCount(a.ID),
+			Connection: s.connectionOf(a),
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)

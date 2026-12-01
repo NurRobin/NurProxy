@@ -2655,5 +2655,28 @@
   "agentOnboarding": {
     "publicIp": "Öffentliche IP",
     "ipPending": "IP wird ermittelt …"
+  },
+  "agentConnection": {
+    "label": "Verbindung",
+    "connected": "Verbunden seit {{time}}",
+    "disconnected": "Getrennt seit {{time}}",
+    "reconnects_one": "{{count}} Neuverbindung in 24 h",
+    "reconnects_other": "{{count}} Neuverbindungen in 24 h",
+    "details": "Details",
+    "address": "Adresse",
+    "family": {
+      "ipv4": "IPv4",
+      "ipv6": "IPv6"
+    },
+    "viaProxy": "über Proxy",
+    "viaProxyHint": "Der Stream kommt über einen Reverse-Proxy vor dem Orchestrator. Nur zur Anzeige, Rate-Limits gelten weiter für die Adresse des Proxys.",
+    "reconnects24h": "Neuverbindungen (24 h)",
+    "reconnectsSince": "Neuverbindungen (seit {{time}})",
+    "lastAck": "Letzter Push bestätigt",
+    "noAck": "noch nicht",
+    "streamMissingTitle": "Heartbeat kommt, Stream nicht",
+    "streamMissingBody": "Der Agent meldet sich, hält aber seit {{time}} keinen Stream offen. Änderungen erreichen ihn erst, wenn er sich wieder verbindet. Häufige Ursache: ein Proxy vor dem Orchestrator, der lange Verbindungen kappt oder puffert.",
+    "attention_one": "{{count}} Agent ohne Stream",
+    "attention_other": "{{count}} Agents ohne Stream"
   }
 }

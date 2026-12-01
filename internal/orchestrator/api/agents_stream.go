@@ -51,7 +51,7 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 	// Register before the headers go out: once the agent sees them it reports
 	// this stream in its heartbeat, and the hub must already know it.
 	streamID := newStreamID()
-	ch, unsubscribe := s.hub.SubscribeStream(id, streamID)
+	ch, unsubscribe := s.hub.SubscribeStreamFrom(id, streamID, streamOrigin(r))
 	defer unsubscribe()
 
 	w.Header().Set("Content-Type", "text/event-stream")
