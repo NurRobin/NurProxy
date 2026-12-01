@@ -181,6 +181,13 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, a *asset) {
 		}
 	}
 	header.Set("Cache-Control", a.cache)
+	if a == h.index {
+		// The dashboard must never render inside another site's frame
+		// (clickjacking). The CSP directive is the current form, the
+		// X-Frame-Options header covers older browsers.
+		header.Set("Content-Security-Policy", "frame-ancestors 'none'")
+		header.Set("X-Frame-Options", "DENY")
+	}
 	if etag := h.etag(a); etag != "" {
 		// Each encoding is its own representation and needs its own validator.
 		header.Set("ETag", `"`+etag+suffix+`"`)
