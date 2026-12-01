@@ -442,3 +442,46 @@ func TestRegisterAgain_backoff(t *testing.T) {
 		}
 	}
 }
+
+// TestWaitForAdoption_returnsOnCancel: a context that ends while a status
+// check is in flight ends the wait, instead of looping without a pause.
+func TestWaitForAdoption_returnsOnCancel(t *testing.T) {
+	tests := []struct {
+		name string
+		code int
+	}{
+		{"server error", http.StatusInternalServerError},
+		{"unknown agent", http.StatusUnauthorized},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// The check is still in flight when the context ends, so the
+			// failed request is the cancellation itself.
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-r.Context().Done():
+				case <-time.After(time.Second):
+				}
+				w.WriteHeader(tc.code)
+			}))
+			defer srv.Close()
+			m, err := New(srv.URL, "edge.example.com", t.TempDir(), 8780)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.pollInterval = time.Millisecond
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- m.WaitForAdoption(ctx) }()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("WaitForAdoption = %v, want deadline exceeded", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("WaitForAdoption did not return after the context ended")
+			}
+		})
+	}
+}

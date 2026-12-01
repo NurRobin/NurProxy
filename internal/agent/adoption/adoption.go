@@ -405,7 +405,11 @@ func (m *Manager) WaitForAdoption(ctx context.Context) error {
 			status, err = m.checkStatus(ctx, url)
 		}
 		switch {
-		case err != nil && ctx.Err() == nil:
+		case ctx.Err() != nil:
+			// Shutting down: a failed check is the cancelled context, not
+			// an answer; without this the loop spins without waiting.
+			return ctx.Err()
+		case err != nil:
 			log.Printf("Error checking adoption status: %v", err)
 			var unknown errUnknownAgent
 			if errors.As(err, &unknown) {
