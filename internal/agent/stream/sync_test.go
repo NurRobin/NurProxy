@@ -9,12 +9,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/agent/health"
 	"github.com/NurRobin/NurProxy/internal/agent/proxy/certstore"
+	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 )
 
@@ -267,5 +269,51 @@ func TestManagedChecksumsReadsOnlyChangedFiles(t *testing.T) {
 	c.applyStateMu.Unlock()
 	if clean {
 		t.Fatal("drift left the suppression gate armed")
+	}
+}
+
+// A stream is opened with Last-Event-ID only when the agent applied a
+// revision cleanly, wants no resync and has revisions on.
+func TestConnectSendsResumeRevision(t *testing.T) {
+	tests := []struct {
+		name      string
+		revisions bool
+		setup     func(c *Client)
+		want      string
+	}{
+		{"clean apply", true, func(c *Client) { c.setApplied("rev-1", nil, true) }, "rev-1"},
+		{"nothing applied", true, func(c *Client) {}, ""},
+		{"failed apply", true, func(c *Client) {
+			c.setApplied("rev-1", nil, true)
+			c.setApplied("rev-2", nil, false)
+		}, ""},
+		{"resync pending", true, func(c *Client) {
+			c.setApplied("rev-1", nil, true)
+			c.resync, c.resyncReason = true, "test"
+		}, ""},
+		{"revisions off", false, func(c *Client) { c.setApplied("rev-1", nil, true) }, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := make(chan []string, 1)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got <- r.Header.Values(models.LastEventIDHeader)
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			defer ts.Close()
+			be := &fileBackend{path: filepath.Join(t.TempDir(), "app.conf")}
+			c := New(ts.URL, "agent-1", "tok", be, health.New()).WithRevisions(tc.revisions)
+			tc.setup(c)
+			if _, err := c.connect(context.Background()); err == nil {
+				t.Fatal("connect against a 503 returned no error")
+			}
+			var want []string
+			if tc.want != "" {
+				want = []string{tc.want}
+			}
+			if h := <-got; !slices.Equal(h, want) {
+				t.Fatalf("%s = %q, want %q", models.LastEventIDHeader, h, want)
+			}
+		})
 	}
 }

@@ -56,6 +56,13 @@ type routeSyncTracker interface {
 	RoutesConfirmedAt(agentID string) time.Time
 }
 
+// streamRevisionTracker is a RoutePusher that takes the revision an agent
+// names when it opens its stream and says whether the agent already runs its
+// desired state, so the connect push can be left out.
+type streamRevisionTracker interface {
+	NoteStreamRevision(agentID, rev string) bool
+}
+
 // DNSTakeover forcibly aligns a domain's public DNS record with NurProxy's desired
 // CNAME using the zone provider's stored credentials — the explicit admin override
 // of the default "never touch a record we didn't create" stance, used to migrate an
