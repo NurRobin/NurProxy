@@ -222,3 +222,7 @@ starting (the file is strict, like the rest of it). The field survives
 `helper-refresh-build` and agent upgrades. The change applies at the next start
 of the helper: `sudo systemctl stop nurproxy-agent-helper.service` and it
 picks up the new value on the next request.
+
+Remove the field before installing an older package by hand: versions without
+it reject the file and the helper does not start. Self-update and its rollback
+are not affected.

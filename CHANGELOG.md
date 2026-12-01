@@ -22,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `systemctl status nurproxy-agent-helper.service` shows the root helper as
   inactive most of the time now; that is expected, the socket unit stays
   active. To keep the old behaviour, add `"idle_exit_seconds": 0` to
-  `/etc/nurproxy-agent/root-helper.json` (no new package needed).
+  `/etc/nurproxy-agent/root-helper.json` (no new package needed). Remove the
+  field again before a manual downgrade; older helpers reject it.
 
 ### Added
 

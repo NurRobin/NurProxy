@@ -7,7 +7,11 @@
 #   - cold vs warm round-trip latency,
 #   - helper RSS over time (idle_exit_seconds=0 as the "before" baseline).
 #
-# Needs docker with --privileged (systemd as PID 1) and network for apt.
+# Needs docker and network for apt. The containers are NOT privileged: systemd
+# runs as PID 1 with CAP_SYS_ADMIN in a private cgroup namespace, so /proc/sys,
+# /dev and the host's terminals stay read-only or out of reach. Do not add
+# --privileged: a privileged systemd container applies its sysctl.d to the host
+# kernel and can take over the host's tty1 (it logged out a desktop session).
 # Usage: test/helperidle/run.sh [image ...]   (default: debian:12 debian:13 ubuntu:24.04)
 # Env:   IDLE=10 (seconds, >= 10)  BOUNDARY=28  LATENCY=10  OUT=./helperidle-results
 set -euo pipefail
@@ -17,8 +21,8 @@ IDLE=${IDLE:-10}
 BOUNDARY=${BOUNDARY:-28}
 LATENCY=${LATENCY:-10}
 OUT=${OUT:-$PWD/helperidle-results}
-# A privileged systemd container can reach the host's virtual terminals. Never
-# run it on a machine with a local desktop session unless asked to.
+# Belt and braces: even unprivileged, do not run next to a local desktop
+# session unless asked to.
 if [ -z "${NP_HELPERIDLE_FORCE:-}" ] && loginctl list-sessions --no-legend 2>/dev/null | awk '{print $4}' | grep -q '^seat'; then
   echo "refusing: a local seat session is active (set NP_HELPERIDLE_FORCE=1 to run anyway)" >&2
   exit 2
@@ -28,6 +32,10 @@ images=("$@")
 version=helperidle-test
 
 work=$(mktemp -d)
+cleanup() {
+  docker ps -q --filter "name=np-helperidle-.*-$$" | xargs -r docker stop >/dev/null 2>&1 || true
+}
+trap cleanup EXIT INT TERM
 trap 'rm -rf "$work"' EXIT
 chmod 0755 "$work"
 mkdir -p "$OUT"
@@ -107,13 +115,17 @@ run_image() {
   docker build -q -t "$tag" - >/dev/null <<DOCKERFILE
 FROM $image
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends systemd systemd-sysv >/dev/null && rm -rf /var/lib/apt/lists/*
-# The container is privileged: keep its udev and anything touching hardware
-# off, so it can never re-trigger device events (monitors, disks) on the host.
-RUN for u in systemd-udevd.service systemd-udevd-control.socket systemd-udevd-kernel.socket systemd-udev-trigger.service systemd-udev-settle.service systemd-logind.service systemd-vconsole-setup.service getty.target getty@.service autovt@.service serial-getty@.service console-getty.service; do ln -sf /dev/null /etc/systemd/system/\$u; done
+# Keep every unit off that touches the kernel, devices or terminals, so the
+# container's systemd only runs what the test needs.
+RUN for u in systemd-sysctl.service systemd-binfmt.service proc-sys-fs-binfmt_misc.automount systemd-modules-load.service sys-kernel-config.mount sys-kernel-debug.mount sys-kernel-tracing.mount systemd-udevd.service systemd-udevd-control.socket systemd-udevd-kernel.socket systemd-udev-trigger.service systemd-udev-settle.service systemd-logind.service systemd-vconsole-setup.service getty.target getty@.service autovt@.service serial-getty@.service console-getty.service; do ln -sf /dev/null /etc/systemd/system/\$u; done
 STOPSIGNAL SIGRTMIN+3
-CMD ["/sbin/init"]
+# Unprivileged, docker mounts the container's own cgroup read-only; systemd
+# needs it writable. The private cgroup namespace keeps the remount to the
+# container's subtree.
+CMD ["sh", "-c", "mount -o remount,rw /sys/fs/cgroup && exec /sbin/init"]
 DOCKERFILE
-  docker run -d --rm --name "$name" --privileged --cgroupns=private -e container=docker --tmpfs /run --tmpfs /run/lock \
+  docker run -d --rm --name "$name" --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+    --cgroupns=private -e container=docker --tmpfs /run --tmpfs /run/lock --tmpfs /tmp \
     -v "$work:/opt/np:ro" -v "$dir:/out" "$tag" >/dev/null
   for _ in $(seq 1 60); do
     state=$(docker exec "$name" systemctl is-system-running 2>/dev/null || true)
