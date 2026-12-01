@@ -446,6 +446,23 @@ func (s *Server) triggerDNSReconcile(domainID int64) {
 	go rec.ReconcileDomainDNSNow(domainID)
 }
 
+// domainTeardowner is implemented by the reconciler wired in as DNS takeover:
+// it tears one domain marked for deletion down on demand.
+type domainTeardowner interface {
+	TeardownDomainNow(domainID int64)
+}
+
+// triggerDomainTeardown tears a deleted domain down in the background, so its
+// DNS record and row go within seconds instead of up to a reconcile interval
+// later. Best-effort: the periodic cycle is the backstop.
+func (s *Server) triggerDomainTeardown(domainID int64) {
+	rec, ok := s.takeover.(domainTeardowner)
+	if !ok {
+		return
+	}
+	go rec.TeardownDomainNow(domainID)
+}
+
 // GET /api/v1/domains/{id}
 func (s *Server) handleGetDomain(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(pathParam(r, "id"), 10, 64)
@@ -898,11 +915,13 @@ func (s *Server) handleDeleteDomain(w http.ResponseWriter, r *http.Request) {
 
 	s.audit(r, "domain", strconv.FormatInt(id, 10), "delete", "")
 	// A full-sync push now excludes the deleting domain, so a connected agent
-	// drops the route at once; DNS record + row cleanup follow in the reconciler.
+	// drops the route at once; DNS record + row cleanup follow right after in
+	// the background teardown.
 	s.triggerAgentPush(dom.ServerID)
 	for _, agentID := range standbyAgents {
 		s.pushAgent(agentID)
 	}
+	s.triggerDomainTeardown(id)
 
 	writeJSON(w, http.StatusOK, map[string]string{"message": "domain marked for deletion"})
 }

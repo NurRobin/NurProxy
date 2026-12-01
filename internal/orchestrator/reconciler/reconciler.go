@@ -82,6 +82,10 @@ type Reconciler struct {
 	// domain's DNS record (domain id -> int), so one provider hiccup does not
 	// put the domain in error (dnsReadFailureLimit).
 	dnsReadFailures sync.Map
+	// parentDeletionMu serializes finalizePendingParentDeletions, which the
+	// cycle and an immediate domain teardown (TeardownDomainNow) both run, so
+	// two runs never both try to delete the same cascade parent.
+	parentDeletionMu sync.Mutex
 
 	// unmanagedSeen holds, per agent, the unmanaged routes already reported
 	// (newUnmanagedRoutes).
@@ -1596,6 +1600,27 @@ func (r *Reconciler) reconcileDeletions(ctx context.Context) error {
 	return nil
 }
 
+// TeardownDomainNow tears down one domain marked for deletion at once, instead
+// of waiting up to a full cycle: DNS record, artifact, row and certificate,
+// then a re-push to every agent that served it (primary and standby) and the
+// cascade parents its removal frees. The API calls it after a delete. It runs
+// under the domain's DNS lock like the cycle's teardown, so a cycle tearing
+// the same domain down at the same time makes one of them find the row gone
+// and do nothing. A step that fails leaves the domain in "deleting" for the
+// cycle, which stays the backstop.
+func (r *Reconciler) TeardownDomainNow(domainID int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), immediateDNSPassTimeout)
+	defer cancel()
+	affectedAgents := make(map[string]bool)
+	r.teardownDomainLocked(ctx, domainID, affectedAgents)
+	for agentID := range affectedAgents {
+		if err := r.PushAgentRoutes(agentID); err != nil {
+			log.Printf("reconciler: re-push after immediate delete of domain %d failed for agent %s: %v", domainID, agentID, err)
+		}
+	}
+	r.finalizePendingParentDeletions()
+}
+
 // teardownDomainLocked tears down one domain marked for deletion under its DNS
 // lock, from a fresh read of the row, so a takeover that finished in the
 // meantime has its record deleted with the domain instead of orphaned.
@@ -1924,6 +1949,8 @@ func (r *Reconciler) auditWithSource(source models.AuditSource, entityType, enti
 // stays pending for the next cycle; a parent row that is already gone clears
 // the intent. Failures are logged and retried next cycle, never fatal.
 func (r *Reconciler) finalizePendingParentDeletions() {
+	r.parentDeletionMu.Lock()
+	defer r.parentDeletionMu.Unlock()
 	pending, err := r.db.ListPendingParentDeletions()
 	if err != nil {
 		log.Printf("reconciler: cannot list pending parent deletions: %v", err)
