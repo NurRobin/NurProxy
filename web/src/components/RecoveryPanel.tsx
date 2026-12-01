@@ -4,7 +4,7 @@ import { ChevronRight, CircleCheck, TriangleAlert } from 'lucide-react';
 import type { Agent, HardRecoveryPlan, RecoveryDiagnostic, RecoveryHelperStatus, RecoveryOperation } from '../lib/types';
 import { api } from '../lib/api';
 import { formatDateTime, formatRelativeTime } from '../lib/utils';
-import { diagnosticBreaker, diagnosticHostPath, diagnosticLocation, diagnosticResolutionLabelKey, diagnosticStateLabelKey, hardPlanAvailability, helperBootstrapCommand, helperEnrollmentNeeded, newestHardPlan, parseHelperHello, recoveryErrorCode, recoveryHistory, RecoveryHistoryCardSummary, recoveryOperationTerminal, repairAvailability, type RecoveryErrorKind } from '../lib/recovery-ui';
+import { diagnosticBreaker, diagnosticHostPath, diagnosticLocation, diagnosticResolutionLabelKey, diagnosticStateLabelKey, hardPlanAvailability, helperBootstrapCommand, helperEnrollmentNeeded, newestHardPlan, openDiagnostics, parseHelperHello, recoveryErrorCode, recoveryHistory, RecoveryHistoryCardSummary, recoveryOperationTerminal, recoveryPollMs, repairAvailability, type RecoveryErrorKind } from '../lib/recovery-ui';
 import { usePolling } from '../lib/usePolling';
 import { useToast, errMessage } from './toast-context';
 import Button from './Button';
@@ -97,14 +97,13 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
 
   const fetchRecovery = useCallback(async () => {
     try {
-      const [activeList, allList, operationList, hardPlanList, currentHelperStatus] = await Promise.all([
-        api.listRecoveryDiagnostics(agent.id, false),
+      const [allList, operationList, hardPlanList, currentHelperStatus] = await Promise.all([
         api.listRecoveryDiagnostics(agent.id, true, 100),
         api.listRecoveryOperations(agent.id),
         api.listHardRecoveryPlans(agent.id),
         api.getRecoveryHelperStatus(agent.id),
       ]);
-      setActive(activeList);
+      setActive(openDiagnostics(allList));
       setDiagnostics(allList);
       setOperations(operationList);
       setHardPlans(hardPlanList);
@@ -119,7 +118,10 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
 
   const hardExecutionActive = hardPlans.some((plan) => !plan.signed_helper_receipt && (!!plan.signed_execution_grant || plan.confirmation_event_ids.length > 0));
   const nonTerminal = operations.some((operation) => !recoveryOperationTerminal(operation)) || hardExecutionActive;
-  usePolling(fetchRecovery, 3000, { keepAliveWhenHidden: nonTerminal });
+  // Fast only while a repair or privileged plan runs; the operator's own
+  // actions reload right away, so idle the panel only needs to catch findings
+  // the agent reports on its own.
+  usePolling(fetchRecovery, recoveryPollMs(nonTerminal), { keepAliveWhenHidden: nonTerminal });
 
   const activeIDs = useMemo(() => new Set(active.map((diagnostic) => diagnostic.id)), [active]);
 

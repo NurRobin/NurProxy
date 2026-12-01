@@ -6,6 +6,7 @@ import { api, ApiError } from '../lib/api';
 import type { Agent, Server, Domain, DiscoveredNetwork, DiscoverySource, Zone } from '../lib/types';
 import { domainFqdn, formatClock, formatDateTime, formatRelativeTime } from '../lib/utils';
 import { usePolling } from '../lib/usePolling';
+import { useFollowUp, useLatest } from '../lib/useFollowUp';
 import { backendState, domainBackend, domainServing, effectiveDomainStatus, type BackendState } from '../lib/status';
 import { cn } from '../lib/cn';
 import { refreshAttention } from '../lib/attention';
@@ -234,6 +235,13 @@ export default function Servers() {
   // Poll so the domain states on the rows stay current; faster while a cascade
   // delete runs in the reconciler, until the server is gone.
   usePolling(fetchData, anyRemoving ? POLL_REMOVING_MS : POLL_MS);
+
+  // After a change, reload in quick succession until the rows show the
+  // result: the server's domains applied, or the server gone.
+  const startFollowUp = useFollowUp();
+  const latest = useLatest({ servers: allServers, domains });
+  const serverGone = (id: string) => () => !latest.current.servers.some((sv) => sv.id === id);
+  const serverDomainsApplied = (id: string) => () => !latest.current.domains.some((d) => d.server_id === id && d.status === 'pending');
   useEffect(() => {
     const present = new Set(Object.values(serversByAgent).flat().map((sv) => sv.id));
     setRemoving((prev) => {
@@ -376,6 +384,7 @@ export default function Servers() {
     const put = async (address: string) => {
       await api.updateServer(server.id, { name: server.name, address, notes: server.notes ?? '' });
       fetchData();
+      startFollowUp(`server-${server.id}`, fetchData, { settled: serverDomainsApplied(server.id) });
       void refreshAttention();
     };
     setAdopting(server.id);
@@ -403,6 +412,7 @@ export default function Servers() {
       if (editing) {
         await api.updateServer(editing.id, { name: name.trim(), address: address.trim(), notes });
         toast.success(t('servers.savedNamed', { name: name.trim() }));
+        startFollowUp(`server-${editing.id}`, fetchData, { settled: serverDomainsApplied(editing.id) });
       } else {
         const created = await api.createServer(formAgent, { name: name.trim(), address: address.trim(), notes: notes || undefined });
         if (thenDomain) {
@@ -509,6 +519,7 @@ export default function Servers() {
       }
       setRemoval(null);
       fetchData();
+      startFollowUp(`server-${server.id}`, fetchData, { settled: serverGone(server.id) });
       void refreshAttention();
     } catch (err) {
       // The list was stale: the API names what still uses the server.
@@ -553,6 +564,7 @@ export default function Servers() {
       await api.deleteServer(server.id, plan.backups.length > 0);
       toast.success(t('servers.movedAndRemoved', { count: plan.domains.length, target: target?.name ?? '', name: server.name }));
       setRemoval(null);
+      startFollowUp(`server-${server.id}`, fetchData, { settled: serverGone(server.id) });
     } catch (err) {
       const next = err instanceof ApiError && err.status === 409 ? withPorts(planFromConflict(err.data)) : null;
       if (next) setRemoval({ server, plan: next });

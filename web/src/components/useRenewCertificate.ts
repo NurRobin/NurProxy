@@ -1,6 +1,7 @@
 import { createElement, useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { api, ApiError } from '../lib/api';
+import { useFollowUp, useLatest } from '../lib/useFollowUp';
 import { formatWhen, isImported, renewEarlyDays, type CertificateView } from '../lib/certificates';
 import { describeReason } from '../lib/reasons';
 import ConfirmDialog from './ConfirmDialog';
@@ -16,14 +17,23 @@ interface Pending { cert: RenewTarget; replace: boolean; early: number | null }
  * renewal before the renewal window (it counts against the Let's Encrypt
  * limit). busy is the host being renewed ('' when idle), renewed the host that
  * was just renewed (for a short highlight), dialog the confirmation to render.
- * onDone runs after every attempt so the caller reloads what it shows.
+ * onDone runs after every attempt so the caller reloads what it shows. A
+ * renewal that still runs is followed up with quick reloads until `current`
+ * (what the caller shows for a host) has a new expiry or a failure; those
+ * reloads use `reload` when given, else onDone.
  */
-export function useRenewCertificate(onDone: () => void) {
+export function useRenewCertificate(
+  onDone: () => unknown,
+  current?: (host: string) => Pick<CertificateView, 'state' | 'expires_at'> | undefined,
+  reload?: () => unknown,
+) {
   const { t, i18n } = useTranslation();
   const toast = useToast();
   const [busy, setBusy] = useState('');
   const [renewed, setRenewed] = useState('');
   const [pending, setPending] = useState<Pending | null>(null);
+  const startFollowUp = useFollowUp();
+  const currentNow = useLatest(current);
   // The highlight of a renewed row fades after a few seconds.
   useEffect(() => {
     if (!renewed) return;
@@ -41,6 +51,13 @@ export function useRenewCertificate(onDone: () => void) {
         setRenewed(host);
       } else {
         toast.push(t('certs.renewRunning', { host }), 'info');
+        const before = cert.expires_at;
+        startFollowUp(`renew-${host}`, reload ?? onDone, {
+          settled: () => {
+            const now = currentNow.current?.(host);
+            return !!now && (now.expires_at !== before || now.state === 'failed' || now.state === 'backoff');
+          },
+        });
       }
     } catch (err) {
       const data = err instanceof ApiError ? (err.data as { next_attempt_at?: string; code?: string } | undefined) : undefined;
@@ -59,7 +76,7 @@ export function useRenewCertificate(onDone: () => void) {
       setBusy('');
       onDone();
     }
-  }, [t, i18n.language, toast, onDone]);
+  }, [t, i18n.language, toast, onDone, reload, startFollowUp, currentNow]);
 
   const renew = useCallback((cert: RenewTarget) => {
     const replace = isImported(cert);
