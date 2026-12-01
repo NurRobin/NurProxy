@@ -120,10 +120,17 @@ type IntentSet struct {
 	// means "remove all NurProxy certs".
 	CertKeep           []string                   `json:"cert_keep,omitempty"`
 	CertificateExports *certmodel.ExportInventory `json:"certificate_exports,omitempty"`
+	// ErrorPages carries each custom error page an intent's Route.ErrorPage
+	// refers to, once per push however many routes share it. Empty for agents
+	// without the error page capability.
+	ErrorPages []ErrorPage `json:"error_pages,omitempty"`
 }
 
 func (s IntentSet) Validate() error {
 	if err := validateCertificateExportWireSize(s); err != nil {
+		return err
+	}
+	if err := validateErrorPages(s.ErrorPages, s.Intents); err != nil {
 		return err
 	}
 	if len(s.Certs) > certmodel.MaxCertificateBundles {

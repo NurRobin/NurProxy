@@ -41,12 +41,23 @@ func TestGenerateRoute_golden(t *testing.T) {
 		{Match: proxymodel.PathMatchExact, Path: "/api/world", Upstream: proxymodel.Upstream{Addr: "192.168.178.210", Port: 80}},
 		{Match: proxymodel.PathMatchPrefix, Path: "/ws", StripPrefix: true, WebSocket: true, Upstream: proxymodel.Upstream{Addr: "10.0.0.8", Port: 8443, Scheme: proxymodel.SchemeHTTPS}},
 	}
-	for name, route := range map[string]proxymodel.Route{
-		"full":             goldenFullRoute(),
-		"full_path_routes": withPaths,
+	withErrorPage := func(r proxymodel.Route) proxymodel.Route {
+		r.ErrorPage = &proxymodel.ErrorPageRef{Digest: proxymodel.ErrorPageDigest("<p>down</p>")}
+		return r
+	}
+	pageOpts := RouteOptions{ErrorPagePath: "/var/lib/nurproxy-agent/errorpages/errorpage-app.example.com.html"}
+	type goldenCase struct {
+		route proxymodel.Route
+		opts  RouteOptions
+	}
+	for name, tc := range map[string]goldenCase{
+		"full":                        {route: goldenFullRoute()},
+		"full_path_routes":            {route: withPaths},
+		"full_error_page":             {route: withErrorPage(goldenFullRoute()), opts: pageOpts},
+		"full_path_routes_error_page": {route: withErrorPage(withPaths), opts: pageOpts},
 	} {
 		t.Run(name, func(t *testing.T) {
-			raw, err := GenerateRoute(route)
+			raw, err := GenerateRouteWith(tc.route, tc.opts)
 			if err != nil {
 				t.Fatal(err)
 			}

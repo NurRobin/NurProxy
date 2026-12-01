@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect, useRef, useId, type MouseEvent } from
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import i18n from '../lib/i18n';
 import { usePolling } from '../lib/usePolling';
+import { useFollowUp, useLatest } from '../lib/useFollowUp';
 import { useUnsavedGuard } from '../lib/useUnsavedGuard';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Check, ExternalLink, FileText, HelpCircle, History, Lock, Pencil, Plus, RotateCw, Search, Trash2, X } from 'lucide-react';
@@ -319,11 +320,9 @@ export default function Domains() {
   const [createStripped, setCreateStripped] = useState('');
   const [retrying, setRetrying] = useState(false);
 
-  // Post-save ACK refetch timer — cleared on unmount and before rescheduling
-  // so a navigation away (or a second save) doesn't fire a stale refetch
-  // against an unmounted component.
-  const ackRefetchTimer = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(ackRefetchTimer.current), []);
+  // Reloads in quick succession after a change until the row shows the
+  // server's new state; the 10 s poll takes over after that.
+  const startFollowUp = useFollowUp();
 
   // Domains inside their undo window. The poll keeps them out of the list so a
   // refetch does not bring a row back that the user just deleted.
@@ -570,9 +569,16 @@ export default function Domains() {
   type RowInfo = ReturnType<typeof rowInfo>;
   const infoById = new Map(domains.map((d) => [d.id, rowInfo(d)] as const));
   const infoOf = (d: Domain): RowInfo => infoById.get(d.id) ?? rowInfo(d);
+  const statusById = useLatest(new Map(domains.map((d) => [d.id, infoOf(d).status] as const)));
+  // Follows one domain after a change until `done` holds for its status
+  // (undefined once the domain is gone from the list).
+  const followDomain = (id: number, done: (status: string | undefined) => boolean, onDone?: () => void, key = 'domain') =>
+    startFollowUp(`${key}-${id}`, fetchData, { settled: () => done(statusById.current.get(id)), onDone });
+  const notPending = (status: string | undefined) => status !== 'pending';
 
-  // While the open domain is pending (just saved, moved or retried) the
-  // header follows it every 2 s instead of waiting for the regular poll.
+  // While the open domain stays pending past the follow-up after a save (a
+  // certificate order, an agent that is slow to apply), the header keeps
+  // following it every 2 s instead of waiting for the regular poll.
   const detailStatus = liveDomain ? infoOf(liveDomain).status : undefined;
   useEffect(() => {
     if (detailStatus !== 'pending') return;
@@ -736,7 +742,7 @@ export default function Domains() {
     setCreateLoading(true);
     setCreateError('');
     try {
-      await api.createDomain({
+      const created = await api.createDomain({
         subdomain: createSub, zone_id: createZone, server_id: createServer,
         port: createCertOnly ? 0 : parseInt(createPort, 10),
         websocket: createWebsocket, force_https: createForceHttps, cert_only: createCertOnly,
@@ -748,6 +754,7 @@ export default function Domains() {
       toast.success(t('domains.created', { fqdn: domainFqdn(createSub, getZoneName(createZone)) }));
       closeCreate();
       fetchData();
+      followDomain(created.id, (status) => status !== undefined && notPending(status));
       void refreshAttention();
     } catch (err) {
       setCreateError(errMessage(err, t('domains.createFailed')));
@@ -953,6 +960,7 @@ export default function Domains() {
       setRewriteConfirm(false);
       toast.success(t('domains.pathRewrite.removed'));
       fetchData();
+      followDomain(id, notPending);
     } catch (err) {
       toast.error(errMessage(err, t('domains.saveFailed')));
     } finally {
@@ -977,6 +985,7 @@ export default function Domains() {
       toast.success(t('domains.renamed', { fqdn: domainFqdn(sub, getZoneName(rename.zone)) }));
       setRename(null);
       fetchData();
+      followDomain(id, notPending);
       void refreshAttention();
     } catch (err) {
       setRenameError(errMessage(err, t('domains.renameFailed')));
@@ -1042,6 +1051,7 @@ export default function Domains() {
       toast.success(res.message);
       setTakeoverPlan(null);
       fetchData();
+      followDomain(detailDomain.id, notPending);
       void refreshAttention();
     } catch (err) {
       // A changed record set (409) leaves nothing changed; drop the stale
@@ -1127,6 +1137,7 @@ export default function Domains() {
       setSavedNote({ text: movedTo ? t('domains.savedMoving', { agent: movedTo }) : t('domains.savedInline'), at: Date.now() });
       if (configManual && formChanged) toast.push(t('domains.updatedManual'), 'info');
       fetchData();
+      followDomain(id, notPending);
       void refreshAttention();
     } catch (err) {
       // A refused access field is shown at the field, on its tab.
@@ -1170,13 +1181,13 @@ export default function Domains() {
         toast.push(t('domains.retryOffline', { agents: res.offline!.join(', ') }), 'info');
       }
       setRetry({ id: d.id, at: Date.now(), checked: false });
-      window.clearTimeout(ackRefetchTimer.current);
-      ackRefetchTimer.current = window.setTimeout(async () => {
-        await fetchData();
+      fetchData();
+      // A retry that fixed the domain shows as soon as it is active; one that
+      // did not is reported when the follow-up runs out (about 4 s).
+      followDomain(d.id, (status) => status === 'active', () => {
         void refreshAttention();
         setRetry((r) => (r && r.id === d.id ? { ...r, checked: true } : r));
-      }, 4000);
-      fetchData();
+      }, 'retry');
     } catch (err) {
       toast.error(errMessage(err, t('domains.retryFailed')));
     } finally {
@@ -1204,6 +1215,7 @@ export default function Domains() {
       message: t('domains.deleted', { fqdn: fqdnOf(d) }),
       doDelete: async () => {
         try { await api.deleteDomain(d.id); } finally { pendingDeletes.current.delete(d.id); }
+        followDomain(d.id, (status) => status === undefined);
         void refreshAttention();
       },
       onUndo: restore,
@@ -1252,6 +1264,8 @@ export default function Domains() {
         const results = await Promise.allSettled(targets.map((d) => api.deleteDomain(d.id)));
         targets.forEach((d) => pendingDeletes.current.delete(d.id));
         const failed = targets.filter((_, i) => results[i].status === 'rejected');
+        const gone = targets.filter((_, i) => results[i].status === 'fulfilled');
+        startFollowUp('bulk-delete', fetchData, { settled: () => gone.every((d) => !statusById.current.has(d.id)) });
         void refreshAttention();
         if (failed.length > 0) {
           restore(failed);

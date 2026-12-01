@@ -1,6 +1,7 @@
 import { Fragment, useState, useCallback, useEffect, useRef } from 'react';
 import i18n from '../lib/i18n';
 import { usePolling, useTick } from '../lib/usePolling';
+import { useFollowUp, useLatest } from '../lib/useFollowUp';
 import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Check, ChevronLeft, ChevronRight, CircleCheck, Copy, History, Plus, RotateCw, X } from 'lucide-react';
@@ -146,6 +147,13 @@ export default function Agents() {
   // or a permission grant clears an error). Polling makes the detail view
   // reflect those without a full page reload. Pauses while the tab is hidden.
   usePolling(poll, AGENT_POLL_MS);
+
+  // After an approval or delete, reload in quick succession until the list
+  // shows the result; the 5 s poll takes over after that.
+  const startFollowUp = useFollowUp();
+  const agentsNow = useLatest(agents);
+  const followAgent = (id: string, done: (agent: Agent | undefined) => boolean) =>
+    startFollowUp(`agent-${id}`, poll, { settled: () => done(agentsNow.current.find((a) => a.id === id)) });
 
   const loadServers = useCallback(async (agentId: string) => {
     try {
@@ -350,6 +358,7 @@ export default function Agents() {
         ? t('agents.deleteScheduled', { name: deleteAgent.name, count: agentDomains(deleteAgent).length })
         : t('agents.deletedNamed', { name: deleteAgent.name }));
       if (selectedId === deleteAgent.id) clearSelection();
+      followAgent(deleteAgent.id, (agent) => agent === undefined);
       setDeleteAgent(null);
       void refreshAttention();
       fetchData();
@@ -784,7 +793,12 @@ export default function Agents() {
         agents={agents}
         zones={zones}
         onClose={() => setAdoptAgent(null)}
-        onApproved={(agent) => { setAdoptAgent(null); select(agent); fetchData(); }}
+        onApproved={(agent) => {
+          setAdoptAgent(null); select(agent); fetchData();
+          // Done once the adopted agent has checked in since the approval.
+          const approvedAt = Date.now();
+          followAgent(agent.id, (a) => !!a && a.status !== 'pending' && !!a.last_seen && Date.parse(a.last_seen) >= approvedAt);
+        }}
       />
 
       {/* Edit modal — per-agent settings, incl. correcting the anchor FQDN. */}
@@ -1085,10 +1099,12 @@ function OfflineCallout({ agent, domainCount }: { agent: Agent; domainCount: num
 // ProxyProblemCallout explains a connected agent whose local proxy fails: in
 // plain words, with the host command that finds the cause (who holds the port)
 // and the logs. The agent's raw message stays one click away.
-function ProxyProblemCallout({ agent, down, domainCount, onRestarted }: { agent: Agent; down: boolean; domainCount: number; onRestarted: () => void }) {
+function ProxyProblemCallout({ agent, down, domainCount, onRestarted }: { agent: Agent; down: boolean; domainCount: number; onRestarted: () => unknown }) {
   const { t } = useTranslation();
   const toast = useToast();
   const [restarting, setRestarting] = useState(false);
+  const startFollowUp = useFollowUp();
+  const downNow = useLatest(down);
   const info = agentErrorInfo(agent.last_error);
   const retry = agent.proxy_retry ?? null;
   const ports = info.kind === 'port_in_use' || info.kind === 'port_denied' ? info.ports : [];
@@ -1107,7 +1123,7 @@ function ProxyProblemCallout({ agent, down, domainCount, onRestarted }: { agent:
       await api.restartAgentProxy(agent.id);
       toast.success(t('agents.proxyErr.restartRequested', { name: agent.name }));
       // The agent reports the outcome with its next heartbeat, a moment later.
-      window.setTimeout(onRestarted, 2500);
+      startFollowUp(`proxy-restart-${agent.id}`, onRestarted, { settled: () => !downNow.current });
     } catch (err) {
       const reason = err instanceof ApiError && err.status === 409 ? (err.data as { reason?: string } | undefined)?.reason : undefined;
       toast.error(reason === 'unsupported' ? t('agents.proxyErr.restartUnsupported')

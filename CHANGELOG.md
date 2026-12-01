@@ -155,7 +155,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pending). An agent the orchestrator already knows skips registration and
   the lookups on start. The approve dialog shows "Determining IP" until the
   address is there.
-
+- Deleting a domain tears it down at once: its DNS record and its row are
+  gone within seconds instead of after the next reconcile cycle (up to 60 s).
+  The cycle still retries a teardown step that failed.
 - New validations: `PUT /api/v1/settings/{key}` answers 400 for a setting it
   does not know; a server address with a port is refused with 400; a server
   name must be unique per agent (409); a domain port of 0 or above 65535 is

@@ -406,7 +406,7 @@ func (m *Manager) WaitForAdoption(ctx context.Context) error {
 		}
 		switch {
 		case ctx.Err() != nil:
-			// Shutting down: a failed check is the cancelled context, not
+			// Shutting down: a failed check is the canceled context, not
 			// an answer; without this the loop spins without waiting.
 			return ctx.Err()
 		case err != nil:
