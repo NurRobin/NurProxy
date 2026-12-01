@@ -276,7 +276,7 @@ func TestSessionSecret_maskedFromSettingsAPI(t *testing.T) {
 	}
 
 	// Authenticate.
-	w := doRequest(t, handler, "POST", "/api/v1/auth/setup", map[string]string{"password": "testpassword123"})
+	w := doRequest(t, handler, "POST", "/api/v1/auth/setup", map[string]string{"password": "testpassword123", "setup_token": testSetupToken})
 	if w.Code != http.StatusOK {
 		t.Fatalf("setup: got %d: %s", w.Code, w.Body.String())
 	}

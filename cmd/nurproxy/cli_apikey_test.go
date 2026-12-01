@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -20,12 +22,18 @@ func apiKeyTestOrchestrator(t *testing.T, legacy bool) (*client, *[]string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	database, err := db.Open(":memory:", key)
+	// A file-backed database, so the server writes its setup token to disk.
+	dir := t.TempDir()
+	database, err := db.Open(filepath.Join(dir, "nurproxy.db"), key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { database.Close() })
 	h := api.NewServer(database, "test").Handler()
+	token, err := os.ReadFile(filepath.Join(dir, "setup-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	var paths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.Method+" "+r.URL.Path)
@@ -37,7 +45,7 @@ func apiKeyTestOrchestrator(t *testing.T, legacy bool) (*client, *[]string) {
 	}))
 	t.Cleanup(srv.Close)
 	const password = "testpassword123"
-	resp, err := http.Post(srv.URL+"/api/v1/auth/setup", "application/json", strings.NewReader(`{"password":"`+password+`"}`))
+	resp, err := http.Post(srv.URL+"/api/v1/auth/setup", "application/json", strings.NewReader(`{"password":"`+password+`","setup_token":"`+strings.TrimSpace(string(token))+`"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
