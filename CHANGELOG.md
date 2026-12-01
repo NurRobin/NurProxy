@@ -145,6 +145,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A new agent reaches "adopted" right after the operator approves it: it
+  waits for the decision with a status long-poll (`GET
+  /api/v1/agents/{id}/status?wait=25`, woken on adopt, reject and delete)
+  instead of asking every 5 s. Against an older orchestrator it falls back to
+  the 5 s poll. Registration no longer waits for the public address lookups:
+  IPv4 and IPv6 run in parallel for at most 300 ms, and an address found later
+  is reported by one heartbeat while the agent is pending (its status stays
+  pending). An agent the orchestrator already knows skips registration and
+  the lookups on start. The approve dialog shows "Determining IP" until the
+  address is there.
 - An agent that reconnects its stream sends the revision it applied cleanly
   (`Last-Event-ID`). When that is the current desired state, the orchestrator
   skips the connect push, so an orchestrator restart no longer pushes every

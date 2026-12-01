@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/agent/ddns"
@@ -32,6 +33,9 @@ type Manager struct {
 	detection       *models.ProxyDetection
 	capabilities    *models.ProxyCapabilities
 	client          *http.Client
+	// pollClient carries the status long-poll; its timeout leaves room for the
+	// orchestrator's longest wait (statusWait) plus the round trip.
+	pollClient *http.Client
 	// detectIP / detectIP6 resolve the host's public addresses for the
 	// registration request. Injectable (WithIPDetectors) so Register is
 	// unit-testable without real network lookups (#76); they default to the
@@ -40,6 +44,16 @@ type Manager struct {
 	detectIP6 func(context.Context) (string, error)
 	// pollInterval overrides the adoption poll interval (tests); 0 means 5 s.
 	pollInterval time.Duration
+	// ipBudget is how long Register waits for the public addresses before it
+	// registers without them (0 means defaultIPBudget). Addresses found later
+	// are reported by one heartbeat (reportLateIPs).
+	ipBudget time.Duration
+	// lateIPs is closed when the late address report of the last Register is
+	// done; nil when there was none (tests wait on it).
+	lateIPs chan struct{}
+	// adopted is set once WaitForAdoption saw the agent adopted; the late
+	// address report is then left to the regular heartbeat.
+	adopted atomic.Bool
 
 	// lastRegister is when Register last ran (successful or not), and
 	// registerRetry the wait before WaitForAdoption may register again after
@@ -57,6 +71,21 @@ type Manager struct {
 const (
 	defaultRegisterRetryMin = 30 * time.Second
 	defaultRegisterRetryMax = 5 * time.Minute
+
+	// defaultIPBudget is how long the first registration waits for the public
+	// address lookups, which can take up to 15 s each on a host without that
+	// address family.
+	defaultIPBudget = 300 * time.Millisecond
+	// lateIPTimeout bounds the lookups that run on after the budget.
+	lateIPTimeout = 30 * time.Second
+
+	// statusWait is the long-poll the agent asks for while it waits for
+	// adoption (?wait=, at most 25 on the orchestrator). An answer of
+	// "pending" well before it means the orchestrator ignored the parameter
+	// (older than 0.8.0); the agent then polls every adoptionPoll instead.
+	statusWait     = 25 * time.Second
+	statusWaitSlop = 10 * time.Second
+	ignoredWait    = time.Second
 )
 
 // WithIPDetectors overrides the public-IP detectors used by Register (tests;
@@ -104,6 +133,9 @@ func New(orchestratorURL, fqdn, dataDir string, apiPort int) (*Manager, error) {
 		apiPort:         apiPort,
 		client: &http.Client{
 			Timeout: 30 * time.Second,
+		},
+		pollClient: &http.Client{
+			Timeout: statusWait + statusWaitSlop,
 		},
 		detectIP:         detectPublicIPSimple,
 		detectIP6:        ddns.DetectPublicIP6,
@@ -164,13 +196,55 @@ func (m *Manager) AgentID() string {
 // knows an agent with this ID or FQDN (HTTP 409), the normal case on restart.
 var ErrAlreadyRegistered = errors.New("agent already registered")
 
-// Register sends a registration request to the orchestrator.
+// RegisterIfUnknown registers the agent unless the orchestrator already knows
+// it. A known agent (pending or adopted) skips the registration and with it
+// the public address lookups; the heartbeat reports its addresses. When the
+// orchestrator cannot be asked, it registers as before.
+func (m *Manager) RegisterIfUnknown(ctx context.Context) error {
+	status, err := m.checkStatus(ctx, m.statusURL())
+	if err == nil {
+		log.Printf("Agent already known to the orchestrator (status: %s)", status)
+		return nil
+	}
+	return m.Register(ctx)
+}
+
+// Register sends a registration request to the orchestrator. It looks up the
+// public IPv4 and IPv6 address in parallel and waits for them at most
+// ipBudget; what is missing then is registered empty and reported by one
+// heartbeat as soon as the lookup finishes.
 func (m *Manager) Register(ctx context.Context) error {
 	m.lastRegister = m.now()
-	publicIP, _ := m.detectIP(ctx)
-	// IPv6 is best-effort and never gates registration; a v6-less host just omits
-	// it. The heartbeat re-reports both families every beat regardless.
-	publicIP6, _ := m.detectIP6(ctx)
+	// The lookups may outlive this call (see reportLateIPs), so they get their
+	// own bound instead of ending with the registration.
+	lookupCtx, cancelLookup := context.WithTimeout(context.WithoutCancel(ctx), lateIPTimeout)
+	v4 := lookup(lookupCtx, m.detectIP)
+	v6 := lookup(lookupCtx, m.detectIP6)
+	budget := time.NewTimer(m.registerIPBudget())
+	defer budget.Stop()
+	publicIP, publicIP6, have4, have6 := "", "", false, false
+collect:
+	for !have4 || !have6 {
+		select {
+		case publicIP = <-v4:
+			have4, v4 = true, nil
+		case publicIP6 = <-v6:
+			have6, v6 = true, nil
+		case <-budget.C:
+			break collect
+		case <-ctx.Done():
+			cancelLookup()
+			return ctx.Err()
+		}
+	}
+	registered := false
+	defer func() {
+		if registered && (!have4 || !have6) {
+			m.reportLateIPs(ctx, cancelLookup, v4, v6, publicIP, publicIP6)
+			return
+		}
+		cancelLookup()
+	}()
 
 	apiURL := fmt.Sprintf("http://%s:%d", m.fqdn, m.apiPort)
 	if publicIP != "" {
@@ -214,43 +288,158 @@ func (m *Manager) Register(ctx context.Context) error {
 		return fmt.Errorf("registration failed with status %d", resp.StatusCode)
 	}
 
+	registered = true
 	log.Printf("Registered agent %s with orchestrator", m.agentID)
 	return nil
 }
 
-// WaitForAdoption polls the orchestrator until the agent is adopted. It checks
-// once right away, so an already adopted agent does not wait a full interval.
+// lookup runs one address detector in the background. The channel receives
+// the address, or "" when the detector found none.
+func lookup(ctx context.Context, detect func(context.Context) (string, error)) <-chan string {
+	ch := make(chan string, 1)
+	go func() {
+		ip, err := detect(ctx)
+		if err != nil {
+			ip = ""
+		}
+		ch <- ip
+	}()
+	return ch
+}
+
+func (m *Manager) registerIPBudget() time.Duration {
+	if m.ipBudget > 0 {
+		return m.ipBudget
+	}
+	return defaultIPBudget
+}
+
+// reportLateIPs waits in the background for the lookups that missed the
+// registration budget (v4 or v6 is nil when that family was already sent) and
+// reports what they found with one heartbeat. The orchestrator stores the
+// addresses of a pending agent and leaves its status alone. Once the agent is
+// adopted the regular heartbeat reports them, so nothing is sent then.
+func (m *Manager) reportLateIPs(ctx context.Context, cancel context.CancelFunc, v4, v6 <-chan string, sent4, sent6 string) {
+	done := make(chan struct{})
+	m.lateIPs = done
+	go func() {
+		defer close(done)
+		defer cancel()
+		ip4, ip6 := "", ""
+		if v4 != nil {
+			ip4 = <-v4
+		}
+		if v6 != nil {
+			ip6 = <-v6
+		}
+		if (ip4 == "" || ip4 == sent4) && (ip6 == "" || ip6 == sent6) {
+			return
+		}
+		if m.adopted.Load() || ctx.Err() != nil {
+			return
+		}
+		if err := m.sendAddressHeartbeat(ctx, ip4, ip6); err != nil {
+			log.Printf("Reporting the public address after registration failed: %v (the heartbeat reports it after adoption)", err)
+			return
+		}
+		log.Printf("Reported public address after registration (v4 %q, v6 %q)", ip4, ip6)
+	}()
+}
+
+// sendAddressHeartbeat sends a heartbeat that carries only the public
+// addresses and the version.
+func (m *Manager) sendAddressHeartbeat(ctx context.Context, ip4, ip6 string) error {
+	data, err := json.Marshal(struct {
+		PublicIP  string `json:"public_ip,omitempty"`
+		PublicIP6 string `json:"public_ip6,omitempty"`
+		Version   string `json:"version,omitempty"`
+	}{ip4, ip6, m.version})
+	if err != nil {
+		return err
+	}
+	url := fmt.Sprintf("%s/api/v1/agents/%s/heartbeat", m.orchestratorURL, m.agentID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+m.token)
+	resp, err := m.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("heartbeat returned %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (m *Manager) statusURL() string {
+	return fmt.Sprintf("%s/api/v1/agents/%s/status", m.orchestratorURL, m.agentID)
+}
+
+// WaitForAdoption waits until the orchestrator adopts the agent. It asks
+// right away, so an already adopted agent does not wait at all, and then holds
+// a long-poll (?wait=25) that the orchestrator answers the moment the operator
+// decides. An orchestrator that answers "pending" at once does not know the
+// parameter; the agent then asks every adoptionPoll instead.
 //
 // A 401 or 404 means the orchestrator does not know this agent: the first
 // registration never reached it (no network or VPN yet at boot) or the row was
 // deleted. The agent then registers again, at most every registerRetry, so it
 // still shows up once the orchestrator becomes reachable.
 func (m *Manager) WaitForAdoption(ctx context.Context) error {
-	url := fmt.Sprintf("%s/api/v1/agents/%s/status", m.orchestratorURL, m.agentID)
-	ticker := time.NewTicker(m.adoptionPoll())
-	defer ticker.Stop()
+	url := m.statusURL()
+	longPoll := true
 
 	logged := false
 	for {
-		status, err := m.checkStatus(ctx, url)
+		wait := false
+		start := time.Now()
+		var status string
+		var err error
+		if longPoll {
+			status, err = m.getStatus(ctx, m.pollClient, fmt.Sprintf("%s?wait=%d", url, int(statusWait/time.Second)))
+		} else {
+			status, err = m.checkStatus(ctx, url)
+		}
 		switch {
-		case err != nil && ctx.Err() == nil:
+		case ctx.Err() != nil:
+			// Shutting down: a failed check is the canceled context, not
+			// an answer; without this the loop spins without waiting.
+			return ctx.Err()
+		case err != nil:
 			log.Printf("Error checking adoption status: %v", err)
 			var unknown errUnknownAgent
 			if errors.As(err, &unknown) {
 				m.registerAgain(ctx)
 			}
+			wait = true
 		case err == nil && status != "pending":
+			m.adopted.Store(true)
 			log.Printf("Agent adopted (status: %s)", status)
 			return nil
-		case err == nil && !logged:
-			log.Printf("Waiting for adoption... (agent ID: %s)", m.agentID)
-			logged = true
+		case err == nil:
+			if !logged {
+				log.Printf("Waiting for adoption... (agent ID: %s)", m.agentID)
+				logged = true
+			}
+			if longPoll && time.Since(start) < ignoredWait {
+				log.Printf("Orchestrator answers the adoption check at once; checking every %s", m.adoptionPoll())
+				longPoll = false
+			}
+			wait = !longPoll
 		}
+		if !wait {
+			continue
+		}
+		timer := time.NewTimer(m.adoptionPoll())
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return ctx.Err()
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }
@@ -296,13 +485,17 @@ func (m *Manager) adoptionPoll() time.Duration {
 }
 
 func (m *Manager) checkStatus(ctx context.Context, url string) (string, error) {
+	return m.getStatus(ctx, m.client, url)
+}
+
+func (m *Manager) getStatus(ctx context.Context, client *http.Client, url string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+m.token)
 
-	resp, err := m.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}

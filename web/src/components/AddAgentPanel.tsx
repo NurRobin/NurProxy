@@ -4,8 +4,8 @@ import { api } from '../lib/api';
 import { refreshAttention } from '../lib/attention';
 import type { Agent, Zone } from '../lib/types';
 import {
-  adoptZonePreselection, agentInstallCommand, agentInstallInvalid, agentInstallPlaceholders, firstLabel, fqdnInZone, fqdnTaken,
-  localHostname, normalizeFqdn, ORCHESTRATOR_URL_PLACEHOLDER,
+  adoptZonePreselection, agentAddresses, agentInstallCommand, agentInstallInvalid, agentInstallPlaceholders, firstLabel, fqdnInZone, fqdnTaken,
+  latestAgent, localHostname, normalizeFqdn, ORCHESTRATOR_URL_PLACEHOLDER,
 } from '../lib/install';
 import { usePolling } from '../lib/usePolling';
 import { cn } from '../lib/cn';
@@ -211,6 +211,8 @@ export default function AddAgentPanel({ open, onClose, ...body }: AddAgentPanelP
 interface ApproveAgentDialogProps {
   /** The pending agent to approve; null keeps the dialog closed. */
   agent: Agent | null;
+  /** The polled agent list; the dialog shows the agent's latest report from it. */
+  agents?: Agent[];
   zones: Zone[];
   onClose: () => void;
   /** Called after the agent was adopted, with the display name it got. */
@@ -223,8 +225,9 @@ interface ApproveAgentDialogProps {
  * anchor hostname its domains point at, and the DNS mode. The Agents page and
  * the setup wizard use this same dialog.
  */
-export function ApproveAgentDialog({ agent, zones, onClose, onApproved }: ApproveAgentDialogProps) {
+export function ApproveAgentDialog({ agent: opened, agents, zones, onClose, onApproved }: ApproveAgentDialogProps) {
   const { t } = useTranslation();
+  const agent = latestAgent(opened, agents);
   const toast = useToast();
   const [name, setName] = useState('');
   const [fqdn, setFqdn] = useState('');
@@ -274,6 +277,7 @@ export function ApproveAgentDialog({ agent, zones, onClose, onApproved }: Approv
     }
   }
 
+  const addresses = agent ? agentAddresses(agent) : [];
   const selectedNames = zones.filter((z) => zoneIds.has(z.id)).map((z) => z.name);
   const fqdnOutside = fqdn.trim() !== '' && zoneIds.size > 0 && !selectedNames.some((n) => fqdnInZone(fqdn, n));
 
@@ -293,6 +297,16 @@ export function ApproveAgentDialog({ agent, zones, onClose, onApproved }: Approv
       {agent && (
         <div className="space-y-4">
           {error && <div role="alert"><Callout tone="danger">{error}</Callout></div>}
+          {/* The agent registers before its address lookup is done and reports
+              the address a moment later. */}
+          <p className="flex items-center gap-2 text-sm text-fg-muted" aria-live="polite">
+            <span>{t('agentOnboarding.publicIp')}:</span>
+            {addresses.length > 0 ? (
+              <span className="break-all font-mono text-fg">{addresses.join(' · ')}</span>
+            ) : (
+              <span className="flex items-center gap-1.5"><Spinner className="h-3.5 w-3.5 shrink-0 text-accent" />{t('agentOnboarding.ipPending')}</span>
+            )}
+          </p>
           <Field label={t('setup.displayName')} htmlFor="adopt-name">
             <Input id="adopt-name" value={name} onChange={(e) => setName(e.target.value)} placeholder={t('setup.displayNamePh')} />
           </Field>

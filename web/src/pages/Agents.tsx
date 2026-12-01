@@ -790,6 +790,7 @@ export default function Agents() {
 
       <ApproveAgentDialog
         agent={adoptAgent}
+        agents={agents}
         zones={zones}
         onClose={() => setAdoptAgent(null)}
         onApproved={(agent) => {

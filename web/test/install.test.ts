@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { adoptZonePreselection, agentInstallCommand, agentInstallInvalid, existingManagedDirs, existingPermBlock, firstLabel, fqdnInZone, fqdnTaken, localHostname, permConfigDirAllowed, proxyBinary, shellQuote, trustedBinaryPath } from '../src/lib/install.ts';
+import { adoptZonePreselection, agentAddresses, agentInstallCommand, agentInstallInvalid, existingManagedDirs, existingPermBlock, firstLabel, fqdnInZone, fqdnTaken, latestAgent, localHostname, permConfigDirAllowed, proxyBinary, shellQuote, trustedBinaryPath } from '../src/lib/install.ts';
 
 test('existingManagedDirs mirrors the agent layouts and never returns the whole config root', () => {
   const cases: [string, string, string[]][] = [
@@ -204,4 +204,20 @@ test('existingPermBlock offers nothing for a config directory outside the proxy 
     ['apache', '/etc/httpd/conf.d'], ['apache', '/etc/apache2'], ['caddy', '/etc/caddy'],
   ];
   for (const [kind, dir] of allowed) assert.equal(permConfigDirAllowed(kind, dir), true, `${kind} ${dir}`);
+});
+
+test('latestAgent follows the agent list so late reports reach an open dialog', () => {
+  const opened = { id: 'a', public_ip: '' };
+  const fresh = { id: 'a', public_ip: '203.0.113.9' };
+  assert.equal(latestAgent(null, [fresh]), null);
+  assert.equal(latestAgent(opened, [{ id: 'b', public_ip: '' }, fresh]), fresh);
+  assert.equal(latestAgent(opened, [{ id: 'b', public_ip: '' }]), opened, 'gone from the list: keep the snapshot');
+  assert.equal(latestAgent(opened, undefined), opened);
+});
+
+test('agentAddresses lists reported addresses, IPv4 first, and nothing while they are looked up', () => {
+  assert.deepEqual(agentAddresses({}), []);
+  assert.deepEqual(agentAddresses({ public_ip: '', public_ip6: '' }), []);
+  assert.deepEqual(agentAddresses({ public_ip6: '2001:db8::9' }), ['2001:db8::9']);
+  assert.deepEqual(agentAddresses({ public_ip: '203.0.113.9', public_ip6: '2001:db8::9' }), ['203.0.113.9', '2001:db8::9']);
 });
