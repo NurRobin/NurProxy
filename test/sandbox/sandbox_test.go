@@ -611,6 +611,50 @@ func TestSandboxEndToEnd(t *testing.T) {
 	})
 	t.Logf("renamed apex to www: record %s -> %s", apexBefore.DNSRecordID, renamedRecord)
 
+	// Deleting a domain tears it down at once (AC-773.2): the record and the
+	// row are gone within seconds, not after the next reconcile cycle, which
+	// still runs every 60 s here.
+	var doomed struct {
+		ID int `json:"id"`
+	}
+	api.post("/api/v1/domains", map[string]any{
+		"subdomain": "doomed", "zone_id": zone.ID, "server_id": server.ID,
+		"port": 8080, "ssl_mode": "central",
+	}, &doomed)
+	waitFor(t, 75*time.Second, func() bool {
+		var d struct {
+			DNSManaged  bool   `json:"dns_managed"`
+			DNSRecordID string `json:"dns_record_id"`
+		}
+		api.get(fmt.Sprintf("/api/v1/domains/%d", doomed.ID), &d)
+		return d.DNSManaged && d.DNSRecordID != ""
+	})
+	deleteStart := time.Now()
+	api.del(fmt.Sprintf("/api/v1/domains/%d", doomed.ID))
+	var rowGone, recordGone time.Duration
+	waitFor(t, 10*time.Second, func() bool {
+		if rowGone == 0 && api.status(http.MethodGet, fmt.Sprintf("/api/v1/domains/%d", doomed.ID)) == http.StatusNotFound {
+			rowGone = time.Since(deleteStart)
+		}
+		if recordGone == 0 {
+			var audit struct {
+				Entries []struct {
+					EntityType string `json:"entity_type"`
+					EntityID   string `json:"entity_id"`
+					Action     string `json:"action"`
+				} `json:"entries"`
+			}
+			api.get("/api/v1/audit-log?limit=200", &audit)
+			for _, e := range audit.Entries {
+				if e.EntityType == "domain" && e.EntityID == fmt.Sprint(doomed.ID) && e.Action == "dns_deleted" {
+					recordGone = time.Since(deleteStart)
+				}
+			}
+		}
+		return rowGone > 0 && recordGone > 0
+	})
+	t.Logf("delete of domain %d: DNS record gone after %v, row gone after %v", doomed.ID, recordGone, rowGone)
+
 	managedPath := filepath.Join(proxyConfigDir, "nurproxy-app.sandbox.test.conf")
 	managedBefore, err := os.ReadFile(managedPath)
 	if err != nil {

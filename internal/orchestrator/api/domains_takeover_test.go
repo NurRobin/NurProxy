@@ -22,6 +22,7 @@ type fakeTakeover struct {
 	takeovers int
 	err       error
 	dnsNow    chan int64
+	teardown  chan int64
 	expect    []string
 }
 
@@ -56,6 +57,53 @@ func (f *fakeTakeover) PreviewDomainDNSTakeover(_ context.Context, id int64) (*m
 func (f *fakeTakeover) ReconcileDomainDNSNow(id int64) {
 	if f.dnsNow != nil {
 		f.dnsNow <- id
+	}
+}
+
+func (f *fakeTakeover) TeardownDomainNow(id int64) {
+	if f.teardown != nil {
+		f.teardown <- id
+	}
+}
+
+// A delete marks the domain and starts its teardown at once, instead of
+// leaving it to the next reconcile cycle.
+func TestDeleteDomainStartsTeardown(t *testing.T) {
+	srv, database := testServer(t)
+	fake := &fakeTakeover{teardown: make(chan int64, 1)}
+	srv.SetDNSTakeover(fake)
+	handler := srv.Handler()
+	cookie := setupAdmin(t, handler)
+	proxiedFixture(t, database)
+	dom := &models.Domain{Subdomain: "app", ZoneID: "zone-cf", ServerID: "srv-1", Port: 80, SSLMode: models.SSLModeAuto, Status: models.DomainStatusActive}
+	if err := database.CreateDomain(dom); err != nil {
+		t.Fatal(err)
+	}
+
+	w := doRequest(t, handler, "DELETE", "/api/v1/domains/"+strconv.FormatInt(dom.ID, 10), nil, cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+	}
+	if got, _ := database.GetDomain(dom.ID); got.Status != models.DomainStatusDeleting {
+		t.Errorf("status = %q, want deleting", got.Status)
+	}
+	select {
+	case id := <-fake.teardown:
+		if id != dom.ID {
+			t.Errorf("teardown of domain %d, want %d", id, dom.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no teardown started")
+	}
+
+	w = doRequest(t, handler, "DELETE", "/api/v1/domains/9999", nil, cookie)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("unknown domain: status = %d", w.Code)
+	}
+	select {
+	case id := <-fake.teardown:
+		t.Errorf("teardown started for unknown domain (%d)", id)
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 
