@@ -201,6 +201,10 @@ For automatic updates via `apt`/`dnf`, add the signed package repository (setup
 commands are at [nurrobin.github.io/NurProxy](https://nurrobin.github.io/NurProxy)),
 then `apt install nurproxy` / `dnf install nurproxy`.
 
+Nightly builds from `dev` (for testing): the apt suite `nightly`, or
+`install.sh --channel nightly`. See
+[Nightly builds](wiki/nightly-builds.md).
+
 ### Homebrew (macOS)
 
 ```bash
