@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -271,6 +272,10 @@ type RouteOptions struct {
 	// HTTPSPort is the port Caddy serves HTTPS on. A value other than 0 or 443
 	// is written into the force-HTTPS redirect target.
 	HTTPSPort int
+	// ErrorPagePath is the on-disk HTML file served for the route's
+	// ErrorPage. It is only used when the route has an ErrorPage; a route with
+	// an ErrorPage but no path renders without the custom page.
+	ErrorPagePath string
 }
 
 // GenerateRoute produces a Caddy JSON route configuration from a backend-neutral
@@ -307,6 +312,10 @@ func GenerateRouteWith(route proxymodel.Route, opts RouteOptions) (json.RawMessa
 		return nil, fmt.Errorf("upstream port is required")
 	}
 	if err := proxymodel.ValidatePathRoutes(route.PathRoutes, true); err != nil {
+		return nil, err
+	}
+	errorRoutes, err := errorPageRoutes(route, opts.ErrorPagePath)
+	if err != nil {
 		return nil, err
 	}
 
@@ -418,6 +427,7 @@ func GenerateRouteWith(route proxymodel.Route, opts RouteOptions) (json.RawMessa
 	subroute := Handler{
 		Handler: "subroute",
 		Routes:  innerRoutes,
+		Errors:  errorRoutes,
 	}
 
 	// Build top-level handlers.
@@ -468,4 +478,55 @@ func GenerateRouteWith(route proxymodel.Route, opts RouteOptions) (json.RawMessa
 		return nil, fmt.Errorf("marshaling route: %w", err)
 	}
 	return json.RawMessage(data), nil
+}
+
+// errorPageRoutes renders the error handling that serves a route's custom
+// error page, or nil when the route has none or no page file is known. The
+// page is served by file_server from its file: a static_response body would
+// expand placeholders such as {env.*} or {file.*} in the HTML.
+//
+// Only errors reverse_proxy returns reach these routes (upstream unreachable,
+// no upstream available, timeout). An error status the upstream itself sends
+// is a normal response and passes through unchanged.
+func errorPageRoutes(route proxymodel.Route, pagePath string) (*ErrorRoutes, error) {
+	if route.ErrorPage == nil || pagePath == "" {
+		return nil, nil
+	}
+	if err := route.ErrorPage.Validate(); err != nil {
+		return nil, err
+	}
+	if err := proxymodel.ValidateErrorPagePath(pagePath); err != nil {
+		return nil, err
+	}
+	statuses := make([]string, 0, len(proxymodel.ErrorPageStatuses))
+	for _, code := range proxymodel.ErrorPageStatuses {
+		statuses = append(statuses, strconv.Itoa(code))
+	}
+	headers := map[string][]string{}
+	for name, value := range route.ResponseHeaders {
+		if !strings.EqualFold(name, "Cache-Control") {
+			headers[name] = []string{value}
+		}
+	}
+	headers["Cache-Control"] = []string{"no-store"}
+	return &ErrorRoutes{Routes: []Route{{
+		Match: []map[string]interface{}{{
+			"expression": "{http.error.status_code} in [" + strings.Join(statuses, ", ") + "]",
+		}},
+		Handle: []interface{}{
+			map[string]interface{}{
+				"handler":  "headers",
+				"response": map[string]interface{}{"set": headers},
+			},
+			map[string]interface{}{
+				"handler": "rewrite",
+				"uri":     "/" + path.Base(pagePath),
+			},
+			map[string]interface{}{
+				"handler":     "file_server",
+				"root":        path.Dir(pagePath),
+				"status_code": "{http.error.status_code}",
+			},
+		},
+	}}}, nil
 }

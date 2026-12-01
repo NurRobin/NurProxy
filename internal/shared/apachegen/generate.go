@@ -17,6 +17,7 @@ package apachegen
 
 import (
 	"fmt"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,6 +48,10 @@ type Input struct {
 	// renderer only references it via AuthUserFile. When BasicAuth is set but
 	// AuthFile is empty, basic auth is dropped with a warning.
 	AuthFile string
+	// ErrorPagePath is the on-disk HTML file served for the route's
+	// ErrorPage. When the route has an ErrorPage but ErrorPagePath is empty,
+	// the custom error page is dropped with a warning.
+	ErrorPagePath string
 }
 
 // Warning records a single Route option this renderer could not express in the
@@ -127,6 +132,18 @@ func Render(in Input) (Result, error) {
 		warnings = append(warnings, Warning{Option: option, Reason: reason})
 	}
 
+	errorPagePath := ""
+	switch {
+	case route.ErrorPage == nil:
+	case in.ErrorPagePath == "":
+		warn("error_page", "no error page file path provided; custom error page dropped")
+	default:
+		if err := proxymodel.ValidateErrorPagePath(in.ErrorPagePath); err != nil {
+			return Result{}, err
+		}
+		errorPagePath = in.ErrorPagePath
+	}
+
 	// Resolve TLS up front: it drives the listen port and whether a force-https
 	// redirect host is even meaningful.
 	tlsEnabled := resolveTLS(in, warn)
@@ -195,6 +212,9 @@ func Render(in Input) (Result, error) {
 		}
 	}
 	writeAccessControl(&b, route, authFile)
+	if errorPagePath != "" {
+		writeErrorPage(&b, errorPagePath)
+	}
 
 	// Response headers via mod_headers (always set, even on proxied/error
 	// responses, matching nginx's "always").
@@ -245,8 +265,18 @@ func Render(in Input) (Result, error) {
 	// RewriteRules run before any ProxyPass (mod_rewrite translates first),
 	// so each one is fenced off from the path routes with a RewriteCond.
 	pathRoutes := proxymodel.SortedPathRoutes(route.PathRoutes)
+	if errorPagePath != "" {
+		// mod_proxy tries exclusions in file order with every other
+		// ProxyPass, so it comes first.
+		fmt.Fprintf(&b, "\n    ProxyPass %s !\n", proxymodel.ErrorPageURI)
+	}
 	writePathRoutes(&b, pathRoutes, route.Timeouts)
 	exclude := pathRouteExclusions(pathRoutes)
+	if errorPagePath != "" {
+		// The ErrorDocument redirect passes through mod_rewrite again, so a
+		// catch-all [P] rule must not send it upstream.
+		exclude += fmt.Sprintf("    RewriteCond %%{REQUEST_URI} !=%s\n", proxymodel.ErrorPageURI)
+	}
 
 	// Path handling. Apache expresses prefix strip / rewrite via mod_rewrite;
 	// otherwise a plain ProxyPass at "/" forwards everything.
@@ -390,6 +420,26 @@ func pathRouteExclusions(routes []proxymodel.PathRoute) string {
 		fmt.Fprintf(&s, "    RewriteCond %%{REQUEST_URI} !^%s$\n", pathRouteRegex(p))
 	}
 	return s.String()
+}
+
+// writeErrorPage renders the custom error page: ErrorDocument sends the
+// statuses mod_proxy itself produces when the upstream is unreachable or times
+// out to a local URL aliased to the page file. ProxyErrorOverride stays off,
+// so an error status the upstream sends passes through unchanged. The file is
+// granted through <Directory>/<Files> rather than a <Location>, so the
+// route's <Location /> access rules still apply to the page.
+func writeErrorPage(b *strings.Builder, pagePath string) {
+	b.WriteString("\n")
+	for _, code := range proxymodel.ErrorPageStatuses {
+		fmt.Fprintf(b, "    ErrorDocument %d %s\n", code, proxymodel.ErrorPageURI)
+	}
+	fmt.Fprintf(b, "    Alias %s %s\n", proxymodel.ErrorPageURI, pagePath)
+	fmt.Fprintf(b, "    <Directory %s>\n", path.Dir(pagePath))
+	fmt.Fprintf(b, "        <Files %s>\n", path.Base(pagePath))
+	b.WriteString("            Require all granted\n")
+	b.WriteString("            Header always set Cache-Control \"no-store\"\n")
+	b.WriteString("        </Files>\n")
+	b.WriteString("    </Directory>\n")
 }
 
 // writeAccessControl renders the <Location /> block holding the route's

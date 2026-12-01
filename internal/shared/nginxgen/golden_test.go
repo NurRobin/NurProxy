@@ -52,6 +52,12 @@ func goldenCases() []struct {
 		return in
 	}
 
+	withErrorPage := func(in Input) Input {
+		in.Route.ErrorPage = &proxymodel.ErrorPageRef{Digest: proxymodel.ErrorPageDigest("<p>down</p>")}
+		in.ErrorPagePath = "/etc/nginx/nurproxy-auth/errorpage-app.example.com.html"
+		return in
+	}
+
 	return []struct {
 		name  string
 		input Input
@@ -65,6 +71,9 @@ func goldenCases() []struct {
 		{"full_tls_access_off_error_crit", withLogging(fullTLS, proxymodel.AccessLogOff, "crit")},
 		{"plain_path_routes", withPaths(Input{Route: baseRoute()})},
 		{"full_tls_path_routes", withPaths(fullTLS)},
+		{"plain_error_page", withErrorPage(Input{Route: baseRoute()})},
+		{"full_tls_error_page", withErrorPage(fullTLS)},
+		{"full_tls_path_routes_error_page", withErrorPage(withPaths(fullTLS))},
 	}
 }
 

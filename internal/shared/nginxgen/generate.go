@@ -56,6 +56,10 @@ type Input struct {
 	// must use the `listen ... http2` parameter, since the directive is unknown
 	// there and fails `nginx -t`. Empty defaults to the modern `http2 on;` form.
 	NginxVersion string
+	// ErrorPagePath is the on-disk HTML file served for the route's
+	// ErrorPage. When the route has an ErrorPage but ErrorPagePath is empty,
+	// the custom error page is dropped with a warning.
+	ErrorPagePath string
 }
 
 // Warning records a single Route option this renderer could not express in the
@@ -171,6 +175,18 @@ func Render(in Input) (Result, error) {
 		warnings = append(warnings, Warning{Option: option, Reason: reason})
 	}
 
+	errorPagePath := ""
+	switch {
+	case route.ErrorPage == nil:
+	case in.ErrorPagePath == "":
+		warn("error_page", "no error page file path provided; custom error page dropped")
+	default:
+		if err := proxymodel.ValidateErrorPagePath(in.ErrorPagePath); err != nil {
+			return Result{}, err
+		}
+		errorPagePath = in.ErrorPagePath
+	}
+
 	// Resolve TLS up front: it drives the listen directives and whether a
 	// force-https redirect server is even meaningful.
 	tlsEnabled, preamble := resolveTLS(in, warn)
@@ -281,6 +297,10 @@ func Render(in Input) (Result, error) {
 		}
 	}
 
+	if errorPagePath != "" {
+		writeErrorPage(&b, route, errorPagePath)
+	}
+
 	// Path routes: nginx picks an exact location before any prefix and the
 	// longest prefix among prefixes, whatever their order in the file, which
 	// is exactly the PathRoute precedence. A prefix "/api" is rendered as
@@ -385,6 +405,32 @@ func writeLocation(b *strings.Builder, match string, loc locationProxy, route pr
 	}
 	if route.Timeouts.Read > 0 {
 		fmt.Fprintf(b, "        proxy_read_timeout %ds;\n", route.Timeouts.Read)
+	}
+	b.WriteString("    }\n")
+}
+
+// writeErrorPage renders the custom error page: error_page sends the
+// statuses nginx itself produces when the upstream is unreachable or times out
+// to an internal location that serves the page file. Without
+// proxy_intercept_errors an error status the upstream sends passes through
+// unchanged. add_header in a location stops the server's add_header lines from
+// applying there, so the route's response headers are repeated next to
+// Cache-Control.
+func writeErrorPage(b *strings.Builder, route proxymodel.Route, pagePath string) {
+	statuses := make([]string, 0, len(proxymodel.ErrorPageStatuses))
+	for _, code := range proxymodel.ErrorPageStatuses {
+		statuses = append(statuses, strconv.Itoa(code))
+	}
+	fmt.Fprintf(b, "\n    error_page %s %s;\n", strings.Join(statuses, " "), proxymodel.ErrorPageURI)
+	fmt.Fprintf(b, "\n    location = %s {\n", proxymodel.ErrorPageURI)
+	b.WriteString("        internal;\n")
+	fmt.Fprintf(b, "        alias %s;\n", pagePath)
+	b.WriteString("        add_header Cache-Control \"no-store\" always;\n")
+	for _, k := range sortedKeys(route.ResponseHeaders) {
+		if strings.EqualFold(k, "Cache-Control") {
+			continue
+		}
+		fmt.Fprintf(b, "        add_header %s %s always;\n", k, quoteHeaderValue(route.ResponseHeaders[k]))
 	}
 	b.WriteString("    }\n")
 }
