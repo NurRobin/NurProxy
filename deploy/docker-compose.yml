@@ -4,7 +4,10 @@
 #
 #   docker compose -f deploy/docker-compose.yml up -d
 #
-# Then open http://<this-host>:8080 to run the setup wizard.
+# Then open http://<this-host>:8080 to run the setup wizard. Setting the first
+# admin password needs the one-time setup token from the log:
+#
+#   docker logs nurproxy 2>&1 | grep 'setup token'
 
 services:
   orchestrator:

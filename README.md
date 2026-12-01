@@ -90,7 +90,7 @@ There is no extra proxy layer, no port conflict, and no TLS delegation chain. Th
 - **DDNS built in**: Agents behind dynamic IPs can automatically keep their DNS A record up to date. Configurable interval per agent.
 - **CNAME chain architecture**: Subdomains point to agent FQDNs via CNAME, agents publish their own A records. One IP change updates one record, all subdomains follow.
 - **Full route control**: Toggle common settings through simple UI controls, or drop into the proxy's native config format for full flexibility. The dashboard greys out options the backend can't handle.
-- **Basic auth**: Per-route username/password protection in the route model and API. The dashboard currently only shows whether it is enabled; editing credentials from the UI is not wired up yet.
+- **Access control per domain**: Basic auth (passwords stored as bcrypt hashes), IP allow and block lists, a per-client rate limit and upstream timeouts, all editable in the dashboard.
 - **MCP server (opt-in)**: Exposes an MCP endpoint so AI tools like Claude can create and manage domains programmatically. Disabled by default.
 - **Headless + CLI**: Run the orchestrator without the dashboard and manage everything via the built-in CLI client. Every command supports `--json` for scripting.
 - **Minimal footprint**: The orchestrator is a single binary (~20 MB) serving its own dashboard. Agents weigh ~30-50 MB with Caddy built in. Neither has runtime dependencies.
@@ -140,7 +140,10 @@ curl -fsSL https://raw.githubusercontent.com/NurRobin/NurProxy/main/scripts/inst
   | sh -s -- orchestrator --port 8080
 ```
 
-Then open `http://your-server:8080` to run the setup wizard.
+Then open `http://your-server:8080` to run the setup wizard. Setting the first
+admin password needs the one-time setup token the orchestrator prints in its log
+and writes to `<data-dir>/setup-token` (`/var/lib/nurproxy/setup-token` for a
+package install); see [Security](wiki/security.md#first-launch-the-setup-token).
 
 **Agent** (on each server that should serve traffic):
 
