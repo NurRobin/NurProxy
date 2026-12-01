@@ -172,6 +172,21 @@ export interface ProxyCapabilities {
   header_config_vars?: boolean;
 }
 
+/** The agent's live stream to the orchestrator; every time is the orchestrator's clock. */
+export interface AgentConnection {
+  stream_connected: boolean;
+  /** Connected: when the stream came up. Not connected: when it went down, or when the orchestrator started. */
+  since: string;
+  /** When the agent last showed it runs its desired routes. */
+  last_ack_at?: string;
+  reconnects_24h: number;
+  /** Set while the orchestrator runs for less than 24 h: reconnects_24h counts since then. */
+  reconnects_since?: string;
+  family?: 'ipv4' | 'ipv6';
+  /** The stream reaches the orchestrator through a reverse proxy (display only). */
+  via_proxy: boolean;
+}
+
 export interface Agent {
   id: string;
   name: string;
@@ -232,6 +247,8 @@ export interface Agent {
   proxy_retry?: { attempts: number; next_at?: string; last_error?: string } | null;
   /** What the agent announced it can do ("backend_probes", "proxy_restart"); absent for older agents. */
   features?: string[];
+  /** The agent's stream as the orchestrator sees it (GET /agents only; absent for pending agents and older orchestrators). */
+  connection?: AgentConnection;
   created_at: string;
   updated_at: string;
   servers?: Server[];

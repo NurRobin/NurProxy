@@ -101,6 +101,7 @@ function attentionChipList(a: Attention, t: TFunction): Chip[] {
   add('backends-down', a.backendsDown, '/servers?status=unreachable', 'danger',
     a.backendDownDomains ? `${backends} · ${t('servers.domainCount', { count: a.backendDownDomains })}` : backends);
   add('cant-apply', a.agentsCantApply, agentLink(a.cantApplyAgentId, '/agents?status=degraded'), 'warning', t('attention.cantApply', { count: a.agentsCantApply }));
+  add('stream-down', a.agentsStreamDown, agentLink(a.streamDownAgentId, '/agents'), 'warning', t('agentConnection.attention', { count: a.agentsStreamDown }));
   add('acme-email', a.noAcmeEmail ? 1 : 0, '/settings#tls', 'warning', t('attention.noAcmeEmail'));
   add('certs-expiring', a.certsExpiring, '/certificates?filter=expiring', 'warning', t('attention.certsExpiring', { count: a.certsExpiring }));
   add('domains-limited', a.domainDegraded, '/domains?status=degraded', 'warning', t('attention.domainDegraded', { count: a.domainDegraded }));

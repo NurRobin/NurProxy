@@ -69,6 +69,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Connection state per agent: `GET /api/v1/agents` reports
+  `connection{stream_connected, since, last_ack_at, reconnects_24h, family,
+  via_proxy}` (additive). The agent detail shows it in one line with the
+  rest behind "Details", and the dashboard warns when an agent's heartbeats
+  arrive but its stream has been down for a minute. Reconnects are counted
+  in memory, so after an orchestrator restart they count from the start.
+  "Via proxy" is display only; rate limits still key on the peer address.
 - Nightly builds from `dev`: when `dev` has new commits and green CI, a
   nightly workflow tags `vX.Y.0-nightly.<date>.<run>` (next minor) and the
   release workflow publishes it as a signed GitHub pre-release without

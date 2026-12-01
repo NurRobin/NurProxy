@@ -338,3 +338,29 @@ test('a failing webhook delivery is one warning, per outage', () => {
   assert.equal(computeAttention({ ...healthy, health: { ...failing, since: { notifications: '2026-12-01T00:00:00Z' } }, acked }).total, 1);
   assert.equal(computeAttention({ ...healthy, health: { status: 'ok', version: 'v', checks: { database: 'ok' } } }).notifyFailing, false);
 });
+
+test('heartbeat without stream is a warning after a minute, on the orchestrator clock', () => {
+  const since = '2026-12-01T10:00:00Z';
+  const conn = (extra: Partial<NonNullable<Agent['connection']>> = {}) =>
+    ({ stream_connected: false, since, reconnects_24h: 0, via_proxy: false, ...extra });
+  const cases: [string, Partial<Agent>, Agent['status'], boolean][] = [
+    ['heartbeat 60 s after the stream went down', { last_seen: '2026-12-01T10:01:00Z', connection: conn() }, 'adopted', true],
+    ['heartbeat 30 s after: a reconnect may still be on its way', { last_seen: '2026-12-01T10:00:30Z', connection: conn() }, 'adopted', false],
+    ['last sign of life before the stream ended', { last_seen: '2026-12-01T09:59:50Z', connection: conn() }, 'adopted', false],
+    ['stream connected', { last_seen: '2026-12-01T10:05:00Z', connection: conn({ stream_connected: true }) }, 'adopted', false],
+    ['offline agent is its own problem', { last_seen: '2026-12-01T10:05:00Z', connection: conn() }, 'offline', false],
+    ['older orchestrator reports no connection', { last_seen: '2026-12-01T10:05:00Z' }, 'adopted', false],
+    ['agent with an error still counts', { last_seen: '2026-12-01T10:05:00Z', connection: conn() }, 'error', true],
+  ];
+  for (const [name, extra, status, want] of cases) {
+    const a = computeAttention({ ...healthy, agents: [agent('a1', status, extra)] });
+    assert.equal(a.agentsStreamDown, want ? 1 : 0, name);
+    assert.equal(a.streamDownAgentId, want ? 'a1' : undefined, name);
+    const part = attentionParts(a).find((p) => p.key === 'stream-down');
+    assert.equal(!!part, want, name);
+    if (part) {
+      assert.equal(part.severe, false, `${name}: amber, the agent still serves`);
+      assert.deepEqual(part.ids, ['a1'], name);
+    }
+  }
+});

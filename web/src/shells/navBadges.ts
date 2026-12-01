@@ -26,7 +26,7 @@ export function useNavBadges(): Record<string, NavBadgeInfo> {
   if (a.unknown) badges['/'] = { count: '?', tone: 'neutral', label: t('attention.statusUnknown') };
   else if (a.missing.length > 0) badges['/'] = { count: '?', tone: 'neutral', label: `${t('attention.incomplete')} · ${t('attention.notLoaded', { what: missingSources(a, t) })}` };
 
-  const agentKeys = ['agents-offline', 'proxy-down', 'agent-errors', 'agent-problems', 'cant-apply', 'agents-limited'];
+  const agentKeys = ['agents-offline', 'proxy-down', 'agent-errors', 'agent-problems', 'cant-apply', 'stream-down', 'agents-limited'];
   const agentCount = agentKeys.reduce((sum, k) => sum + n(k), 0) + a.pendingAgents;
   if (agentCount > 0) {
     badges['/agents'] = {
@@ -38,6 +38,7 @@ export function useNavBadges(): Record<string, NavBadgeInfo> {
         n('agent-errors') > 0 && t('attention.agentErrors', { count: a.agentErrors }),
         n('agent-problems') > 0 && t('attention.agentsWithIssues', { count: a.agentsWithIssues }),
         n('cant-apply') > 0 && t('attention.cantApply', { count: a.agentsCantApply }),
+        n('stream-down') > 0 && t('agentConnection.attention', { count: a.agentsStreamDown }),
         n('agents-limited') > 0 && t('attention.agentsDegraded', { count: a.agentsDegraded }),
         a.pendingAgents > 0 && t('overview.awaiting', { count: a.pendingAgents }),
       ]),
