@@ -171,7 +171,7 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
   const [diskOffers, setDiskOffers] = useState(false);
 
   const load = useCallback(() => {
-    api.getDomainCertificate(domainId)
+    return api.getDomainCertificate(domainId)
       .then((c) => { setCert(c); setLoadError(null); })
       .catch((err) => setLoadError(err));
   }, [domainId]);
@@ -182,7 +182,7 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
     setReloadKey((k) => k + 1);
     onChanged?.();
   }, [load, onChanged]);
-  const { renew, busy, dialog: renewDialog } = useRenewCertificate(changed);
+  const { renew, busy, dialog: renewDialog } = useRenewCertificate(changed, (host) => (cert?.host === host ? cert : undefined), load);
   const { download, dialog: downloadDialog } = useCertificateDownload();
 
   const setKeep = async (keep: boolean) => {

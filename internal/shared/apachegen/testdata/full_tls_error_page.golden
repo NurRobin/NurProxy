@@ -1,0 +1,53 @@
+----
+<VirtualHost *:80>
+    ServerName app.example.com
+    Redirect permanent / https://app.example.com/
+</VirtualHost>
+
+<VirtualHost *:443>
+    ServerName app.example.com
+
+    SSLEngine on
+    SSLCertificateFile /var/lib/nurproxy-agent/certs/app.example.com.crt
+    SSLCertificateKeyFile /var/lib/nurproxy-agent/certs/app.example.com.key.plain
+
+    LimitRequestBody 50000000
+
+    <Location />
+        AuthType Basic
+        AuthName "Restricted: app.example.com"
+        AuthUserFile /etc/apache2/nurproxy-auth/app.example.com.htpasswd
+        <RequireAll>
+            Require ip 10.0.0.0/8
+            Require not ip 10.6.6.6/32
+            Require valid-user
+        </RequireAll>
+    </Location>
+
+    ErrorDocument 502 /__nurproxy_error.html
+    ErrorDocument 503 /__nurproxy_error.html
+    ErrorDocument 504 /__nurproxy_error.html
+    Alias /__nurproxy_error.html /etc/apache2/nurproxy-auth/errorpage-app.example.com.html
+    <Directory /etc/apache2/nurproxy-auth>
+        <Files errorpage-app.example.com.html>
+            Require all granted
+            Header always set Cache-Control "no-store"
+        </Files>
+    </Directory>
+
+    Header always set X-Frame-Options "DENY"
+
+    RequestHeader set X-Team "edge"
+
+    RequestHeader set X-Forwarded-Proto https
+    ProxyPreserveHost On
+
+    ProxyPass /__nurproxy_error.html !
+
+    RewriteEngine On
+    RewriteCond %{HTTP:Upgrade} =websocket [NC]
+    RewriteCond %{REQUEST_URI} !=/__nurproxy_error.html
+    RewriteRule ^/?(.*)$ ws://10.0.0.4:8080/$1 [P,L]
+    ProxyPass / http://10.0.0.4:8080/ connectiontimeout=30 timeout=60
+    ProxyPassReverse / http://10.0.0.4:8080/
+</VirtualHost>

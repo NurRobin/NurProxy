@@ -50,6 +50,12 @@ func goldenCases() []struct {
 	stripped := withPaths(Input{Route: baseRoute()})
 	stripped.Route.Path = proxymodel.PathRules{StripPrefix: "/app"}
 
+	withErrorPage := func(in Input) Input {
+		in.Route.ErrorPage = &proxymodel.ErrorPageRef{Digest: proxymodel.ErrorPageDigest("<p>down</p>")}
+		in.ErrorPagePath = "/etc/apache2/nurproxy-auth/errorpage-app.example.com.html"
+		return in
+	}
+
 	return []struct {
 		name  string
 		input Input
@@ -63,6 +69,10 @@ func goldenCases() []struct {
 		{"plain_path_routes", withPaths(Input{Route: baseRoute()})},
 		{"full_tls_path_routes", withPaths(fullTLS)},
 		{"strip_prefix_path_routes", stripped},
+		{"plain_error_page", withErrorPage(Input{Route: baseRoute()})},
+		{"full_tls_error_page", withErrorPage(fullTLS)},
+		{"full_tls_path_routes_error_page", withErrorPage(withPaths(fullTLS))},
+		{"strip_prefix_error_page", withErrorPage(stripped)},
 	}
 }
 
