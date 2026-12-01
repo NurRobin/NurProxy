@@ -42,8 +42,9 @@ const (
 )
 
 // agentSync is what the orchestrator knows about one agent's applied desired
-// state. It lives in memory only: after a restart the stream reconnect pushes
-// every agent, and their next heartbeat fills it again.
+// state. It lives in memory only: after a restart the stream reconnect fills
+// it from the revision the agent names (NoteStreamRevision) or pushes the
+// agent, and the next heartbeat completes it.
 type agentSync struct {
 	// From the heartbeat.
 	reportAt     time.Time
@@ -559,6 +560,67 @@ func (r *Reconciler) NoteAgentSync(agentID string, rep models.AgentSyncReport) {
 			log.Printf("reconciler: push to agent %s: %v", agentID, err)
 		}
 	}
+}
+
+// maxStreamRevision bounds the Last-Event-ID an agent may send; a revision is
+// 32 hex characters.
+const maxStreamRevision = 64
+
+// NoteStreamRevision records the revision an agent named when it opened its
+// stream (models.LastEventIDHeader) like a heartbeat's revision report, and
+// reports whether the agent already runs its desired state, so the connect
+// push can be left out. It is false, and the caller pushes as before, when
+// the revision differs, a change waits for its push, a route is not healthy
+// or the desired state cannot be built.
+//
+// After an orchestrator restart nothing was pushed yet; the matching revision
+// then counts as the last push, so the cycle does not send a full sync at once.
+func (r *Reconciler) NoteStreamRevision(agentID, rev string) bool {
+	if rev == "" || len(rev) > maxStreamRevision {
+		return false
+	}
+	now := r.clock()
+	r.sync.with(agentID, func(st *agentSync) {
+		st.reportAt, st.revisions = now, true
+		st.reportedRev, st.resync, st.resyncReason = rev, false, ""
+	})
+	agent, err := r.db.GetAgent(agentID)
+	if err != nil {
+		log.Printf("reconciler: loading agent %s: %v", agentID, err)
+		return false
+	}
+	snap, err := r.db.LoadAgentPushSnapshot(agentID)
+	if err != nil {
+		log.Printf("reconciler: loading desired state of agent %s: %v", agentID, err)
+		return false
+	}
+	b := buildDesired(agent, snap, now)
+	if len(b.writes) > 0 || unhealthy(snap) {
+		return false
+	}
+	desired, err := r.desiredRevision(agent, snap, b, now)
+	if err != nil {
+		log.Printf("reconciler: revision of agent %s: %v", agentID, err)
+		return false
+	}
+	inSync := false
+	r.sync.with(agentID, func(st *agentSync) {
+		st.desiredRev = desired
+		if desired != rev || st.dirty {
+			return
+		}
+		inSync = true
+		st.confirmedAt = now
+		if st.pushedAt.IsZero() {
+			st.pushedRev, st.pushedAt = rev, now
+		}
+	})
+	if inSync {
+		// A push still in flight on the old stream is answered: the agent
+		// runs its revision.
+		r.pushes.acked(agentID, rev)
+	}
+	return inSync
 }
 
 // RoutesConfirmedAt is when agentID last showed it runs its desired state

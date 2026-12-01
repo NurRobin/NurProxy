@@ -2,6 +2,7 @@ package reconciler
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -516,4 +517,87 @@ func TestDesiredRevisionStable(t *testing.T) {
 	if revision() == first {
 		t.Fatal("renewed certificate kept the revision")
 	}
+}
+
+// desired is the revision the rig's agent should run now.
+func (g *gateRig) desired() string {
+	g.t.Helper()
+	snap, err := g.r.db.LoadAgentPushSnapshot(g.agent.ID)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	b := buildDesired(g.agent, snap, g.now)
+	rev, err := g.r.desiredRevision(g.agent, snap, b, g.now)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	return rev
+}
+
+// A stream that resumes with the desired revision needs no connect push,
+// and the cycle does not push it either; anything else is pushed as before.
+func TestNoteStreamRevision(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(g *gateRig) string // returns the revision the agent names
+		want  bool
+	}{
+		{"after orchestrator restart, current revision", func(g *gateRig) string { return g.desired() }, true},
+		{"another revision", func(g *gateRig) string { return "0123456789abcdef0123456789abcdef" }, false},
+		{"no revision", func(g *gateRig) string { return "" }, false},
+		{"revision too long", func(g *gateRig) string { return strings.Repeat("a", maxStreamRevision+1) }, false},
+		{"change waits for its push", func(g *gateRig) string {
+			g.r.MarkAgentDirty(g.agent.ID)
+			return g.desired()
+		}, false},
+		{"domain not active", func(g *gateRig) string {
+			if err := g.r.db.UpdateDomainStatus(g.dom.ID, models.DomainStatusDegraded, "waiting"); err != nil {
+				g.t.Fatal(err)
+			}
+			return g.desired()
+		}, false},
+		{"stream blip after a push", func(g *gateRig) string {
+			g.cycle()
+			g.now = g.now.Add(time.Minute)
+			return g.hub.pushes()[0]
+		}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := newGateRig(t)
+			rev := tt.setup(g)
+			before := len(g.hub.pushes())
+			if got := g.r.NoteStreamRevision(g.agent.ID, rev); got != tt.want {
+				t.Fatalf("NoteStreamRevision = %t, want %t", got, tt.want)
+			}
+			if !tt.want {
+				return
+			}
+			if at := g.r.RoutesConfirmedAt(g.agent.ID); !at.Equal(g.now) {
+				t.Fatalf("RoutesConfirmedAt = %s, want %s", at, g.now)
+			}
+			for range 3 {
+				g.now = g.now.Add(time.Minute)
+				g.beat(rev, false)
+				g.cycle()
+			}
+			g.expectPushes(before, "cycles after an in-sync resume")
+		})
+	}
+}
+
+// The resume does not move the periodic full sync of an agent that was
+// pushed before.
+func TestNoteStreamRevisionKeepsPeriodicSync(t *testing.T) {
+	g := newGateRig(t)
+	g.cycle()
+	rev := g.hub.pushes()[0]
+	g.now = g.now.Add(defaultRouteResyncInterval - time.Minute)
+	if !g.r.NoteStreamRevision(g.agent.ID, rev) {
+		t.Fatal("resume with the pushed revision not in sync")
+	}
+	g.now = g.now.Add(time.Minute)
+	g.beat(rev, false)
+	g.cycle()
+	g.expectPushes(2, "periodic full sync after resume")
 }

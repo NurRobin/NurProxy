@@ -155,6 +155,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pending). An agent the orchestrator already knows skips registration and
   the lookups on start. The approve dialog shows "Determining IP" until the
   address is there.
+- An agent that reconnects its stream sends the revision it applied cleanly
+  (`Last-Event-ID`). When that is the current desired state, the orchestrator
+  skips the connect push, so an orchestrator restart no longer pushes every
+  agent. Older agents and older orchestrators keep the push as before.
 - Deleting a domain tears it down at once: its DNS record and its row are
   gone within seconds instead of after the next reconcile cycle (up to 60 s).
   The cycle still retries a teardown step that failed.

@@ -140,6 +140,17 @@ func (c *Client) SyncState() SyncState {
 	return st
 }
 
+// resumeRevision is the revision the agent names when it opens a stream, so
+// the orchestrator can skip the connect push: the last cleanly applied one,
+// and none while the agent asks for a resync or revisions are off.
+func (c *Client) resumeRevision() string {
+	st := c.SyncState()
+	if st.Resync {
+		return ""
+	}
+	return st.AppliedRevision
+}
+
 // missingManagedFiles returns the managed config files that no longer exist.
 func (c *Client) missingManagedFiles() []string {
 	c.managedMu.RLock()
