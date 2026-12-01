@@ -146,6 +146,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An agent whose first registration failed (orchestrator, network or VPN not
+  up yet at boot) now registers again while it waits for adoption, first
+  after 30 s, then with a growing pause up to 5 minutes. Before, it never
+  showed up.
+- The agent closes and reopens its stream after 50 s without any data, and
+  reports its stream in every heartbeat. The orchestrator closes a stream the
+  agent does not read and tells the agent about one it does not hold. A
+  half-open connection no longer swallows pushes for minutes or for good.
+- After a dropped stream the agent tries again after about 0.3, 1 and 2 s
+  (±30 % jitter, then the old backoff up to 30 s), starts that series over
+  after every stream that was up, and sends a heartbeat with freshly
+  looked-up addresses right after reconnecting. In the sandbox, agents were
+  back 0.2–0.4 s after a quick orchestrator restart; before, the wait kept
+  growing across restarts and reached 16–30 s.
+- The reconciler no longer calls the agent API directly for an agent without
+  a stream. That fallback sent the agent token over plain HTTP to the agent's
+  public IP and cost a 10 s timeout ("context deadline exceeded") per cycle
+  after every orchestrator restart. It can be turned back on with
+  `nurproxy settings set agent_inbound_fallback true` and then only reaches
+  loopback, private and link-local addresses.
 - A heartbeat or recovery report naming a recovery action the orchestrator
   does not know (an agent newer than the orchestrator) is no longer rejected
   with 400. The unknown action is dropped and logged once per agent and

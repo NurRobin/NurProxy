@@ -40,7 +40,24 @@ type Manager struct {
 	detectIP6 func(context.Context) (string, error)
 	// pollInterval overrides the adoption poll interval (tests); 0 means 5 s.
 	pollInterval time.Duration
+
+	// lastRegister is when Register last ran (successful or not), and
+	// registerRetry the wait before WaitForAdoption may register again after
+	// the orchestrator answered that it does not know this agent. The wait
+	// starts at registerRetryMin and doubles up to registerRetryMax, which keeps
+	// a retrying agent well inside the orchestrator's registration rate limit
+	// (10 per 15 minutes and IP).
+	lastRegister     time.Time
+	registerRetry    time.Duration
+	registerRetryMin time.Duration
+	registerRetryMax time.Duration
+	now              func() time.Time
 }
+
+const (
+	defaultRegisterRetryMin = 30 * time.Second
+	defaultRegisterRetryMax = 5 * time.Minute
+)
 
 // WithIPDetectors overrides the public-IP detectors used by Register (tests;
 // the defaults perform live lookups). Returns the receiver for chaining.
@@ -88,8 +105,11 @@ func New(orchestratorURL, fqdn, dataDir string, apiPort int) (*Manager, error) {
 		client: &http.Client{
 			Timeout: 30 * time.Second,
 		},
-		detectIP:  detectPublicIPSimple,
-		detectIP6: ddns.DetectPublicIP6,
+		detectIP:         detectPublicIPSimple,
+		detectIP6:        ddns.DetectPublicIP6,
+		registerRetryMin: defaultRegisterRetryMin,
+		registerRetryMax: defaultRegisterRetryMax,
+		now:              time.Now,
 	}
 
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
@@ -146,6 +166,7 @@ var ErrAlreadyRegistered = errors.New("agent already registered")
 
 // Register sends a registration request to the orchestrator.
 func (m *Manager) Register(ctx context.Context) error {
+	m.lastRegister = m.now()
 	publicIP, _ := m.detectIP(ctx)
 	// IPv6 is best-effort and never gates registration; a v6-less host just omits
 	// it. The heartbeat re-reports both families every beat regardless.
@@ -199,6 +220,11 @@ func (m *Manager) Register(ctx context.Context) error {
 
 // WaitForAdoption polls the orchestrator until the agent is adopted. It checks
 // once right away, so an already adopted agent does not wait a full interval.
+//
+// A 401 or 404 means the orchestrator does not know this agent: the first
+// registration never reached it (no network or VPN yet at boot) or the row was
+// deleted. The agent then registers again, at most every registerRetry, so it
+// still shows up once the orchestrator becomes reachable.
 func (m *Manager) WaitForAdoption(ctx context.Context) error {
 	url := fmt.Sprintf("%s/api/v1/agents/%s/status", m.orchestratorURL, m.agentID)
 	ticker := time.NewTicker(m.adoptionPoll())
@@ -210,6 +236,10 @@ func (m *Manager) WaitForAdoption(ctx context.Context) error {
 		switch {
 		case err != nil && ctx.Err() == nil:
 			log.Printf("Error checking adoption status: %v", err)
+			var unknown errUnknownAgent
+			if errors.As(err, &unknown) {
+				m.registerAgain(ctx)
+			}
 		case err == nil && status != "pending":
 			log.Printf("Agent adopted (status: %s)", status)
 			return nil
@@ -223,6 +253,39 @@ func (m *Manager) WaitForAdoption(ctx context.Context) error {
 		case <-ticker.C:
 		}
 	}
+}
+
+// registerAgain repeats the registration when the last attempt is at least
+// registerRetry ago, and doubles the wait after each attempt that did not
+// bring the agent in.
+func (m *Manager) registerAgain(ctx context.Context) {
+	if m.registerRetry == 0 {
+		m.registerRetry = m.registerRetryMin
+	}
+	if !m.lastRegister.IsZero() && m.now().Sub(m.lastRegister) < m.registerRetry {
+		return
+	}
+	err := m.Register(ctx)
+	if err == nil {
+		m.registerRetry = m.registerRetryMin
+		return
+	}
+	if m.registerRetry *= 2; m.registerRetry > m.registerRetryMax {
+		m.registerRetry = m.registerRetryMax
+	}
+	if errors.Is(err, ErrAlreadyRegistered) {
+		log.Printf("Registration retry: the orchestrator already knows this agent ID or FQDN under another token")
+		return
+	}
+	log.Printf("Registration retry failed: %v (next attempt in %s at the earliest)", err, m.registerRetry)
+}
+
+// errUnknownAgent is checkStatus's error for an orchestrator that does not
+// know this agent (401 or 404).
+type errUnknownAgent struct{ code int }
+
+func (e errUnknownAgent) Error() string {
+	return fmt.Sprintf("status check returned %d", e.code)
 }
 
 func (m *Manager) adoptionPoll() time.Duration {
@@ -245,6 +308,9 @@ func (m *Manager) checkStatus(ctx context.Context, url string) (string, error) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusNotFound {
+		return "", errUnknownAgent{code: resp.StatusCode}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("status check returned %d", resp.StatusCode)
 	}

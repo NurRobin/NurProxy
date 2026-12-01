@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/shared/models"
@@ -42,6 +43,8 @@ type Heartbeat struct {
 	probeTargetsFn       func([]models.ProbeTarget)
 	proxyRetryFn         func() *models.ProxyRetry
 	syncStateFn          func() SyncReport
+	streamFn             func() models.AgentStreamReport
+	streamStaleFn        func(id string)
 	features             []string
 	onSuccess            func()
 	kick                 chan struct{}
@@ -61,6 +64,8 @@ type Heartbeat struct {
 	// touches these.
 	ip4, ip6     string
 	ip4At, ip6At time.Time
+	// forgetIPs makes the next beat look the addresses up again (Refresh).
+	forgetIPs atomic.Bool
 	// detectionSent and capabilitiesSent leave an unchanged report out of
 	// the beat; the orchestrator keeps its stored copy.
 	detectionSent    reportDedup
@@ -157,6 +162,10 @@ type heartbeatPayload struct {
 	AppliedRevision string `json:"applied_revision,omitempty"`
 	Resync          bool   `json:"resync,omitempty"`
 	ResyncReason    string `json:"resync_reason,omitempty"`
+	// Stream is the agent's view of its event stream, so the orchestrator
+	// can close a stream nobody reads and tell the agent about one it does
+	// not hold.
+	Stream *models.AgentStreamReport `json:"stream,omitempty"`
 }
 
 // SyncReport is the agent's desired-state revision report for one beat.
@@ -201,6 +210,9 @@ func (h *Heartbeat) OrchestratorSupports(feature string) bool {
 // without IPv6). A failed IPv4 lookup returns "" and is retried on the next
 // beat; the orchestrator keeps the last known address for a blank one.
 func (h *Heartbeat) publicIPs(ctx context.Context) (string, string) {
+	if h.forgetIPs.Swap(false) {
+		h.ip4At, h.ip6At = time.Time{}, time.Time{}
+	}
 	now := h.now()
 	if h.ip4 == "" || now.Sub(h.ip4At) >= ipRefresh {
 		ip, err := h.lookupIP4(ctx)
@@ -340,7 +352,6 @@ func (h *Heartbeat) Start(ctx context.Context) {
 	}()
 }
 
-// Stop cancels the heartbeat loop and waits for it to finish.
 // Kick sends a heartbeat now instead of at the next tick.
 func (h *Heartbeat) Kick() {
 	select {
@@ -349,6 +360,24 @@ func (h *Heartbeat) Kick() {
 	}
 }
 
+// Refresh sends a heartbeat now with freshly looked-up public addresses. The
+// stream calls it after every reconnect: a dropped connection is the most
+// likely moment for the address to have changed, and the orchestrator learns
+// at once that the agent is back.
+func (h *Heartbeat) Refresh() {
+	h.forgetIPs.Store(true)
+	h.Kick()
+}
+
+// SetStreamFn supplies the agent's view of its event stream, reported on
+// every beat, and onStale, called with the reported stream ID when the
+// orchestrator answers that it does not hold that stream.
+func (h *Heartbeat) SetStreamFn(fn func() models.AgentStreamReport, onStale func(id string)) {
+	h.streamFn = fn
+	h.streamStaleFn = onStale
+}
+
+// Stop cancels the heartbeat loop and waits for it to finish.
 func (h *Heartbeat) Stop() {
 	if h.cancel != nil {
 		h.cancel()
@@ -449,6 +478,10 @@ func (h *Heartbeat) sendHeartbeat(ctx context.Context) {
 		st := h.syncStateFn()
 		payload.AppliedRevision, payload.Resync, payload.ResyncReason = st.AppliedRevision, st.Resync, st.ResyncReason
 	}
+	if h.streamFn != nil {
+		st := h.streamFn()
+		payload.Stream = &st
+	}
 
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -494,6 +527,9 @@ func (h *Heartbeat) sendHeartbeat(ctx context.Context) {
 		ProbeTargets *[]models.ProbeTarget `json:"probe_targets"`
 		// Features is absent from an orchestrator that predates it.
 		Features []string `json:"features"`
+		// StreamReconnect: the orchestrator does not hold the stream this
+		// beat reported. Absent from an orchestrator that predates it.
+		StreamReconnect bool `json:"stream_reconnect"`
 	}
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if readErr == nil && len(bytes.TrimSpace(body)) > 0 && json.Unmarshal(body, &response) == nil {
@@ -506,6 +542,10 @@ func (h *Heartbeat) sendHeartbeat(ctx context.Context) {
 		h.orchFeaturesMu.Lock()
 		h.orchFeatures = response.Features
 		h.orchFeaturesMu.Unlock()
+		if response.StreamReconnect && h.streamStaleFn != nil && payload.Stream != nil && payload.Stream.Connected {
+			log.Printf("Heartbeat: orchestrator does not hold this agent's stream; reconnecting")
+			h.streamStaleFn(payload.Stream.ID)
+		}
 	}
 
 	if !h.noteSent(ip, ip6) {

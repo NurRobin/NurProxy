@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -261,7 +262,7 @@ func main() {
 		log.Printf("Agent already registered with the orchestrator")
 	} else if err != nil {
 		log.Printf("Registration failed (orchestrator may be unavailable): %v", err)
-		log.Printf("Continuing anyway — will retry via heartbeat")
+		log.Printf("Continuing anyway — registration is retried while waiting for adoption")
 	}
 
 	if err := mgr.WaitForAdoption(ctx); err != nil {
@@ -707,6 +708,19 @@ func main() {
 	streamClient.WithProxyRestart(supervisor.RestartNow)
 	hb.SetFeatures(withoutFeatures(features, disabled)...)
 	go supervisor.Run(ctx)
+
+	// After a reconnect the orchestrator learns the agent's state and current
+	// address at once instead of at the next tick. The first connect follows
+	// the startup beat, which just looked the addresses up.
+	hb.SetStreamFn(streamClient.StreamReport, streamClient.DropStream)
+	var streamConnects atomic.Int32
+	streamClient.OnConnect(func() {
+		if streamConnects.Add(1) == 1 {
+			hb.Kick()
+			return
+		}
+		hb.Refresh()
+	})
 
 	hb.Start(ctx)
 

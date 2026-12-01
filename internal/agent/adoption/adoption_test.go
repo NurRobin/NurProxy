@@ -314,3 +314,131 @@ func TestWaitForAdoption_checksImmediately(t *testing.T) {
 		})
 	}
 }
+
+// TestWaitForAdoption_registersAgain: when the first registration never
+// reached the orchestrator, the status check answers 401 (or 404) forever.
+// WaitForAdoption must register again (no sooner than the retry wait) so the
+// agent appears; any other error must not trigger a registration.
+func TestWaitForAdoption_registersAgain(t *testing.T) {
+	tests := []struct {
+		name         string
+		unknownCode  int
+		wantRegister bool
+	}{
+		{name: "401 registers again", unknownCode: http.StatusUnauthorized, wantRegister: true},
+		{name: "404 registers again", unknownCode: http.StatusNotFound, wantRegister: true},
+		{name: "500 keeps polling only", unknownCode: http.StatusInternalServerError, wantRegister: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var registered atomic.Bool
+			var registers atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/agents/register" {
+					registers.Add(1)
+					registered.Store(true)
+					w.WriteHeader(http.StatusCreated)
+					return
+				}
+				if !registered.Load() {
+					w.WriteHeader(tc.unknownCode)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(statusResponse{Status: "adopted"})
+			}))
+			defer srv.Close()
+
+			m, err := New(srv.URL, "edge.example.com", t.TempDir(), 8780)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.WithIPDetectors(
+				func(context.Context) (string, error) { return "", errors.New("offline") },
+				func(context.Context) (string, error) { return "", errors.New("offline") },
+			)
+			m.pollInterval = 5 * time.Millisecond
+			// The first registration failed a moment ago: a retry must wait
+			// for the retry interval, not fire on the first 401.
+			var clock atomic.Int64
+			start := time.Unix(1_700_000_000, 0)
+			m.now = func() time.Time { return start.Add(time.Duration(clock.Load())) }
+			m.lastRegister = start
+
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- m.WaitForAdoption(ctx) }()
+
+			time.Sleep(50 * time.Millisecond)
+			if n := registers.Load(); n != 0 {
+				t.Fatalf("registered %d times inside the retry wait, want 0", n)
+			}
+			clock.Store(int64(defaultRegisterRetryMin))
+
+			err = <-done
+			if tc.wantRegister {
+				if err != nil {
+					t.Fatalf("WaitForAdoption: %v", err)
+				}
+				if n := registers.Load(); n != 1 {
+					t.Errorf("registrations = %d, want 1", n)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("WaitForAdoption returned without the agent being known")
+			}
+			if n := registers.Load(); n != 0 {
+				t.Errorf("registrations = %d on status %d, want 0", n, tc.unknownCode)
+			}
+		})
+	}
+}
+
+// TestRegisterAgain_backoff: the wait between registration retries starts at
+// registerRetryMin, doubles after every attempt that fails and stops at
+// registerRetryMax, so a retrying agent stays inside the registration rate
+// limit.
+func TestRegisterAgain_backoff(t *testing.T) {
+	var registers atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		registers.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	m, err := New(srv.URL, "edge.example.com", t.TempDir(), 8780)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.WithIPDetectors(
+		func(context.Context) (string, error) { return "", errors.New("offline") },
+		func(context.Context) (string, error) { return "", errors.New("offline") },
+	)
+	now := time.Unix(1_700_000_000, 0)
+	m.now = func() time.Time { return now }
+	m.lastRegister = now
+
+	steps := []struct {
+		advance   time.Duration
+		wantTotal int32
+		wantWait  time.Duration
+	}{
+		{advance: 29 * time.Second, wantTotal: 0, wantWait: 30 * time.Second},
+		{advance: time.Second, wantTotal: 1, wantWait: time.Minute},
+		{advance: 59 * time.Second, wantTotal: 1, wantWait: time.Minute},
+		{advance: time.Second, wantTotal: 2, wantWait: 2 * time.Minute},
+		{advance: 2 * time.Minute, wantTotal: 3, wantWait: 4 * time.Minute},
+		{advance: 4 * time.Minute, wantTotal: 4, wantWait: 5 * time.Minute},
+		{advance: 5 * time.Minute, wantTotal: 5, wantWait: 5 * time.Minute},
+	}
+	for i, st := range steps {
+		now = now.Add(st.advance)
+		m.registerAgain(context.Background())
+		if got := registers.Load(); got != st.wantTotal {
+			t.Errorf("step %d: registrations = %d, want %d", i, got, st.wantTotal)
+		}
+		if m.registerRetry != st.wantWait {
+			t.Errorf("step %d: retry wait = %s, want %s", i, m.registerRetry, st.wantWait)
+		}
+	}
+}
