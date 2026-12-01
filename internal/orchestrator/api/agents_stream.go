@@ -66,8 +66,11 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 	s.markAgentOnline(r, id)
 
 	// Send the current desired routes immediately so a freshly (re)connected
-	// agent converges without waiting for the next reconcile tick.
-	if t, ok := s.pusher.(routePushTracker); ok {
+	// agent converges without waiting for the next reconcile tick, unless the
+	// agent named the revision it runs and that is the desired one.
+	if s.streamResumesInSync(id, r.Header.Get(models.LastEventIDHeader)) {
+		log.Printf("stream: agent %s resumed in sync, no connect push", id)
+	} else if t, ok := s.pusher.(routePushTracker); ok {
 		if err := t.PushAgentRoutesNow(id); err != nil {
 			log.Printf("stream: initial route push for agent %s failed: %v", id, err)
 		}
@@ -110,6 +113,17 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+// streamResumesInSync reports whether the revision an agent named when it
+// opened its stream is its current desired state. An agent without the
+// header (older, or nothing applied cleanly) gets the connect push.
+func (s *Server) streamResumesInSync(agentID, rev string) bool {
+	if rev == "" {
+		return false
+	}
+	t, ok := s.pusher.(streamRevisionTracker)
+	return ok && t.NoteStreamRevision(agentID, rev)
 }
 
 // streamReportGrace is how young a stream may be and still be kept although

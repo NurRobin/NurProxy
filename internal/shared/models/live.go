@@ -49,6 +49,13 @@ func OrchestratorFeatures() []string {
 // clocks.
 const StreamIDHeader = "X-NurProxy-Stream-Id"
 
+// LastEventIDHeader is the request header with which an agent that announces
+// AgentFeatureDesiredRevision names, when it opens its stream, the desired
+// state revision it applied cleanly. When that is the current one the
+// orchestrator skips the connect push. An orchestrator that predates it
+// ignores the header and pushes as before.
+const LastEventIDHeader = "Last-Event-ID"
+
 // AgentStreamReport is the agent's view of its event stream, sent in every
 // heartbeat. An orchestrator that holds a different stream (or one while the
 // agent has none) closes it, and an agent whose stream the orchestrator does

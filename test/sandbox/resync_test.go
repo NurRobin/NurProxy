@@ -16,10 +16,11 @@ import (
 // Push on change (models.AgentFeatureDesiredRevision): an agent that reports
 // its applied revision is pushed only when something changed. These tests
 // walk the cases the old every-cycle push used to heal and show each one
-// still heals: a lost push, an agent restart, an orchestrator restart, a
-// certificate or config file removed on the host, drift, a restarted proxy,
-// a domain waiting for its ACK, a time-based certificate switch, and the
-// switch back to a push every cycle.
+// still heals: a lost push, an agent restart, an orchestrator restart (no
+// push when the agent resumes with the desired revision), a certificate or
+// config file removed on the host, drift, a restarted proxy, a domain waiting
+// for its ACK, a time-based certificate switch, and the switch back to a push
+// every cycle.
 
 // countLines counts the lines containing substr in the given log files.
 func countLines(paths []string, substr string) int {
@@ -227,12 +228,23 @@ func TestSandboxPushOnChangeBuiltin(t *testing.T) {
 	// The loop waits an hour now; the restart below picks up 5 s again.
 	r.setting("reconciler_interval", "5")
 
-	// Row 4: orchestrator restart. Every agent reconnects and is pushed once.
+	// Row 4: orchestrator restart. The agent names its applied revision when
+	// it reconnects, which is the desired one: no push at all. The agent
+	// without the feature is pushed as before.
 	r.orch.restart()
-	waitFor(t, 30*time.Second, func() bool {
-		return countLines([]string{r.orch.proc.logPath}, ackLine(edgeID)) > 0
+	up := time.Now()
+	resumed := "stream: agent " + edgeID + " resumed in sync"
+	waitFor(t, 10*time.Second, func() bool {
+		return countLines([]string{r.orch.proc.logPath}, resumed) > 0
 	})
-	r.idle(edgeID, 15*time.Second, "after orchestrator restart")
+	t.Logf("orchestrator restart: agent %s resumed in sync %s after the orchestrator was up", edgeID, time.Since(up).Round(time.Millisecond))
+	waitFor(t, 30*time.Second, func() bool {
+		return countLines([]string{r.orch.proc.logPath}, ackLine(legacyID)) > 0
+	})
+	time.Sleep(15 * time.Second)
+	if got := countLines([]string{r.orch.proc.logPath}, ackLine(edgeID)); got != 0 {
+		t.Fatalf("after orchestrator restart: agent %s ACKed %d pushes, want 0\norchestrator log:\n%s", edgeID, got, r.orch.proc.logTail(3000))
+	}
 
 	// Row 8: the periodic full sync covers what no revision shows (e.g. the
 	// proxy's live config changed from outside).

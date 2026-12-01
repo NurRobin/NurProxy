@@ -512,6 +512,9 @@ func (c *Client) connect(ctx context.Context) (bool, error) {
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "text/event-stream")
+	if rev := c.resumeRevision(); rev != "" {
+		req.Header.Set(models.LastEventIDHeader, rev)
+	}
 
 	// The idle timer covers the wait for the response headers too: a
 	// middlebox that accepts the connection and then stays silent must not
