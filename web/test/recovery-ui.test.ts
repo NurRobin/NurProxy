@@ -27,6 +27,8 @@ import {
   helperEnrollmentNeeded,
   resolveAgentRef,
   agentRef,
+  openDiagnostics,
+  recoveryPollMs,
 } from '../src/lib/recovery-ui.ts';
 import { pollingActive } from '../src/lib/usePolling.ts';
 import type { Agent, HardRecoveryPlan, RecoveryDiagnostic, RecoveryOperation } from '../src/lib/types.ts';
@@ -289,4 +291,22 @@ test('pending agents are named by the first label of their hostname, and approve
   assert.equal(secondsUntil('2026-01-01T00:00:20Z', Date.parse('2026-01-01T00:00:00Z')), 20);
   assert.equal(secondsUntil('2026-01-01T00:00:00Z', Date.parse('2026-01-01T00:00:20Z')), 0);
   assert.equal(secondsUntil(undefined), null);
+});
+
+test('recovery panel polls fast only while something runs', () => {
+  assert.equal(recoveryPollMs(true), 3_000);
+  assert.equal(recoveryPollMs(false), 30_000);
+  // Requests per minute with an agent open: 5 endpoints every 3 s before;
+  // now 4 endpoints, every 30 s while idle.
+  assert.equal((4 * 60_000) / recoveryPollMs(false), 8);
+});
+
+test('open diagnostics come out of the combined list', () => {
+  const all = [
+    { id: 'a' },
+    { id: 'b', resolved_at: '' },
+    { id: 'c', resolved_at: '2026-12-01T10:00:00Z' },
+  ];
+  assert.deepEqual(openDiagnostics(all).map((d) => d.id), ['a', 'b']);
+  assert.deepEqual(openDiagnostics([]), []);
 });

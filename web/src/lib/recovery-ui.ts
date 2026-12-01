@@ -84,6 +84,24 @@ export function diagnosticLocation(diagnostic: RecoveryDiagnostic): string | nul
   return null;
 }
 
+/** Recovery panel poll while a repair or privileged plan runs. */
+export const RECOVERY_POLL_ACTIVE_MS = 3_000;
+/** Recovery panel poll while nothing runs: new findings arrive with the agent's diagnosis cycle, not by the second. */
+export const RECOVERY_POLL_IDLE_MS = 30_000;
+
+export function recoveryPollMs(running: boolean): number {
+  return running ? RECOVERY_POLL_ACTIVE_MS : RECOVERY_POLL_IDLE_MS;
+}
+
+/**
+ * The open diagnostics out of the list that also holds resolved ones (the
+ * server sends all open ones first, then the newest resolved), so the panel
+ * needs one request for both.
+ */
+export function openDiagnostics<T extends { resolved_at?: string }>(all: T[]): T[] {
+  return all.filter((diagnostic) => !diagnostic.resolved_at);
+}
+
 export function recoveryOperationTerminal(_operation: RecoveryOperation): boolean {
   return ['diagnosis_only', 'succeeded', 'rolled_back', 'rollback_failed', 'suppressed'].includes(_operation.state);
 }
