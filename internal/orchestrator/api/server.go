@@ -142,6 +142,9 @@ type Server struct {
 	live liveStore
 	// backends follows the agents' backend checks to audit outages.
 	backends backendWatch
+	// adoptionWaits wakes an agent's status long-poll when it is adopted,
+	// rejected or deleted.
+	adoptionWaits adoptionWaker
 }
 
 // lifetimeContext is the server's lifetime context (set by StartUpgradeLoop).

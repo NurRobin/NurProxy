@@ -275,6 +275,7 @@ func (s *Server) handleAdoptAgent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	s.adoptionWaits.wake(id)
 	s.audit(r, "agent", id, "adopt", agent.Name)
 
 	writeJSON(w, http.StatusOK, agent)
@@ -300,6 +301,7 @@ func (s *Server) handleRejectAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.adoptionWaits.wake(id)
 	s.audit(r, "agent", id, "reject", agent.FQDN)
 
 	writeJSON(w, http.StatusOK, map[string]string{"message": "agent rejected"})
@@ -381,17 +383,40 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 
 	s.live.forget(id)
 	s.backends.forget(id)
+	s.adoptionWaits.wake(id)
 	s.audit(r, "agent", id, "delete", "")
 
 	writeJSON(w, http.StatusOK, map[string]string{"message": "agent deleted"})
 }
 
 // GET /api/v1/agents/{id}/status
+//
+// With ?wait=<s> (at most 25) a pending agent's request is held until the
+// operator adopts, rejects or deletes it, or the wait runs out, and then
+// answers with the state at that moment. An orchestrator without this answers
+// right away; the agent notices that and falls back to polling.
 func (s *Server) handleAgentStatus(w http.ResponseWriter, r *http.Request) {
 	id := pathParam(r, "id")
 	if callerID, _ := r.Context().Value(ctxAgentID).(string); callerID != id {
 		writeError(w, http.StatusForbidden, "agent can only read its own status")
 		return
+	}
+
+	// Subscribe before reading, so an adoption between the read and the wait
+	// still wakes this request.
+	if wait := statusWait(r); wait > 0 {
+		woken, release := s.adoptionWaits.subscribe(id)
+		defer release()
+		agent, err := s.db.GetAgent(id)
+		if err == nil && agent.Status == models.AgentStatusPending {
+			timer := time.NewTimer(wait)
+			select {
+			case <-woken:
+			case <-timer.C:
+			case <-r.Context().Done():
+			}
+			timer.Stop()
+		}
 	}
 
 	agent, err := s.db.GetAgent(id)

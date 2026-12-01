@@ -274,3 +274,16 @@ export function fqdnTaken(fqdn: string, agents: { id: string; fqdn: string; stat
   const host = normalizeFqdn(fqdn);
   return host !== '' && agents.some((a) => a.id !== exceptId && a.status !== 'pending' && normalizeFqdn(a.fqdn) === host);
 }
+
+// latestAgent is the current copy of the agent a dialog was opened for, so
+// what the agent reports later (its public address) shows while it is open.
+export function latestAgent<T extends { id: string }>(agent: T | null, agents: T[] | undefined): T | null {
+  if (!agent) return null;
+  return agents?.find((a) => a.id === agent.id) ?? agent;
+}
+
+// agentAddresses lists the public addresses an agent reported, IPv4 first.
+// Empty while the agent is still looking them up after registering.
+export function agentAddresses(agent: { public_ip?: string; public_ip6?: string }): string[] {
+  return [agent.public_ip, agent.public_ip6].filter((ip): ip is string => !!ip);
+}

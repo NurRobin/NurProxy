@@ -526,6 +526,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
               )}
               <ApproveAgentDialog
                 agent={adoptAgent}
+                agents={agents}
                 zones={zones}
                 onClose={() => setAdoptAgent(null)}
                 onApproved={(_agent, name) => {

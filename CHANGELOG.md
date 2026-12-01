@@ -145,6 +145,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A new agent reaches "adopted" right after the operator approves it: it
+  waits for the decision with a status long-poll (`GET
+  /api/v1/agents/{id}/status?wait=25`, woken on adopt, reject and delete)
+  instead of asking every 5 s. Against an older orchestrator it falls back to
+  the 5 s poll. Registration no longer waits for the public address lookups:
+  IPv4 and IPv6 run in parallel for at most 300 ms, and an address found later
+  is reported by one heartbeat while the agent is pending (its status stays
+  pending). An agent the orchestrator already knows skips registration and
+  the lookups on start. The approve dialog shows "Determining IP" until the
+  address is there.
+
 - New validations: `PUT /api/v1/settings/{key}` answers 400 for a setting it
   does not know; a server address with a port is refused with 400; a server
   name must be unique per agent (409); a domain port of 0 or above 65535 is

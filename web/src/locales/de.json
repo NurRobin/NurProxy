@@ -2651,5 +2651,9 @@
         "updateMany": "Einstellungen geändert: {{names}}"
       }
     }
+  },
+  "agentOnboarding": {
+    "publicIp": "Öffentliche IP",
+    "ipPending": "IP wird ermittelt …"
   }
 }
