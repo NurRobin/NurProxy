@@ -3,7 +3,6 @@ package api
 import (
 	"path"
 	"regexp"
-	"strings"
 
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
@@ -32,10 +31,30 @@ func trustedBinaryPath(p string) bool {
 	return cleanAbsPath(p) && trustedBinaryDirs[path.Dir(p)]
 }
 
-// trustedConfigDir reports whether a reported proxy config dir lies below /etc
-// (never /etc itself), the only place the dashboard hands out group write.
-func trustedConfigDir(p string) bool {
-	return cleanAbsPath(p) && strings.HasPrefix(p, "/etc/")
+// configRoots are the proxy config roots per kind that the dashboard may hand
+// out group write in (mirrors PERM_CONFIG_ROOTS in web/src/lib/install.ts).
+var configRoots = map[string][]string{
+	"nginx":  {"/etc/nginx"},
+	"apache": {"/etc/apache2", "/etc/httpd"},
+	"caddy":  {"/etc/caddy"},
+}
+
+// trustedConfigDir reports whether a reported config dir is one of the roots
+// for its kind or one level below it (sites-available, conf.d). Caddy's whole
+// directory is granted, so it has to be the root itself.
+func trustedConfigDir(kind, p string) bool {
+	if !cleanAbsPath(p) {
+		return false
+	}
+	for _, root := range configRoots[kind] {
+		if p == root {
+			return true
+		}
+		if kind != "caddy" && path.Dir(p) == root {
+			return true
+		}
+	}
+	return false
 }
 
 // scrubDetectionPaths drops a reported binary path or config dir that the
@@ -51,7 +70,7 @@ func scrubDetectionPaths(d *models.ProxyDetection) []string {
 		d.BinaryPath = ""
 		dropped = append(dropped, "binary_path")
 	}
-	if d.ConfigDir != "" && !trustedConfigDir(d.ConfigDir) {
+	if d.ConfigDir != "" && !trustedConfigDir(d.Kind, d.ConfigDir) {
 		d.ConfigDir = ""
 		dropped = append(dropped, "config_dir")
 	}

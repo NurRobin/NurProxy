@@ -148,7 +148,7 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
     const detKindMatches = asKind(det?.kind) === kind;
     // A reported config dir outside /etc is never taken over: the permission
     // block below would hand the agent group write on it.
-    const detDir = detKindMatches && det?.config_dir && permConfigDirAllowed(det.config_dir) ? det.config_dir : '';
+    const detDir = detKindMatches && det?.config_dir && permConfigDirAllowed(kind, det.config_dir) ? det.config_dir : '';
     setConfigDir(detDir || def.configDir);
     setLogPaths(((detKindMatches && det?.log_paths) || def.logPaths).join('\n'));
     const bin = proxyBinary(kind, detKindMatches ? det?.binary_path : undefined);
@@ -311,7 +311,7 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
             label={t('existing.configDir')}
             value={configDir}
             onChange={setConfigDir}
-            confirmed={fromDetection(det?.config_dir) && permConfigDirAllowed(det?.config_dir ?? '')}
+            confirmed={fromDetection(det?.config_dir) && permConfigDirAllowed(kind, det?.config_dir ?? '')}
             disabled={!!prepared}
             mono
           />

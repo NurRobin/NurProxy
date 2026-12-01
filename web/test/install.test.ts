@@ -120,11 +120,6 @@ test('existingPermBlock escapes what sudoers reads as its own syntax in argument
   assert.ok(block.includes('-c /etc/nginx/a\\=b\\,c.conf'), block);
 });
 
-test('existingPermBlock quotes a config directory with a space', () => {
-  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/my nginx/conf.d', testCmd: '', reloadCmd: '' });
-  assert.match(block, /^sudo chgrp -h nurproxy '\/etc\/my nginx\/conf.d'$/m);
-});
-
 test('agentInstallCommand quotes what was typed and keeps the placeholders bare', () => {
   assert.match(agentInstallCommand('https://np.example.com', 'edge1.example.com'), /--orchestrator https:\/\/np\.example\.com \\\n {2}--fqdn edge1\.example\.com$/);
   assert.match(agentInstallCommand('https://np.example.com', 'edge1; reboot'), /--fqdn 'edge1; reboot'$/);
@@ -193,12 +188,20 @@ test('existingPermBlock stops before chgrp when a managed directory is a symlink
   assert.ok(lines.every((l) => !/chgrp(?! -h)/.test(l) || !l.startsWith('sudo')), 'chgrp must not follow symlinks');
 });
 
-test('existingPermBlock offers nothing for a config directory outside /etc', () => {
-  for (const dir of ['/usr/sbin', '/etc', '/etc/', '/etc/../usr/sbin', '/var/lib/nurproxy-agent/nginx', '/etc//nginx', 'etc/nginx']) {
-    assert.equal(permConfigDirAllowed(dir), false, dir);
-    assert.equal(existingPermBlock({ kind: 'nginx', configDir: dir, testCmd: '/usr/sbin/nginx -t', reloadCmd: '' }), '', dir);
+test('existingPermBlock offers nothing for a config directory outside the proxy roots', () => {
+  const refused: [string, string][] = [
+    ['nginx', '/usr/sbin'], ['nginx', '/etc'], ['nginx', '/etc/'], ['nginx', '/etc/../usr/sbin'],
+    ['nginx', '/etc/nginx/../sudoers.d'], ['nginx', '/var/lib/nurproxy-agent/nginx'], ['nginx', '/etc//nginx'],
+    ['nginx', 'etc/nginx'], ['nginx', '/etc/nginx/sites-available/x'], ['nginx', '/etc/apache2'],
+    ['caddy', '/etc/sudoers.d'], ['caddy', '/etc/caddy/sub'], ['apache', '/etc/profile.d'], ['nginx', '/etc/my nginx/conf.d'],
+  ];
+  for (const [kind, dir] of refused) {
+    assert.equal(permConfigDirAllowed(kind, dir), false, `${kind} ${dir}`);
+    assert.equal(existingPermBlock({ kind, configDir: dir, testCmd: '/usr/sbin/nginx -t', reloadCmd: '' }), '', `${kind} ${dir}`);
   }
-  assert.equal(permConfigDirAllowed('/etc/nginx'), true);
-  assert.equal(permConfigDirAllowed('/etc/nginx/'), true);
-  assert.equal(permConfigDirAllowed('/etc/httpd/conf.d'), true);
+  const allowed: [string, string][] = [
+    ['nginx', '/etc/nginx'], ['nginx', '/etc/nginx/'], ['nginx', '/etc/nginx/conf.d'], ['nginx', '/etc/nginx/sites-available'],
+    ['apache', '/etc/httpd/conf.d'], ['apache', '/etc/apache2'], ['caddy', '/etc/caddy'],
+  ];
+  for (const [kind, dir] of allowed) assert.equal(permConfigDirAllowed(kind, dir), true, `${kind} ${dir}`);
 });

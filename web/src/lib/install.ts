@@ -138,14 +138,28 @@ function shellWord(pieces: Piece[]): string {
   return out;
 }
 
+// The config roots the dashboard may hand out group write in, per proxy kind.
+// A config dir must be one of them or one level below (sites-available,
+// conf.d), so every managed directory's parent is a root the agent never gets
+// write access to, and nothing like /etc/sudoers.d can be named.
+const PERM_CONFIG_ROOTS: Record<string, string[]> = {
+  nginx: ['/etc/nginx'],
+  apache: ['/etc/apache2', '/etc/httpd'],
+  caddy: ['/etc/caddy'],
+};
+
 // permConfigDirAllowed reports whether the dashboard may hand out group write
-// for a proxy config directory: an absolute, canonical path below /etc (never
-// /etc itself). Anything else, including what an agent reported, gets no
-// permission block; the operator sets such a host up by hand.
-export function permConfigDirAllowed(configDir: string): boolean {
+// for a proxy config directory of this kind. Anything else, including what an
+// agent reported, gets no permission block; the operator sets the host up by
+// hand. Caddy's whole directory is granted, so it has to be the root itself.
+export function permConfigDirAllowed(kind: string, configDir: string): boolean {
   const dir = configDir.trim().replace(/\/+$/, '');
-  if (!/^\/etc\/[A-Za-z0-9._/+ -]+$/.test(dir) || dir.includes('//')) return false;
-  return !dir.split('/').some((seg) => seg === '..' || seg === '.');
+  return (PERM_CONFIG_ROOTS[kind] ?? []).some((root) => {
+    if (dir === root) return true;
+    if (kind === 'caddy' || !dir.startsWith(`${root}/`)) return false;
+    const rest = dir.slice(root.length + 1);
+    return /^[A-Za-z0-9._+-]+$/.test(rest) && rest !== '.' && rest !== '..';
+  });
 }
 
 // existingPermBlock builds the shell commands that let an unprivileged agent
@@ -156,7 +170,7 @@ export function permConfigDirAllowed(configDir: string): boolean {
 // symlink or resolves elsewhere, so the grant can never land on, say, /usr/sbin.
 // An empty string means no block can be offered (see permConfigDirAllowed).
 export function existingPermBlock(opts: { kind: string; configDir: string; testCmd: string; reloadCmd: string; user?: string }): string {
-  if (opts.configDir.trim() && !permConfigDirAllowed(opts.configDir)) return '';
+  if (opts.configDir.trim() && !permConfigDirAllowed(opts.kind, opts.configDir)) return '';
   const user = opts.user?.trim() || DEFAULT_AGENT_USER;
   const dirs = existingManagedDirs(opts.kind, opts.configDir).map(shellQuote).join(' ');
   const cmds = [opts.testCmd, opts.reloadCmd].map(sudoersCommand).filter((c) => c.length > 0);
