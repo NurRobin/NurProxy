@@ -182,6 +182,14 @@ func main() {
 	if _, err := dataRoot.Harden(); err != nil {
 		log.Fatalf("failed to harden runtime data files: %v", err)
 	}
+	// After a large prune (the audit cleanup of migration 48) most of the file
+	// is free pages; give them back once. A failure (disk space) is not fatal.
+	if res, err := database.VacuumIfSparse(); err != nil {
+		log.Printf("database vacuum skipped: %v", err)
+	} else if res.Ran {
+		log.Printf("database vacuumed: %.1f MB -> %.1f MB in %s",
+			float64(res.BeforeBytes)/(1<<20), float64(res.AfterBytes)/(1<<20), res.Took.Round(time.Millisecond))
+	}
 
 	// Root context canceled on shutdown signal.
 	rootCtx, rootCancel := context.WithCancel(context.Background())
@@ -302,6 +310,8 @@ func main() {
 	// Sweep abandoned on-demand log tails (§15): a dashboard view that vanished
 	// without a clean close is reaped and its agent told to stop tailing.
 	srv.StartLogReaper(rootCtx)
+	// Audit retention (audit_retention_days): first run 5 min after start, then daily.
+	go database.RunAuditRetention(rootCtx, 5*time.Minute, 24*time.Hour)
 
 	// Serve embedded dashboard + API
 	mux := http.NewServeMux()
@@ -376,6 +386,7 @@ Run on the orchestrator host (no running server needed):
   backup, restore         back up / restore the data directory
   auth reset-password     set a new admin password (forgotten password)
   db version              show the database schema version
+  db vacuum               give the space of deleted rows back to the file system
   permissions             safely restrict orchestrator data files
   version                 print the version
 

@@ -1558,6 +1558,13 @@
       "days_other": "{{count}} Tage",
       "saved": "Sitzungsdauer gespeichert. Gilt ab der nächsten Anmeldung."
     },
+    "auditRetention": {
+      "title": "Aktivitätsprotokoll",
+      "label": "Einträge aufbewahren",
+      "hint": "Ältere Einträge im Aktivitätsprotokoll werden einmal am Tag gelöscht, damit Datenbank und Backups klein bleiben.",
+      "unlimited": "Unbegrenzt",
+      "saved": "Aufbewahrung gespeichert. Gilt ab der nächsten täglichen Bereinigung."
+    },
     "cleanup": {
       "attempts_one": "{{count}} Versuch",
       "attempts_other": "{{count}} Versuche",

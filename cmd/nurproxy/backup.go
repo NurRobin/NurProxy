@@ -405,13 +405,19 @@ func addOpenFileToTar(tw *tar.Writer, in *os.File, name string) error {
 // schema version of the local database against this binary's target — the
 // visibility half of #75 (down-migrations stay out of scope; backup/restore is
 // the rollback story). Read-only: never migrates, never needs the encryption
-// key, safe against a live orchestrator.
+// key, safe against a live orchestrator. `db vacuum` rebuilds the file to give
+// free pages back to the file system.
 //
 //	nurproxy db version [--data-dir DIR]
+//	nurproxy db vacuum [--data-dir DIR]
 func cmdDB(args []string) {
-	if len(args) < 1 || args[0] != "version" {
-		fmt.Println("Usage: nurproxy db version [--data-dir DIR]")
+	if len(args) < 1 || (args[0] != "version" && args[0] != "vacuum") {
+		fmt.Println("Usage: nurproxy db version|vacuum [--data-dir DIR]")
 		os.Exit(2)
+	}
+	if args[0] == "vacuum" {
+		cmdDBVacuum(args[1:])
+		return
 	}
 	fs := flag.NewFlagSet("db version", flag.ExitOnError)
 	dataDir := fs.String("data-dir", "", "Data directory (default: $NP_DATA_DIR or ./data)")
@@ -436,4 +442,42 @@ func cmdDB(args []string) {
 	default:
 		fmt.Printf("database is AHEAD of this binary by %d version(s) — it was migrated by a newer nurproxy; run that version\n", current-target)
 	}
+}
+
+// cmdDBVacuum rebuilds the database file so the space of deleted rows goes back
+// to the file system. The orchestrator does this by itself at start when more
+// than half of the file is free; this is the manual way. It needs free disk
+// space of about the database size while it runs.
+//
+//	nurproxy db vacuum [--data-dir DIR]
+func cmdDBVacuum(args []string) {
+	fs := flag.NewFlagSet("db vacuum", flag.ExitOnError)
+	dataDir := fs.String("data-dir", "", "Data directory (default: $NP_DATA_DIR or ./data)")
+	if _, err := parseArgs(fs, args, ""); err != nil {
+		fatalf("db vacuum: %v", err)
+	}
+	res, err := vacuumDataDir(resolveDataDir(*dataDir))
+	if err != nil {
+		fatalf("db vacuum: %v", err)
+	}
+	fmt.Printf("database vacuumed: %.1f MB -> %.1f MB in %s\n",
+		float64(res.BeforeBytes)/(1<<20), float64(res.AfterBytes)/(1<<20), res.Took.Round(time.Millisecond))
+}
+
+func vacuumDataDir(dataDir string) (db.VacuumResult, error) {
+	dir, err := dataperms.OpenDir(dataDir, false)
+	if err != nil {
+		return db.VacuumResult{}, err
+	}
+	defer dir.Close()
+	dbFile, err := dir.OpenRegular(dbFileName)
+	if err != nil {
+		return db.VacuumResult{}, fmt.Errorf("no safe database at %s (is the data dir correct?): %w", filepath.Join(dataDir, dbFileName), err)
+	}
+	defer dbFile.Close()
+	path, err := dataperms.BoundFilePath(dbFile)
+	if err != nil {
+		return db.VacuumResult{}, fmt.Errorf("binding database: %w", err)
+	}
+	return db.VacuumFile(path)
 }

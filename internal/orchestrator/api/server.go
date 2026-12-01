@@ -114,6 +114,9 @@ type Server struct {
 	// recoveryMu serializes report transitions and manual repair admission so
 	// two requests cannot create competing active operations from one diagnosis.
 	recoveryMu sync.Mutex
+	// unknownRecoveryActions remembers which agent+action pairs were already
+	// logged as unknown, so a newer agent is reported once, not on every beat.
+	unknownRecoveryActions unknownActionLog
 	// recoveryAuthority exposes only its public identity and typed grant signer.
 	recoveryAuthority recoveryAuthorityPublic
 

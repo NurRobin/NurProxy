@@ -23,7 +23,7 @@ import { useToast } from '../components/toast-context';
 import { useUIVariant, UI_VARIANTS } from '../lib/ui-variant-context';
 import { useTheme, type Theme } from '../lib/theme-context';
 import { caProblem, clockTime, dnsCleanupFailures, notifyFailure, refreshAttention, useAttention } from '../lib/attention';
-import { SessionSection, SyncSection } from '../components/TimingSettings';
+import { AuditRetentionSection, SessionSection, SyncSection } from '../components/TimingSettings';
 import DnsCleanupDetails from '../components/DnsCleanupDetails';
 import { serverErrorText } from '../lib/server-errors';
 import { useUnsavedGuard } from '../lib/useUnsavedGuard';
@@ -48,7 +48,7 @@ const NAV_GROUPS: { id: string; label: string; sections: { id: string; title: st
   { id: 'connections', label: 'settings.groupConnections', sections: [{ id: 'providers', title: 'settings.dnsProviders' }, { id: 'discovery', title: 'discovery.sectionTitle' }] },
   { id: 'certs', label: 'settings.groupCertsAlerts', sections: [{ id: 'tls', title: 'settings.tls' }, { id: 'notifications', title: 'settings.notifTitle' }] },
   { id: 'security', label: 'settings.groupSecurity', sections: [{ id: 'password', title: 'settings.passwordTitle' }, { id: 'sessions', title: 'settings.sessions' }, { id: 'api-key', title: 'settings.adminApiKey' }] },
-  { id: 'sys', label: 'settings.groupSystem', sections: [{ id: 'sync', title: 'settings.reconciler' }, { id: 'repair', title: 'settings.safeAutoRepair' }, { id: 'system', title: 'settings.system' }] },
+  { id: 'sys', label: 'settings.groupSystem', sections: [{ id: 'sync', title: 'settings.reconciler' }, { id: 'audit-retention', title: 'settings.auditRetention.title' }, { id: 'repair', title: 'settings.safeAutoRepair' }, { id: 'system', title: 'settings.system' }] },
 ];
 const SECTION_IDS = NAV_GROUPS.flatMap((g) => g.sections.map((s) => s.id));
 
@@ -134,6 +134,7 @@ export default function Settings() {
   const [stored, setStored] = useState<Record<string, string>>({});
   const [syncDirty, setSyncDirty] = useState(false);
   const [sessionDirty, setSessionDirty] = useState(false);
+  const [retentionDirty, setRetentionDirty] = useState(false);
   const mergeStored = useCallback((changed: Record<string, string>) => setStored((prev) => ({ ...prev, ...changed })), []);
   // The old DNS records still queued for deletion; null when unknown (older orchestrator, load failed).
   const [cleanups, setCleanups] = useState<DNSCleanup[] | null>(null);
@@ -265,7 +266,7 @@ export default function Settings() {
   const repairDirty = safeAutoRepair !== savedSafeAutoRepair;
   const acmeDirty = acmeEmail.trim() !== savedAcme.email || acmeStaging !== savedAcme.staging;
   const passwordDirty = !!(currentPassword || newPassword || confirmPassword);
-  const guard = useUnsavedGuard(syncDirty || sessionDirty || repairDirty || acmeDirty || passwordDirty || notifDirty);
+  const guard = useUnsavedGuard(syncDirty || sessionDirty || retentionDirty || repairDirty || acmeDirty || passwordDirty || notifDirty);
 
   function resetProviderModal() {
     setProvApiToken(''); setProvTestLoading(false); setProvTestError('');
@@ -865,6 +866,10 @@ export default function Settings() {
 
           {serverSettings(
             <SyncSection id="sync" stored={stored} defaults={system?.setting_defaults} onSaved={mergeStored} onDirtyChange={setSyncDirty} hasBackups={hasBackups} />,
+          )}
+
+          {serverSettings(
+            <AuditRetentionSection id="audit-retention" stored={stored} defaults={system?.setting_defaults} onSaved={mergeStored} onDirtyChange={setRetentionDirty} />,
           )}
 
           {serverSettings(
