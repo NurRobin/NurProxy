@@ -538,3 +538,84 @@ func TestHeartbeatSyncReport(t *testing.T) {
 		})
 	}
 }
+
+// The beat carries the stream report; an orchestrator answer with
+// stream_reconnect for a connected stream drops exactly that stream. An older
+// orchestrator (no field, or unknown fields) changes nothing.
+func TestHeartbeatStreamReport(t *testing.T) {
+	since := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name      string
+		report    models.AgentStreamReport
+		response  string
+		wantStale string // stream ID passed to onStale; "-" = not called
+	}{
+		{"connected, orchestrator agrees", models.AgentStreamReport{Connected: true, ID: "s1", Since: &since}, `{"status":"adopted"}`, "-"},
+		{"connected, orchestrator does not hold it", models.AgentStreamReport{Connected: true, ID: "s1", Since: &since}, `{"stream_reconnect":true}`, "s1"},
+		{"not connected, reconnect hint ignored", models.AgentStreamReport{}, `{"stream_reconnect":true}`, "-"},
+		{"older orchestrator with unknown fields", models.AgentStreamReport{Connected: true, ID: "s1", Since: &since}, `{"status":"adopted","some_future_field":{"x":1}}`, "-"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var body map[string]json.RawMessage
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				_, _ = w.Write([]byte(tc.response))
+			}))
+			defer server.Close()
+			h := New(server.URL, "agent-1", "token", "v1", time.Hour, nil)
+			h.lookupIP4 = func(context.Context) (string, error) { return "203.0.113.1", nil }
+			h.lookupIP6 = func(context.Context) (string, error) { return "", fmt.Errorf("no IPv6") }
+			stale := "-"
+			h.SetStreamFn(func() models.AgentStreamReport { return tc.report }, func(id string) { stale = id })
+			h.sendHeartbeat(context.Background())
+
+			var got models.AgentStreamReport
+			if err := json.Unmarshal(body["stream"], &got); err != nil {
+				t.Fatalf("stream field %s: %v", body["stream"], err)
+			}
+			if got.Connected != tc.report.Connected || got.ID != tc.report.ID {
+				t.Errorf("reported stream = %+v, want %+v", got, tc.report)
+			}
+			if stale != tc.wantStale {
+				t.Errorf("onStale called with %q, want %q", stale, tc.wantStale)
+			}
+		})
+	}
+}
+
+// Refresh makes the next beat look both addresses up again although the
+// cached ones are fresh: a reconnect is the likeliest moment for a new IP.
+func TestHeartbeatRefreshForgetsIPs(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	lookups4, lookups6 := 0, 0
+	h := New("http://unused", "agent-1", "token", "v1", time.Hour, nil)
+	h.now = func() time.Time { return now }
+	h.lookupIP4 = func(context.Context) (string, error) { lookups4++; return "203.0.113.1", nil }
+	h.lookupIP6 = func(context.Context) (string, error) { lookups6++; return "2001:db8::1", nil }
+
+	steps := []struct {
+		refresh      bool
+		want4, want6 int
+	}{
+		{false, 1, 1},
+		{false, 1, 1},
+		{true, 2, 2},
+		{false, 2, 2},
+	}
+	for i, st := range steps {
+		if st.refresh {
+			h.Refresh()
+		}
+		now = now.Add(10 * time.Second)
+		h.publicIPs(context.Background())
+		if lookups4 != st.want4 || lookups6 != st.want6 {
+			t.Fatalf("step %d: lookups %d/%d, want %d/%d", i, lookups4, lookups6, st.want4, st.want6)
+		}
+	}
+	select {
+	case <-h.kick:
+	default:
+		t.Fatal("Refresh did not ask for a beat now")
+	}
+}

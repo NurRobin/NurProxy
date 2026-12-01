@@ -394,7 +394,7 @@ func setupScenario(t *testing.T, d *db.DB) (prov *models.Provider, zone *models.
 		ID:        "agent-1",
 		Name:      "Agent One",
 		FQDN:      "agent1.example.com",
-		APIURL:    "https://agent1.example.com:8443",
+		APIURL:    "http://10.0.0.20:8780",
 		TokenHash: "token-hash-1",
 		DNSMode:   models.DNSModeStatic,
 		Status:    models.AgentStatusAdopted,
@@ -408,6 +408,11 @@ func setupScenario(t *testing.T, d *db.DB) (prov *models.Provider, zone *models.
 	// plaintext, so without a stored token it skips the sync entirely.
 	if err := d.SetAgentToken(agent.ID, "plain-token-1"); err != nil {
 		t.Fatalf("SetAgentToken: %v", err)
+	}
+	// The inbound route tests below drive the fallback, which is off by
+	// default (TestReconcileRoutes_InboundFallbackGate covers that).
+	if err := d.SetSetting(InboundFallbackSetting, "true"); err != nil {
+		t.Fatalf("SetSetting: %v", err)
 	}
 
 	srv = &models.Server{
@@ -2578,5 +2583,49 @@ func TestFinalizePendingAgentDeletionRemovesServers(t *testing.T) {
 	}
 	if pending, _ := d.ListPendingParentDeletions(); len(pending) != 0 {
 		t.Errorf("pending intent should be cleared, got %+v", pending)
+	}
+}
+
+// TestReconcileRoutes_InboundFallbackGate: without a stream the reconciler
+// calls the agent API directly only when the operator turned the fallback on
+// and the api_url is a loopback, private or link-local address. Otherwise it
+// must not call the agent at all (the token would go out in plain HTTP to a
+// public address, and each unreachable agent cost a 10 s timeout per cycle).
+func TestReconcileRoutes_InboundFallbackGate(t *testing.T) {
+	tests := []struct {
+		name     string
+		setting  string
+		apiURL   string
+		wantCall bool
+	}{
+		{name: "default off", setting: "", apiURL: "http://127.0.0.1:8780", wantCall: false},
+		{name: "explicitly off", setting: "false", apiURL: "http://127.0.0.1:8780", wantCall: false},
+		{name: "on, public IPv4", setting: "true", apiURL: "http://203.0.113.7:8780", wantCall: false},
+		{name: "on, public IPv6", setting: "true", apiURL: "http://[2001:db8::1]:8780", wantCall: false},
+		{name: "on, CGNAT range is not private", setting: "true", apiURL: "http://100.64.0.9:8780", wantCall: false},
+		{name: "on, host name", setting: "true", apiURL: "http://edge.example.com:8780", wantCall: false},
+		{name: "on, loopback", setting: "true", apiURL: "http://127.0.0.1:8780", wantCall: true},
+		{name: "on, localhost", setting: "true", apiURL: "http://localhost:8780", wantCall: true},
+		{name: "on, RFC 1918", setting: "true", apiURL: "http://192.168.1.20:8780", wantCall: true},
+		{name: "on, IPv6 ULA", setting: "true", apiURL: "http://[fd00::20]:8780", wantCall: true},
+		{name: "on, link-local", setting: "true", apiURL: "http://169.254.10.1:8780", wantCall: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDB(t)
+			_, _, agent, _, _ := setupScenario(t, d)
+			if err := d.SetSetting(InboundFallbackSetting, tc.setting); err != nil {
+				t.Fatalf("SetSetting: %v", err)
+			}
+			agent.APIURL = tc.apiURL
+			mc := newMockAgentClient()
+			r := New(d, mc, time.Minute)
+			if err := r.reconcileRoutes(context.Background(), agent); err != nil {
+				t.Fatalf("reconcileRoutes: %v", err)
+			}
+			if got := mc.getPushCalls() > 0; got != tc.wantCall {
+				t.Errorf("agent API called = %t, want %t", got, tc.wantCall)
+			}
+		})
 	}
 }

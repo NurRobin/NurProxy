@@ -536,6 +536,9 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		AppliedRevision string `json:"applied_revision"`
 		Resync          bool   `json:"resync"`
 		ResyncReason    string `json:"resync_reason"`
+		// Stream is the agent's view of its event stream. An older agent
+		// sends none and its streams are left as they are.
+		Stream *models.AgentStreamReport `json:"stream"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -647,7 +650,7 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		s.watchBackends(r, agent, pairs, req.BackendProbes)
 	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	resp := map[string]interface{}{
 		"status":                     agent.Status,
 		"last_seen":                  agent.LastSeen,
 		"safe_auto_repair_effective": agent.SafeAutoRepairEffective,
@@ -655,7 +658,12 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		"probe_targets": probeTargets(pairs),
 		// Stream events this orchestrator sends; an older agent ignores it.
 		"features": models.OrchestratorFeatures(),
-	})
+	}
+	if s.checkStreamReport(id, req.Stream) {
+		// Only sent when set; an older agent ignores it anyway.
+		resp["stream_reconnect"] = true
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // PUT /api/v1/agents/{id}/safe-auto-repair

@@ -730,6 +730,11 @@ func TestE2E_FullAdoptionAndDomainFlow(t *testing.T) {
 	}
 	resp.Body.Close()
 
+	// No stream in this test: the reconciler reaches the in-process agent
+	// API on loopback through the inbound fallback, which is off by default.
+	if err := database.SetSetting(reconciler.InboundFallbackSetting, "true"); err != nil {
+		t.Fatalf("enabling inbound fallback: %v", err)
+	}
 	agentClient := newAgentClientAdapter()
 	rec := reconciler.New(database, agentClient, time.Minute)
 

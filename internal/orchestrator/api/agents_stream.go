@@ -1,6 +1,8 @@
 package api
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -46,14 +48,18 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Register before the headers go out: once the agent sees them it reports
+	// this stream in its heartbeat, and the hub must already know it.
+	streamID := newStreamID()
+	ch, unsubscribe := s.hub.SubscribeStream(id, streamID)
+	defer unsubscribe()
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set(models.StreamIDHeader, streamID)
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
-
-	ch, unsubscribe := s.hub.Subscribe(id)
-	defer unsubscribe()
 
 	// Connecting is proof of life: refresh last_seen and, if the agent had been
 	// marked offline, bring it back.
@@ -104,6 +110,37 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+// streamReportGrace is how young a stream may be and still be kept although
+// the agent's heartbeat does not report it (agenthub.CheckReport). It covers a
+// heartbeat that was put together before the stream was up and spent up to its
+// 15 s timeout on the way.
+var streamReportGrace = 20 * time.Second
+
+// newStreamID returns a random ID for one agent stream.
+func newStreamID() string {
+	var b [12]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// checkStreamReport compares the stream an agent reports in its heartbeat
+// with the hub. A stream the agent does not read is closed; the result tells
+// the agent whether to drop its own stream because the hub does not hold it.
+// An agent that sends no report (older version) is left alone.
+func (s *Server) checkStreamReport(agentID string, report *models.AgentStreamReport) bool {
+	if report == nil || s.hub == nil {
+		return false
+	}
+	closed, stale := s.hub.CheckReport(agentID, report.Connected, report.ID, time.Now(), streamReportGrace)
+	if closed > 0 {
+		log.Printf("stream: closed %d stream(s) of agent %s that its heartbeat does not report (agent connected=%t)", closed, agentID, report.Connected)
+	}
+	if stale {
+		log.Printf("stream: agent %s reports stream %s, which this orchestrator does not hold; asking it to reconnect", agentID, report.ID)
+	}
+	return stale
 }
 
 func (s *Server) publishPendingManualRepairs(agentID string) {

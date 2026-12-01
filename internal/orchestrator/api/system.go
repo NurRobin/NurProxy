@@ -376,15 +376,18 @@ var writableSettings = map[string]settingRule{
 	"failover_settle":         failoverRule("failover_settle"),
 	"failover_failback":       failoverRule("failover_failback"),
 	"safe_auto_repair":        boolRule,
-	"mcp_enabled":             boolRule,
-	"setup_complete":          boolRule,
-	"secure_cookies":          optionalBoolRule,
-	"acme_email":              emailRule,
-	"acme_directory":          optionalURLRule("https"),
-	"webhook_url":             optionalURLRule("http", "https"),
-	"webhook_secret":          maxLenRule(256),
-	"webhook_format":          webhookFormatRule,
-	"webhook_events":          webhookEventsRule,
+	// The reconciler's direct call of an agent API without a stream; off by
+	// default, loopback and private addresses only. API/CLI only.
+	"agent_inbound_fallback": boolRule, // reconciler.InboundFallbackSetting
+	"mcp_enabled":            boolRule,
+	"setup_complete":         boolRule,
+	"secure_cookies":         optionalBoolRule,
+	"acme_email":             emailRule,
+	"acme_directory":         optionalURLRule("https"),
+	"webhook_url":            optionalURLRule("http", "https"),
+	"webhook_secret":         maxLenRule(256),
+	"webhook_format":         webhookFormatRule,
+	"webhook_events":         webhookEventsRule,
 }
 
 // validateSetting checks a PUT /settings/{key} write and returns the value to

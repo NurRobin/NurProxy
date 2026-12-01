@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/netip"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -733,6 +735,39 @@ type desiredSource struct {
 	standby    bool
 }
 
+// InboundFallbackSetting turns on the reconciler's direct call of the agent
+// API for an agent without a stream. Off unless set to "true".
+const InboundFallbackSetting = "agent_inbound_fallback"
+
+// inboundFallbackAllowed reports whether the reconciler may call agent's API
+// directly: the setting is on and the api_url host is a loopback, private
+// (RFC 1918, IPv6 ULA) or link-local address, or "localhost".
+func (r *Reconciler) inboundFallbackAllowed(agent *models.Agent) bool {
+	if v, err := r.db.GetSetting(InboundFallbackSetting); err != nil || v != "true" {
+		return false
+	}
+	return inboundTargetAllowed(agent.APIURL)
+}
+
+func inboundTargetAllowed(apiURL string) bool {
+	u, err := url.Parse(apiURL)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		// A name would need a lookup whose answer can change; only
+		// literal addresses are trusted.
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
+}
+
 func (r *Reconciler) reconcileRoutes(ctx context.Context, agent *models.Agent) error {
 	// Prefer the live stream: if the agent holds an open connection, push the
 	// desired set down it and stop. This is the path that works behind NAT (the
@@ -757,6 +792,16 @@ func (r *Reconciler) reconcileRoutes(ctx context.Context, agent *models.Agent) e
 		}
 		_, _, err := r.pushAgent(agent)
 		return err
+	}
+
+	// The inbound fallback is off unless the operator turned it on, and then
+	// only reaches loopback or private addresses: it sends the agent's token
+	// over plain HTTP, and the reported api_url is normally the agent's public
+	// IP, where the agent API does not listen (it binds to loopback) and which
+	// behind CGNAT belongs to someone else. Without the stream the agent gets
+	// its routes when it reconnects.
+	if !r.inboundFallbackAllowed(agent) {
+		return nil
 	}
 
 	desiredByFQDN, _, err := r.buildDesiredRoutes(agent)

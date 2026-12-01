@@ -159,7 +159,17 @@ type Client struct {
 	// ignores them.
 	recoveryWake func()
 	detectNow    func()
-	onConnect    func()
+	onConnect    []func()
+
+	// live is the current connection, for the heartbeat's stream report and
+	// for DropStream.
+	live liveness
+	// idleTimeout overrides defaultIdleTimeout (tests). jitter and sleepFn
+	// replace the random jitter and the reconnect wait (tests); nil uses the
+	// real ones.
+	idleTimeout time.Duration
+	jitter      func() float64
+	sleepFn     func(context.Context, time.Duration) bool
 
 	// logPaths is the operator-configured proxy_log_paths allowlist (§9). An
 	// on-demand tail (§15) is refused unless its path is within this set, so a
@@ -233,10 +243,10 @@ func (c *Client) WithDetectNow(fn func()) *Client {
 	return c
 }
 
-// OnConnect registers fn to run after every successful (re)connect. Events
-// may have been missed while the stream was down. It must not block.
+// OnConnect adds fn to run after every successful (re)connect. Events may
+// have been missed while the stream was down. It must not block.
 func (c *Client) OnConnect(fn func()) *Client {
-	c.onConnect = fn
+	c.onConnect = append(c.onConnect, fn)
 	return c
 }
 
@@ -462,53 +472,68 @@ func (c *Client) setManaged(m map[string]managedArtifact) {
 	c.managedMu.Unlock()
 }
 
-// Run connects to the orchestrator and keeps the stream open, reconnecting with
-// exponential backoff until ctx is canceled. It blocks, so callers typically
-// run it in a goroutine.
+// Run connects to the orchestrator and keeps the stream open, reconnecting
+// until ctx is canceled. After a drop the first attempts follow quickly
+// (firstRetries), later ones back off up to maxBackoff, each with jitter. It
+// blocks, so callers typically run it in a goroutine.
 func (c *Client) Run(ctx context.Context) {
-	backoff := time.Second
+	attempt := 0
 	for ctx.Err() == nil {
-		err := c.connect(ctx)
+		established, err := c.connect(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		if err != nil {
-			log.Printf("Stream: disconnected (%v); reconnecting in %s", err, backoff)
-			if !sleep(ctx, backoff) {
-				return
-			}
-			if backoff *= 2; backoff > maxBackoff {
-				backoff = maxBackoff
-			}
-			continue
+		if established {
+			// The stream was up: start over with the quick retries.
+			attempt = 0
 		}
-		// Clean end (server closed) — reconnect promptly.
-		backoff = time.Second
+		delay := c.retryDelay(attempt)
+		if err != nil {
+			log.Printf("Stream: disconnected (%v); reconnecting in %s", err, delay.Round(time.Millisecond))
+		}
+		if !c.wait(ctx, delay) {
+			return
+		}
+		attempt++
 	}
 }
 
-// connect opens one stream and reads events until it ends or errors.
-func (c *Client) connect(ctx context.Context) error {
+// connect opens one stream and reads events until it ends or errors. It
+// reports whether the stream was established. A stream that sends nothing,
+// not even a keepalive, for the idle timeout is closed.
+func (c *Client) connect(ctx context.Context) (bool, error) {
+	connCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
 	url := fmt.Sprintf("%s/api/v1/agents/%s/stream", c.orchestratorURL, c.agentID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(connCtx, http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "text/event-stream")
 
+	// The idle timer covers the wait for the response headers too: a
+	// middlebox that accepts the connection and then stays silent must not
+	// hold the agent forever.
+	idle := time.AfterFunc(c.idleLimit(), func() { cancel(errStreamIdle) })
+	defer idle.Stop()
+
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return false, streamErr(connCtx, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("stream returned status %d", resp.StatusCode)
+		return false, fmt.Errorf("stream returned status %d", resp.StatusCode)
 	}
+	idle.Reset(c.idleLimit())
+	c.live.up(resp.Header.Get(models.StreamIDHeader), time.Now(), cancel)
+	defer c.live.down()
 	log.Printf("Stream: connected to orchestrator")
-	if c.onConnect != nil {
-		c.onConnect()
+	for _, fn := range c.onConnect {
+		fn()
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -517,18 +542,22 @@ func (c *Client) connect(ctx context.Context) error {
 	var eventType, eventID string
 	var data strings.Builder
 	for scanner.Scan() {
+		idle.Reset(c.idleLimit())
 		line := scanner.Text()
 		switch {
 		case line == "":
 			// Blank line dispatches the accumulated event. The id belongs to
-			// this event only: a push without one has no revision.
+			// this event only: a push without one has no revision. Applying
+			// a set can take a while; that is not silence on the stream.
 			if eventType != "" {
+				idle.Stop()
 				c.handleEventID(ctx, eventType, data.String(), eventID)
+				idle.Reset(c.idleLimit())
 			}
 			eventType, eventID = "", ""
 			data.Reset()
 		case strings.HasPrefix(line, ":"):
-			// Comment / keepalive — ignore.
+			// Comment / keepalive: only resets the idle timer.
 		case strings.HasPrefix(line, "event:"):
 			eventType = strings.TrimSpace(line[len("event:"):])
 		case strings.HasPrefix(line, "id:"):
@@ -537,7 +566,19 @@ func (c *Client) connect(ctx context.Context) error {
 			data.WriteString(strings.TrimSpace(line[len("data:"):]))
 		}
 	}
-	return scanner.Err()
+	return true, streamErr(connCtx, scanner.Err())
+}
+
+// streamErr names why a connection ended when this side closed it (idle
+// timeout, DropStream) instead of the bare "context canceled".
+func streamErr(connCtx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if cause := context.Cause(connCtx); cause != nil && (errors.Is(cause, errStreamIdle) || errors.Is(cause, errStreamDropped)) {
+		return cause
+	}
+	return err
 }
 
 // handleEvent dispatches a single parsed SSE event without an id.
