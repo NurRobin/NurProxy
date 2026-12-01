@@ -193,3 +193,36 @@ off when you don't use it.
   threat model in [Existing-mode permissions](existing-proxy-permissions).
 - The agent only ever **dials out**; the orchestrator never connects to it. An
   agent does not need to be reachable from the internet.
+
+### Root helper
+
+On a host set up with `nurproxy-agent helper-bootstrap`, the privileged steps
+(writing the managed vhosts and certificates, testing and reloading the proxy)
+go through a small root helper, `nurproxy-agent-helper.service`. systemd owns
+its socket (`nurproxy-agent-helper.socket`) and starts the helper on the
+first request from the agent.
+
+The helper exits again after 2 minutes without a request. It then holds no
+memory; the next request starts it again, which adds a few tens of
+milliseconds to that one call. A request that arrives while the helper is
+exiting waits in the socket and starts the next instance, so nothing is lost.
+`systemctl status nurproxy-agent-helper.service` therefore shows the service
+as `inactive (dead)` most of the time; the socket unit is the one that has to
+be `active (listening)`.
+
+The idle period is set in `/etc/nurproxy-agent/root-helper.json`:
+
+```json
+"idle_exit_seconds": 600
+```
+
+`0` keeps the helper running until it is stopped, as before this change.
+Allowed values are `0` and 10 to 86400; anything else stops the helper from
+starting (the file is strict, like the rest of it). The field survives
+`helper-refresh-build` and agent upgrades. The change applies at the next start
+of the helper: `sudo systemctl stop nurproxy-agent-helper.service` and it
+picks up the new value on the next request.
+
+Remove the field before installing an older package by hand: versions without
+it reject the file and the helper does not start. Self-update and its rollback
+are not affected.

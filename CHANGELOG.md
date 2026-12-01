@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configuration only (see Changed). To start carefully, set
   `nurproxy settings set route_resync_interval 300` and raise it later; 0
   restores the push on every cycle at any time.
+- `systemctl status nurproxy-agent-helper.service` shows the root helper as
+  inactive most of the time now; that is expected, the socket unit stays
+  active. To keep the old behaviour, add `"idle_exit_seconds": 0` to
+  `/etc/nurproxy-agent/root-helper.json` (no new package needed). Remove the
+  field again before a manual downgrade; older helpers reject it.
 - Migration 48 deletes old activity log entries on the first start, whatever
   their age: every routine "managed apply" grant and success, and repeated
   "config could not be applied" entries down to the first and last per
@@ -107,6 +112,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   orchestrator log; the records are in `GET /api/v1/dns/cleanups`.
 - Errors of webhook deliveries no longer contain the webhook URL, in the log
   and in the answer of the test endpoint.
+- The root helper (`nurproxy-agent-helper.service`) exits after 2 minutes
+  without a request and is started again by its systemd socket on the next
+  one, so it no longer stays resident between the agent's rare helper calls.
+  A request that arrives while it exits waits in the socket and is answered
+  by the next start. The first call after a pause takes a few tens of
+  milliseconds longer. `idle_exit_seconds` in
+  `/etc/nurproxy-agent/root-helper.json` sets the period (10 to 86400); `0`
+  keeps the helper running as before. The unit files are unchanged.
 
 ### Deprecated
 

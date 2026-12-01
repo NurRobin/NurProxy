@@ -88,6 +88,9 @@ if command -v systemctl >/dev/null 2>&1; then
 
   /usr/bin/nurproxy-agent helper-refresh-build
   systemctl daemon-reload
+  # A request between the binary swap and helper-refresh-build can start the
+  # new helper against the old build ID a few times; clear that before start.
+  systemctl reset-failed nurproxy-agent-helper.service nurproxy-agent-helper.socket 2>/dev/null || true
   systemctl enable --now nurproxy-agent-helper.socket
   if [ "$agent_was_active" -eq 1 ]; then
     systemctl start nurproxy-agent.service

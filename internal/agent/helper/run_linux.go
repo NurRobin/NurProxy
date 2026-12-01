@@ -4,6 +4,7 @@ package helper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os/user"
@@ -39,17 +40,6 @@ func RunRootHelper(ctx context.Context, buildID string) error {
 	if err := journal.Recover(); err != nil {
 		return fmt.Errorf("recover helper journal: %w", err)
 	}
-	// The first pass after an upgrade can face tens of thousands of records, so
-	// it runs beside the server; it takes the journal lock only per batch.
-	go func() {
-		result, err := journal.Prune(time.Now().UTC())
-		if err != nil {
-			slog.Warn("helper journal retention failed at startup", "error", err)
-		}
-		if result.Operations > 0 {
-			slog.Info("helper journal retention pruned finished operations", "operations", result.Operations, "grants", result.Grants, "snapshots", result.Snapshots)
-		}
-	}()
 	proxyHost := systemProxyServiceHost{agentUID: config.AgentUID}
 	actions, err := compiledRootActions(config, journal, proxyHost)
 	if err != nil {
@@ -73,7 +63,28 @@ func RunRootHelper(ctx context.Context, buildID string) error {
 		return err
 	}
 	defer listener.Close()
-	return NewServer(engine).Serve(ctx, listener)
+	server := NewServer(engine)
+	server.SetIdleExit(config.IdleExit())
+	// The first pass after an upgrade can face tens of thousands of records, so
+	// it runs beside the server; it takes the journal lock only per batch. It
+	// holds the server so an idle exit cannot cut it short.
+	release := server.Hold()
+	go func() {
+		defer release()
+		result, err := journal.Prune(time.Now().UTC())
+		if err != nil {
+			slog.Warn("helper journal retention failed at startup", "error", err)
+		}
+		if result.Operations > 0 {
+			slog.Info("helper journal retention pruned finished operations", "operations", result.Operations, "grants", result.Grants, "snapshots", result.Snapshots)
+		}
+	}()
+	err = server.Serve(ctx, listener)
+	if errors.Is(err, ErrIdleExit) {
+		slog.Info("helper idle, exiting until the next request", "idle", config.IdleExit())
+		return nil
+	}
+	return err
 }
 
 func compiledRootActions(config RootConfig, journal *Journal, proxyHost proxyServiceHost) (map[helperprotocol.Action]ActionHandler, error) {

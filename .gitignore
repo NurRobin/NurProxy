@@ -63,3 +63,4 @@ scripts/footprint/__pycache__/
 
 # Local ghosttree projection (generated per machine, never committed)
 .ghosttree/
+/helperidle-results/
