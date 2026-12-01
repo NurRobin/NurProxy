@@ -154,8 +154,11 @@ func TestAPIKeyCommands_legacyOrchestrator(t *testing.T) {
 	if err != nil || !strings.HasPrefix(gjson(raw, "api_key"), "np_") || !strings.Contains(human, "shown once") {
 		t.Fatalf("create = %q, %v", human, err)
 	}
-	if raw, _, err = apiKeyList(c); err != nil || gjson(raw, "exists") != "true" {
+	if raw, human, err = apiKeyList(c); err != nil || gjson(raw, "exists") != "true" {
 		t.Fatalf("show = %s, %v", raw, err)
+	}
+	if !strings.HasPrefix(human, "NAME") || !strings.Contains(human, "default") || strings.Contains(human, "{") {
+		t.Errorf("legacy list is not a table:\n%s", human)
 	}
 	if st, err := authStatus(c); err != nil || st["authenticated"] != true {
 		t.Errorf("auth status = %v, %v", st, err)
@@ -169,7 +172,7 @@ func TestAPIKeyCommands_legacyOrchestrator(t *testing.T) {
 	if _, human, err = apiKeyRevoke(c, ""); err != nil || human != "API key revoked" {
 		t.Fatalf("revoke = %q, %v", human, err)
 	}
-	if raw, _, err = apiKeyList(c); err != nil || gjson(raw, "exists") != "false" {
+	if raw, human, err = apiKeyList(c); err != nil || gjson(raw, "exists") != "false" || human != noAPIKeys {
 		t.Fatalf("show after revoke = %s, %v", raw, err)
 	}
 	// Every fallback was preceded by a try of the new endpoint.
