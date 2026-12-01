@@ -39,6 +39,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Nightly builds from `dev`: when `dev` has new commits and green CI, a
+  nightly workflow tags `vX.Y.0-nightly.<date>.<run>` (next minor) and the
+  release workflow publishes it as a signed GitHub pre-release without
+  container images. The apt repository gets a `nightly` suite (all releases
+  plus the newest nightly), `install.sh` gets `--channel nightly`, and only the
+  last 7 nightlies are kept. Stable channels are unchanged. See the wiki page
+  "Nightly builds".
+
 - Activity log retention: entries older than `audit_retention_days`
   (default 90, 7 to 3650, 0 keeps everything) are deleted once a day, except
   the newest entry each object's name and each backend's state is read from.

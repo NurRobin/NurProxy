@@ -78,6 +78,10 @@ Self-update refuses, and says so on the agent page, when:
 | Any binary in `/usr/bin` | that directory belongs to the package manager | the package manager |
 | Docker / Podman / Kubernetes | the container image is the unit of deployment | pull the new tag, recreate the container |
 | Development builds (`dev`) | no release version to compare against | a release build |
+
+To test what is on `dev` without building it yourself, use the
+[nightly builds](nightly-builds): an apt suite for `.deb` hosts, and signed
+pre-releases that `install.sh` installs and self-update can follow.
 | No systemd, launchd or OpenRC | nothing could restart the agent | a manual upgrade |
 
 So self-update is for agents installed with `install.sh` (binary in

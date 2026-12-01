@@ -1,7 +1,8 @@
 name: Package repo
 
-# Builds a signed APT + YUM repository from the .deb/.rpm assets across all
-# releases and publishes it to GitHub Pages. Inert until GPG_PRIVATE_KEY is set.
+# Builds a signed APT + YUM repository from the .deb/.rpm assets of all stable
+# releases, plus an APT 'nightly' suite (stable + the newest nightly .deb), and
+# publishes it to GitHub Pages. Inert until GPG_PRIVATE_KEY is set.
 #
 # Dispatched by release.yml at the end of a successful release (a release made
 # with GITHUB_TOKEN does not fire 'release: published'). Also runnable by hand.
@@ -68,6 +69,16 @@ jobs:
           count=$(find packages -name '*.deb' -o -name '*.rpm' | wc -l)
           echo "downloaded $count package files"
           [ "$count" -gt 0 ] || { echo "::error::no packages downloaded — aborting repo build"; exit 1; }
+          # The apt 'nightly' suite gets the .deb files of the newest nightly
+          # pre-release only (older nightlies would only grow the Pages site).
+          # Other pre-releases (-rc) stay out of every suite.
+          mkdir -p packages-nightly
+          nightly=$(gh release list --limit 50 --json tagName --jq '[.[].tagName | select(test("-nightly\\."))][0] // empty')
+          if [ -n "$nightly" ]; then
+            gh release download "$nightly" -D packages-nightly -p '*.deb' --clobber \
+              || echo "::warning::could not download the packages of $nightly"
+            echo "nightly suite: $nightly"
+          fi
 
       - name: Build repository
         if: steps.guard.outputs.enabled == 'true'
@@ -79,7 +90,7 @@ jobs:
           repo="${{ github.event.repository.name }}"
           export REPO_BASE_URL="https://${owner,,}.github.io/${repo}"
           chmod +x scripts/build-repo.sh
-          scripts/build-repo.sh packages public
+          scripts/build-repo.sh packages public packages-nightly
 
       - name: Upload Pages artifact
         if: steps.guard.outputs.enabled == 'true'

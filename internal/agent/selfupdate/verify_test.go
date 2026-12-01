@@ -119,6 +119,20 @@ func TestVerifyRelease(t *testing.T) {
 			t.Fatalf("certificate for another workflow accepted: %v", err)
 		}
 	})
+	// Nightlies are built by release.yml dispatched on the nightly tag, so they
+	// carry the same identity form; one signed by nightly.yml must not pass.
+	t.Run("nightly", func(t *testing.T) {
+		const nightly = "0.7.0-nightly.20261201.42"
+		rel := pki.release(t, nightly, "linux", "arm", binary)
+		if _, err := pki.trust.Verify(rel); err != nil {
+			t.Fatalf("nightly from release.yml rejected: %v", err)
+		}
+		identity := strings.Replace(pki.trust.ExpectedIdentity(nightly), "release.yml", "nightly.yml", 1)
+		rel.Signature, rel.Certificate = pki.sign(t, rel.Checksums, leafOpts{identity: identity, issuer: GitHubActionsIssuer})
+		if _, err := pki.trust.Verify(rel); err == nil || !strings.Contains(err.Error(), "signing identity") {
+			t.Fatalf("nightly signed by nightly.yml accepted: %v", err)
+		}
+	})
 	t.Run("other issuer", func(t *testing.T) {
 		rel := pki.release(t, "1.2.3", "linux", "amd64", binary)
 		rel.Signature, rel.Certificate = pki.sign(t, rel.Checksums, leafOpts{identity: pki.trust.ExpectedIdentity("1.2.3"), issuer: "https://accounts.google.com"})
