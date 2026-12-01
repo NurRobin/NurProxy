@@ -350,6 +350,7 @@ func TestServiceCommands(t *testing.T) {
 	}
 	want := []string{
 		"systemctl restart nurproxy-agent.service",
+		"systemctl reset-failed nurproxy-agent-helper.service nurproxy-agent-helper.socket",
 		"systemctl try-restart nurproxy-agent-helper.service",
 		"launchctl kickstart -k system/de.nurrobin.nurproxy-agent",
 		"rc-service nurproxy-agent restart",
@@ -359,5 +360,28 @@ func TestServiceCommands(t *testing.T) {
 	}
 	if _, err := NewService("runit", "", run); err == nil {
 		t.Fatal("unknown service manager accepted")
+	}
+}
+
+// A host without the helper units makes reset-failed fail; the restart still
+// succeeds and still tries the helper.
+func TestSystemdRestartIgnoresResetFailedError(t *testing.T) {
+	var calls []string
+	run := func(_ context.Context, name string, args ...string) error {
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		if len(args) > 0 && args[0] == "reset-failed" {
+			return errors.New("Unit nurproxy-agent-helper.socket not loaded.")
+		}
+		return nil
+	}
+	s, err := NewService("systemd", "", run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Restart(context.Background()); err != nil {
+		t.Fatalf("restart failed: %v", err)
+	}
+	if len(calls) != 3 || calls[2] != "systemctl try-restart nurproxy-agent-helper.service" {
+		t.Fatalf("calls: %v", calls)
 	}
 }
