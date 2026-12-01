@@ -88,7 +88,7 @@ From here on, the exported `NP_API_KEY` authenticates every command.
 nurproxy auth status [--key k | --password p]  # do these credentials work?
 nurproxy auth setup --password <pw>            # one-time admin password bootstrap
               [--setup-token T | --data-dir DIR]   #   setup token: flag, NP_SETUP_TOKEN, or <data-dir>/setup-token
-nurproxy auth reset-password [--data-dir DIR] [--password new]
+nurproxy auth reset-password [--data-dir DIR] [--password-stdin]
                                                # on the orchestrator host: forgotten password
 ```
 
@@ -99,7 +99,10 @@ orchestrator answers and whether setup is still open.
 `auth reset-password` writes a new admin password straight into the database
 in the data directory (default `$NP_DATA_DIR` or `./data`), signs out every
 session and logs `reset_password` in the activity log. It asks twice with
-hidden input unless `--password` is given. See
+hidden input; for scripts, `--password-stdin` reads the password from the first
+line of stdin (`printf '%s\n' "$PW" | nurproxy auth reset-password --password-stdin`).
+`--password new` still works but puts the password in the process list and
+shell history, so it prints a warning. See
 [Security → Forgot the password](security#forgot-the-password).
 
 ### apikey

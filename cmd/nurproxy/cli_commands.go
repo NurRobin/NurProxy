@@ -1483,7 +1483,7 @@ func cmdAuth(args []string) {
 		cmdResetPassword(rest)
 
 	default:
-		usage("auth", "setup [--setup-token T | --data-dir DIR]   first-run admin password; the token is read from <data-dir>/setup-token when left out", "status", "reset-password [--data-dir DIR]   on the orchestrator host: set a new admin password")
+		usage("auth", "setup [--setup-token T | --data-dir DIR]   first-run admin password; the token is read from <data-dir>/setup-token when left out", "status", "reset-password [--data-dir DIR] [--password-stdin]   on the orchestrator host: set a new admin password (asked for when no flag is given)")
 	}
 }
 

@@ -619,27 +619,49 @@ func printAuthStatus(c *client, st map[string]any) {
 // the way back in after a forgotten password, so it needs file access on the
 // orchestrator host instead of credentials. Every session is signed out.
 //
-//	nurproxy auth reset-password [--data-dir DIR] [--password NEW]
+//	nurproxy auth reset-password [--data-dir DIR] [--password-stdin | --password NEW]
 func cmdResetPassword(args []string) {
 	fs := flag.NewFlagSet("auth reset-password", flag.ExitOnError)
 	dataDir := fs.String("data-dir", "", "Data directory (default: $NP_DATA_DIR or ./data)")
-	password := fs.String("password", "", "New password (asked for when left out)")
+	password := fs.String("password", "", "New password. Avoid it: the password shows up in the process list and shell history. Use --password-stdin or the prompt instead")
+	fromStdin := fs.Bool("password-stdin", false, "Read the new password from the first line of stdin")
 	if _, err := parseArgs(fs, args, ""); err != nil {
 		fatalf("auth reset-password: %v", err)
 	}
-	pw := *password
-	if pw == "" {
-		var err error
-		pw, err = promptNewPassword(os.Stdin, os.Stderr)
-		if err != nil {
-			fatalf("auth reset-password: %v", err)
-		}
+	pw, err := resetPasswordInput(*password, *fromStdin, os.Stdin, os.Stderr)
+	if err != nil {
+		fatalf("auth reset-password: %v", err)
 	}
 	path := filepath.Join(resolveDataDir(*dataDir), dbFileName)
 	if err := resetAdminPassword(path, pw, time.Now()); err != nil {
 		fatalf("auth reset-password: %v", err)
 	}
 	fmt.Println("admin password changed; every session was signed out. Sign in with the new password.")
+}
+
+// resetPasswordInput picks the new password: from --password (with a warning
+// on out), from the first line of in with --password-stdin, else from a
+// prompt on in.
+func resetPasswordInput(flagValue string, fromStdin bool, in *os.File, out io.Writer) (string, error) {
+	switch {
+	case fromStdin && flagValue != "":
+		return "", errors.New("use either --password or --password-stdin, not both")
+	case fromStdin:
+		line, err := bufio.NewReader(in).ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", fmt.Errorf("reading the password from stdin: %w", err)
+		}
+		pw := strings.TrimRight(line, "\r\n")
+		if pw == "" {
+			return "", errors.New("no password on stdin")
+		}
+		return pw, nil
+	case flagValue != "":
+		_, _ = fmt.Fprintln(out, "warning: --password leaves the password in the process list and shell history; prefer --password-stdin or the prompt")
+		return flagValue, nil
+	default:
+		return promptNewPassword(in, out)
+	}
 }
 
 // errNoAdmin means the install never finished setup, so there is nothing to
