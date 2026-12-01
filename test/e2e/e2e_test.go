@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -310,6 +312,17 @@ func extractHostFromRoute(raw json.RawMessage) string {
 // Test helpers
 // ---------------------------------------------------------------------------
 
+// setupToken reads the first-run setup token the orchestrator wrote next to
+// its database.
+func setupToken(t *testing.T, database *db.DB) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(database.DataDir(), "setup-token"))
+	if err != nil {
+		t.Fatalf("reading setup token: %v", err)
+	}
+	return strings.TrimSpace(string(raw))
+}
+
 func setupTestOrchestrator(t *testing.T) (url string, database *db.DB, cleanup func()) {
 	t.Helper()
 
@@ -318,7 +331,8 @@ func setupTestOrchestrator(t *testing.T) (url string, database *db.DB, cleanup f
 		t.Fatalf("generating crypto key: %v", err)
 	}
 
-	database, err = db.Open(":memory:", key)
+	// File-backed, so the server writes its setup token (setupToken reads it).
+	database, err = db.Open(filepath.Join(t.TempDir(), "nurproxy.db"), key)
 	if err != nil {
 		t.Fatalf("opening test DB: %v", err)
 	}
@@ -510,7 +524,7 @@ func TestE2E_FullAdoptionAndDomainFlow(t *testing.T) {
 
 	// POST /auth/setup
 	resp := httpDo(t, http.MethodPost, orchURL+"/api/v1/auth/setup", map[string]string{
-		"password": testPassword,
+		"password": testPassword, "setup_token": setupToken(t, database),
 	}, nil)
 	body := readBody(t, resp)
 	if resp.StatusCode != http.StatusOK {
@@ -885,7 +899,7 @@ func TestE2E_FullAdoptionAndDomainFlow(t *testing.T) {
 	resp = httpDo(t, http.MethodPut, orchURL+"/api/v1/domains/"+domainIDStr+"/config", map[string]interface{}{
 		"config": customConfig,
 	}, sessionCookie)
-	var updateConfigResp map[string]string
+	var updateConfigResp map[string]any
 	decodeJSON(t, resp, &updateConfigResp)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("update domain config returned %d: %+v", resp.StatusCode, updateConfigResp)

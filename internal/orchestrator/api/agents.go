@@ -157,6 +157,9 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "proxy_detection has too many entries")
 			return
 		}
+		if dropped := scrubDetectionPaths(d); len(dropped) > 0 {
+			log.Printf("agent %s reported implausible detection paths; dropped %s", req.FQDN, strings.Join(dropped, ", "))
+		}
 	}
 
 	// Check for duplicate FQDN
@@ -573,6 +576,9 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if req.ProxyDetection != nil && detectionTooLarge(req.ProxyDetection) {
 		log.Printf("agent %s reported a detection with too many entries; ignoring it", id)
 	} else {
+		if dropped := scrubDetectionPaths(req.ProxyDetection); len(dropped) > 0 {
+			log.Printf("agent %s reported implausible detection paths; dropped %s", id, strings.Join(dropped, ", "))
+		}
 		update.Detection = req.ProxyDetection
 	}
 	agent, err := s.db.ApplyHeartbeat(prev, update)

@@ -67,7 +67,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	if err != nil || hash == "" {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"setup_required":       true,
-			"setup_token_required": s.setupTokenRequired(),
+			"setup_token_required": true,
 			"authenticated":        false,
 		})
 		return
@@ -105,21 +105,34 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if s.setupTokenRequired() {
-		if req.SetupToken == "" {
-			writeJSON(w, http.StatusForbidden, map[string]string{
-				"error": "setup token required: copy it from the orchestrator log or " + s.setupToken.displayPath(),
-				"code":  "setup_token_required",
-			})
-			return
-		}
-		if !s.setupToken.matches(req.SetupToken) {
-			writeJSON(w, http.StatusForbidden, map[string]string{
-				"error": "wrong setup token: copy it from the orchestrator log or " + s.setupToken.displayPath(),
-				"code":  "setup_token_invalid",
-			})
-			return
-		}
+	// Setup always needs the token, and without an active one it is refused,
+	// never opened up: the token keeps a stranger who reaches the port first
+	// from choosing the admin password. There is deliberately no exception for
+	// loopback peers: a reverse proxy, tunnel or port forward on the same host
+	// connects from 127.0.0.1 too, and one that sets no forwarding header is
+	// indistinguishable from a local browser. The host keeps its convenience by
+	// reading the token file instead (nurproxy auth setup does that itself).
+	if !s.setupToken.active() {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "first-run setup is unavailable: this orchestrator holds no setup token. Restart it to create one in " +
+				s.setupToken.displayPath() + ", then run nurproxy auth setup on the orchestrator host",
+			"code": "setup_token_unavailable",
+		})
+		return
+	}
+	if req.SetupToken == "" {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "setup token required: copy it from the orchestrator log or " + s.setupToken.displayPath(),
+			"code":  "setup_token_required",
+		})
+		return
+	}
+	if !s.setupToken.matches(req.SetupToken) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "wrong setup token: copy it from the orchestrator log or " + s.setupToken.displayPath(),
+			"code":  "setup_token_invalid",
+		})
+		return
 	}
 	if req.Password == "" {
 		writeError(w, http.StatusBadRequest, "password is required")
@@ -475,36 +488,43 @@ func newSetupToken() (string, error) {
 
 // initSetupToken runs once at construction. While setup is still required it
 // reuses the token file from an earlier start (so the logged token stays
-// valid across restarts) or creates one, and logs the token once. When setup
-// is already done it removes a leftover file.
+// valid across restarts) or creates one, and logs the token once. A database
+// without a data directory (in-memory) gets a token that only lives in the
+// log. When setup is already done it removes a leftover file. Nil means setup
+// over the API is refused (see handleSetup).
 func (s *Server) initSetupToken() *setupTokenState {
-	dir := s.db.DataDir()
-	if dir == "" {
-		return nil
+	path := ""
+	if dir := s.db.DataDir(); dir != "" {
+		path = filepath.Join(dir, setupTokenFile)
 	}
-	path := filepath.Join(dir, setupTokenFile)
 	if hash, err := s.db.GetSetting("admin_password_hash"); err == nil && hash != "" {
-		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			log.Printf("setup token: failed to remove leftover %s: %v", path, err)
+		if path != "" {
+			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				log.Printf("setup token: failed to remove leftover %s: %v", path, err)
+			}
 		}
 		return nil
 	}
 	st := &setupTokenState{path: path}
-	if raw, err := os.ReadFile(path); err == nil {
-		if tok := normalizeSetupToken(string(raw)); len(tok) == 16 {
-			st.token = tok
+	if path != "" {
+		if raw, err := os.ReadFile(path); err == nil {
+			if tok := normalizeSetupToken(string(raw)); len(tok) == 16 {
+				st.token = tok
+			}
 		}
 	}
 	if st.token == "" {
 		tok, err := newSetupToken()
 		if err != nil {
-			log.Printf("setup token: %v", err)
+			log.Printf("setup token: %v; first-run setup over the API stays refused until a restart", err)
 			return nil
 		}
 		st.token = tok
-		if err := os.WriteFile(path, []byte(formatSetupToken(tok)+"\n"), 0o600); err != nil {
-			log.Printf("setup token: failed to write %s: %v", path, err)
-			st.path = ""
+		if path != "" {
+			if err := os.WriteFile(path, []byte(formatSetupToken(tok)+"\n"), 0o600); err != nil {
+				log.Printf("setup token: failed to write %s: %v", path, err)
+				st.path = ""
+			}
 		}
 	}
 	where := ""
@@ -559,16 +579,6 @@ func (st *setupTokenState) displayPath() string {
 		return "<data-dir>/" + setupTokenFile
 	}
 	return st.path
-}
-
-// setupTokenRequired reports whether a setup request must carry the token:
-// always, while one is active. There is deliberately no exception for
-// loopback peers: a reverse proxy, tunnel or port forward on the same host
-// connects from 127.0.0.1 too, and one that sets no forwarding header is
-// indistinguishable from a local browser. The host keeps its convenience by
-// reading the token file instead (nurproxy auth setup does that itself).
-func (s *Server) setupTokenRequired() bool {
-	return s.setupToken.active()
 }
 
 // settingDefaults is what the orchestrator uses for each setting that has a

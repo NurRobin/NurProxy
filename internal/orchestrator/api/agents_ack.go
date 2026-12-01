@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
@@ -22,6 +23,27 @@ type ackInputs struct {
 	standby   map[int64]models.Domain          // domains of reported standby routes
 	zones     map[string]string
 	certHosts map[string]bool
+	// backupOf are the domains this agent holds a standby route for.
+	backupOf map[int64]bool
+}
+
+// ownsDomainArtifact reports whether the agent may create the artifact of a
+// domain: its primary route ("dom-<id>") for a domain on one of its servers,
+// a standby route ("dom-<id>-sb-...") for a domain it is a backup of.
+// Any other id of the dom- family (another agent's standby id) is refused.
+func (in *ackInputs) ownsDomainArtifact(agentID, artifactID string, domainID int64) bool {
+	if standbyDomainID(agentID, artifactID) != nil {
+		return in.backupOf[domainID]
+	}
+	if artifactID != "dom-"+strconv.FormatInt(domainID, 10) {
+		return false
+	}
+	for i := range in.domains {
+		if in.domains[i].ID == domainID {
+			return true
+		}
+	}
+	return false
 }
 
 // ackOccupant is the artifact already on a new artifact's target, if any.
@@ -68,6 +90,16 @@ func (s *Server) loadAckInputs(agentID string, reports []proxymodel.ArtifactRepo
 	}
 	if in.standby, err = s.db.DomainsByID(standbyIDs); err != nil {
 		return nil, err
+	}
+	if len(standbyIDs) > 0 {
+		backups, err := s.db.ListStandbyDomains(agentID)
+		if err != nil {
+			return nil, err
+		}
+		in.backupOf = make(map[int64]bool, len(backups))
+		for i := range backups {
+			in.backupOf[backups[i].Domain.ID] = true
+		}
 	}
 	if in.zones, err = s.db.ZoneNames(); err != nil {
 		return nil, err
@@ -203,6 +235,12 @@ func storeArtifactReport(tx *db.AckTx, in *ackInputs, agentID string, rep *proxy
 
 	if !found {
 		domainID := domainIDFromArtifactID(rep.ArtifactID)
+		// A new domain artifact must belong to a domain this agent serves:
+		// otherwise an agent could plant an artifact for someone else's domain.
+		if domainID != nil && !in.ownsDomainArtifact(agentID, rep.ArtifactID, *domainID) {
+			log.Printf("ack: agent %s reported artifact %s for domain %d it does not serve; refusing", agentID, rep.ArtifactID, *domainID)
+			return nil
+		}
 		art := &models.ConfigArtifact{
 			ID:      rep.ArtifactID,
 			AgentID: agentID,

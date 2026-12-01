@@ -249,3 +249,51 @@ func loginCookie(t *testing.T, h http.Handler) *http.Cookie {
 type emptySettings struct{}
 
 func (emptySettings) GetSetting(string) (string, error) { return "", nil }
+
+// Without an active setup token, first-run setup over the API is refused
+// instead of being left open (the token could not be created, or setup was
+// already done when the orchestrator started).
+func TestSetupToken_NoTokenRefusesSetup(t *testing.T) {
+	srv, database := testServer(t)
+	srv.setupToken = nil
+	h := srv.Handler()
+
+	for _, tok := range []string{"", testSetupToken} {
+		w := doSetup(t, h, setupReq{remote: "127.0.0.1:5000", token: tok})
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("token %q: got %d, want 403: %s", tok, w.Code, w.Body.String())
+		}
+		var body map[string]string
+		_ = json.Unmarshal(w.Body.Bytes(), &body)
+		if body["code"] != "setup_token_unavailable" || !strings.Contains(body["error"], "nurproxy auth setup") {
+			t.Fatalf("token %q: unexpected body %v", tok, body)
+		}
+	}
+	if hash, _ := database.GetSetting("admin_password_hash"); hash != "" {
+		t.Fatal("refused setup must not store a password")
+	}
+	if st := authStatus(t, h, "127.0.0.1:5000", nil); st["setup_token_required"] != true {
+		t.Fatalf("auth status must still ask for a token: %v", st)
+	}
+}
+
+// An in-memory database has no data dir for the token file; the server still
+// guards setup with a token that only goes to the log.
+func TestSetupToken_InMemoryDatabaseStillHasToken(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(":memory:", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	srv := NewServer(database, "test")
+	if !srv.setupToken.active() {
+		t.Fatal("expected an active in-memory setup token")
+	}
+	if w := doSetup(t, srv.Handler(), setupReq{remote: "127.0.0.1:5000"}); w.Code != http.StatusForbidden {
+		t.Fatalf("setup without token: got %d, want 403", w.Code)
+	}
+}

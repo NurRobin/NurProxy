@@ -219,3 +219,33 @@ func TestHandlerWithoutBuild(t *testing.T) {
 		}
 	}
 }
+
+func TestHandlerFrameProtection(t *testing.T) {
+	h := newTestHandler(t)
+	tests := []struct {
+		path      string
+		wantFrame bool
+	}{
+		{"/", true},
+		{"/index.html", true},
+		{"/domains/12", true}, // SPA fallback
+		{"/assets/index-abc.js", false},
+		{"/favicon.svg", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.path, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest("GET", tt.path, nil))
+			if w.Code != 200 {
+				t.Fatalf("status %d", w.Code)
+			}
+			csp, xfo := w.Header().Get("Content-Security-Policy"), w.Header().Get("X-Frame-Options")
+			if tt.wantFrame && (csp != "frame-ancestors 'none'" || xfo != "DENY") {
+				t.Fatalf("CSP %q, X-Frame-Options %q", csp, xfo)
+			}
+			if !tt.wantFrame && (csp != "" || xfo != "") {
+				t.Fatalf("unexpected frame headers on %s: %q %q", tt.path, csp, xfo)
+			}
+		})
+	}
+}

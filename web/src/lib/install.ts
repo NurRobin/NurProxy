@@ -114,6 +114,9 @@ function sudoersCommand(cmd: string): Piece[] {
   const [bin, ...args] = fields;
   const absolute = bin.startsWith('/');
   if (!(absolute ? SUDOERS_ABS_BIN : SUDOERS_BARE_BIN).test(bin)) return [];
+  // sudoers matches arguments as fnmatch patterns: * ? [ ] ! would let the
+  // entry cover more commands than the one shown, so such a command gets none.
+  if (args.some((a) => /[*?[\]!]/.test(a))) return [];
   // sudoers reads , : = and \\ in arguments as its own syntax unless escaped.
   const rest = args.map((a) => ` ${a.replace(/[\\,:=]/g, '\\$&')}`).join('');
   return [absolute ? { text: bin } : { resolve: bin }, { text: rest }];
@@ -135,19 +138,50 @@ function shellWord(pieces: Piece[]): string {
   return out;
 }
 
+// The config roots the dashboard may hand out group write in, per proxy kind.
+// A config dir must be one of them or one level below (sites-available,
+// conf.d), so every managed directory's parent is a root the agent never gets
+// write access to, and nothing like /etc/sudoers.d can be named.
+const PERM_CONFIG_ROOTS: Record<string, string[]> = {
+  nginx: ['/etc/nginx'],
+  apache: ['/etc/apache2', '/etc/httpd'],
+  caddy: ['/etc/caddy'],
+};
+
+// permConfigDirAllowed reports whether the dashboard may hand out group write
+// for a proxy config directory of this kind. Anything else, including what an
+// agent reported, gets no permission block; the operator sets the host up by
+// hand. Caddy's whole directory is granted, so it has to be the root itself.
+export function permConfigDirAllowed(kind: string, configDir: string): boolean {
+  const dir = configDir.trim().replace(/\/+$/, '');
+  return (PERM_CONFIG_ROOTS[kind] ?? []).some((root) => {
+    if (dir === root) return true;
+    if (kind === 'caddy' || !dir.startsWith(`${root}/`)) return false;
+    const rest = dir.slice(root.length + 1);
+    return /^[A-Za-z0-9._+-]+$/.test(rest) && rest !== '.' && rest !== '..';
+  });
+}
+
 // existingPermBlock builds the shell commands that let an unprivileged agent
 // write its proxy config and run exactly the test + reload commands as root.
 // The sudoers line goes to a temp file first and is only installed when
 // `visudo -cf` accepts it, so a bad line can never break sudo on the host.
+// It runs in a subshell that stops before chgrp when a managed directory is a
+// symlink or resolves elsewhere, so the grant can never land on, say, /usr/sbin.
+// An empty string means no block can be offered (see permConfigDirAllowed).
 export function existingPermBlock(opts: { kind: string; configDir: string; testCmd: string; reloadCmd: string; user?: string }): string {
+  if (opts.configDir.trim() && !permConfigDirAllowed(opts.kind, opts.configDir)) return '';
   const user = opts.user?.trim() || DEFAULT_AGENT_USER;
   const dirs = existingManagedDirs(opts.kind, opts.configDir).map(shellQuote).join(' ');
   const cmds = [opts.testCmd, opts.reloadCmd].map(sudoersCommand).filter((c) => c.length > 0);
   const lines = [
+    '(',
+    'set -e',
     'sudo groupadd -f nurproxy',
     `sudo usermod -aG nurproxy ${shellQuote(user)}`,
     `sudo mkdir -p ${dirs}`,
-    `sudo chgrp nurproxy ${dirs}`,
+    `for d in ${dirs}; do if [ -L "$d" ] || [ "$(readlink -f -- "$d")" != "$d" ]; then echo "nurproxy: $d is a symlink or resolves elsewhere, stopping" >&2; exit 1; fi; done`,
+    `sudo chgrp -h nurproxy ${dirs}`,
     `sudo chmod g+ws ${dirs}`,
   ];
   // A user name or binary that sudoers would parse as its own syntax gets no
@@ -163,6 +197,7 @@ export function existingPermBlock(opts: { kind: string; configDir: string; testC
       'rm -f "$f"',
     );
   }
+  lines.push(')');
   return lines.join('\n');
 }
 
@@ -174,12 +209,27 @@ const DEFAULT_PROXY_BINARY: Record<string, string> = {
   caddy: '/usr/bin/caddy',
 };
 
+// The directories a detected binary may come from. Detection is reported by
+// the agent, and the binary ends up in a NOPASSWD sudoers entry, so a path the
+// agent could write itself (its data dir, /tmp, /opt) is never taken over.
+const TRUSTED_BINARY_DIRS = new Set(['/usr/sbin', '/usr/bin', '/sbin', '/bin', '/usr/local/sbin', '/usr/local/bin']);
+
+// trustedBinaryPath reports whether a path names a file directly inside one of
+// the TRUSTED_BINARY_DIRS, in canonical form and without sudoers syntax.
+export function trustedBinaryPath(path: string): boolean {
+  if (!SUDOERS_ABS_BIN.test(path)) return false;
+  const slash = path.lastIndexOf('/');
+  const name = path.slice(slash + 1);
+  return TRUSTED_BINARY_DIRS.has(path.slice(0, slash)) && name !== '' && name !== '.' && name !== '..';
+}
+
 // proxyBinary picks the absolute binary for a proxy kind: the detected one when
-// it is the binary the default commands call, else the distribution default.
+// it is the binary the default commands call and lives in a trusted system
+// directory, else the distribution default.
 export function proxyBinary(kind: string, detectedBinary?: string): string {
   const fallback = DEFAULT_PROXY_BINARY[kind] ?? kind;
   const detected = detectedBinary?.trim();
-  if (!detected || !detected.startsWith('/')) return fallback;
+  if (!detected || !trustedBinaryPath(detected)) return fallback;
   const name = detected.slice(detected.lastIndexOf('/') + 1);
   const wanted = fallback.slice(fallback.lastIndexOf('/') + 1);
   return name === wanted ? detected : fallback;

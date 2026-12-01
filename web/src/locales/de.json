@@ -324,6 +324,8 @@
       "failover_all_down": "Kein Agent mehr verfügbar",
       "grant_issued": "Freigabe für die Wiederherstellung erteilt",
       "logout_all": "Alle Sitzungen abgemeldet",
+      "audit_pruned": "Alte Aktivitätseinträge gelöscht",
+      "reset_password": "Admin-Passwort auf dem Host zurückgesetzt",
       "option_dropped": "Nicht unterstützte Option weggelassen",
       "planned": "Wiederherstellung geplant",
       "proxied_set": "Cloudflare-Proxy geändert",
@@ -854,6 +856,7 @@
     "needsAbsolutePath": "Vollständigen Pfad angeben, z. B. /usr/sbin/nginx -t.",
     "permsExplain": "Nimmt den Benutzer des Agents in die Gruppe nurproxy auf und gibt dieser Gruppe nur Schreibrechte auf die Verzeichnisse, die NurProxy verwaltet. Die sudoers-Zeile erlaubt genau den Test- und den Reload-Befehl und wird erst installiert, wenn visudo sie akzeptiert. apply gibt dieselben Befehle für diesen Host aus.",
     "permsRoot": "Der Agent läuft als root: Gruppe und sudoers sind nicht nötig.",
+    "permsUnsafeDir": "Für dieses Konfigurationsverzeichnis gibt es keinen Rechte-Block: NurProxy vergibt Gruppenschreibrechte nur unterhalb von /etc. Richte die Rechte auf dem Host selbst ein.",
     "prepareFailed": "Die Änderung konnte nicht vorbereitet werden.",
     "cmdBinary": "Binärdatei / systemd",
     "cmdDocker": "Docker",
@@ -2623,6 +2626,8 @@
       "revoke_api_key": "API-Schlüssel widerrufen",
       "change_password": "Passwort geändert",
       "logout_all": "Alle Sitzungen abgemeldet",
+      "audit_pruned": "Alte Aktivitätseinträge gelöscht",
+      "reset_password": "Admin-Passwort auf dem Host zurückgesetzt",
       "webhook_test": "Testbenachrichtigung gesendet",
       "certificate": {
         "deleted": "{{name}}: Zertifikat gelöscht"
