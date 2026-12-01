@@ -3,6 +3,11 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # nightly.yml dispatches this workflow on a nightly tag ref (a tag pushed
+  # with GITHUB_TOKEN does not fire the push trigger). Running the same file
+  # keeps the signing identity release.yml@refs/tags/v<version> that agent
+  # self-update verifies.
+  workflow_dispatch:
 
 permissions:
   contents: write      # create the release, upload assets
@@ -20,6 +25,8 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    # A dispatch on a branch ref would sign and publish an untagged build.
+    if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
@@ -64,14 +71,27 @@ jobs:
         uses: docker/setup-qemu-action@v4
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+      - name: Release arguments
+        id: args
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # Nightlies ship no container images: GHCR would keep one per night.
+          case "$TAG" in
+            *-nightly.*) echo "args=release --clean --skip=docker" >> "$GITHUB_OUTPUT" ;;
+            *)           echo "args=release --clean" >> "$GITHUB_OUTPUT" ;;
+          esac
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:
           distribution: goreleaser
           version: '~> v2'
-          args: release --clean
+          args: ${{ steps.args.outputs.args }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # A nightly tag can sit on the same commit as another tag; release
+          # exactly the tag this run was started for.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
           # Optional publishing channels. Each stays inert (skip_upload) until
           # its secret is set, so releases never fail for a missing one.
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
