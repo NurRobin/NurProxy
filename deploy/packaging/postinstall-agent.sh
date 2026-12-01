@@ -97,7 +97,60 @@ if command -v systemctl >/dev/null 2>&1; then
   fi
 fi
 
-echo "NurProxy agent installed. Finish setup with:"
-echo "  sudo nurproxy-agent setup"
-echo
-echo "That asks for the orchestrator URL and this agent's FQDN, then starts the service."
+# package_upgrade reads the postinst arguments: deb passes "configure
+# <old-version>" (no old version on a fresh install), rpm the number of
+# installed copies (1 on a fresh install, 2 during an upgrade).
+package_upgrade() {
+  case "${1:-}" in
+    configure)
+      if [ -n "${2:-}" ]; then
+        return 0
+      fi
+      ;;
+    [0-9]*)
+      if [ "$1" -gt 1 ]; then
+        return 0
+      fi
+      ;;
+  esac
+  return 1
+}
+
+# agent_configured reports whether `nurproxy-agent setup` (or the operator)
+# filled in the orchestrator URL; the packaged example keeps a placeholder.
+agent_configured() {
+  if [ ! -f "$1" ]; then
+    return 1
+  fi
+  orchestrator=$(sed -n 's/^NP_ORCHESTRATOR=//p' "$1" | tail -n 1)
+  orchestrator=${orchestrator#\"}
+  orchestrator=${orchestrator%\"}
+  [ -n "$orchestrator" ] && [ "$orchestrator" != "https://your-dashboard-url" ]
+}
+
+# print_completion_message ENV_FILE VERSION WAS_ACTIVE POSTINST_ARGS...
+print_completion_message() {
+  env_file=$1
+  new_version=$2
+  was_active=$3
+  shift 3
+  if package_upgrade "$@" && agent_configured "$env_file"; then
+    upgraded="nurproxy-agent upgraded"
+    if [ -n "$new_version" ]; then
+      upgraded="$upgraded to $new_version"
+    fi
+    if [ "$was_active" -eq 1 ]; then
+      echo "$upgraded, service restarted."
+    else
+      echo "$upgraded. The service was not running; start it with: sudo systemctl start nurproxy-agent"
+    fi
+    return 0
+  fi
+  echo "NurProxy agent installed. Finish setup with:"
+  echo "  sudo nurproxy-agent setup"
+  echo
+  echo "That asks for the orchestrator URL and this agent's FQDN, then starts the service."
+}
+
+installed_version=$(/usr/bin/nurproxy-agent -version 2>/dev/null | awk '{print $2}') || installed_version=
+print_completion_message /etc/nurproxy-agent/agent.env "$installed_version" "$agent_was_active" "$@"
