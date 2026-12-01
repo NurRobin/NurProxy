@@ -854,6 +854,7 @@
     "needsAbsolutePath": "Vollständigen Pfad angeben, z. B. /usr/sbin/nginx -t.",
     "permsExplain": "Nimmt den Benutzer des Agents in die Gruppe nurproxy auf und gibt dieser Gruppe nur Schreibrechte auf die Verzeichnisse, die NurProxy verwaltet. Die sudoers-Zeile erlaubt genau den Test- und den Reload-Befehl und wird erst installiert, wenn visudo sie akzeptiert. apply gibt dieselben Befehle für diesen Host aus.",
     "permsRoot": "Der Agent läuft als root: Gruppe und sudoers sind nicht nötig.",
+    "permsUnsafeDir": "Für dieses Konfigurationsverzeichnis gibt es keinen Rechte-Block: NurProxy vergibt Gruppenschreibrechte nur unterhalb von /etc. Richte die Rechte auf dem Host selbst ein.",
     "prepareFailed": "Die Änderung konnte nicht vorbereitet werden.",
     "cmdBinary": "Binärdatei / systemd",
     "cmdDocker": "Docker",

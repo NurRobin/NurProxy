@@ -854,6 +854,7 @@
     "needsAbsolutePath": "Use the full path, e.g. /usr/sbin/nginx -t.",
     "permsExplain": "Adds the agent’s user to the group nurproxy and lets that group write only the directories NurProxy manages. The sudoers line allows exactly the test and reload commands and is only installed after visudo accepts it. Running apply prints the same commands for this host.",
     "permsRoot": "The agent runs as root: no group or sudoers grant needed.",
+    "permsUnsafeDir": "No permission block for this config directory: NurProxy only grants group write below /etc. Set up the permissions on the host yourself.",
     "prepareFailed": "Couldn’t prepare the change.",
     "cmdBinary": "Binary / systemd",
     "cmdDocker": "Docker",
