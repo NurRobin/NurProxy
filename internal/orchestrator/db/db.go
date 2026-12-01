@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -69,6 +70,9 @@ func open(dbPath string, cryptoKey []byte, openPool func(dsn string) (*sql.DB, e
 	// database stays consistent; a power loss (not a process crash) can only lose
 	// the newest commits, which Flush and the flush loop bound to flushInterval.
 	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)", dbPath)
+	if err := initNewFile(dbPath, openPool); err != nil {
+		return nil, err
+	}
 	sqlDB, err := openPool(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
@@ -131,6 +135,29 @@ func open(dbPath string, cryptoKey []byte, openPool func(dsn string) (*sql.DB, e
 		go d.flushLoop()
 	}
 	return d, nil
+}
+
+// initNewFile gives a new, empty database file incremental auto_vacuum. It has
+// to be set before journal_mode writes the file header, and only once: on an
+// existing database the pragma writes the header, so as a per-connection DSN
+// pragma every new pool connection would take the write lock. An existing
+// database switches with its next VACUUM (VacuumIfSparse, nurproxy db vacuum).
+func initNewFile(dbPath string, openPool func(dsn string) (*sql.DB, error)) error {
+	if isInMemory(dbPath) {
+		return nil
+	}
+	if info, err := os.Stat(dbPath); err == nil && info.Size() > 0 {
+		return nil
+	}
+	conn, err := openPool(fmt.Sprintf("file:%s?_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)", dbPath))
+	if err != nil {
+		return fmt.Errorf("creating database: %w", err)
+	}
+	defer conn.Close()
+	if err := conn.Ping(); err != nil {
+		return fmt.Errorf("creating database: %w", err)
+	}
+	return nil
 }
 
 // Flush makes every write committed so far durable. Under synchronous=NORMAL a

@@ -370,6 +370,7 @@ var writableSettings = map[string]settingRule{
 	"route_resync_interval":   intRule(0, 86400, "seconds"),
 	"agent_offline_timeout":   intRule(10, 86400, "seconds"),
 	"session_expiry_hours":    intRule(1, 8760, "hours"),
+	db.AuditRetentionSetting:  auditRetentionRule,
 	"failover_grace":          failoverRule("failover_grace"),
 	"failover_failback_delay": failoverRule("failover_failback_delay"),
 	"failover_settle":         failoverRule("failover_settle"),
@@ -405,6 +406,15 @@ func intRule(min, max int, unit string) settingRule {
 		}
 		return strconv.Itoa(n), nil
 	}
+}
+
+// auditRetentionRule takes 0 (keep every entry) or 7 to 3650 days.
+func auditRetentionRule(value string) (string, error) {
+	v := strings.TrimSpace(value)
+	if n, err := strconv.Atoi(v); err == nil && (n == 0 || (n >= 7 && n <= 3650)) {
+		return strconv.Itoa(n), nil
+	}
+	return "", fmt.Errorf("must be 0 (keep everything) or a whole number of days between 7 and 3650")
 }
 
 // failoverRule reuses the failover package's own setting checks.

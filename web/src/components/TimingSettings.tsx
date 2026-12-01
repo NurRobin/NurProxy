@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { ChevronRight } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { serverErrorText } from '../lib/server-errors';
-import { effectiveSetting, failoverAfter, followStored, failoverTimingsShown, secondsValid, SECONDS_RANGE, sessionChoices } from '../lib/settings-timing';
+import { effectiveSetting, failoverAfter, followStored, failoverTimingsShown, retentionChoices, secondsValid, SECONDS_RANGE, sessionChoices } from '../lib/settings-timing';
 import { Checkbox, Field, Input, Select } from './Field';
 import SettingsSection, { FieldError, SaveFooter } from './SettingsSection';
 import { useToast } from './toast-context';
@@ -76,6 +76,56 @@ export function SessionSection({ id, stored, defaults, onSaved, onDirtyChange, a
       <Field label={t('settings.session.label')} htmlFor="session-hours" className="max-w-xs">
         <Select id="session-hours" value={value} onChange={(e) => { setValue(e.target.value); setError(''); }} aria-invalid={!!error} className="w-40">
           {sessionChoices(Number(saved)).map((h) => <option key={h} value={String(h)}>{label(h)}</option>)}
+        </Select>
+        <FieldError>{error}</FieldError>
+      </Field>
+    </SettingsSection>
+  );
+}
+
+/**
+ * "Activity log": how long audit entries are kept. Shown only when the
+ * orchestrator says what the value is right now (it has retention).
+ */
+export function AuditRetentionSection({ id, stored, defaults, onSaved, onDirtyChange }: TimingProps & { id: string }) {
+  const { t } = useTranslation();
+  const toast = useToast();
+  const saved = effectiveSetting('audit_retention_days', stored, defaults);
+  const [value, setValue] = useState(saved ?? '');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [seen, setSeen] = useState(saved);
+  if (seen !== saved) {
+    setSeen(saved);
+    if (value === (seen ?? '')) setValue(saved ?? '');
+  }
+  const dirty = saved !== undefined && value !== saved;
+  useDirty(dirty, onDirtyChange);
+
+  if (saved === undefined) return null;
+
+  async function save() {
+    setSaving(true); setError('');
+    try {
+      await api.updateSetting('audit_retention_days', value);
+      onSaved({ audit_retention_days: value });
+      toast.success(t('settings.auditRetention.saved'));
+    } catch (err) {
+      const refused = fieldError(err);
+      if (refused) setError(serverErrorText(t, refused.message));
+      else toast.error(serverErrorText(t, err, t('settings.saveFailedGeneric')));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <SettingsSection id={id} title={t('settings.auditRetention.title')} footer={<SaveFooter dirty={dirty} saving={saving} onSave={save} />}>
+      <Field label={t('settings.auditRetention.label')} htmlFor="audit-retention" hint={error ? undefined : t('settings.auditRetention.hint')} className="max-w-md">
+        <Select id="audit-retention" value={value} onChange={(e) => { setValue(e.target.value); setError(''); }} aria-invalid={!!error} className="w-40">
+          {retentionChoices(Number(saved)).map((d) => (
+            <option key={d} value={String(d)}>{d === 0 ? t('settings.auditRetention.unlimited') : t('settings.session.days', { count: d })}</option>
+          ))}
         </Select>
         <FieldError>{error}</FieldError>
       </Field>

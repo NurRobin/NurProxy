@@ -19,9 +19,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configuration only (see Changed). To start carefully, set
   `nurproxy settings set route_resync_interval 300` and raise it later; 0
   restores the push on every cycle at any time.
+- Migration 48 deletes old activity log entries on the first start, whatever
+  their age: every routine "managed apply" grant and success, and repeated
+  "config could not be applied" entries down to the first and last per
+  config and error text. It also keeps only the newest 32 root helper apply
+  records per agent. If more than half of the database is then free, the
+  orchestrator rebuilds the file once (needs free disk space of about the
+  database size; in a test with 400 000 entries it took well under a second
+  and shrank 85 MB to 9 MB). Take a backup before upgrading
+  (`nurproxy backup`) if you want to keep the old entries.
+- From then on the activity log keeps 90 days. Set
+  `audit_retention_days` to 0 (or pick "Unlimited" under Settings → Activity
+  log) to keep everything.
 
 ### Added
 
+- Activity log retention: entries older than `audit_retention_days`
+  (default 90, 7 to 3650, 0 keeps everything) are deleted once a day, except
+  the newest entry each object's name and each backend's state is read from.
+  Settings → Activity log offers 30, 90, 180, 365 days or unlimited.
+- `nurproxy db vacuum` gives the space of deleted rows back to the file
+  system. The orchestrator does this by itself at start when more than half
+  of a database larger than 16 MB is free, and a little after each daily
+  cleanup.
 - A backend that stays unreachable for 60 seconds is an event on its server
   (`backend_down`, an error in the activity log), and `backend_recovered`
   follows once it has answered for 60 seconds. Short interruptions write
@@ -55,6 +75,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A root helper apply that found the host already matching is no longer
+  written to the activity log, nor is the grant for it; changes, rollbacks
+  and failures still are. At most 32 apply records per agent are kept
+  (was 256, about 35 kB each).
+- The activity log has indexes for its time order and per-object lookups, so
+  the Activity page and the Overview no longer sort the whole table on every
+  load.
 - The orchestrator no longer sends every agent its full configuration on
   every reconcile cycle. An agent reports in its heartbeat which version it
   applied and whether certificate or config files went missing on its host;

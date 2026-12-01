@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/failover"
 	"github.com/NurRobin/NurProxy/internal/shared/auth"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
@@ -579,6 +580,7 @@ func settingDefaults() map[string]string {
 	return map[string]string{
 		"agent_offline_timeout":   secs(failover.DefaultOfflineTimeout),
 		"session_expiry_hours":    strconv.Itoa(int(defaultSessionDuration / time.Hour)),
+		db.AuditRetentionSetting:  strconv.Itoa(db.DefaultAuditRetentionDays),
 		"failover_grace":          secs(failover.DefaultGrace),
 		"failover_failback":       strconv.FormatBool(failover.DefaultFailback),
 		"failover_failback_delay": secs(failover.DefaultFailbackDelay),
