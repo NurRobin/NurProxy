@@ -1318,30 +1318,57 @@ func isHTTPStatus(err error, status int) bool {
 func apiKeyList(c *client) (raw []byte, human string, err error) {
 	raw, keys, err := listAPIKeys(c)
 	if errors.Is(err, errNoNamedKeys) {
-		raw, err = c.get(legacyAPIKeyPath)
-		if err != nil {
-			return nil, "", err
-		}
-		return raw, prettyJSON(raw), nil
+		return legacyAPIKeyList(c)
 	}
 	if err != nil {
 		return nil, "", err
 	}
 	if len(keys) == 0 {
-		return raw, "No API keys. Create one with: nurproxy apikey create", nil
+		return raw, noAPIKeys, nil
 	}
-	var b strings.Builder
-	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "NAME\tKEY\tCREATED\tLAST USED")
+	rows := make([][]string, 0, len(keys))
 	for _, k := range keys {
 		used := "never"
 		if k.LastUsedAt != nil {
 			used = k.LastUsedAt.Local().Format("2006-01-02 15:04")
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", k.Name, k.Hint, k.CreatedAt.Local().Format("2006-01-02 15:04"), used)
+		rows = append(rows, []string{k.Name, k.Hint, k.CreatedAt.Local().Format("2006-01-02 15:04"), used})
+	}
+	return raw, apiKeyTable(rows), nil
+}
+
+const noAPIKeys = "No API keys. Create one with: nurproxy apikey create"
+
+// legacyAPIKeyList shows the single key of an orchestrator without named keys
+// (0.6 and older) in the same table; --json keeps that endpoint's shape. It
+// does not report when the key was created or last used.
+func legacyAPIKeyList(c *client) (raw []byte, human string, err error) {
+	raw, err = c.get(legacyAPIKeyPath)
+	if err != nil {
+		return nil, "", err
+	}
+	var key struct {
+		Exists bool   `json:"exists"`
+		Masked string `json:"masked"`
+	}
+	if err := json.Unmarshal(raw, &key); err != nil {
+		return nil, "", fmt.Errorf("reading the key: %w", err)
+	}
+	if !key.Exists {
+		return raw, noAPIKeys, nil
+	}
+	return raw, apiKeyTable([][]string{{defaultAPIKeyName, dash(key.Masked), "-", "-"}}), nil
+}
+
+func apiKeyTable(rows [][]string) string {
+	var b strings.Builder
+	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "NAME\tKEY\tCREATED\tLAST USED")
+	for _, r := range rows {
+		_, _ = fmt.Fprintln(tw, strings.Join(r, "\t"))
 	}
 	_ = tw.Flush()
-	return raw, strings.TrimRight(b.String(), "\n"), nil
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // apiKeyShow reports the "default" key in the shape "apikey show --json" has
@@ -1483,7 +1510,7 @@ func cmdAuth(args []string) {
 		cmdResetPassword(rest)
 
 	default:
-		usage("auth", "setup [--setup-token T | --data-dir DIR]   first-run admin password; the token is read from <data-dir>/setup-token when left out", "status", "reset-password [--data-dir DIR]   on the orchestrator host: set a new admin password")
+		usage("auth", "setup [--setup-token T | --data-dir DIR]   first-run admin password; the token is read from <data-dir>/setup-token when left out", "status", "reset-password [--data-dir DIR] [--password-stdin]   on the orchestrator host: set a new admin password (asked for when no flag is given)")
 	}
 }
 

@@ -166,7 +166,7 @@ these run on every push/PR.
   `-tags=integration` tests cover it against `httpd:alpine`).
 
 ## Conventions
-- Go 1.25+, standard library preferred
+- Go 1.26+, standard library preferred
 - Table-driven tests, `_test.go` beside source
 - No test frameworks — use `testing` package only
 - Conventional commits: `feat:`, `fix:`, `chore:`, `docs:`, `test:`

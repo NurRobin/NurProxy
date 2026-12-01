@@ -2,8 +2,10 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/NurRobin/NurProxy/internal/shared/crypto"
@@ -400,5 +402,41 @@ func TestSchemaVersion_readOnly(t *testing.T) {
 	}
 	if current != len(migrations) || target != len(migrations) {
 		t.Errorf("SchemaVersion = (%d, %d), want (%d, %d)", current, target, len(migrations), len(migrations))
+	}
+}
+
+// A database migrated by a newer NurProxy is refused at Open with a message
+// that names the way back (a backup), and is left untouched.
+func TestOpenRefusesNewerSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nurproxy.db")
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := Open(path, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := len(migrations) + 1
+	if _, err := d.sql.Exec("INSERT INTO schema_version (version) VALUES (?)", newer); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = Open(path, key)
+	var tooNew *SchemaTooNewError
+	if !errors.As(err, &tooNew) {
+		t.Fatalf("Open = %v, want SchemaTooNewError", err)
+	}
+	if tooNew.Current != newer || tooNew.Known != len(migrations) {
+		t.Fatalf("error carries %d/%d, want %d/%d", tooNew.Current, tooNew.Known, newer, len(migrations))
+	}
+	if !strings.Contains(err.Error(), "backup") {
+		t.Fatalf("error does not name the backup: %v", err)
+	}
+	if current, _, err := SchemaVersion(path); err != nil || current != newer {
+		t.Fatalf("schema version after refusal = %d, %v; want %d", current, err, newer)
 	}
 }

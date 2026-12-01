@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { adoptZonePreselection, agentInstallCommand, agentInstallInvalid, existingManagedDirs, existingPermBlock, firstLabel, fqdnInZone, fqdnTaken, localHostname, proxyBinary, shellQuote } from '../src/lib/install.ts';
+import { adoptZonePreselection, agentInstallCommand, agentInstallInvalid, existingManagedDirs, existingPermBlock, firstLabel, fqdnInZone, fqdnTaken, localHostname, permConfigDirAllowed, proxyBinary, shellQuote, trustedBinaryPath } from '../src/lib/install.ts';
 
 test('existingManagedDirs mirrors the agent layouts and never returns the whole config root', () => {
   const cases: [string, string, string[]][] = [
@@ -34,7 +34,7 @@ test('existingPermBlock resolves bare binaries on the host and drops a leading s
 test('existingPermBlock without commands only grants the directories', () => {
   const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx/conf.d', testCmd: '', reloadCmd: ' ' });
   assert.doesNotMatch(block, /sudoers/);
-  assert.match(block, /sudo chgrp nurproxy \/etc\/nginx\/conf.d$/m);
+  assert.match(block, /sudo chgrp -h nurproxy \/etc\/nginx\/conf.d$/m);
 });
 
 test('proxyBinary prefers the detected path only when it is the same binary', () => {
@@ -120,11 +120,6 @@ test('existingPermBlock escapes what sudoers reads as its own syntax in argument
   assert.ok(block.includes('-c /etc/nginx/a\\=b\\,c.conf'), block);
 });
 
-test('existingPermBlock quotes a config directory with a space', () => {
-  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/my nginx/conf.d', testCmd: '', reloadCmd: '' });
-  assert.match(block, /^sudo chgrp nurproxy '\/etc\/my nginx\/conf.d'$/m);
-});
-
 test('agentInstallCommand quotes what was typed and keeps the placeholders bare', () => {
   assert.match(agentInstallCommand('https://np.example.com', 'edge1.example.com'), /--orchestrator https:\/\/np\.example\.com \\\n {2}--fqdn edge1\.example\.com$/);
   assert.match(agentInstallCommand('https://np.example.com', 'edge1; reboot'), /--fqdn 'edge1; reboot'$/);
@@ -157,6 +152,56 @@ test('existingPermBlock writes no sudoers line for a user or binary sudoers woul
   for (const c of cases) {
     const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: c.testCmd, reloadCmd: '', user: c.user });
     assert.ok(!block.includes('printf'), JSON.stringify(c));
-    assert.match(block, /^sudo chgrp nurproxy /m);
+    assert.match(block, /^sudo chgrp -h nurproxy /m);
   }
+});
+
+test('proxyBinary takes a detected binary only from a system directory', () => {
+  assert.equal(proxyBinary('nginx', '/var/lib/nurproxy-agent/bin/nginx'), '/usr/sbin/nginx');
+  assert.equal(proxyBinary('nginx', '/tmp/nginx'), '/usr/sbin/nginx');
+  assert.equal(proxyBinary('nginx', '/usr/sbin/../../tmp/nginx'), '/usr/sbin/nginx');
+  assert.equal(proxyBinary('nginx', '/usr/sbin/x/nginx'), '/usr/sbin/nginx');
+  assert.equal(proxyBinary('nginx', '/usr/bin/nginx'), '/usr/bin/nginx');
+  assert.equal(proxyBinary('apache', '/usr/local/sbin/apachectl'), '/usr/local/sbin/apachectl');
+  assert.equal(trustedBinaryPath('/sbin/nginx'), true);
+  assert.equal(trustedBinaryPath('/opt/nginx/sbin/nginx'), false);
+  assert.equal(trustedBinaryPath('/usr/sbin/'), false);
+});
+
+test('existingPermBlock writes no sudoers line for glob characters in arguments', () => {
+  for (const arg of ['*', '-c /etc/nginx/*.conf', '-t?', '[a]', '!x']) {
+    const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: `/usr/sbin/nginx ${arg}`, reloadCmd: '', user: 'nurproxy' });
+    assert.ok(!block.includes('printf'), arg);
+  }
+});
+
+test('existingPermBlock stops before chgrp when a managed directory is a symlink', () => {
+  const lines = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: '', reloadCmd: '' }).split('\n');
+  assert.equal(lines[0], '(');
+  assert.equal(lines[1], 'set -e');
+  assert.equal(lines[lines.length - 1], ')');
+  const check = lines.findIndex((l) => l.includes('[ -L "$d" ]'));
+  const chgrp = lines.findIndex((l) => l.startsWith('sudo chgrp'));
+  assert.ok(check > 0 && check < chgrp, lines.join('\n'));
+  assert.match(lines[check], /readlink -f -- "\$d"/);
+  assert.match(lines[check], /exit 1/);
+  assert.ok(lines.every((l) => !/chgrp(?! -h)/.test(l) || !l.startsWith('sudo')), 'chgrp must not follow symlinks');
+});
+
+test('existingPermBlock offers nothing for a config directory outside the proxy roots', () => {
+  const refused: [string, string][] = [
+    ['nginx', '/usr/sbin'], ['nginx', '/etc'], ['nginx', '/etc/'], ['nginx', '/etc/../usr/sbin'],
+    ['nginx', '/etc/nginx/../sudoers.d'], ['nginx', '/var/lib/nurproxy-agent/nginx'], ['nginx', '/etc//nginx'],
+    ['nginx', 'etc/nginx'], ['nginx', '/etc/nginx/sites-available/x'], ['nginx', '/etc/apache2'],
+    ['caddy', '/etc/sudoers.d'], ['caddy', '/etc/caddy/sub'], ['apache', '/etc/profile.d'], ['nginx', '/etc/my nginx/conf.d'],
+  ];
+  for (const [kind, dir] of refused) {
+    assert.equal(permConfigDirAllowed(kind, dir), false, `${kind} ${dir}`);
+    assert.equal(existingPermBlock({ kind, configDir: dir, testCmd: '/usr/sbin/nginx -t', reloadCmd: '' }), '', `${kind} ${dir}`);
+  }
+  const allowed: [string, string][] = [
+    ['nginx', '/etc/nginx'], ['nginx', '/etc/nginx/'], ['nginx', '/etc/nginx/conf.d'], ['nginx', '/etc/nginx/sites-available'],
+    ['apache', '/etc/httpd/conf.d'], ['apache', '/etc/apache2'], ['caddy', '/etc/caddy'],
+  ];
+  for (const [kind, dir] of allowed) assert.equal(permConfigDirAllowed(kind, dir), true, `${kind} ${dir}`);
 });

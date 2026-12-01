@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
 // AuditRetentionSetting names the setting with the audit retention in days.
@@ -41,8 +43,16 @@ func (d *DB) AuditRetentionDays() int {
 // auditKeepSQL selects the entries that outlive the retention because code
 // still reads them: the newest backend_down/backend_recovered per server and
 // backend (LastBackendEvent), and the newest name-carrying entry per object,
-// from which ResolveAuditEntities names deleted objects.
+// from which ResolveAuditEntities names deleted objects. Security events are
+// never pruned: everything recorded about the admin account (setup,
+// change_password, reset_password, logout_all, generate_api_key,
+// revoke_api_key), every change of the retention itself, and the record of
+// each pruning run, so shortening the retention cannot erase the trail.
 const auditKeepSQL = `
+	SELECT id FROM audit_log
+		WHERE (entity_type = 'system' AND (entity_id IN ('admin', '` + auditPruneEntityID + `') OR action = 'setup'))
+			OR (entity_type = 'setting' AND entity_id = '` + AuditRetentionSetting + `')
+	UNION
 	SELECT MAX(id) FROM audit_log
 		WHERE entity_type = 'server' AND action IN ('backend_down', 'backend_recovered')
 		GROUP BY entity_id, action, substr(details, 1, instr(details, ' '))
@@ -158,6 +168,7 @@ func (d *DB) retainAuditOnce(ctx context.Context, now time.Time) {
 	}
 	start := time.Now()
 	n, err := d.PruneAuditLog(ctx, now.AddDate(0, 0, -days))
+	d.auditPruneRun(n, days, err)
 	if err != nil {
 		log.Printf("audit retention: %v (deleted %d entries)", err, n)
 		return
@@ -167,6 +178,34 @@ func (d *DB) retainAuditOnce(ctx context.Context, now time.Time) {
 	}
 	if _, err := d.sql.ExecContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", incrementalVacuumPages)); err != nil {
 		log.Printf("audit retention: incremental vacuum: %v", err)
+	}
+}
+
+// auditPruneEntityID and auditPruneAction mark the entry each pruning run
+// that deleted something leaves behind. auditKeepSQL never prunes them.
+const (
+	auditPruneEntityID = "audit_log"
+	auditPruneAction   = "audit_pruned"
+)
+
+// auditPruneRun records a pruning run that deleted entries, with how many.
+func (d *DB) auditPruneRun(deleted, days int, runErr error) {
+	if deleted == 0 {
+		return
+	}
+	details := fmt.Sprintf("deleted %d audit entries older than %d days", deleted, days)
+	if runErr != nil {
+		details += " (run stopped early: " + runErr.Error() + ")"
+	}
+	if err := d.InsertAuditLog(&models.AuditLogEntry{
+		EntityType: "system",
+		EntityID:   auditPruneEntityID,
+		Action:     auditPruneAction,
+		Actor:      "system",
+		Source:     models.AuditSourceSystem,
+		Details:    details,
+	}); err != nil {
+		log.Printf("audit retention: recording the run: %v", err)
 	}
 }
 

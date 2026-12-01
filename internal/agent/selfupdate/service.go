@@ -69,11 +69,16 @@ func (s systemdService) Name() string { return "systemd" }
 
 // Restart restarts the agent unit and, if it is running, the root helper: the
 // helper is started from the same binary and refuses an agent whose build
-// differs from its own.
+// differs from its own. The helper's units are reset first: a helper that
+// exits when idle can leave its service or socket in the failed state, and a
+// failed socket would no longer start the new helper on demand. Both calls
+// are best effort; a host without the helper has neither unit.
 func (s systemdService) Restart(ctx context.Context) error {
 	if err := s.run(ctx, "systemctl", "restart", s.unit); err != nil {
 		return err
 	}
+	socket := strings.TrimSuffix(s.helper, ".service") + ".socket"
+	_ = s.run(ctx, "systemctl", "reset-failed", s.helper, socket)
 	_ = s.run(ctx, "systemctl", "try-restart", s.helper)
 	return nil
 }

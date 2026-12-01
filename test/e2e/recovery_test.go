@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -31,7 +32,7 @@ const (
 func TestE2ERecoveryControlPlane(t *testing.T) {
 	base, database, cleanup := setupRecoveryOrchestrator(t)
 	defer cleanup()
-	cookie := setupRecoveryAdmin(t, base)
+	cookie := setupRecoveryAdmin(t, base, database)
 	createRecoveryAgent(t, database)
 
 	stream := openRecoveryStream(t, base)
@@ -120,7 +121,7 @@ func setupRecoveryOrchestrator(t *testing.T) (string, *db.DB, func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	database, err := db.Open(":memory:", key)
+	database, err := db.Open(filepath.Join(t.TempDir(), "nurproxy.db"), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,9 +131,9 @@ func setupRecoveryOrchestrator(t *testing.T) (string, *db.DB, func()) {
 	return ts.URL, database, func() { ts.Close(); database.Close() }
 }
 
-func setupRecoveryAdmin(t *testing.T, base string) *http.Cookie {
+func setupRecoveryAdmin(t *testing.T, base string, database *db.DB) *http.Cookie {
 	t.Helper()
-	resp := httpDo(t, http.MethodPost, base+"/api/v1/auth/setup", map[string]string{"password": "recovery-e2e-password"}, nil)
+	resp := httpDo(t, http.MethodPost, base+"/api/v1/auth/setup", map[string]string{"password": "recovery-e2e-password", "setup_token": setupToken(t, database)}, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("setup = %d: %s", resp.StatusCode, readBody(t, resp))
 	}

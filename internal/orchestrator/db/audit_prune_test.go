@@ -179,10 +179,64 @@ func TestRetainAuditOnceSetting(t *testing.T) {
 				{"domain", "1", "status_change", "recent", now.AddDate(0, 0, -30).Format(time.RFC3339)},
 			})
 			d.retainAuditOnce(context.Background(), now)
-			if got := len(remainingAudit(t, d)); got != tc.left {
-				t.Errorf("%d rows left, want %d", got, tc.left)
+			left := 0
+			for k := range remainingAudit(t, d) {
+				if strings.HasPrefix(k, "domain/") {
+					left++
+				}
+			}
+			if left != tc.left {
+				t.Errorf("%d rows left, want %d", left, tc.left)
 			}
 		})
+	}
+}
+
+func TestRetentionKeepsSecurityEventsAndRecordsRuns(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	old := now.AddDate(0, 0, -400).Format(time.RFC3339)
+	d := testDB(t)
+	insertAuditRows(t, d, []auditRow{
+		{"system", "setup", "setup", "first-run", old},
+		{"system", "admin", "change_password", "", old},
+		{"system", "admin", "reset_password", "", old},
+		{"system", "admin", "generate_api_key", "name: ci", old},
+		{"system", "admin", "revoke_api_key", "name: ci", old},
+		{"system", "admin", "logout_all", "", old},
+		{"setting", AuditRetentionSetting, "update", "7", old},
+		{"setting", AuditRetentionSetting, "update", "30", old},
+		{"setting", "session_expiry_hours", "update", "", old},
+		{"system", "webhook", "webhook_test", "", old},
+		{"domain", "1", "status_change", "old", old},
+	})
+	d.retainAuditOnce(context.Background(), now)
+	got := remainingAudit(t, d)
+	for _, k := range []string{
+		"system/setup/setup/first-run", "system/admin/change_password/", "system/admin/reset_password/",
+		"system/admin/generate_api_key/name: ci", "system/admin/revoke_api_key/name: ci", "system/admin/logout_all/",
+		"setting/audit_retention_days/update/7", "setting/audit_retention_days/update/30",
+		"system/audit_log/audit_pruned/deleted 3 audit entries older than 90 days",
+	} {
+		if !got[k] {
+			t.Errorf("missing %q; left: %v", k, got)
+		}
+	}
+	for _, k := range []string{"setting/session_expiry_hours/update/", "system/webhook/webhook_test/", "domain/1/status_change/old"} {
+		if got[k] {
+			t.Errorf("%q should have been pruned", k)
+		}
+	}
+
+	// A run record outlives later runs, and a run that deletes nothing leaves no record.
+	d.retainAuditOnce(context.Background(), now.AddDate(1, 0, 0))
+	runs := 0
+	for k := range remainingAudit(t, d) {
+		if strings.HasPrefix(k, "system/audit_log/audit_pruned/") {
+			runs++
+		}
+	}
+	if runs != 1 {
+		t.Errorf("%d run records, want 1", runs)
 	}
 }
 

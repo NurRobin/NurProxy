@@ -24,19 +24,21 @@ sudo cat /var/lib/nurproxy/setup-token     # or: journalctl -u nurproxy | grep "
 docker logs nurproxy 2>&1 | grep "setup token"
 ```
 
-**Why there is no exception for localhost.** Earlier builds skipped the token
-for requests from `127.0.0.1` that carried no forwarding header. A reverse
-proxy, tunnel or port forward on the same host also connects from `127.0.0.1`,
-and many send no such header (nginx `proxy_pass` without `proxy_set_header`,
-HAProxy without `option forwardfor`, `socat`, `ssh -R`). Behind one of those,
-anyone who reached the public address first could have set the admin password.
-The orchestrator cannot tell such a proxy from a local browser, so the proof of
-being on the host is now the token file, which only someone with access to the
-data directory can read.
+**Why there is no exception for localhost.** A reverse proxy, tunnel or port
+forward on the same host connects from `127.0.0.1` too, and many send no
+forwarding header (nginx `proxy_pass` without `proxy_set_header`, HAProxy
+without `option forwardfor`, `socat`, `ssh -R`). Behind one of those, anyone who
+reached the public address first could set the admin password. The orchestrator
+cannot tell such a proxy from a local browser, so the proof of being on the
+host is the token file, which only someone with access to the data directory
+can read.
 
 `GET /api/v1/auth/status` reports `setup_token_required`; `POST /api/v1/auth/setup`
 takes it as `setup_token` and answers 403 with `code` `setup_token_required` or
-`setup_token_invalid` when it is missing or wrong.
+`setup_token_invalid` when it is missing or wrong, and `setup_token_unavailable`
+when the orchestrator holds no token at all (it could not create one). Setup is
+then refused rather than left open: restart the orchestrator so it writes a new
+`<data-dir>/setup-token`, and run `nurproxy auth setup` on the host.
 
 ## The admin account
 
@@ -180,6 +182,16 @@ off when you don't use it.
   everything the agent leaves in `self-update/` as hostile input. See
   [Root/agent boundary](agent-upgrades#rootagent-boundary).
 
+## Profiling endpoint
+
+`NP_PPROF_ADDR` (off by default) serves Go's pprof on a loopback port without a
+login. Loopback is not a user boundary: every local user and process on that
+host, and every container that shares its network namespace, can read it. A
+heap profile can contain whatever the process holds in memory, such as API
+keys, session secrets or certificate keys. Turn it on only for the time you
+profile, on a host where you trust every local account. See
+[Profiling](notifications#profiling-pprof).
+
 ## Existing-mode agents (managing an installed nginx/Apache)
 
 - An agent in **Existing** mode edits proxy config files and reloads the service.
@@ -223,6 +235,6 @@ starting (the file is strict, like the rest of it). The field survives
 of the helper: `sudo systemctl stop nurproxy-agent-helper.service` and it
 picks up the new value on the next request.
 
-Remove the field before installing an older package by hand: versions without
-it reject the file and the helper does not start. Self-update and its rollback
-are not affected.
+Remove the field before an agent goes back to 0.6.0 or older, whether you
+install the older package by hand or roll back with self-update: versions
+without it reject the file and the helper does not start.
