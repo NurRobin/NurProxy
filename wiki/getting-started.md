@@ -4,7 +4,11 @@ NurProxy gives you one place to manage reverse proxies and DNS across your own
 servers. You run a small **agent** on each edge server; this dashboard (the
 **orchestrator**) tells those agents what to serve and keeps DNS in sync.
 
-The first run walks you through it. After you set the admin password, the setup
+The first run walks you through it. Setting the admin password needs the
+one-time **setup token** the orchestrator prints in its log and writes to
+`<data-dir>/setup-token` (`docker logs nurproxy 2>&1 | grep "setup token"` for
+Docker, `sudo cat /var/lib/nurproxy/setup-token` for a package install); see
+[Security notes](security#first-launch-the-setup-token). After you set the admin password, the setup
 assistant has three steps (each can be skipped and done later), and then you add
 your first server and domain:
 

@@ -454,3 +454,73 @@ func TestPublishWithRevisionSetsEventID(t *testing.T) {
 		})
 	}
 }
+
+// CheckReport closes the connections an agent's heartbeat does not report and
+// says whether the agent holds a stream unknown here. Young connections are
+// kept and suppress the reconnect hint: the beat may predate them.
+func TestCheckReport(t *testing.T) {
+	const grace = 20 * time.Second
+	tests := []struct {
+		name       string
+		streams    []string // IDs held, all older than grace unless "young:"
+		connected  bool
+		reportedID string
+		wantClosed int
+		wantStale  bool
+		wantLeft   int
+	}{
+		{name: "agent reads the held stream", streams: []string{"a"}, connected: true, reportedID: "a", wantLeft: 1},
+		{name: "agent has no stream", streams: []string{"a"}, connected: false, wantClosed: 1, wantLeft: 0},
+		{name: "agent reads another stream", streams: []string{"a"}, connected: true, reportedID: "b", wantClosed: 1, wantStale: true, wantLeft: 0},
+		{name: "stale duplicate next to the read one", streams: []string{"a", "b"}, connected: true, reportedID: "b", wantClosed: 1, wantLeft: 1},
+		{name: "hub holds none, agent thinks it is connected", connected: true, reportedID: "a", wantStale: true},
+		{name: "young stream kept, no reconnect hint", streams: []string{"young:b"}, connected: true, reportedID: "a", wantLeft: 1},
+		{name: "young stream kept for a beat without stream", streams: []string{"young:b"}, connected: false, wantLeft: 1},
+		{name: "agent got no stream ID", streams: []string{"a"}, connected: true, wantLeft: 1},
+		{name: "nothing held, nothing reported", connected: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := New()
+			now := time.Now()
+			chans := map[string]<-chan Event{}
+			for _, id := range tc.streams {
+				young := strings.HasPrefix(id, "young:")
+				id = strings.TrimPrefix(id, "young:")
+				ch, unsubscribe := h.SubscribeStream("agent-1", id)
+				defer unsubscribe()
+				if !young {
+					h.mu.Lock()
+					for sub := range h.subs["agent-1"] {
+						if sub.id == id {
+							sub.since = now.Add(-time.Minute)
+						}
+					}
+					h.mu.Unlock()
+				}
+				chans[id] = ch
+			}
+			closed, stale := h.CheckReport("agent-1", tc.connected, tc.reportedID, now, grace)
+			if closed != tc.wantClosed || stale != tc.wantStale {
+				t.Fatalf("CheckReport = (%d, %t), want (%d, %t)", closed, stale, tc.wantClosed, tc.wantStale)
+			}
+			left := 0
+			for _, ch := range chans {
+				select {
+				case _, open := <-ch:
+					if open {
+						left++
+					}
+				default:
+					left++
+				}
+			}
+			if left != tc.wantLeft {
+				t.Errorf("open streams = %d, want %d", left, tc.wantLeft)
+			}
+			if h.Connected("agent-1") != (tc.wantLeft > 0) {
+				t.Errorf("Connected = %t with %d streams left", h.Connected("agent-1"), tc.wantLeft)
+			}
+		})
+	}
+}

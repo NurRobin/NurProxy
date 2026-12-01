@@ -9,33 +9,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
-- The orchestrator runs migrations 46 and 47 on its first start: the unused
-  `notifiers` table is dropped, and discovery sources get `last_result_at`.
+- **Take a backup before upgrading** (`nurproxy backup`). The orchestrator
+  runs migrations 42 to 48 on its first start. They cannot be undone: going
+  back to 0.6.0 needs the backup from before the upgrade. A 0.6.0 started on
+  the migrated database finds no API key any more (they moved to a new
+  table), and this release refuses to start on a database migrated by a newer
+  one.
+  - 42: certificates get `cert_status`, the outcome of the last issuance or
+    renewal.
+  - 43: a machine found by server discovery can be imported once per agent
+    instead of once overall.
+  - 44: `keep_imported` marks an uploaded or adopted certificate that
+    NurProxy must not replace with Let's Encrypt.
+  - 45: named API keys. The existing key is moved into the new table under
+    the name `default` and keeps working.
+  - 46: the unused `notifiers` table is dropped.
+  - 47: discovery sources get `last_result_at`.
+  - 48: one-time activity log cleanup (see below).
+- **First-run setup always needs the setup token**, in the dashboard, for
+  `POST /api/v1/auth/setup` and for `nurproxy auth setup`, also on
+  `localhost`. The orchestrator prints the token in its log and writes it to
+  `<data-dir>/setup-token`; `nurproxy auth setup` on the host reads that file
+  itself. Without the token the request is refused with 403
+  `setup_token_required` (`setup_token_invalid` for a wrong one,
+  `setup_token_unavailable` when the orchestrator could not create one).
+  Installations that are already set up are not affected.
+- **The activity log is pruned.** Five minutes after the first start, and
+  then once a day, entries older than 90 days are deleted, except security
+  events (setup, password changes and resets, API keys, sign-out of all
+  sessions, changes of the retention) and the newest entry each object's name
+  and each backend's state is read from. Each run that deletes something
+  records how many entries it removed. To keep everything, set
+  `audit_retention_days` to 0 before upgrading
+  (`PUT /api/v1/settings/audit_retention_days` with `{"value":"0"}`, which
+  0.6.0 already accepts), or right after the start under Settings → Activity
+  log. Independent of that setting, migration 48 deletes once, whatever
+  their age, every "managed apply" grant and success entry (not only routine
+  ones), repeated "config could not be applied" entries down to the first and
+  last per config and error text, and all but the newest 32 root helper apply
+  records per agent. If more than half of a database larger than 16 MB is then
+  free, the orchestrator rebuilds the file once at start (needs free disk
+  space of about the database size; in a test with 400 000 entries it took
+  well under a second and shrank 85 MB to 9 MB).
+- **Upgrade the orchestrator before the agents.** It then pushes changed
+  configuration only (see Changed). To start carefully, set
+  `route_resync_interval` to 300 and raise it later; 0 restores the push on
+  every cycle. The setting can already be stored on 0.6.0 through the API
+  before upgrading.
+- **Root helper:** `systemctl status nurproxy-agent-helper.service` shows the
+  helper as inactive most of the time now; that is expected, the socket unit
+  stays active. `"idle_exit_seconds": 0` in
+  `/etc/nurproxy-agent/root-helper.json` keeps the old behaviour. Remove the
+  field again before an agent goes back to 0.6.0, by hand or by a self-update
+  rollback: the 0.6.0 helper rejects the file and does not start.
 - Webhooks with the default event selection now also get "proxy stopped /
   running again" and "backend not reachable / reachable again". A selection
-  you chose yourself is not changed; tick the new events there if you want
-  them.
-- Upgrade the orchestrator before the agents: it then pushes changed
-  configuration only (see Changed). To start carefully, set
-  `nurproxy settings set route_resync_interval 300` and raise it later; 0
-  restores the push on every cycle at any time.
-- `systemctl status nurproxy-agent-helper.service` shows the root helper as
-  inactive most of the time now; that is expected, the socket unit stays
-  active. To keep the old behaviour, add `"idle_exit_seconds": 0` to
-  `/etc/nurproxy-agent/root-helper.json` (no new package needed). Remove the
-  field again before a manual downgrade; older helpers reject it.
-- Migration 48 deletes old activity log entries on the first start, whatever
-  their age: every routine "managed apply" grant and success, and repeated
-  "config could not be applied" entries down to the first and last per
-  config and error text. It also keeps only the newest 32 root helper apply
-  records per agent. If more than half of the database is then free, the
-  orchestrator rebuilds the file once (needs free disk space of about the
-  database size; in a test with 400 000 entries it took well under a second
-  and shrank 85 MB to 9 MB). Take a backup before upgrading
-  (`nurproxy backup`) if you want to keep the old entries.
-- From then on the activity log keeps 90 days. Set
-  `audit_retention_days` to 0 (or pick "Unlimited" under Settings → Activity
-  log) to keep everything.
+  you chose yourself is not changed.
+- Building from source needs Go 1.26.
 
 ### Added
 
@@ -46,96 +76,139 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plus the newest nightly), `install.sh` gets `--channel nightly`, and only the
   last 7 nightlies are kept. Stable channels are unchanged. See the wiki page
   "Nightly builds".
-
-- Activity log retention: entries older than `audit_retention_days`
-  (default 90, 7 to 3650, 0 keeps everything) are deleted once a day, except
-  the newest entry each object's name and each backend's state is read from.
-  Settings → Activity log offers 30, 90, 180, 365 days or unlimited.
-- `nurproxy db vacuum` gives the space of deleted rows back to the file
-  system. The orchestrator does this by itself at start when more than half
-  of a database larger than 16 MB is free, and a little after each daily
-  cleanup.
-- A backend that stays unreachable for 60 seconds is an event on its server
-  (`backend_down`, an error in the activity log), and `backend_recovered`
-  follows once it has answered for 60 seconds. Short interruptions write
-  nothing. Both are in the history of the domains served from that backend
-  and are sent as notifications by default, as is the built-in proxy
-  stopping (`caddy_state`).
-- Notifications that do not arrive are noticed: `GET
-  /api/v1/notifications/webhook` returns `last_delivery` (time, the receiver's
-  answer, how many events were lost), `/api/v1/health` gets
-  `checks.notifications`, and the activity log one entry when delivery starts
-  failing and one when it works again.
+- Setup token for first-run setup (see Upgrade notes); `nurproxy auth setup`
+  takes it from `--setup-token`, `NP_SETUP_TOKEN` or the token file.
+- Access control per domain in the dashboard and API: basic auth with
+  bcrypt-hashed passwords, IP allow and block lists, a per-client rate limit,
+  and upstream timeouts.
+- Certificates page: every certificate with expiry and state, renewal on
+  demand, download of the chain (and of the private key) via
+  `GET /api/v1/domains/{id}/certificate/download`, and "keep" for an
+  uploaded certificate (`PUT /api/v1/domains/{id}/certificate/keep`).
+  `nurproxy cert list`, `cert renew <host> [--replace]`, `cert download`,
+  `cert keep` and `cert reissue-staging` do the same from the CLI.
+- Activity page: the audit log in readable form, filterable by object and
+  problems. `GET /api/v1/audit` takes `entity_type`, `result`, `since` and
+  `until`, and `nurproxy audit` (`--problems`, `--entity`, `--since`) shows it
+  on the command line.
+- Backend reachability: agents check their servers' backends over TCP; the
+  Servers page shows the result per row and filters by it. A backend that
+  stays unreachable for 60 seconds is an event on its server
+  (`backend_down`), and `backend_recovered` follows once it has answered for
+  60 seconds. Short interruptions write nothing. Both appear in the history
+  of the domains served from that backend and are sent as notifications by
+  default, as is the built-in proxy stopping (`caddy_state`).
+- The agent restarts a stopped built-in Caddy by itself;
+  `POST /api/v1/agents/{id}/proxy/restart` (and a button) restarts it on
+  request.
+- `POST /api/v1/domains/{id}/retry` retries a domain in error right away.
+- Agent and proxy logs can be read in the dashboard for the log paths the
+  agent reported.
+- Notifications in the formats ntfy, Discord and Slack besides generic JSON,
+  with a test button (`POST /api/v1/notifications/webhook/test`).
+  `GET /api/v1/notifications/webhook` returns `last_delivery` (time, the
+  receiver's answer, lost events), `/api/v1/health` gets
+  `checks.notifications`, and the activity log gets one entry when delivery
+  starts failing and one when it works again.
+- Named API keys: `GET/POST /api/v1/api-keys`,
+  `DELETE /api/v1/api-keys/{id}`, `nurproxy apikey list`,
+  `apikey create --name <name>` and `apikey revoke <name>`.
+  `"replace": true` gives an existing key a new secret in one step.
+- `nurproxy config list|show|history|rollback|accept|overwrite|reset` for the
+  versioned proxy configs, and `nurproxy settings list|get|set` for the
+  settings the dashboard can change (`-` reads a value from stdin).
+- `nurproxy auth reset-password` sets a new admin password on the
+  orchestrator host; `--password-stdin` reads it from stdin.
+- A machine found by Proxmox discovery can be imported as a server on
+  several agents. Imported servers carry `discovery` in
+  `GET /api/v1/agents/{id}/servers` (run state and addresses from the last
+  successful run); sources return that run's `warnings` and `last_result_at`.
 - `GET /api/v1/dns/cleanups` lists the old DNS records queued for deletion
   with type, name, attempts and the provider's error.
-- Servers imported from Proxmox carry `discovery` in `GET
-  /api/v1/agents/{id}/servers`: the machine's run state and addresses from
-  the last successful run. Discovery sources return the `warnings` of that
-  run and `last_result_at`.
-- `GET /api/v1/system` returns `setting_defaults`, the built-in defaults of
-  the offline timeout, session lifetime and failover timings.
-- `nurproxy apikey list`, `apikey create --name <name>` and `apikey revoke
-  <name>` manage named API keys. `POST /api/v1/api-keys` accepts
-  `"replace": true` to give an existing key a new secret in one step.
-- `NP_PPROF_ADDR` starts a Go pprof endpoint on the orchestrator or the agent
-  for profiling. Off by default, loopback addresses only; any other address
-  stops the process at startup.
+- `GET /api/v1/system` returns the data directory and `setting_defaults`,
+  the built-in defaults of the offline timeout, session lifetime and failover
+  timings.
+- `POST /api/v1/agents/{id}/detect` asks a connected agent to detect its
+  proxy again now.
+- Activity log retention: `audit_retention_days` (default 90, 7 to 3650, 0
+  keeps everything); Settings → Activity log offers 30, 90, 180, 365 days or
+  unlimited.
+- `nurproxy db vacuum` gives the space of deleted rows back to the file
+  system.
+- `NP_PPROF_ADDR` starts a Go pprof endpoint on the orchestrator or the
+  agent. Off by default, loopback addresses only; any other address stops the
+  process at startup. Every local user of the host can read it.
 - `/metrics` also reports the orchestrator's Go runtime and process values
-  (`go_*`, `process_*`: heap, goroutines, GC, RSS, CPU, open files).
-- `PPROF=1 make dev-sandbox` starts every sandbox process with pprof, and
-  `scripts/footprint/` holds the scripts that measure CPU, memory and request
-  mix of a sandbox or a real host.
+  (`go_*`, `process_*`).
+- `PPROF=1 make dev-sandbox` and `scripts/footprint/` for measuring CPU,
+  memory and request mix of a sandbox or a real host.
 
 ### Changed
 
-- A root helper apply that found the host already matching is no longer
-  written to the activity log, nor is the grant for it; changes, rollbacks
-  and failures still are. At most 32 apply records per agent are kept
-  (was 256, about 35 kB each).
-- The activity log has indexes for its time order and per-object lookups, so
-  the Activity page and the Overview no longer sort the whole table on every
-  load.
+- New validations: `PUT /api/v1/settings/{key}` answers 400 for a setting it
+  does not know; a server address with a port is refused with 400; a server
+  name must be unique per agent (409); a domain port of 0 or above 65535 is
+  refused with 400; restoring a config version that is already
+  live answers 409 `already_current`.
+- `POST /api/v1/auth/logout` ends only the current session;
+  `POST /api/v1/auth/logout-all` ends every session.
+- MCP and `/metrics` accept any named API key, not only the single key.
+- MCP domain tools no longer return basic auth hashes.
+- SQLite runs with `synchronous=NORMAL` and the orchestrator checkpoints the
+  write-ahead log every 10 seconds and right after security-relevant writes
+  (passwords, keys, tokens, certificates, providers). After a power failure
+  the last routine writes of those 10 seconds can be missing; the database
+  stays consistent.
+- The dashboard is served precompressed (brotli, gzip) with long-lived
+  caching for hashed assets, split into chunks that load per page, and API
+  responses of 1 kB and more are gzipped with an ETag. The Agents page polls
+  zones and domains every 30 seconds instead of every 5.
+- The orchestrator builds each agent's configuration from one snapshot,
+  bundles changes for 200 ms (at most 1 s) into one push, keeps at most one
+  push without ACK open, and writes an ACK or heartbeat in one transaction.
 - The orchestrator no longer sends every agent its full configuration on
-  every reconcile cycle. An agent reports in its heartbeat which version it
-  applied and whether certificate or config files went missing on its host;
-  it is sent its configuration when that differs, when something changed,
-  while one of its domains is not active, and otherwise every
-  `route_resync_interval` seconds (default 1800, API/CLI only; 0 restores the
-  push on every cycle). In an idle installation that leaves no pushes, ACKs
-  or helper runs between those full syncs. A failure that repeats unchanged
-  is retried after 1, 2, 4, 8 and then 15 minutes instead of every cycle;
-  that wait holds back only the failing state itself, so a status change of
-  another domain or a resync the agent asks for afterwards still goes out at
-  once.
-  Agents without the feature are pushed every cycle as before. Upgrade the
-  orchestrator first; a new agent at an old orchestrator behaves as before.
+  every reconcile cycle. An agent reports which version it applied and
+  whether certificate or config files went missing; it is sent its
+  configuration when that differs, when something changed, while one of its
+  domains is not active, and otherwise every `route_resync_interval` seconds
+  (default 1800, API/CLI only; 0 restores the push on every cycle). A failure
+  that repeats unchanged is retried after 1, 2, 4, 8 and then 15 minutes.
+  Agents without the feature are pushed every cycle as before.
+- Agents poll less while idle: recovery plans on a wake-up from the
+  orchestrator or every 60 seconds instead of every 5, proxy detection cached
+  and sent only when it changed, the public IP cached for 5 minutes.
 - Agents write certificate files only when their content changed, read
   managed config files for drift only when they changed on disk, and log one
-  summary line per push instead of one line per certificate.
-- `caddy_state` is no longer written for agents that manage an existing
-  nginx or Apache, where the built-in proxy is off on purpose.
-- An unmanaged route on an agent is written to the activity log once, not on
-  every reconcile cycle.
-- The health texts for queued DNS deletions no longer point at the
-  orchestrator log; the records are in `GET /api/v1/dns/cleanups`.
-- Errors of webhook deliveries no longer contain the webhook URL, in the log
-  and in the answer of the test endpoint.
+  summary line per push.
+- Routine agent requests (heartbeat, status, plan poll, recovery report,
+  route ACK, stream) are logged only when they fail or take longer than a
+  second; `NP_LOG_REQUESTS=all` logs every request again.
 - The root helper (`nurproxy-agent-helper.service`) exits after 2 minutes
   without a request and is started again by its systemd socket on the next
-  one, so it no longer stays resident between the agent's rare helper calls.
-  A request that arrives while it exits waits in the socket and is answered
-  by the next start. The first call after a pause takes a few tens of
-  milliseconds longer. `idle_exit_seconds` in
-  `/etc/nurproxy-agent/root-helper.json` sets the period (10 to 86400); `0`
-  keeps the helper running as before. The unit files are unchanged.
+  one. `idle_exit_seconds` in `/etc/nurproxy-agent/root-helper.json` sets the
+  period (10 to 86400, 0 keeps it running). The unit files are unchanged.
+- A root helper apply that found the host already matching is no longer
+  written to the activity log, nor is the grant for it; at most 32 apply
+  records per agent are kept (was 256).
+- The activity log has indexes for its time order and per-object lookups.
+- The orchestrator rebuilds the database at start (VACUUM) when more than
+  half of a file larger than 16 MB is free. That rebuild switches the file to
+  incremental auto-vacuum, and only from then on does the daily cleanup give
+  free space back to the file system. A database below 16 MB is never
+  rebuilt automatically; `nurproxy db vacuum` does it on request.
+- `caddy_state` is no longer written for agents that manage an existing
+  nginx or Apache, and an unmanaged route is written to the activity log once,
+  not on every cycle.
+- Errors of webhook deliveries no longer contain the webhook URL.
+- Reset, rollback and raw edit of a config clear "changed on the host" even
+  when the content stays the same.
 
 ### Deprecated
 
 - `GET/POST/DELETE /api/v1/api-key` (the single-key endpoints). They still
   work on the key named `default`, answer with `Deprecation: true` and a
   `Link` to `/api/v1/api-keys`, and will be removed in a later release. The
-  CLI uses `/api/v1/api-keys` and falls back to the old endpoints against an
-  orchestrator of 0.6 or older.
+  CLI falls back to them against an orchestrator of 0.6 or older.
 - `proxy_config.path_strip` and `path_rewrite`. Stored values keep working;
   use a path route with `strip_prefix` for new setups.
 
@@ -145,24 +218,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- The setup token is required for every first-run setup, including requests
+  from `127.0.0.1`, which a reverse proxy on the same host can also produce.
+  An orchestrator without a token refuses setup instead of leaving it open.
+- The dashboard builds its sudoers and group-write commands for an existing
+  proxy only from trusted paths: a detected binary only from `/usr/sbin`,
+  `/usr/bin`, `/sbin`, `/bin`, `/usr/local/sbin` or `/usr/local/bin`; a config
+  directory only in `/etc/nginx`, `/etc/apache2`, `/etc/httpd` or
+  `/etc/caddy`; no sudoers line for arguments with glob characters; and the
+  commands stop before `chgrp` when a directory is a symlink. The orchestrator
+  drops implausible binary and config paths from an agent's detection.
+- An agent can no longer create the config artifact of a domain it does not
+  serve by naming it in an apply ACK.
+- Security events are exempt from activity log retention.
+- The dashboard sends `Content-Security-Policy: frame-ancestors 'none'` and
+  `X-Frame-Options: DENY`.
+- `nurproxy auth reset-password --password` warns that the password ends up
+  in the process list and shell history.
 - Dependency updates for known vulnerabilities: `go-jose/v4` 4.1.9,
   `golang.org/x/crypto` 0.59.0, `golang.org/x/net` 0.62.0, `golang.org/x/text`
   0.44.0, `golang.org/x/mod` 0.42.0; dashboard lockfile refreshed (vite,
   brace-expansion, minimatch, zod, i18next and others).
-- Building from source now needs Go 1.26 (required by `golang.org/x/crypto`
-  0.56+; Go 1.25 is out of support).
+- Key files (`encryption.key`, `acme-account.key`, `recovery-authority.key`,
+  the agent's `cert.key`) are written completely before they appear under
+  their name, so a crash can no longer leave an empty key file.
 
 ### Fixed
 
+- Upgrading the agent package no longer prints "Finish setup with: sudo
+  nurproxy-agent setup" for an agent that is already set up. It prints
+  "nurproxy-agent upgraded to <version>, service restarted." instead; the
+  setup hint stays for fresh installs and agents without an orchestrator URL.
+  The orchestrator package likewise reports an upgrade instead of the
+  first-start text. Both read the deb and rpm postinst arguments.
+- `nurproxy permissions` now also restricts `recovery-authority.key`,
+  `setup-token` and the SQLite rollback journal `nurproxy.db-journal` in the
+  data directory instead of skipping them as "not managed".
+- An agent whose first registration failed (orchestrator, network or VPN not
+  up yet at boot) now registers again while it waits for adoption, first
+  after 30 s, then with a growing pause up to 5 minutes. Before, it never
+  showed up.
+- The agent closes and reopens its stream after 50 s without any data, and
+  reports its stream in every heartbeat. The orchestrator closes a stream the
+  agent does not read and tells the agent about one it does not hold. A
+  half-open connection no longer swallows pushes for minutes or for good.
+- After a dropped stream the agent tries again after about 0.3, 1 and 2 s
+  (±30 % jitter, then the old backoff up to 30 s), starts that series over
+  after every stream that was up, and sends a heartbeat with freshly
+  looked-up addresses right after reconnecting. In the sandbox, agents were
+  back 0.2–0.4 s after a quick orchestrator restart; before, the wait kept
+  growing across restarts and reached 16–30 s.
+- The reconciler no longer calls the agent API directly for an agent without
+  a stream. That fallback sent the agent token over plain HTTP to the agent's
+  public IP and cost a 10 s timeout ("context deadline exceeded") per cycle
+  after every orchestrator restart. It can be turned back on with
+  `nurproxy settings set agent_inbound_fallback true` and then only reaches
+  loopback, private and link-local addresses.
 - A heartbeat or recovery report naming a recovery action the orchestrator
   does not know (an agent newer than the orchestrator) is no longer rejected
-  with 400. The unknown action is dropped and logged once per agent and
-  action; the rest is stored as usual, so the agent no longer looks offline.
-  An unknown action is never offered or run. Invalid capabilities (stage
-  below 1, duplicate actions) are still rejected.
+  with 400; the unknown action is dropped and logged once per agent and
+  action.
+- After a self-update the root helper's units are reset before the helper is
+  restarted, so a helper that had stopped while idle starts again.
+- `nurproxy apikey list` against a 0.6 orchestrator prints a table instead
+  of raw JSON.
+- The orchestrator no longer decrypts every certificate key every 30 seconds
+  to check for adoptable certificates, and an agent that is already
+  registered no longer logs its restart as a failed registration.
 - The request log no longer writes a line for every successful managed apply
-  plan and receipt (`POST .../recovery/applies/{id}/plan` and `/receipt`);
-  failed and slow ones are still logged.
+  plan and receipt.
 
 ## [0.6.0] - 2026-11-19
 

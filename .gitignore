@@ -50,6 +50,7 @@ coverage.html
 # Root-level markdown: ignore all except whitelisted
 /*.md
 !/README.md
+!/README.de.md
 !/CLAUDE.md
 !/CONTRIBUTING.md
 !/RELEASING.md

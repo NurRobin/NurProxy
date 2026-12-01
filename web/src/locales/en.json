@@ -324,6 +324,8 @@
       "failover_all_down": "No agent left to serve it",
       "grant_issued": "Recovery permission granted",
       "logout_all": "All sessions signed out",
+      "audit_pruned": "Old activity entries deleted",
+      "reset_password": "Admin password reset on the host",
       "option_dropped": "Unsupported option left out",
       "planned": "Recovery planned",
       "proxied_set": "Cloudflare proxy changed",
@@ -854,6 +856,7 @@
     "needsAbsolutePath": "Use the full path, e.g. /usr/sbin/nginx -t.",
     "permsExplain": "Adds the agent’s user to the group nurproxy and lets that group write only the directories NurProxy manages. The sudoers line allows exactly the test and reload commands and is only installed after visudo accepts it. Running apply prints the same commands for this host.",
     "permsRoot": "The agent runs as root: no group or sudoers grant needed.",
+    "permsUnsafeDir": "No permission block for this config directory: NurProxy only grants group write below /etc. Set up the permissions on the host yourself.",
     "prepareFailed": "Couldn’t prepare the change.",
     "cmdBinary": "Binary / systemd",
     "cmdDocker": "Docker",
@@ -2623,6 +2626,8 @@
       "revoke_api_key": "API key revoked",
       "change_password": "Password changed",
       "logout_all": "All sessions signed out",
+      "audit_pruned": "Old activity entries deleted",
+      "reset_password": "Admin password reset on the host",
       "webhook_test": "Test notification sent",
       "certificate": {
         "deleted": "{{name}}: certificate deleted"

@@ -12,6 +12,7 @@ package agenthub
 import (
 	"encoding/json"
 	"sync"
+	"time"
 
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
@@ -79,6 +80,10 @@ const maxStreamsPerAgent = 2
 type subscriber struct {
 	ch  chan Event
 	seq uint64 // monotonic registration order; lower == older
+	// id names the connection to the agent (models.StreamIDHeader); since is
+	// when it was registered. Both serve CheckReport.
+	id    string
+	since time.Time
 	// mu serializes publishers on this connection, so replacing a queued
 	// snapshot (offer) never interleaves with another publish.
 	mu sync.Mutex
@@ -173,7 +178,12 @@ func New() *Hub {
 // other events do, further events for that connection are dropped and the
 // reconciler's next periodic push restores the desired state.
 func (h *Hub) Subscribe(agentID string) (<-chan Event, func()) {
-	sub := &subscriber{ch: make(chan Event, 16)}
+	return h.SubscribeStream(agentID, "")
+}
+
+// SubscribeStream is Subscribe for a connection the agent knows as streamID.
+func (h *Hub) SubscribeStream(agentID, streamID string) (<-chan Event, func()) {
+	sub := &subscriber{ch: make(chan Event, 16), id: streamID, since: time.Now()}
 
 	h.mu.Lock()
 	if h.subs[agentID] == nil {
@@ -222,6 +232,45 @@ func (h *Hub) Subscribe(agentID string) (<-chan Event, func()) {
 	}
 
 	return sub.ch, unsubscribe
+}
+
+// CheckReport compares an agent's heartbeat report of its stream with the
+// connections held here. A connection the agent does not report (it has none,
+// or a different one) is closed: nobody reads it, and events pushed into it
+// would be lost while the agent looks connected. It returns true when the
+// agent reports a stream this hub does not hold, so the agent should drop it
+// and reconnect.
+//
+// Connections registered less than grace ago are left alone, and their
+// presence keeps the agent from being told to reconnect: the heartbeat may
+// have been put together before that connection was up.
+func (h *Hub) CheckReport(agentID string, connected bool, streamID string, now time.Time, grace time.Duration) (closed int, agentStale bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	set := h.subs[agentID]
+	held, young := false, false
+	for sub := range set {
+		if connected && streamID != "" && sub.id == streamID {
+			held = true
+			continue
+		}
+		if now.Sub(sub.since) < grace {
+			young = true
+			continue
+		}
+		if connected && streamID == "" {
+			// The agent got no ID from us (stripped header): it cannot say
+			// which connection it reads, so nothing is closed.
+			continue
+		}
+		delete(set, sub)
+		close(sub.ch)
+		closed++
+	}
+	if len(set) == 0 {
+		delete(h.subs, agentID)
+	}
+	return closed, connected && streamID != "" && !held && !young
 }
 
 // Connected reports whether the agent currently has at least one live connection.

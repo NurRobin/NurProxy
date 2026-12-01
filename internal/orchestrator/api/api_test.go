@@ -32,8 +32,14 @@ func testServer(t *testing.T) (*Server, *db.DB) {
 	// Reset that key so every test starts from a clean limiter.
 	registerLimiter.Reset("192.0.2.1")
 	srv := NewServer(database, "test")
+	// An in-memory database gets a random setup token that only goes to the
+	// log; pin a known one so tests can run first-run setup.
+	srv.setupToken = &setupTokenState{token: testSetupToken}
 	return srv, database
 }
+
+// testSetupToken is the setup token every testServer accepts.
+const testSetupToken = "TESTTESTTESTTEST"
 
 func doRequest(t *testing.T, handler http.Handler, method, path string, body interface{}, cookies ...*http.Cookie) *httptest.ResponseRecorder {
 	t.Helper()
@@ -85,7 +91,7 @@ func doRequestWithAuth(t *testing.T, handler http.Handler, method, path string, 
 func setupAdmin(t *testing.T, handler http.Handler) *http.Cookie {
 	t.Helper()
 	w := doRequest(t, handler, "POST", "/api/v1/auth/setup", map[string]string{
-		"password": "testpassword123",
+		"password": "testpassword123", "setup_token": testSetupToken,
 	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("setup failed: %d %s", w.Code, w.Body.String())
@@ -133,7 +139,7 @@ func TestAuthSetupFlow(t *testing.T) {
 
 	// Setup admin password
 	w := doRequest(t, handler, "POST", "/api/v1/auth/setup", map[string]string{
-		"password": "testpassword123",
+		"password": "testpassword123", "setup_token": testSetupToken,
 	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("setup: expected 200, got %d: %s", w.Code, w.Body.String())
@@ -153,7 +159,7 @@ func TestAuthSetupFlow(t *testing.T) {
 
 	// Setup should not work again
 	w = doRequest(t, handler, "POST", "/api/v1/auth/setup", map[string]string{
-		"password": "anotherpassword1",
+		"password": "anotherpassword1", "setup_token": testSetupToken,
 	})
 	if w.Code != http.StatusConflict {
 		t.Fatalf("second setup: expected 409, got %d", w.Code)
@@ -199,7 +205,7 @@ func TestAuthSetup_ShortPassword(t *testing.T) {
 	handler := srv.Handler()
 
 	w := doRequest(t, handler, "POST", "/api/v1/auth/setup", map[string]string{
-		"password": "short",
+		"password": "short", "setup_token": testSetupToken,
 	})
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for short password, got %d", w.Code)

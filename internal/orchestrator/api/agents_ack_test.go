@@ -257,3 +257,55 @@ func TestStreamAndAckDriveCoalescingPusher(t *testing.T) {
 		t.Errorf("pusher calls = %q, want an immediate push on connect, then the ACK", got)
 	}
 }
+
+// An agent cannot create the artifact of a domain it does not serve: not the
+// primary route of another agent's domain, not a standby route of a domain it
+// is no backup of, and not another agent's standby id for its own domain.
+func TestAgentRoutesAckRefusesForeignDomainArtifacts(t *testing.T) {
+	f := newAckFixture(t, 1)
+	f.ack(t, nil)
+	makeAgent(t, f.db, "agent-2", "edge2.example.com", models.AgentStatusAdopted, nil)
+	mustDo(t, f.db.CreateServer(&models.Server{ID: "srv-2", AgentID: "agent-2", Name: "C", Address: "10.0.0.2"}))
+	foreign := &models.Domain{Subdomain: "other", ZoneID: "zone-1", ServerID: "srv-2", Port: 80, SSLMode: models.SSLModeAuto, Status: models.DomainStatusPending}
+	mustDo(t, f.db.CreateDomain(foreign))
+
+	report := func(id string) proxymodel.ArtifactReport {
+		content := `{"@id":"` + id + `","match":[{"host":["other.example.com"]}]}`
+		return proxymodel.ArtifactReport{
+			ArtifactID: id, Host: "other.example.com", Backend: "caddy",
+			TargetKind: "caddy-route", TargetPath: "caddy:route:" + id,
+			Content: content, Checksum: db.ChecksumContent(content), Enabled: true,
+		}
+	}
+	exists := func(id string) bool {
+		t.Helper()
+		_, err := f.db.GetConfigArtifact(id)
+		return err == nil
+	}
+
+	primary := fmt.Sprintf("dom-%d", foreign.ID)
+	standby := db.StandbyArtifactID(foreign.ID, "agent-1")
+	otherStandby := db.StandbyArtifactID(f.domains[0], "agent-2")
+	f.ack(t, []proxymodel.ArtifactReport{report(primary), report(standby), report(otherStandby)})
+	for _, id := range []string{primary, standby, otherStandby} {
+		if exists(id) {
+			t.Errorf("artifact %s was created for a domain agent-1 does not serve", id)
+		}
+	}
+
+	// Its own primary route is still taken.
+	f.ack(t, f.reports)
+	if !exists(f.reports[0].ArtifactID) {
+		t.Fatalf("own artifact %s was not created", f.reports[0].ArtifactID)
+	}
+
+	// Once agent-1 is a backup of the domain, its standby route is accepted.
+	mustDo(t, f.db.AddAgentZone("agent-1", "zone-1"))
+	if _, err := f.db.SetDomainBackups(foreign.ID, []string{"srv-1"}, time.Now()); err != nil {
+		t.Fatalf("SetDomainBackups: %v", err)
+	}
+	f.ack(t, []proxymodel.ArtifactReport{report(standby)})
+	if !exists(standby) {
+		t.Errorf("standby artifact %s of a backed-up domain was refused", standby)
+	}
+}

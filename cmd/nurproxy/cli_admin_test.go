@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -194,5 +195,58 @@ func TestDownloadName(t *testing.T) {
 		if got := downloadName(tc.disposition, tc.host, tc.part); got != tc.want {
 			t.Errorf("downloadName(%q) = %q, want %q", tc.disposition, got, tc.want)
 		}
+	}
+}
+
+func TestResetPasswordInput(t *testing.T) {
+	stdin := func(t *testing.T, content string) *os.File {
+		t.Helper()
+		f, err := os.CreateTemp(t.TempDir(), "stdin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(content); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Seek(0, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		return f
+	}
+	tests := []struct {
+		name      string
+		flag      string
+		fromStdin bool
+		in        string
+		want      string
+		wantErr   string
+		wantWarn  bool
+	}{
+		{name: "stdin line", fromStdin: true, in: "s3cret-pass\nignored\n", want: "s3cret-pass"},
+		{name: "stdin without newline", fromStdin: true, in: "s3cret-pass", want: "s3cret-pass"},
+		{name: "stdin crlf", fromStdin: true, in: "s3cret-pass\r\n", want: "s3cret-pass"},
+		{name: "empty stdin", fromStdin: true, in: "", wantErr: "no password on stdin"},
+		{name: "both flags", flag: "x", fromStdin: true, in: "y\n", wantErr: "not both"},
+		{name: "flag warns", flag: "flag-pass-1", want: "flag-pass-1", wantWarn: true},
+		{name: "prompt", in: "prompt-pass\nprompt-pass\n", want: "prompt-pass"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out strings.Builder
+			got, err := resetPasswordInput(tt.flag, tt.fromStdin, stdin(t, tt.in), &out)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil || got != tt.want {
+				t.Fatalf("got %q, %v; want %q", got, err, tt.want)
+			}
+			if warned := strings.Contains(out.String(), "warning: --password"); warned != tt.wantWarn {
+				t.Fatalf("warning printed = %v, want %v (%q)", warned, tt.wantWarn, out.String())
+			}
+		})
 	}
 }

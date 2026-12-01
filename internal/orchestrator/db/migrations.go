@@ -1106,8 +1106,13 @@ func (d *DB) migrate() error {
 		return fmt.Errorf("reading schema version: %w", err)
 	}
 
+	// A newer NurProxy already migrated this database: its tables and data
+	// may mean things this binary does not know, so it must not run on it.
+	if current > len(migrations) {
+		return &SchemaTooNewError{Current: current, Known: len(migrations)}
+	}
 	// Nothing pending — no transaction, no work.
-	if current >= len(migrations) {
+	if current == len(migrations) {
 		return nil
 	}
 
@@ -1127,6 +1132,19 @@ func (d *DB) migrate() error {
 		migErr = err
 	}
 	return migErr
+}
+
+// SchemaTooNewError means the database was migrated by a newer NurProxy than
+// this binary. Migrations are not reversible, so the only way back to an
+// older release is a backup taken before the upgrade.
+type SchemaTooNewError struct {
+	Current, Known int
+}
+
+func (e *SchemaTooNewError) Error() string {
+	return fmt.Sprintf("database schema version %d is newer than this NurProxy knows (%d): "+
+		"it was upgraded by a newer release. Run that release again, or restore a backup taken before the upgrade; "+
+		"downgrading a migrated database is not supported", e.Current, e.Known)
 }
 
 // applyMigrations runs every migration after version current in one

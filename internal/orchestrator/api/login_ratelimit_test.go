@@ -11,7 +11,7 @@ func TestLogin_locksOutAfterRepeatedFailures(t *testing.T) {
 	srv, _ := testServer(t)
 	handler := srv.Handler()
 
-	w := doRequest(t, handler, "POST", "/api/v1/auth/setup", map[string]string{"password": "correct-horse"})
+	w := doRequest(t, handler, "POST", "/api/v1/auth/setup", map[string]string{"password": "correct-horse", "setup_token": testSetupToken})
 	if w.Code != http.StatusOK {
 		t.Fatalf("setup: %d %s", w.Code, w.Body.String())
 	}
@@ -25,7 +25,7 @@ func TestLogin_locksOutAfterRepeatedFailures(t *testing.T) {
 	}
 
 	// The 6th attempt is locked out — and the correct password does NOT bypass it.
-	w = doRequest(t, handler, "POST", "/api/v1/auth/login", map[string]string{"password": "correct-horse"})
+	w = doRequest(t, handler, "POST", "/api/v1/auth/login", map[string]string{"password": "correct-horse", "setup_token": testSetupToken})
 	if w.Code != http.StatusTooManyRequests {
 		t.Fatalf("after lockout: got %d, want 429", w.Code)
 	}
@@ -39,13 +39,13 @@ func TestLogin_locksOutAfterRepeatedFailures(t *testing.T) {
 func TestLogin_successResetsFailureCount(t *testing.T) {
 	srv, _ := testServer(t)
 	handler := srv.Handler()
-	doRequest(t, handler, "POST", "/api/v1/auth/setup", map[string]string{"password": "correct-horse"})
+	doRequest(t, handler, "POST", "/api/v1/auth/setup", map[string]string{"password": "correct-horse", "setup_token": testSetupToken})
 
 	// A few misses, then a success.
 	for i := 0; i < 4; i++ {
 		doRequest(t, handler, "POST", "/api/v1/auth/login", map[string]string{"password": "wrong"})
 	}
-	if w := doRequest(t, handler, "POST", "/api/v1/auth/login", map[string]string{"password": "correct-horse"}); w.Code != http.StatusOK {
+	if w := doRequest(t, handler, "POST", "/api/v1/auth/login", map[string]string{"password": "correct-horse", "setup_token": testSetupToken}); w.Code != http.StatusOK {
 		t.Fatalf("valid login should succeed before lockout: got %d", w.Code)
 	}
 

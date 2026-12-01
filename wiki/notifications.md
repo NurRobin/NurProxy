@@ -218,8 +218,11 @@ Go's `net/http/pprof` on a second port. It is off unless you set
 `NP_PPROF_ADDR`, and it only accepts a loopback address (`127.0.0.1:<port>`,
 `[::1]:<port>` or `localhost:<port>`). Anything else (`:6060`, `0.0.0.0:6060`,
 a LAN address) stops the process at startup with an error naming
-`NP_PPROF_ADDR`. The endpoint has no login: loopback plus a shell on the host
-is the barrier. The API port never serves `/debug/pprof`, and the agent's root
+`NP_PPROF_ADDR`. The endpoint has no login, and loopback only keeps out other
+machines: every local user and process on the host (and any container sharing
+its network) can read it, including heap profiles that may contain API keys,
+session secrets or certificate keys. Enable it only while you profile, and only
+on a host where you trust every local account. The API port never serves `/debug/pprof`, and the agent's root
 helper has no pprof endpoint.
 
 ```bash

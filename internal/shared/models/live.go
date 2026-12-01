@@ -43,6 +43,25 @@ func OrchestratorFeatures() []string {
 	return []string{AgentFeatureRecoveryWake, AgentFeatureDetectNow}
 }
 
+// StreamIDHeader is the response header with which the orchestrator names
+// one agent stream. The agent echoes the ID in AgentStreamReport, so both
+// sides can tell whether they mean the same connection without comparing
+// clocks.
+const StreamIDHeader = "X-NurProxy-Stream-Id"
+
+// AgentStreamReport is the agent's view of its event stream, sent in every
+// heartbeat. An orchestrator that holds a different stream (or one while the
+// agent has none) closes it, and an agent whose stream the orchestrator does
+// not know reconnects. Older peers leave the field out or ignore it.
+type AgentStreamReport struct {
+	Connected bool `json:"connected"`
+	// ID is the StreamIDHeader value of the connected stream; empty when the
+	// orchestrator sent none.
+	ID string `json:"id,omitempty"`
+	// Since is when the agent's current stream was established.
+	Since *time.Time `json:"since,omitempty"`
+}
+
 // ProbeTarget is one backend the orchestrator asks an agent to check: a
 // server's address and a port some domain or path route sends traffic to.
 type ProbeTarget struct {
