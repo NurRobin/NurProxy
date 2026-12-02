@@ -317,7 +317,7 @@ func TestManagedApplyMovesRawNginxRouteOffLegacyAuthPath(t *testing.T) {
 			route.BasicAuth = &proxymodel.BasicAuth{Username: "operator", PasswordHash: testAuthHash}
 			legacy := filepath.Join(action.layout.CertificateDir, "auth-app.example.com.htpasswd")
 			authFile := filepath.Join(action.layout.AuthDir(), "auth-app.example.com.htpasswd")
-			raw, err := action.renderRoute(*route, "", "", legacy)
+			raw, err := action.renderRoute(*route, "", "", legacy, "")
 			if err != nil {
 				t.Fatal(err)
 			}

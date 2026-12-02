@@ -237,7 +237,7 @@ func (r *Reconciler) pushAgent(agent *models.Agent) (bool, string, error) {
 		log.Printf("reconciler: revision of agent %s: %v", agent.ID, err)
 		rev = ""
 	}
-	set := assembleIntentSet(agent, b.desired, b.keepExtra, needs, keep, bundles)
+	set := assembleIntentSet(agent, b.desired, b.keepExtra, needs, keep, bundles, b.errorPages)
 	published := r.publishIntentSet(agent, set, rev)
 	if published {
 		r.notePushed(agent.ID, rev)
@@ -403,6 +403,7 @@ func buildApplyIntent(agentID, helperInstanceID string, set proxymodel.IntentSet
 		AuthorizationKind:    helperprotocol.AuthorizationStoredConvergence,
 		AuthorizationEventID: "desired-" + revision[:24],
 		IssuedAt:             issued.Format(time.RFC3339Nano), ExpiresAt: issued.Add(5 * time.Minute).Format(time.RFC3339Nano),
+		ErrorPages: append([]proxymodel.ErrorPage(nil), set.ErrorPages...),
 	}
 	if err := intent.Validate(); err != nil {
 		return helperprotocol.ApplyIntent{}, err

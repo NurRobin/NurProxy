@@ -88,6 +88,14 @@ func (c ManagedApplyTargetConfig) AuthDir() string {
 	return filepath.Join(filepath.Dir(c.CertificateDir), "auth")
 }
 
+// ErrorPageDir is where the helper writes the custom error pages of managed
+// routes: root:root 0755 beside the auth directory, under the same
+// privileged parent, so the proxy workers can read the pages and the
+// unprivileged agent cannot replace them.
+func (c ManagedApplyTargetConfig) ErrorPageDir() string {
+	return filepath.Join(filepath.Dir(c.CertificateDir), "errorpages")
+}
+
 type PackageTargetConfig struct {
 	Manager string `json:"manager"`
 	Package string `json:"package"`

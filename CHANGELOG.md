@@ -69,6 +69,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Custom error page instead of the proxy's bare 502, 503 or 504 when a
+  domain's backend is down or too slow (Settings → Error page): NurProxy's
+  own page (static, light and dark, no scripts or external resources) or
+  your own HTML up to 64 KiB. It applies to every domain on built-in Caddy,
+  nginx and Apache; a 5xx the backend sends itself passes through unchanged,
+  and raw configs stay as they are. Agents store the page as a file and the
+  proxy config only names its path, so placeholders in the HTML are never
+  expanded. With the root helper the page lives in a root-owned
+  `errorpages/` directory beside `auth/`. Only agents from this release get
+  the page; older ones are listed in the settings card. New endpoints
+  `GET`/`PUT /api/v1/settings/error-page`.
 - Connection state per agent: `GET /api/v1/agents` reports
   `connection{stream_connected, since, last_ack_at, reconnects_24h, family,
   via_proxy}` (additive). The agent detail shows it in one line with the

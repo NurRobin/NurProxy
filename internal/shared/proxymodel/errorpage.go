@@ -74,6 +74,13 @@ func (p ErrorPage) Validate() error {
 	return nil
 }
 
+// ValidateErrorPages checks a set of pages and the routes that refer to them
+// the way IntentSet.Validate does, for a carrier other than an IntentSet (the
+// root helper's signed apply intent).
+func ValidateErrorPages(pages []ErrorPage, intents []RouteIntent) error {
+	return validateErrorPages(pages, intents)
+}
+
 // validateErrorPages checks every page of an IntentSet, the total size and
 // that each route's ErrorPage refers to a page in the set.
 func validateErrorPages(pages []ErrorPage, intents []RouteIntent) error {

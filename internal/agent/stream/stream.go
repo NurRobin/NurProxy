@@ -1153,6 +1153,16 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 	}
 	var caddyArts []caddyArtifact
 
+	// Hand the backend the push's error pages before rendering: Render writes
+	// the page file a route refers to, and drops those of removed hosts.
+	if r, ok := c.caddy.(proxy.ErrorPageReceiver); ok {
+		hosts := make([]string, 0, len(intents))
+		for _, in := range intents {
+			hosts = append(hosts, in.Route.Host)
+		}
+		r.SetErrorPages(set.ErrorPages, hosts)
+	}
+
 	// Render every intent first. Rendering is read-only with respect to the live
 	// proxy (it produces the artifact bytes), so it can run before any mutation —
 	// which lets the suppression gate below compare the fully-rendered set against

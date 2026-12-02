@@ -14,9 +14,13 @@ const (
 	policyTestCert = "/var/lib/nurproxy-agent/certs/app.example.test.crt"
 	policyTestKey  = "/var/lib/nurproxy-agent/certs/app.example.test.key.plain"
 	policyTestAuth = "/var/lib/nurproxy-agent/auth/auth-app.example.test.htpasswd"
+	policyTestPage = "/var/lib/nurproxy-agent/errorpages/errorpage-app.example.test.html"
 )
 
-var policyTestPolicy = ManagedPolicy{Host: policyTestHost, CertPath: policyTestCert, KeyPath: policyTestKey, AuthPath: policyTestAuth}
+var policyTestPolicy = ManagedPolicy{Host: policyTestHost, CertPath: policyTestCert, KeyPath: policyTestKey, AuthPath: policyTestAuth, ErrorPagePath: policyTestPage}
+
+// policyTestErrorPage is a route's reference to a custom error page.
+var policyTestErrorPage = &proxymodel.ErrorPageRef{Digest: proxymodel.ErrorPageDigest("<p>down</p>")}
 
 const policyTestValid = `server {
     listen 443 ssl;
@@ -531,6 +535,12 @@ func policyTestGeneratedConfigs(t *testing.T) map[string]policyTestGenerated {
 			r.Path.StripPrefix = "/app"
 			r.IPAllowlist = []string{"192.168.0.0/16"}
 		},
+		"error page": func(r *proxymodel.Route) { r.ErrorPage = policyTestErrorPage },
+		"error page with headers and path routes": func(r *proxymodel.Route) {
+			r.ErrorPage = policyTestErrorPage
+			r.PathRoutes = policyTestPathRoutes()
+			r.ResponseHeaders = map[string]string{"X-Frame-Options": "DENY", "Cache-Control": "max-age=60", "X-Q": `say "hi"`}
+		},
 		"rate limit":    func(r *proxymodel.Route) { r.RateLimit.RequestsPerSecond = 10 },
 		"slow rate":     func(r *proxymodel.Route) { r.RateLimit.RequestsPerSecond = 0.5 },
 		"wildcard host": func(r *proxymodel.Route) { r.Host = "*.example.test" },
@@ -572,7 +582,7 @@ func policyTestGeneratedConfigs(t *testing.T) map[string]policyTestGenerated {
 			route.TLS.Policy = mode.policy
 			route.ForceHTTPS = mode.forceHTTPS
 			mutate(&route)
-			rendered, err := nginxgen.Render(nginxgen.Input{Route: route, CertPath: policyTestCert, KeyPath: policyTestKey, AuthFile: policyTestAuth, NginxVersion: mode.version})
+			rendered, err := nginxgen.Render(nginxgen.Input{Route: route, CertPath: policyTestCert, KeyPath: policyTestKey, AuthFile: policyTestAuth, ErrorPagePath: policyTestPage, NginxVersion: mode.version})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -586,7 +596,7 @@ func policyTestGeneratedConfigs(t *testing.T) map[string]policyTestGenerated {
 			configs[fmt.Sprintf("%s/%s", variantName, mode.name)] = policyTestGenerated{
 				server: rendered.Server,
 				full:   full,
-				raw:    route.BasicAuth == nil && route.RateLimit.RequestsPerSecond == 0,
+				raw:    route.BasicAuth == nil && route.RateLimit.RequestsPerSecond == 0 && route.ErrorPage == nil,
 			}
 		}
 	}
@@ -707,4 +717,90 @@ func TestRenderedHeaderValueReadsBack(t *testing.T) {
 		}
 	}
 	t.Fatal("no add_header")
+}
+
+// policyTestErrorPageRendered is what nginxgen renders for a route with a
+// custom error page.
+const policyTestErrorPageRendered = `server {
+    listen 80;
+    server_name app.example.test;
+
+    error_page 502 503 504 /__nurproxy_error.html;
+
+    location = /__nurproxy_error.html {
+        internal;
+        alias /var/lib/nurproxy-agent/errorpages/errorpage-app.example.test.html;
+        add_header Cache-Control "no-store" always;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+    }
+}`
+
+// TestErrorPagePolicy admits the custom error page only in exactly the form
+// nginxgen renders, only with the helper-written file, and never in a raw
+// config, so neither a raw config nor a renderer defect can make root's nginx
+// serve another file or forward another status.
+func TestErrorPagePolicy(t *testing.T) {
+	if err := ValidateRendered(policyTestErrorPageRendered, policyTestPolicy); err != nil {
+		t.Fatalf("rendered error page refused: %v", err)
+	}
+	noPage := policyTestPolicy
+	noPage.ErrorPagePath = ""
+	replace := func(old, new string) string {
+		if !strings.Contains(policyTestErrorPageRendered, old) {
+			t.Fatalf("sample lacks %q", old)
+		}
+		return strings.Replace(policyTestErrorPageRendered, old, new, 1)
+	}
+	location := "    location = /__nurproxy_error.html {\n        internal;\n        alias /var/lib/nurproxy-agent/errorpages/errorpage-app.example.test.html;\n        add_header Cache-Control \"no-store\" always;\n    }\n"
+	refused := []struct {
+		name    string
+		content string
+		policy  ManagedPolicy
+	}{
+		{name: "no error page path", content: policyTestErrorPageRendered, policy: noPage},
+		{name: "alias to other file", content: replace(policyTestPage, "/etc/shadow")},
+		{name: "alias to page directory", content: replace(policyTestPage, "/var/lib/nurproxy-agent/errorpages/")},
+		{name: "root instead of alias", content: replace("alias "+policyTestPage, "root /var/lib/nurproxy-agent/errorpages")},
+		{name: "not internal", content: replace("        internal;\n", "")},
+		{name: "internal twice", content: replace("        internal;\n", "        internal;\n        internal;\n")},
+		{name: "alias twice", content: replace("        internal;\n", "        internal;\n        alias "+policyTestPage+";\n")},
+		{name: "proxy_pass in error location", content: replace("        internal;\n", "        internal;\n        proxy_pass http://127.0.0.1:9;\n")},
+		{name: "other directive in error location", content: replace("        internal;\n", "        internal;\n        autoindex on;\n")},
+		{name: "nested block in error location", content: replace("        internal;\n", "        internal;\n        location /x { }\n")},
+		{name: "error_page other uri", content: replace("504 /__nurproxy_error.html;", "504 /other.html;")},
+		{name: "error_page other status", content: replace("502 503 504", "404 503 504")},
+		{name: "error_page extra status", content: replace("502 503 504", "500 502 503 504")},
+		{name: "error_page response code override", content: replace("504 /__nurproxy_error.html;", "504 =200 /__nurproxy_error.html;")},
+		{name: "error_page redirect", content: replace("504 /__nurproxy_error.html;", "504 https://evil.test/;")},
+		{name: "error_page twice", content: replace("    error_page 502 503 504 /__nurproxy_error.html;\n", "    error_page 502 503 504 /__nurproxy_error.html;\n    error_page 502 503 504 /__nurproxy_error.html;\n")},
+		{name: "error_page without location", content: replace(location, "")},
+		{name: "location without error_page", content: replace("    error_page 502 503 504 /__nurproxy_error.html;\n", "")},
+		{name: "quoted alias", content: replace("alias "+policyTestPage, `alias "`+policyTestPage+`"`)},
+		{name: "proxy_intercept_errors", content: replace("        proxy_pass http://127.0.0.1:3000;\n", "        proxy_pass http://127.0.0.1:3000;\n        proxy_intercept_errors on;\n")},
+	}
+	for _, tt := range refused {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := tt.policy
+			if policy.Host == "" {
+				policy = policyTestPolicy
+			}
+			if err := ValidateRendered(tt.content, policy); err == nil {
+				t.Fatalf("rendered config admitted:\n%s", tt.content)
+			}
+		})
+	}
+	t.Run("raw config", func(t *testing.T) {
+		if err := ValidateManaged(policyTestErrorPageRendered, policyTestPolicy); err == nil {
+			t.Fatal("raw config with a custom error page admitted")
+		}
+	})
+	t.Run("raw exact location on the error page path stays a path route", func(t *testing.T) {
+		raw := strings.Replace(policyTestValid, "    location / {", "    location = /__nurproxy_error.html {\n        proxy_pass http://127.0.0.1:3001;\n    }\n    location / {", 1)
+		if err := ValidateManaged(raw, policyTestPolicy); err != nil {
+			t.Fatalf("raw exact location refused: %v", err)
+		}
+	})
 }

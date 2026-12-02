@@ -1,7 +1,9 @@
 package apacheparse
 
 import (
+	"path"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
@@ -9,13 +11,17 @@ import (
 
 // ManagedPolicy names the values an Apache vhost must use verbatim before the
 // privileged helper writes it: the route's host and the helper-owned
-// certificate, key and htpasswd paths. An empty path refuses the directive
-// that would name it.
+// certificate, key, htpasswd and error page paths. An empty path refuses
+// the directive that would name it.
 type ManagedPolicy struct {
 	Host     string
 	CertPath string
 	KeyPath  string
 	AuthPath string
+	// ErrorPagePath is the helper-written custom error page file. When set,
+	// the vhost may serve exactly that file at proxymodel.ErrorPageURI for
+	// the statuses mod_proxy produces itself, in the form apachegen renders.
+	ErrorPagePath string
 }
 
 // ValidateManaged reports whether an Apache config is a bounded single-route
@@ -94,6 +100,20 @@ var vhostDirectives = map[string]argRule{
 	"sslproxyengine": func(a []word, _ ManagedPolicy) bool { return plainFold(a, "on") },
 	"redirect": func(a []word, p ManagedPolicy) bool {
 		return len(a) == 3 && plainFold(a[:1], "permanent", "301") && plainExact(a[1:2], "/") && plainExact(a[2:], "https://"+p.Host+"/")
+	},
+	"errordocument": func(a []word, p ManagedPolicy) bool {
+		if p.ErrorPagePath == "" || len(a) != 2 || !plainExact(a[1:], proxymodel.ErrorPageURI) {
+			return false
+		}
+		for _, code := range proxymodel.ErrorPageStatuses {
+			if plainExact(a[:1], strconv.Itoa(code)) {
+				return true
+			}
+		}
+		return false
+	},
+	"alias": func(a []word, p ManagedPolicy) bool {
+		return p.ErrorPagePath != "" && len(a) == 2 && plainExact(a[:1], proxymodel.ErrorPageURI) && plainExact(a[1:], p.ErrorPagePath)
 	},
 }
 
@@ -193,15 +213,93 @@ func validateVirtualHost(vhost section, policy ManagedPolicy) (bool, error) {
 	if count["proxypass"] == 0 && count["rewriterule"] == 0 {
 		return false, refuse(vhost.line, "<VirtualHost>", "the proxied vhost needs a ProxyPass or RewriteRule [P]")
 	}
-	if len(vhost.sections) > 1 {
-		return false, refuse(vhost.sections[1].line, "<"+vhost.sections[1].name+">", "only one <Location /> is allowed")
-	}
+	locations, directories := 0, 0
 	for _, s := range vhost.sections {
+		if policy.ErrorPagePath != "" && asciiEqualFold(s.name, "Directory") {
+			if directories++; directories > 1 {
+				return false, refuse(s.line, "<"+s.name+">", "only one <Directory> for the custom error page is allowed")
+			}
+			if err := validateErrorPageDirectory(s, policy); err != nil {
+				return false, err
+			}
+			continue
+		}
+		if locations++; locations > 1 {
+			return false, refuse(s.line, "<"+s.name+">", "only one <Location /> is allowed")
+		}
 		if err := validateLocation(s, policy); err != nil {
 			return false, err
 		}
 	}
+	if err := validateErrorPageSet(vhost, directories, count); err != nil {
+		return false, err
+	}
 	return false, nil
+}
+
+// validateErrorPageDirectory checks the grant apachegen renders for the
+// custom error page: `<Directory <page dir>>` holding exactly one
+// `<Files <page name>>` that only grants access and sets Cache-Control. It
+// exposes that one file, nothing else in its directory.
+func validateErrorPageDirectory(dir section, policy ManagedPolicy) error {
+	if len(dir.args) != 1 || !plainExact(dir.args, path.Dir(policy.ErrorPagePath)) {
+		return refuse(dir.line, "<"+dir.name+">", "only the custom error page directory is allowed")
+	}
+	if len(dir.directives) != 0 {
+		return refuse(dir.directives[0].line, dir.directives[0].name, "not allowed in the error page <Directory>")
+	}
+	if len(dir.sections) != 1 {
+		return refuse(dir.line, "<"+dir.name+">", "needs exactly one <Files> for the custom error page")
+	}
+	files := dir.sections[0]
+	if !asciiEqualFold(files.name, "Files") || len(files.args) != 1 || !plainExact(files.args, path.Base(policy.ErrorPagePath)) {
+		return refuse(files.line, "<"+files.name+">", "only <Files> naming the custom error page is allowed")
+	}
+	if len(files.sections) != 0 {
+		return refuse(files.sections[0].line, "<"+files.sections[0].name+">", "not allowed in the error page <Files>")
+	}
+	if err := validateDirectives(files.directives, errorPageFilesDirectives, policy, "in the error page <Files>"); err != nil {
+		return err
+	}
+	if len(files.directives) != 2 {
+		return refuse(files.line, "<"+files.name+">", "needs exactly Require all granted and the Cache-Control header")
+	}
+	return nil
+}
+
+// errorPageFilesDirectives are the two lines apachegen renders in the error
+// page <Files>.
+var errorPageFilesDirectives = map[string]argRule{
+	"require": func(a []word, _ ManagedPolicy) bool {
+		return len(a) == 2 && plainFold(a[:1], "all") && plainFold(a[1:], "granted")
+	},
+	"header": func(a []word, _ ManagedPolicy) bool {
+		return len(a) == 4 && plainFold(a[:1], "always") && plainFold(a[1:2], "set") && plainFold(a[2:3], "Cache-Control") &&
+			a[3].quote == '"' && a[3].value == "no-store"
+	},
+}
+
+// validateErrorPageSet requires the custom error page's parts together:
+// one ErrorDocument per status, one Alias and its <Directory> grant. A part
+// on its own is refused, so the page cannot be half-rendered.
+func validateErrorPageSet(vhost section, directories int, count map[string]int) error {
+	documents, aliases := count["errordocument"], count["alias"]
+	if documents == 0 && aliases == 0 && directories == 0 {
+		return nil
+	}
+	if aliases != 1 || directories != 1 || documents != len(proxymodel.ErrorPageStatuses) {
+		return refuse(vhost.line, "<VirtualHost>", "a custom error page needs one ErrorDocument per status, one Alias and one <Directory>")
+	}
+	seen := map[string]bool{}
+	for _, d := range vhost.directives {
+		if strings.ToLower(d.name) == "errordocument" {
+			if seen[d.args[0].value] {
+				return refuse(d.line, d.name, "names a status twice")
+			}
+			seen[d.args[0].value] = true
+		}
+	}
+	return nil
 }
 
 func validateLocation(location section, policy ManagedPolicy) error {
@@ -296,9 +394,13 @@ func headerValue(w word) bool {
 }
 
 // rewriteCondRule accepts only the WebSocket upgrade test apachegen renders,
-// its Connection-header variant, and the path route exclusions.
-func rewriteCondRule(a []word, _ ManagedPolicy) bool {
+// its Connection-header variant, the path route exclusions and, with a
+// custom error page, its exclusion from the catch-all RewriteRules.
+func rewriteCondRule(a []word, p ManagedPolicy) bool {
 	if routeExclusionCond(a) {
+		return true
+	}
+	if p.ErrorPagePath != "" && len(a) == 2 && a[0].quote == 0 && a[0].source == "%{REQUEST_URI}" && plainExact(a[1:], "!="+proxymodel.ErrorPageURI) {
 		return true
 	}
 	if len(a) != 2 && len(a) != 3 {
@@ -337,8 +439,12 @@ func rewriteRuleRule(a []word, _ ManagedPolicy) bool {
 
 // proxyPassRule accepts `ProxyPass / URL [connectiontimeout=N] [timeout=N]`
 // with an http(s) upstream. unix:, fcgi:, ajp: and balancer: targets are
-// refused.
-func proxyPassRule(a []word, _ ManagedPolicy) bool {
+// refused. With a custom error page it also accepts the exclusion
+// `ProxyPass <ErrorPageURI> !`.
+func proxyPassRule(a []word, p ManagedPolicy) bool {
+	if p.ErrorPagePath != "" && len(a) == 2 && plainExact(a[:1], proxymodel.ErrorPageURI) && plainExact(a[1:], "!") {
+		return true
+	}
 	if len(a) < 2 || len(a) > 4 || !plainExact(a[:1], "/") || !upstreamURL(a[1], false) {
 		return false
 	}

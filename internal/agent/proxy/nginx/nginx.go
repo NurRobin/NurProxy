@@ -73,6 +73,9 @@ type Runner interface {
 // It owns files under sites-available / sites-enabled and reloads via the
 // injected Runner.
 type Backend struct {
+	// errorPages holds the custom error pages of the latest push; Render
+	// writes a route's page beside its vhost.
+	errorPages proxy.ErrorPageFiles
 	// layout is the resolved sites-available / sites-enabled directory pair (§9).
 	layout Layout
 	// version is the parsed nginx version reported in Info, empty if unknown.
@@ -191,6 +194,7 @@ func (b *Backend) Capabilities() proxy.Capabilities {
 		AccessLog:     true,
 		ErrorLogLevel: b.errorLogLevel,
 		PathRoutes:    true,
+		ErrorPage:     true,
 	}
 }
 
@@ -224,6 +228,18 @@ func (b *Backend) Render(ctx context.Context, route proxymodel.Route) (proxy.Art
 		} else {
 			in.AuthFile = authPath
 		}
+	}
+
+	// Write the route's custom error page beside the vhost, or remove one the
+	// route no longer has. A failure renders the route without the page, and
+	// the renderer reports that as a dropped option.
+	if !route.IsRaw() && route.Host != "" {
+		pagePath, err := b.errorPages.Sync(b.errorPagePath(route.Host), route.ErrorPage)
+		if err != nil {
+			slog.WarnContext(ctx, "nginx: could not write the custom error page; serving without it",
+				slog.String("host", route.Host), slog.Any("err", err))
+		}
+		in.ErrorPagePath = pagePath
 	}
 
 	res, err := nginxgen.Render(in)
@@ -285,7 +301,7 @@ func (b *Backend) ReadManaged(ctx context.Context) ([]proxy.Artifact, error) {
 		name := e.Name()
 		// Skip our own in-flight temp files and per-vhost htpasswd sidecars so a
 		// concurrent apply or a basic-auth file never surfaces as an adopted artifact.
-		if strings.HasSuffix(name, tempSuffix) || strings.HasSuffix(name, htpasswdSuffix) {
+		if strings.HasSuffix(name, tempSuffix) || strings.HasSuffix(name, htpasswdSuffix) || strings.HasSuffix(name, errorPageSuffix) {
 			continue
 		}
 		path := filepath.Join(b.layout.Available, name)
@@ -441,6 +457,9 @@ func (b *Backend) Remove(ctx context.Context, target proxy.Target) error {
 	if auth := strings.TrimSuffix(target.Path, confSuffix) + htpasswdSuffix; auth != target.Path {
 		_ = os.Remove(auth)
 	}
+	if page := strings.TrimSuffix(target.Path, confSuffix) + errorPageSuffix; page != target.Path {
+		_ = os.Remove(page)
+	}
 	// Scrub the host's centrally-issued cert/key artifacts (incl. any decrypted
 	// .key.plain) so a removed domain leaves no private key on disk.
 	b.removeCerts(ctx, target.Path)
@@ -525,7 +544,7 @@ func (b *Backend) Prune(ctx context.Context, keep []proxy.Target) (int, error) {
 				identities = append(identities, linkIdentity)
 			}
 		}
-		identities = appendExistingRecoveryPaths(identities, strings.TrimSuffix(path, confSuffix)+htpasswdSuffix)
+		identities = appendExistingRecoveryPaths(identities, strings.TrimSuffix(path, confSuffix)+htpasswdSuffix, strings.TrimSuffix(path, confSuffix)+errorPageSuffix)
 		if b.certs != nil {
 			identities = appendExistingRecoveryPaths(identities, b.certs.AllRecoveryPaths(host)...)
 		}
@@ -609,6 +628,22 @@ func (b *Backend) enabledLinkFor(availablePath string) string {
 // ReadManaged/Prune treat it as auxiliary (skipped from the artifact set, removed
 // alongside its vhost).
 const htpasswdSuffix = ".htpasswd"
+
+// errorPageSuffix names the per-vhost custom error page the agent maintains
+// beside the config, the same nurproxy-<host> base with this suffix. It does
+// not end in .conf, so the proxy's config include never loads it.
+const errorPageSuffix = ".errorpage.html"
+
+// errorPagePath is the custom error page path for host's managed vhost.
+func (b *Backend) errorPagePath(host string) string {
+	return strings.TrimSuffix(b.layout.AvailablePath(host), confSuffix) + errorPageSuffix
+}
+
+// SetErrorPages implements proxy.ErrorPageReceiver. Page files go with their
+// vhost (Remove, Prune), so the hosts are not needed here.
+func (b *Backend) SetErrorPages(pages []proxymodel.ErrorPage, _ []string) {
+	b.errorPages.Set(pages)
+}
 
 // authFilePath is the htpasswd path for a host's managed vhost: the same
 // nurproxy-<host> base in the config dir, with a .htpasswd suffix.
