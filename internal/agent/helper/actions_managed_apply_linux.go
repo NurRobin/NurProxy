@@ -317,6 +317,11 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 	}
 	compilation := managedCompilation{Files: []managedCompiledFile{}, Links: []managedCompiledLink{}}
 	authDir := a.layout.AuthDir()
+	errorPageDir := a.layout.ErrorPageDir()
+	errorPages := make(map[string]string, len(intent.ErrorPages))
+	for _, page := range intent.ErrorPages {
+		errorPages[page.Digest] = page.HTML
+	}
 	authGID, authGIDErr, authGIDResolved := uint32(0), error(nil), false
 	resolveAuthGID := func() (uint32, error) {
 		if !authGIDResolved {
@@ -342,6 +347,7 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 		return errorLogErr
 	}
 	routeHosts := make(map[string]struct{}, len(intent.Routes))
+	usedPages := make(map[string]struct{}, len(intent.ErrorPages))
 	for host, pair := range certificates {
 		base := certstore.SanitizeHost(host)
 		compilation.Files = append(compilation.Files,
@@ -365,13 +371,23 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 		if route.BasicAuth != nil || route.IsRaw() {
 			authPath = managedAuthFilePath(authDir, route.Host)
 		}
+		// Only a rendered route gets the custom error page; the raw policies
+		// refuse its directives.
+		pagePath, pageHTML := "", ""
+		if route.ErrorPage != nil && !route.IsRaw() {
+			html, ok := errorPages[route.ErrorPage.Digest]
+			if !ok {
+				return managedCompilation{}, fmt.Errorf("managed route refers to an error page the intent does not carry")
+			}
+			pagePath, pageHTML = filepath.Join(errorPageDir, proxymodel.ErrorPageFileName(route.ErrorPage.Digest)), html
+		}
 		available := filepath.Join(a.layout.AvailableDir, managedFileName(a.target.Kind, route.Host))
 		var content string
 		preserve := false
 		if route.IsRaw() {
 			content, preserve, err = a.admitRawRoute(route, available, certPath, keyPath, authPath)
 		} else {
-			content, err = a.renderRoute(route, certPath, keyPath, authPath)
+			content, err = a.renderRoute(route, certPath, keyPath, authPath, pagePath)
 		}
 		if err != nil {
 			return managedCompilation{}, err
@@ -392,7 +408,7 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 		}
 		if !preserve && !route.IsRaw() && route.BasicAuth != nil {
 			legacyAuthPath := strings.TrimSuffix(available, ".conf") + ".htpasswd"
-			legacyContent, legacyErr := a.renderRoute(route, certPath, keyPath, legacyAuthPath)
+			legacyContent, legacyErr := a.renderRoute(route, certPath, keyPath, legacyAuthPath, pagePath)
 			if legacyErr != nil {
 				return managedCompilation{}, legacyErr
 			}
@@ -436,6 +452,16 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 			}
 			if err := appendExistingDeletion(&compilation, deletion); err != nil {
 				return managedCompilation{}, err
+			}
+		}
+		// The page file is written only when the vhost serves it. Every route
+		// showing the same page shares one file, so the compilation (and the
+		// rollback snapshot) carries each page once, however many routes use
+		// it.
+		if pagePath != "" && bytes.Contains(compiledContent, []byte(pagePath)) {
+			usedPages[pagePath] = struct{}{}
+			if !compilation.hasTarget(pagePath) {
+				compilation.Files = append(compilation.Files, compiledFile(pagePath, []byte(pageHTML), 0o644, "errorpage"))
 			}
 		}
 		if a.layout.EnabledDir != "" {
@@ -548,6 +574,9 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 		}
 		sort.Strings(compilation.RetainedAuthFiles)
 	}
+	if err := a.pruneErrorPages(&compilation, usedPages); err != nil {
+		return managedCompilation{}, err
+	}
 	leftovers, err := a.leftoverManagedVhosts(compilation)
 	if err != nil {
 		return managedCompilation{}, err
@@ -603,12 +632,12 @@ func (a *managedApplyAction) admitRawRoute(route proxymodel.Route, available, ce
 			if route.BasicAuth != nil {
 				structured := route
 				structured.Raw = proxymodel.RawConfig{}
-				legacyRender, err := a.renderRoute(structured, certPath, keyPath, legacy)
+				legacyRender, err := a.renderRoute(structured, certPath, keyPath, legacy, "")
 				if err != nil {
 					return "", false, err
 				}
 				if proxy.StampManagedArtifact(content) == proxy.StampManagedArtifact(legacyRender) {
-					current, err := a.renderRoute(structured, certPath, keyPath, authPath)
+					current, err := a.renderRoute(structured, certPath, keyPath, authPath, "")
 					return current, false, err
 				}
 			}
@@ -675,10 +704,10 @@ func (a *managedApplyAction) loadStagedCertificates(intent helperprotocol.ApplyI
 	return byHost, nil
 }
 
-func (a *managedApplyAction) renderRoute(route proxymodel.Route, certPath, keyPath, authPath string) (string, error) {
+func (a *managedApplyAction) renderRoute(route proxymodel.Route, certPath, keyPath, authPath, pagePath string) (string, error) {
 	switch a.target.Kind {
 	case "nginx":
-		result, err := nginxgen.Render(nginxgen.Input{Route: route, NginxVersion: a.layout.ProxyVersion, CertPath: certPath, KeyPath: keyPath, AuthFile: authPath})
+		result, err := nginxgen.Render(nginxgen.Input{Route: route, NginxVersion: a.layout.ProxyVersion, CertPath: certPath, KeyPath: keyPath, AuthFile: authPath, ErrorPagePath: pagePath})
 		if err != nil {
 			return "", refuseLocally("cannot render the nginx config for %s: %v", route.Host, err)
 		}
@@ -693,12 +722,12 @@ func (a *managedApplyAction) renderRoute(route proxymodel.Route, certPath, keyPa
 		content.WriteString(result.Server)
 		// The rendered file must stay inside the same directive allowlists as
 		// a raw config, so a renderer defect can never become a root write.
-		if err := nginxparse.ValidateRendered(content.String(), nginxparse.ManagedPolicy{Host: route.Host, CertPath: certPath, KeyPath: keyPath, AuthPath: authPath}); err != nil {
+		if err := nginxparse.ValidateRendered(content.String(), nginxparse.ManagedPolicy{Host: route.Host, CertPath: certPath, KeyPath: keyPath, AuthPath: authPath, ErrorPagePath: pagePath}); err != nil {
 			return "", refuseLocally("rendered nginx config for %s failed the managed policy: %v", route.Host, err)
 		}
 		return content.String(), nil
 	case "apache":
-		result, err := apachegen.Render(apachegen.Input{Route: route, CertPath: certPath, KeyPath: keyPath, AuthFile: authPath})
+		result, err := apachegen.Render(apachegen.Input{Route: route, CertPath: certPath, KeyPath: keyPath, AuthFile: authPath, ErrorPagePath: pagePath})
 		if err != nil {
 			return "", refuseLocally("cannot render the apache config for %s: %v", route.Host, err)
 		}
@@ -713,7 +742,7 @@ func (a *managedApplyAction) renderRoute(route proxymodel.Route, certPath, keyPa
 		content.WriteString(result.VHost)
 		// Same allowlist as a raw config, so a renderer defect can never
 		// become a root write.
-		if err := apacheparse.ValidateManaged(content.String(), apacheparse.ManagedPolicy{Host: route.Host, CertPath: certPath, KeyPath: keyPath, AuthPath: authPath}); err != nil {
+		if err := apacheparse.ValidateManaged(content.String(), apacheparse.ManagedPolicy{Host: route.Host, CertPath: certPath, KeyPath: keyPath, AuthPath: authPath, ErrorPagePath: pagePath}); err != nil {
 			return "", refuseLocally("rendered apache config for %s failed the managed policy: %v", route.Host, err)
 		}
 		return content.String(), nil
@@ -785,6 +814,46 @@ func legacyManagedAuthFilePath(certificateDir, host string) string {
 	return filepath.Join(certificateDir, "auth-"+certstore.SanitizeHost(host)+".htpasswd")
 }
 
+// pruneErrorPages deletes the page files no route of this compilation
+// serves and no surviving config references (a vhost this apply does not
+// touch may still show an older page). Unlike certificates this runs on
+// every apply, so switching the page off or changing it removes the old file.
+func (a *managedApplyAction) pruneErrorPages(compilation *managedCompilation, used map[string]struct{}) error {
+	dir := a.layout.ErrorPageDir()
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read managed error page directory: %w", err)
+	}
+	var candidates []managedCompiledFile
+	for _, entry := range entries {
+		path := filepath.Join(dir, entry.Name())
+		if _, ok := proxymodel.ErrorPageFileDigest(entry.Name()); !ok {
+			continue
+		}
+		if _, inUse := used[path]; inUse || compilation.hasTarget(path) {
+			continue
+		}
+		candidates = append(candidates, managedCompiledFile{Path: path, Class: "errorpage", Delete: true})
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	config, err := a.loadSurvivingConfig(*compilation)
+	if err != nil {
+		return err
+	}
+	for _, candidate := range candidates {
+		if config.references(filepath.Base(candidate.Path)) {
+			continue
+		}
+		compilation.Files = append(compilation.Files, candidate)
+	}
+	return nil
+}
+
 // managedAuthFileHost returns the sanitized host of an auth-<host>.htpasswd name.
 func managedAuthFileHost(name string) (string, bool) {
 	host, ok := strings.CutPrefix(name, "auth-")
@@ -802,7 +871,7 @@ func managedClassOrder(class string) int {
 	switch class {
 	case "secret":
 		return 0
-	case "auth":
+	case "auth", "errorpage":
 		return 1
 	default:
 		return 2
@@ -909,6 +978,17 @@ func validateManagedCompilationTargets(compilation managedCompilation, layout Ma
 		if _, ok := managedAuthFileHost(filepath.Base(file.Path)); file.Class == "auth" && (!ok || filepath.Dir(file.Path) != layout.AuthDir()) {
 			return fmt.Errorf("managed auth file is outside the auth directory or has an unexpected name")
 		}
+		if file.Class == "errorpage" {
+			digest, ok := proxymodel.ErrorPageFileDigest(filepath.Base(file.Path))
+			if !ok || filepath.Dir(file.Path) != layout.ErrorPageDir() {
+				return fmt.Errorf("managed error page is outside the error page directory or has an unexpected name")
+			}
+			// A page file is named after its content, so the name alone
+			// tells which page any vhost pointing at it shows.
+			if !file.Delete && file.SHA256 != digest {
+				return fmt.Errorf("managed error page content does not match its name")
+			}
+		}
 		if file.Class == "secret" && filepath.Dir(file.Path) != layout.CertificateDir {
 			return fmt.Errorf("managed secret is outside the certificate directory")
 		}
@@ -958,11 +1038,11 @@ func isManagedAuthDeletion(file managedCompiledFile) bool {
 		return false
 	}
 	_, named := managedAuthFileHost(filepath.Base(file.Path))
-	return file.Class == "auth" || (file.Class == "secret" && named)
+	return file.Class == "auth" || file.Class == "errorpage" || (file.Class == "secret" && named)
 }
 
 func validManagedFileClass(class string) bool {
-	return class == "vhost" || class == "secret" || class == "auth"
+	return class == "vhost" || class == "secret" || class == "auth" || class == "errorpage"
 }
 
 // validManagedFileMode pins each class to its modes. Auth files are the only
@@ -970,6 +1050,9 @@ func validManagedFileClass(class string) bool {
 func validManagedFileMode(class string, mode uint32) bool {
 	if class == "auth" {
 		return mode == 0o640
+	}
+	if class == "errorpage" {
+		return mode == 0o644
 	}
 	return mode == 0o600 || mode == 0o644
 }
@@ -1163,6 +1246,18 @@ func captureManagedSnapshot(compilation managedCompilation, ownerUID uint32, lay
 		if file.Preserve {
 			continue
 		}
+		// A page file already holding its page (its name is its digest) is
+		// left alone by Execute, so there is nothing to restore and its
+		// content stays out of the journal's bounded snapshot.
+		if file.Class == "errorpage" && !file.Delete {
+			pending, err := managedFileChangePending(file, ownerUID)
+			if err != nil {
+				return managedApplySnapshot{}, err
+			}
+			if !pending {
+				continue
+			}
+		}
 		item, err := inspectManagedPath(file.Path, file.Class, "", ownerUID)
 		if err != nil {
 			return managedApplySnapshot{}, err
@@ -1208,7 +1303,7 @@ func inspectManagedPath(path, class, expectedLinkTarget string, ownerUID uint32)
 		if err != nil || item.LinkTarget != expectedLinkTarget {
 			return item, fmt.Errorf("activation symlink is not exact NurProxy provenance")
 		}
-	case "vhost", "secret", "auth":
+	case "vhost", "secret", "auth", "errorpage":
 		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
 			return item, fmt.Errorf("managed target is not a regular file")
 		}
@@ -1240,6 +1335,11 @@ func installManagedFile(file managedCompiledFile, ownerUID uint32, layout Manage
 		return false, err
 	}
 	dir := filepath.Dir(file.Path)
+	if file.Class == "errorpage" {
+		if err := ensureManagedErrorPageDirectory(dir, layout, ownerUID); err != nil {
+			return false, err
+		}
+	}
 	if file.Class == "auth" {
 		if err := ensureManagedAuthDirectory(dir, layout, ownerUID, file.GID); err != nil {
 			return false, err
@@ -1415,6 +1515,43 @@ func ensureManagedAuthDirectory(dir string, layout ManagedApplyTargetConfig, own
 	if stat.Mode&0o7777 != 0o750 {
 		if err := unix.Fchmod(fd, 0o750); err != nil {
 			return fmt.Errorf("set managed auth directory mode: %w", err)
+		}
+	}
+	if created {
+		return syncDirectory(parent)
+	}
+	return nil
+}
+
+// ensureManagedErrorPageDirectory creates or repairs the error page
+// directory as owner 0755 under the privileged parent. The pages are public,
+// so the workers read them without a group grant.
+func ensureManagedErrorPageDirectory(dir string, layout ManagedApplyTargetConfig, ownerUID uint32) error {
+	if dir != layout.ErrorPageDir() || validatePrivatePath(dir) != nil {
+		return fmt.Errorf("refusing to manage %s as the error page directory", dir)
+	}
+	parent := filepath.Dir(dir)
+	if err := validatePrivilegedManagedDirectory(parent, ownerUID); err != nil {
+		return err
+	}
+	created := false
+	if err := os.Mkdir(dir, 0o700); err == nil {
+		created = true
+	} else if !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("create managed error page directory: %w", err)
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open managed error page directory: %w", err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil || stat.Mode&unix.S_IFMT != unix.S_IFDIR || stat.Uid != ownerUID {
+		return fmt.Errorf("managed error page directory is not owned by the configured privileged identity")
+	}
+	if stat.Mode&0o7777 != 0o755 {
+		if err := unix.Fchmod(fd, 0o755); err != nil {
+			return fmt.Errorf("set managed error page directory mode: %w", err)
 		}
 	}
 	if created {

@@ -406,6 +406,11 @@ func (e ManagedIntentSetEnvelope) Validate() error {
 	if leftErr != nil || rightErr != nil || left != right || intent.PruneCertificates != e.IntentSet.PruneCerts {
 		return fmt.Errorf("managed intent certificate retention does not match stream intent set")
 	}
+	left, leftErr = Digest(intent.ErrorPages)
+	right, rightErr = Digest(e.IntentSet.ErrorPages)
+	if leftErr != nil || rightErr != nil || left != right {
+		return fmt.Errorf("managed intent error pages do not match stream intent set")
+	}
 	return nil
 }
 
@@ -564,6 +569,12 @@ type ApplyIntent struct {
 	AuthorizationEventID string                   `json:"authorization_event_id"`
 	IssuedAt             string                   `json:"issued_at"`
 	ExpiresAt            string                   `json:"expires_at"`
+	// ErrorPages carries the custom error pages Routes refer to, so the
+	// helper writes exactly the signed HTML. It is omitted when empty, which
+	// keeps an intent without pages readable by a helper that predates it;
+	// the orchestrator only sets pages for an agent that announced the
+	// error page capability.
+	ErrorPages []proxymodel.ErrorPage `json:"error_pages,omitempty"`
 }
 
 type ManagedDeletion struct {
@@ -660,6 +671,9 @@ func (i ApplyIntent) Validate() error {
 			return fmt.Errorf("duplicate apply route")
 		}
 		routes[route.ArtifactID] = struct{}{}
+	}
+	if err := proxymodel.ValidateErrorPages(i.ErrorPages, i.Routes); err != nil {
+		return fmt.Errorf("invalid apply intent error pages: %w", err)
 	}
 	return nil
 }

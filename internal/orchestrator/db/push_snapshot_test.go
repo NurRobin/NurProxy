@@ -26,16 +26,17 @@ func countedDB(t *testing.T) (*DB, *QueryCounter) {
 }
 
 // The snapshot holds every row of the agent, in a fixed number of queries,
-// also past one IN list (inChunkSize).
+// also past one IN list (inChunkSize). One of them reads the global error
+// page setting.
 func TestLoadAgentPushSnapshot(t *testing.T) {
 	cases := []struct {
 		name    string
 		domains int
 		queries int64
 	}{
-		{"few domains", 3, 6},
-		{"one IN list", inChunkSize - 1, 6},
-		{"two IN lists", inChunkSize + 20, 8},
+		{"few domains", 3, 7},
+		{"one IN list", inChunkSize - 1, 7},
+		{"two IN lists", inChunkSize + 20, 9},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

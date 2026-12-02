@@ -39,6 +39,8 @@ import (
 	"time"
 
 	agentproxy "github.com/NurRobin/NurProxy/internal/agent/proxy"
+	"github.com/NurRobin/NurProxy/internal/shared/errorpage"
+	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 	"github.com/NurRobin/NurProxy/internal/shared/recoverymodel"
 )
 
@@ -425,9 +427,31 @@ func TestSandboxEndToEnd(t *testing.T) {
 		t.Fatalf("logging change on one domain rewrote another domain's vhost: err=%v", err)
 	}
 
+	// The global error page (#768) reaches the existing-mode nginx agent as
+	// one page file per digest in a subdirectory of the config dir (agents
+	// before #768 skip directories there), referenced by path only.
+	api.put("/api/v1/settings/error-page", map[string]any{"enabled": true, "mode": "builtin"}, nil)
+	appPage := filepath.Join(proxyConfigDir, agentproxy.ExistingErrorPageDirName, proxymodel.ErrorPageFileName(proxymodel.ErrorPageDigest(errorpage.Default())))
+	waitFor(t, 75*time.Second, func() bool {
+		content, err := os.ReadFile(appPath)
+		return err == nil && bytes.Contains(content, []byte("error_page 502 503 504 /__nurproxy_error.html;")) &&
+			bytes.Contains(content, []byte("alias "+appPage+";")) && fileContent(appPage) != ""
+	})
+	if page := fileContent(appPage); !strings.Contains(page, "temporarily unavailable") {
+		t.Fatalf("error page file does not hold the built-in page: %q", page)
+	}
+
 	// The agent's nginx is a fixture that accepts anything; a real nginx must
-	// accept the rendered vhosts too, with their real cert paths (#96).
+	// accept the rendered vhosts too, with their real cert and error page
+	// paths (#96).
 	validateNginxVhosts(t, proxyConfigDir, agentDataDir)
+
+	api.put("/api/v1/settings/error-page", map[string]any{"enabled": false, "mode": "builtin"}, nil)
+	waitFor(t, 75*time.Second, func() bool {
+		content, err := os.ReadFile(appPath)
+		_, statErr := os.Lstat(appPage)
+		return err == nil && !bytes.Contains(content, []byte("error_page")) && os.IsNotExist(statErr)
+	})
 
 	stalePath := filepath.Join(proxyConfigDir, "nurproxy-stale.sandbox.test.conf.nurproxy-tmp")
 	if err := os.WriteFile(stalePath, []byte(agentproxy.ManagedArtifactMarker+"\n# stale sandbox temp\n"), 0o644); err != nil {

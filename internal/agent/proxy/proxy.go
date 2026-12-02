@@ -207,6 +207,9 @@ type Capabilities struct {
 	// values with an environment variable or Define value when it loads the
 	// config (Apache). The orchestrator then refuses such header values.
 	HeaderConfigVars bool `json:"header_config_vars"`
+	// ErrorPage reports that the backend writes a pushed error page to a file
+	// and serves it for the upstream failures the proxy answers itself.
+	ErrorPage bool `json:"error_page"`
 }
 
 // ToModel converts the agent-side Capabilities into the shared wire/storage
@@ -228,6 +231,7 @@ func (c Capabilities) ToModel() *models.ProxyCapabilities {
 		ErrorLogLevel:    c.ErrorLogLevel,
 		HeaderConfigVars: c.HeaderConfigVars,
 		PathRoutes:       c.PathRoutes,
+		ErrorPage:        c.ErrorPage,
 	}
 }
 

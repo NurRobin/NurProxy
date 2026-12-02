@@ -25,6 +25,7 @@ export const TOPICS: Topic[] = [
   { slug: 'getting-started', title: 'Getting started', group: 'start', blurb: 'The two-step setup, end to end.' },
   { slug: 'cloudflare-token', title: 'Cloudflare API token', group: 'start', blurb: 'Exactly which permissions, and where to click.' },
   { slug: 'desec-token', title: 'deSEC API token', group: 'start', blurb: 'Token, scoping policies, minimum TTL and rate limits.' },
+  { slug: 'hetzner-token', title: 'Hetzner DNS API token', group: 'start', blurb: 'A Read & Write token of the project that holds the zones.' },
   { slug: 'agents', title: 'Agents', group: 'concepts', blurb: 'Register, approve, and manage edge servers.' },
   { slug: 'servers', title: 'Servers', group: 'concepts', blurb: 'Backends an agent forwards to, and config suggestions.' },
   { slug: 'domains', title: 'Domains', group: 'concepts', blurb: 'Proxy a subdomain to a server, plus advanced config.' },

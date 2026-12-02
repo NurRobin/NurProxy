@@ -1550,6 +1550,32 @@
       "days_other": "{{count}} days",
       "saved": "Session length saved. Applies from the next sign-in."
     },
+    "errorPage": {
+      "title": "Error page",
+      "description": "What visitors see instead of the proxy's bare error when a domain's backend is down or does not answer in time (502, 503, 504).",
+      "enabled": "Show a custom error page",
+      "enabledHint": "Applies to every domain. An error the backend sends itself is passed through unchanged.",
+      "which": "Page",
+      "mode": {
+        "builtin": "NurProxy's page",
+        "builtinHint": "A calm page in light and dark, English and German, without scripts or external resources.",
+        "custom": "My own HTML",
+        "customHint": "Static HTML, sent as it is. No placeholders are filled in."
+      },
+      "html": "HTML",
+      "htmlHint": "{{size}} of {{max}} KiB. Keep everything inline: the page is served while the backend is down, so it cannot load files from it.",
+      "empty": "Enter the HTML of your page.",
+      "tooLarge": "The page is larger than {{max}} KiB.",
+      "showPreview": "Show preview",
+      "hidePreview": "Hide preview",
+      "previewTitle": "Error page preview",
+      "unsupported_one": "{{agents}} cannot serve error pages yet; update the agent to show the page there.",
+      "unsupported_other": "{{count}} agents cannot serve error pages yet ({{agents}}); update them to show the page there.",
+      "scope": "Raw (hand-written) configs are not changed. On domains proxied through Cloudflare, Cloudflare may show its own page for some errors.",
+      "savedOn": "Error page saved. Agents pick it up with their next update.",
+      "savedOff": "Error page turned off.",
+      "loadFailed": "Could not load the error page setting."
+    },
     "auditRetention": {
       "title": "Activity log",
       "label": "Keep entries for",

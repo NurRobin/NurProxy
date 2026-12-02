@@ -55,3 +55,15 @@ test('a provider minimum TTL above 60 s is shown as the TTL fast records get', (
   assert.equal(raisedFastTTL({ ...rfc, min_ttl: 60 }), null);
   assert.equal(raisedFastTTL({ ...rfc, id: 'desec', min_ttl: 3600 }), 3600);
 });
+
+test('the Hetzner provider has its German permission hint and wiki page', async () => {
+  const { default: de } = await import('../src/locales/de.json', { with: { type: 'json' } });
+  const { TOPICS } = await import('../src/lib/wiki.ts');
+  const hetzner = de.providerForm.types.hetzner;
+  // Same number of lines as the server's ProviderInfo.Permissions, so no line
+  // falls back to English.
+  assert.equal(hetzner.permissions.length, 2);
+  assert.match(hetzner.permissions[0], /Read & Write/);
+  assert.ok(hetzner.fields.api_token.label);
+  assert.ok(TOPICS.some((topic) => topic.slug === 'hetzner-token'), 'wiki page hetzner-token is not listed');
+});

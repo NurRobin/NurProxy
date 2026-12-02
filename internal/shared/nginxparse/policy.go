@@ -12,12 +12,15 @@ import (
 
 // ManagedPolicy names the values an nginx vhost must use verbatim before the
 // privileged helper writes it: the route's host and the helper-owned
-// certificate, key and htpasswd paths.
+// certificate, key, htpasswd and error page paths.
 type ManagedPolicy struct {
 	Host     string
 	CertPath string
 	KeyPath  string
 	AuthPath string
+	// ErrorPagePath is the helper-written error page file. Empty refuses
+	// error_page and its internal location, as does a raw config.
+	ErrorPagePath string
 }
 
 // ValidateManaged reports whether a raw nginx config is a bounded single-route
@@ -229,6 +232,19 @@ var proxiedServerOnly = map[string]argRule{
 	},
 	"error_log":     errorLogRule,
 	"server_tokens": onOff,
+	// The custom error page needs the file the helper writes, so like basic
+	// auth a raw config cannot carry it.
+	"error_page": func(a []token, p policyScope) bool {
+		if p.raw || p.ErrorPagePath == "" || len(a) != len(proxymodel.ErrorPageStatuses)+1 {
+			return false
+		}
+		for i, code := range proxymodel.ErrorPageStatuses {
+			if !plainExact(a[i:i+1], strconv.Itoa(code)) {
+				return false
+			}
+		}
+		return plainExact(a[len(a)-1:], proxymodel.ErrorPageURI)
+	},
 }
 
 // locationOnly are the directives allowed in `location / {}` but not directly
@@ -412,8 +428,12 @@ func validateProxiedServer(server block, scope policyScope) error {
 	if n := countDirectives(server.directives, "server_name"); n != 1 {
 		return fmt.Errorf("line %d: the proxied server block needs exactly one server_name %s, found %d", scope.line(server.offset), scope.Host, n)
 	}
-	if len(server.blocks) > 1+2*proxymodel.MaxPathRoutes {
-		return fmt.Errorf("line %d: the server block holds more than %d location blocks", scope.line(server.offset), 1+2*proxymodel.MaxPathRoutes)
+	maxLocations := 1 + 2*proxymodel.MaxPathRoutes
+	if !scope.raw && scope.ErrorPagePath != "" {
+		maxLocations++
+	}
+	if len(server.blocks) > maxLocations {
+		return fmt.Errorf("line %d: the server block holds more than %d location blocks", scope.line(server.offset), maxLocations)
 	}
 	serverBuffers := readProxyBuffers(server.directives)
 	if err := serverBuffers.check(); err != nil {
@@ -421,7 +441,15 @@ func validateProxiedServer(server block, scope policyScope) error {
 	}
 	root := 0
 	seen := map[string]bool{}
+	errorPages := countDirectives(server.directives, "error_page")
 	for _, location := range server.blocks {
+		if errorPageLocation(location, scope) {
+			if err := validateErrorPageLocation(location, scope); err != nil {
+				return err
+			}
+			errorPages--
+			continue
+		}
 		match, ok := managedLocation(location)
 		if !ok {
 			return fmt.Errorf("line %d: nginx block %s is not allowed in the server block, only location /, location = <path> and location <path>/", scope.line(location.offset), blockName(location))
@@ -449,6 +477,44 @@ func validateProxiedServer(server block, scope policyScope) error {
 	}
 	if root != 1 {
 		return fmt.Errorf("line %d: the server block needs exactly one location / block, found %d", scope.line(server.offset), root)
+	}
+	if errorPages != 0 {
+		return fmt.Errorf("line %d: the server block needs error_page together with exactly one location = %s", scope.line(server.offset), proxymodel.ErrorPageURI)
+	}
+	return nil
+}
+
+// errorPageLocation reports whether a block is the custom error page's
+// `location = <ErrorPageURI>` of a rendered config that has one. Anywhere
+// else that header is an ordinary exact path location.
+func errorPageLocation(b block, scope policyScope) bool {
+	return !scope.raw && scope.ErrorPagePath != "" && header(b, "location", "=", proxymodel.ErrorPageURI)
+}
+
+// errorPageLocationDirectives are the only directives allowed in the custom
+// error page location: nginxgen renders `internal;`, an alias to the
+// helper-written page file and the response headers.
+var errorPageLocationDirectives = map[string]argRule{
+	"internal": func(a []token, _ policyScope) bool { return len(a) == 0 },
+	"alias": func(a []token, p policyScope) bool {
+		return p.ErrorPagePath != "" && plainExact(a, p.ErrorPagePath)
+	},
+	"add_header": tuningDirectives["add_header"],
+}
+
+// validateErrorPageLocation checks the internal location nginxgen renders
+// for the custom error page. It serves exactly the helper-written file and is
+// internal, so a client cannot request it directly.
+func validateErrorPageLocation(location block, scope policyScope) error {
+	where := "location = " + proxymodel.ErrorPageURI
+	if len(location.blocks) != 0 {
+		return fmt.Errorf("line %d: nginx block %s is not allowed inside %s", scope.line(location.blocks[0].offset), blockName(location.blocks[0]), where)
+	}
+	if err := validateDirectives(location.directives, errorPageLocationDirectives, scope, where); err != nil {
+		return err
+	}
+	if countDirectives(location.directives, "internal") != 1 || countDirectives(location.directives, "alias") != 1 {
+		return fmt.Errorf("line %d: %s needs exactly one internal and one alias", scope.line(location.offset), where)
 	}
 	return nil
 }

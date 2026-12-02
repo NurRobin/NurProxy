@@ -69,6 +69,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Custom error page instead of the proxy's bare 502, 503 or 504 when a
+  domain's backend is down or too slow (Settings → Error page): NurProxy's
+  own page (static, light and dark, no scripts or external resources) or
+  your own HTML up to 64 KiB. It applies to every domain on built-in Caddy,
+  nginx and Apache; a 5xx the backend sends itself passes through unchanged,
+  and raw configs stay as they are. Agents store the page as a file and the
+  proxy config only names its path, so placeholders in the HTML are never
+  expanded. Each page is stored once (`errorpage-<sha256>.html`) and shared
+  by all domains: the built-in Caddy keeps it in `errorpages-caddy/` in the
+  agent's data dir, the root helper in a root-owned `errorpages/` directory
+  beside `auth/`, and nginx or Apache without the helper in a
+  `nurproxy-errorpages/` subdirectory of the config dir, which agents before
+  this release ignore, so downgrading an agent does not read the page as a
+  vhost. On nginx (`internal`) and Apache (404 rule) the page URL cannot be
+  requested directly; on Apache the page needs `mod_headers` and
+  `mod_rewrite`. Only agents from this release get the page; older ones are
+  listed in the settings card. New endpoints
+  `GET`/`PUT /api/v1/settings/error-page`.
 - **DNS provider framework.** Each provider describes its settings, the
   permissions its credentials need and what it can do (`GET
   /api/v1/providers/types`). The dashboard builds the provider form, the
@@ -85,6 +103,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   explains. deSEC's rate limits are respected: writes on one domain are spaced,
   a short `429 Retry-After` is waited out, a longer one is shown as an error.
   Apex domains are refused. Guide: wiki page "deSEC API token".
+- **Hetzner DNS provider.** Zones in the Hetzner Console are managed through
+  the Hetzner Cloud API (`api.hetzner.cloud`) with a Read & Write project
+  token: zones are listed, A, AAAA, CNAME and TXT are written, and
+  certificates are issued over DNS-01. The old `dns.hetzner.com` API was shut
+  down by Hetzner and is not supported. Apex domains are refused (Hetzner has
+  no CNAME flattening), TTLs below 60 s are raised to 60 s. Wiki page
+  "Hetzner DNS API token".
 - Connection state per agent: `GET /api/v1/agents` reports
   `connection{stream_connected, since, last_ack_at, reconnects_24h, family,
   via_proxy}` (additive). The agent detail shows it in one line with the

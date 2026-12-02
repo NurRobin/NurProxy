@@ -16,6 +16,7 @@ import (
 	"github.com/NurRobin/NurProxy/internal/notifier"
 	"github.com/NurRobin/NurProxy/internal/notifier/webhook"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
+	"github.com/NurRobin/NurProxy/internal/shared/errorpage"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
@@ -348,6 +349,8 @@ var hiddenSettings = map[string]bool{
 	// Whether the last notification got through; shown as last_delivery by
 	// GET /notifications/webhook.
 	webhookDeliveryStateSetting: true,
+	// Up to 64 KiB of HTML; read and written through /settings/error-page.
+	errorpage.SettingKey: true,
 }
 
 // writeOnlySettings can be set through PUT /settings/{key} but are listed

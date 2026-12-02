@@ -1550,6 +1550,32 @@
       "days_other": "{{count}} Tage",
       "saved": "Sitzungsdauer gespeichert. Gilt ab der nächsten Anmeldung."
     },
+    "errorPage": {
+      "title": "Fehlerseite",
+      "description": "Was Besucher statt der nackten Fehlermeldung des Proxys sehen, wenn das Backend einer Domain nicht erreichbar ist oder nicht rechtzeitig antwortet (502, 503, 504).",
+      "enabled": "Eigene Fehlerseite anzeigen",
+      "enabledHint": "Gilt für alle Domains. Fehler, die das Backend selbst schickt, gehen unverändert durch.",
+      "which": "Seite",
+      "mode": {
+        "builtin": "Seite von NurProxy",
+        "builtinHint": "Eine ruhige Seite in hell und dunkel, auf Englisch und Deutsch, ohne Skripte und externe Ressourcen.",
+        "custom": "Eigenes HTML",
+        "customHint": "Statisches HTML, wird so ausgeliefert, wie es ist. Platzhalter werden nicht ersetzt."
+      },
+      "html": "HTML",
+      "htmlHint": "{{size}} von {{max}} KiB. Alles inline halten: Die Seite erscheint, wenn das Backend fehlt, und kann daher nichts von dort laden.",
+      "empty": "Gib das HTML deiner Seite ein.",
+      "tooLarge": "Die Seite ist größer als {{max}} KiB.",
+      "showPreview": "Vorschau zeigen",
+      "hidePreview": "Vorschau ausblenden",
+      "previewTitle": "Vorschau der Fehlerseite",
+      "unsupported_one": "{{agents}} kann noch keine Fehlerseiten ausliefern; nach einem Update des Agents erscheint die Seite auch dort.",
+      "unsupported_other": "{{count}} Agents können noch keine Fehlerseiten ausliefern ({{agents}}); nach einem Update erscheint die Seite auch dort.",
+      "scope": "Roh-Konfigurationen (von Hand geschrieben) bleiben unverändert. Bei Domains, die über Cloudflare laufen, zeigt Cloudflare bei manchen Fehlern eine eigene Seite.",
+      "savedOn": "Fehlerseite gespeichert. Die Agents übernehmen sie mit ihrem nächsten Abgleich.",
+      "savedOff": "Fehlerseite ausgeschaltet.",
+      "loadFailed": "Die Einstellung zur Fehlerseite konnte nicht geladen werden."
+    },
     "auditRetention": {
       "title": "Aktivitätsprotokoll",
       "label": "Einträge aufbewahren",
@@ -2714,6 +2740,18 @@
           "Ein Token des deSEC-Kontos, in dem die Domains liegen; jedes Token kann alle Domains seines Kontos lesen",
           "Schreibrecht auf die Einträge jeder Domain, die NurProxy verwaltet: entweder keine Scoping-Policy oder eine Standard-Policy ohne Schreibrecht plus je Domain eine Policy mit perm_write",
           "Keine weiteren Rechte: perm_create_domain, perm_delete_domain und perm_manage_tokens bleiben aus"
+        ]
+      },
+      "hetzner": {
+        "fields": {
+          "api_token": {
+            "label": "API-Token",
+            "help": "Ein Token mit „Read & Write“ aus dem Projekt in der Hetzner Console, in dem deine Zonen liegen (Security → API tokens). Wird verschlüsselt gespeichert."
+          }
+        },
+        "permissions": [
+          "API-Token des Projekts, in dem die Zonen liegen, mit der Berechtigung „Read & Write“",
+          "Feinere Rechte gibt es bei Hetzner nicht: Das Token darf alle Ressourcen dieses Projekts ändern, nicht nur DNS"
         ]
       },
       "fakedns": {
