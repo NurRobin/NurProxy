@@ -68,7 +68,7 @@ func (b *Backend) InspectRecovery(_ context.Context, desired proxy.RecoveryDesir
 				identities = append(identities, linkIdentity)
 			}
 		}
-		identities = appendExistingRecoveryPaths(identities, strings.TrimSuffix(path, confSuffix)+htpasswdSuffix, strings.TrimSuffix(path, confSuffix)+errorPageSuffix)
+		identities = appendExistingRecoveryPaths(identities, strings.TrimSuffix(path, confSuffix)+htpasswdSuffix)
 		if b.certs != nil {
 			identities = appendExistingRecoveryPaths(identities, b.certs.AllRecoveryPaths(host)...)
 		}

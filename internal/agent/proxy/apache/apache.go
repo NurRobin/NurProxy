@@ -80,7 +80,7 @@ type Runner interface {
 // injected Runner.
 type Backend struct {
 	// errorPages holds the custom error pages of the latest push; Render
-	// writes a route's page beside its vhost.
+	// writes a route's page into errorPageDir.
 	errorPages proxy.ErrorPageFiles
 	// layout is the resolved sites-available/sites-enabled (Debian) or conf.d
 	// (RHEL) directory layout (§9).
@@ -216,11 +216,11 @@ func (b *Backend) Render(ctx context.Context, route proxymodel.Route) (proxy.Art
 		}
 	}
 
-	// Write the route's custom error page beside the vhost, or remove one the
-	// route no longer has. A failure renders the route without the page, and
-	// the renderer reports that as a dropped option.
+	// Write the route's custom error page into the page directory. A failure
+	// renders the route without the page, and the renderer reports that as a
+	// dropped option.
 	if !route.IsRaw() && route.Host != "" {
-		pagePath, err := b.errorPages.Sync(b.errorPagePath(route.Host), route.ErrorPage)
+		pagePath, err := b.errorPages.Sync(b.errorPageDir(), route.ErrorPage)
 		if err != nil {
 			slog.WarnContext(ctx, "apache: could not write the custom error page; serving without it",
 				slog.String("host", route.Host), slog.Any("err", err))
@@ -287,7 +287,7 @@ func (b *Backend) ReadManaged(ctx context.Context) ([]proxy.Artifact, error) {
 		}
 		name := e.Name()
 		// Skip our own in-flight temp files and per-vhost htpasswd sidecars.
-		if strings.HasSuffix(name, tempSuffix) || strings.HasSuffix(name, htpasswdSuffix) || strings.HasSuffix(name, errorPageSuffix) {
+		if strings.HasSuffix(name, tempSuffix) || strings.HasSuffix(name, htpasswdSuffix) {
 			continue
 		}
 		path := filepath.Join(b.layout.Available, name)
@@ -436,9 +436,6 @@ func (b *Backend) Remove(ctx context.Context, target proxy.Target) error {
 	if auth := strings.TrimSuffix(target.Path, confSuffix) + htpasswdSuffix; auth != target.Path {
 		_ = os.Remove(auth)
 	}
-	if page := strings.TrimSuffix(target.Path, confSuffix) + errorPageSuffix; page != target.Path {
-		_ = os.Remove(page)
-	}
 	// Scrub the host's centrally-issued cert/key artifacts (incl. any decrypted
 	// .key.plain) so a removed domain leaves no private key on disk.
 	b.removeCerts(ctx, target.Path)
@@ -522,7 +519,7 @@ func (b *Backend) Prune(ctx context.Context, keep []proxy.Target) (int, error) {
 				identities = append(identities, linkIdentity)
 			}
 		}
-		identities = appendExistingRecoveryPaths(identities, strings.TrimSuffix(path, confSuffix)+htpasswdSuffix, strings.TrimSuffix(path, confSuffix)+errorPageSuffix)
+		identities = appendExistingRecoveryPaths(identities, strings.TrimSuffix(path, confSuffix)+htpasswdSuffix)
 		if b.certs != nil {
 			identities = appendExistingRecoveryPaths(identities, b.certs.AllRecoveryPaths(host)...)
 		}
@@ -607,20 +604,20 @@ func (b *Backend) enabledLinkFor(availablePath string) string {
 // ReadManaged/Prune treat it as auxiliary).
 const htpasswdSuffix = ".htpasswd"
 
-// errorPageSuffix names the per-vhost custom error page the agent maintains
-// beside the config, the same nurproxy-<host> base with this suffix. It does
-// not end in .conf, so the proxy's config include never loads it.
-const errorPageSuffix = ".errorpage.html"
-
-// errorPagePath is the custom error page path for host's managed vhost.
-func (b *Backend) errorPagePath(host string) string {
-	return strings.TrimSuffix(b.layout.AvailablePath(host), confSuffix) + errorPageSuffix
+// errorPageDir holds the custom error pages, one file per page digest, in a
+// subdirectory of the config dir: the workers can read it, no include
+// pattern loads it, and agents before the error page feature skip
+// directories when they read the config dir.
+func (b *Backend) errorPageDir() string {
+	return filepath.Join(b.layout.Available, proxy.ExistingErrorPageDirName)
 }
 
-// SetErrorPages implements proxy.ErrorPageReceiver. Page files go with their
-// vhost (Remove, Prune), so the hosts are not needed here.
+// SetErrorPages implements proxy.ErrorPageReceiver. It also removes the page
+// files no recent push carries.
 func (b *Backend) SetErrorPages(pages []proxymodel.ErrorPage, _ []string) {
-	b.errorPages.Set(pages)
+	if err := b.errorPages.Set(b.errorPageDir(), pages); err != nil {
+		slog.Warn("apache: could not remove error pages no route uses", slog.Any("err", err))
+	}
 }
 
 // authFilePath is the htpasswd path for a host's managed vhost.

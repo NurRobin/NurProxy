@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os/exec"
-	"path/filepath"
 	"strings"
 
 	agentcaddy "github.com/NurRobin/NurProxy/internal/agent/caddy"
@@ -68,7 +67,7 @@ type Backend struct {
 	// missing binary yields a nil list — the probe degrades gracefully.
 	listModules func(ctx context.Context) ([]string, error)
 	// errorPageDir is where the custom error pages of routes are written,
-	// one file per host. Empty leaves error pages unsupported.
+	// one file per page digest. Empty leaves error pages unsupported.
 	errorPageDir string
 	errorPages   proxy.ErrorPageFiles
 }
@@ -91,38 +90,20 @@ func (b *Backend) WithCertStore(s *certstore.Store) *Backend {
 	return b
 }
 
-// WithErrorPageDir enables custom error pages, written as one file per host
-// under dir (the agent's data dir, which the Caddy process can read). Returns
-// the receiver for chaining.
+// WithErrorPageDir enables custom error pages, written as one file per page
+// digest under dir (proxy.BuiltinErrorPageDirName in the agent's data dir,
+// which the Caddy process can read). Returns the receiver for chaining.
 func (b *Backend) WithErrorPageDir(dir string) *Backend {
 	b.errorPageDir = dir
 	return b
 }
 
 // SetErrorPages implements proxy.ErrorPageReceiver. It also removes the page
-// files of hosts the push no longer routes.
-func (b *Backend) SetErrorPages(pages []proxymodel.ErrorPage, hosts []string) {
-	b.errorPages.Set(pages)
-	if b.errorPageDir == "" {
-		return
+// files no recent push carries.
+func (b *Backend) SetErrorPages(pages []proxymodel.ErrorPage, _ []string) {
+	if err := b.errorPages.Set(b.errorPageDir, pages); err != nil {
+		slog.Warn("caddy: could not remove error pages no route uses", slog.Any("err", err))
 	}
-	keep := make(map[string]bool, len(hosts))
-	for _, h := range hosts {
-		keep[certstore.SanitizeHost(h)] = true
-	}
-	if err := proxy.PruneErrorPageDir(b.errorPageDir, errorPagePrefix, errorPageSuffix, keep); err != nil {
-		slog.Warn("caddy: could not remove error pages of removed routes", slog.Any("err", err))
-	}
-}
-
-const (
-	errorPagePrefix = "errorpage-"
-	errorPageSuffix = ".html"
-)
-
-// errorPagePath is the page file of host's route.
-func (b *Backend) errorPagePath(host string) string {
-	return filepath.Join(b.errorPageDir, errorPagePrefix+certstore.SanitizeHost(host)+errorPageSuffix)
 }
 
 // Info reports the backend's static identity. The bundled Caddy is admin-API
@@ -239,7 +220,7 @@ func (b *Backend) Render(ctx context.Context, route proxymodel.Route) (proxy.Art
 	opts := caddygen.RouteOptions{HTTPSPort: b.client.HTTPSPort()}
 	var warnings []string
 	if !route.IsRaw() && route.Host != "" && b.errorPageDir != "" {
-		pagePath, err := b.errorPages.Sync(b.errorPagePath(route.Host), route.ErrorPage)
+		pagePath, err := b.errorPages.Sync(b.errorPageDir, route.ErrorPage)
 		if err != nil {
 			warnings = append(warnings, "error_page: "+err.Error())
 		}

@@ -11,11 +11,27 @@ import (
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 )
 
+// Directory names for the custom error page files. Each writer has its own
+// directory so a backend switch never leaves one writer facing a directory
+// the other one owns: the built-in Caddy (agent user) writes under the data
+// dir, the root helper writes errorpages/ beside auth/ (see
+// helper.ManagedApplyTargetConfig.ErrorPageDir), and an existing nginx or
+// Apache without the helper writes a subdirectory of its config dir.
+const (
+	// BuiltinErrorPageDirName is the built-in Caddy's page directory under
+	// the agent data dir. It differs from the helper's "errorpages", which
+	// lives in the same parent on a default install.
+	BuiltinErrorPageDirName = "errorpages-caddy"
+	// ExistingErrorPageDirName is the page directory inside nginx's or
+	// Apache's sites-available (or conf.d). Agents before the error page
+	// feature skip directories there, and no include pattern matches it.
+	ExistingErrorPageDirName = "nurproxy-errorpages"
+)
+
 // ErrorPageReceiver is implemented by backends that serve custom error pages
 // (Capabilities.ErrorPage). The stream client hands it the pages of a full
 // push and the hosts the push routes before rendering, so Render can write
-// the page a route refers to and the backend can drop the pages of hosts it
-// no longer serves.
+// the page a route refers to and the backend can drop pages no push needs.
 type ErrorPageReceiver interface {
 	SetErrorPages(pages []proxymodel.ErrorPage, hosts []string)
 }
@@ -23,13 +39,19 @@ type ErrorPageReceiver interface {
 // ErrorPageFiles keeps the error pages of the latest push and writes the one
 // a route refers to into a file the proxy serves. The HTML is file content
 // only; renderers reference the file by its path and never inline the page.
+//
+// There is one file per page digest (proxymodel.ErrorPageFileName), shared by
+// every route that shows the page.
 type ErrorPageFiles struct {
 	mu    sync.Mutex
 	pages map[string]string
 }
 
-// Set replaces the known pages with those of a push.
-func (f *ErrorPageFiles) Set(pages []proxymodel.ErrorPage) {
+// Set replaces the known pages with those of a push and removes the page
+// files in dir that neither this push nor the one before it carries. The
+// previous push's pages stay on disk because configs still live from it may
+// point at them until this push is applied (or if it is rolled back).
+func (f *ErrorPageFiles) Set(dir string, pages []proxymodel.ErrorPage) error {
 	m := make(map[string]string, len(pages))
 	for _, p := range pages {
 		if p.Validate() == nil {
@@ -37,22 +59,27 @@ func (f *ErrorPageFiles) Set(pages []proxymodel.ErrorPage) {
 		}
 	}
 	f.mu.Lock()
+	keep := make(map[string]bool, len(m)+len(f.pages))
+	for digest := range f.pages {
+		keep[digest] = true
+	}
+	for digest := range m {
+		keep[digest] = true
+	}
 	f.pages = m
 	f.mu.Unlock()
+	if dir == "" {
+		return nil
+	}
+	return pruneErrorPageDir(dir, keep)
 }
 
-// Sync makes path hold the page ref names and returns path, or, for a nil
-// ref, removes a page left at path and returns "". An unknown page is an
-// error: the route then renders without it.
-func (f *ErrorPageFiles) Sync(path string, ref *proxymodel.ErrorPageRef) (string, error) {
+// Sync makes dir hold the page ref names and returns its path, or returns ""
+// for a nil ref. An unknown page is an error: the route then renders
+// without it.
+func (f *ErrorPageFiles) Sync(dir string, ref *proxymodel.ErrorPageRef) (string, error) {
 	if ref == nil {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("removing error page %q: %w", path, err)
-		}
 		return "", nil
-	}
-	if err := proxymodel.ValidateErrorPagePath(path); err != nil {
-		return "", err
 	}
 	f.mu.Lock()
 	html, ok := f.pages[ref.Digest]
@@ -60,15 +87,19 @@ func (f *ErrorPageFiles) Sync(path string, ref *proxymodel.ErrorPageRef) (string
 	if !ok {
 		return "", fmt.Errorf("error page %s was not pushed with the route", ref.Digest)
 	}
+	path := filepath.Join(dir, proxymodel.ErrorPageFileName(ref.Digest))
+	if err := proxymodel.ValidateErrorPagePath(path); err != nil {
+		return "", err
+	}
 	if err := WriteErrorPageFile(path, []byte(html)); err != nil {
 		return "", err
 	}
 	return path, nil
 }
 
-// PruneErrorPageDir removes the page files in dir that name "<prefix><host>
-// <suffix>" for a host keep does not list. Other files are left alone.
-func PruneErrorPageDir(dir, prefix, suffix string, keep map[string]bool) error {
+// pruneErrorPageDir removes the page files in dir whose digest keep does not
+// list. Other files are left alone.
+func pruneErrorPageDir(dir string, keep map[string]bool) error {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -78,14 +109,11 @@ func PruneErrorPageDir(dir, prefix, suffix string, keep map[string]bool) error {
 	}
 	var errs []error
 	for _, e := range entries {
-		name := e.Name()
-		if len(name) <= len(prefix)+len(suffix) || name[:len(prefix)] != prefix || name[len(name)-len(suffix):] != suffix {
+		digest, ok := proxymodel.ErrorPageFileDigest(e.Name())
+		if !ok || keep[digest] {
 			continue
 		}
-		if keep[name[len(prefix):len(name)-len(suffix)]] {
-			continue
-		}
-		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}
 	}

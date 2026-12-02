@@ -4,11 +4,13 @@ package helper
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/NurRobin/NurProxy/internal/agent/proxy"
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 )
@@ -31,15 +33,17 @@ func TestManagedApplyWritesErrorPageAndRemovesIt(t *testing.T) {
 	action, intent, _ := newManagedApplyTest(t)
 	pageIntent := withErrorPage(intent, errorPageTestHTML)
 	pageDir := action.layout.ErrorPageDir()
-	pageFile := filepath.Join(pageDir, "errorpage-app.example.com.html")
-	orphan := filepath.Join(pageDir, "errorpage-gone.example.com.html")
+	pageFile := filepath.Join(pageDir, proxymodel.ErrorPageFileName(proxymodel.ErrorPageDigest(errorPageTestHTML)))
+	orphan := filepath.Join(pageDir, proxymodel.ErrorPageFileName(proxymodel.ErrorPageDigest("<p>old</p>")))
+	foreign := filepath.Join(pageDir, "index.html")
 	if err := os.Mkdir(pageDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(orphan, []byte("<p>old</p>"), 0o644); err != nil {
-		t.Fatal(err)
+	for _, path := range []string{orphan, foreign} {
+		if err := os.WriteFile(path, []byte("<p>old</p>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	pageIntent.PruneCertificates = true
 	runManagedApply(t, action, pageIntent)
 
 	if mode, uid, _ := statOwnership(t, pageDir); !mode.IsDir() || mode.Perm() != 0o755 || uid != action.ownerUID {
@@ -52,7 +56,10 @@ func TestManagedApplyWritesErrorPageAndRemovesIt(t *testing.T) {
 		t.Fatalf("error page content = %q, %v", content, err)
 	}
 	if _, err := os.Lstat(orphan); !os.IsNotExist(err) {
-		t.Fatalf("page of an unrouted host was not pruned: %v", err)
+		t.Fatalf("page no route serves was not pruned: %v", err)
+	}
+	if _, err := os.Lstat(foreign); err != nil {
+		t.Fatalf("file that is no page file was pruned: %v", err)
 	}
 	vhost, err := os.ReadFile(filepath.Join(action.layout.AvailableDir, managedFileName("nginx", "app.example.com")))
 	if err != nil {
@@ -144,13 +151,17 @@ func TestManagedApplyErrorPageNeedsThePushedPage(t *testing.T) {
 func TestManagedErrorPageTargetsArePinned(t *testing.T) {
 	action, _, _ := newManagedApplyTest(t)
 	dir := action.layout.ErrorPageDir()
-	good := compiledFile(filepath.Join(dir, "errorpage-app.example.com.html"), []byte("<p>x</p>"), 0o644, "errorpage")
+	name := proxymodel.ErrorPageFileName(proxymodel.ErrorPageDigest("<p>x</p>"))
+	good := compiledFile(filepath.Join(dir, name), []byte("<p>x</p>"), 0o644, "errorpage")
 	cases := map[string]managedCompiledFile{
-		"other directory": compiledFile(filepath.Join(action.layout.AuthDir(), "errorpage-app.example.com.html"), []byte("<p>x</p>"), 0o644, "errorpage"),
-		"vhost directory": compiledFile(filepath.Join(action.layout.AvailableDir, "errorpage-app.example.com.html"), []byte("<p>x</p>"), 0o644, "errorpage"),
+		"other directory": compiledFile(filepath.Join(action.layout.AuthDir(), name), []byte("<p>x</p>"), 0o644, "errorpage"),
+		"vhost directory": compiledFile(filepath.Join(action.layout.AvailableDir, name), []byte("<p>x</p>"), 0o644, "errorpage"),
 		"other name":      compiledFile(filepath.Join(dir, "index.html"), []byte("<p>x</p>"), 0o644, "errorpage"),
+		"host name":       compiledFile(filepath.Join(dir, "errorpage-app.example.com.html"), []byte("<p>x</p>"), 0o644, "errorpage"),
 		"dot name":        compiledFile(filepath.Join(dir, "errorpage-..html"), []byte("<p>x</p>"), 0o644, "errorpage"),
-		"private mode":    compiledFile(filepath.Join(dir, "errorpage-app.example.com.html"), []byte("<p>x</p>"), 0o600, "errorpage"),
+		"upper digest":    compiledFile(filepath.Join(dir, strings.ToUpper(name)), []byte("<p>x</p>"), 0o644, "errorpage"),
+		"other content":   compiledFile(filepath.Join(dir, name), []byte("<p>y</p>"), 0o644, "errorpage"),
+		"private mode":    compiledFile(filepath.Join(dir, name), []byte("<p>x</p>"), 0o600, "errorpage"),
 		"group set": func() managedCompiledFile {
 			f := good
 			f.GID = 1
@@ -173,7 +184,7 @@ func TestManagedErrorPageTargetsArePinned(t *testing.T) {
 // error page directives, even when the policy knows the helper's page path.
 func TestManagedRawRouteNeverGetsErrorPage(t *testing.T) {
 	action, intent, _ := newManagedApplyTest(t)
-	pageFile := filepath.Join(action.layout.ErrorPageDir(), "errorpage-app.example.com.html")
+	pageFile := filepath.Join(action.layout.ErrorPageDir(), proxymodel.ErrorPageFileName(proxymodel.ErrorPageDigest("<p>x</p>")))
 	raw := "server {\n    listen 80;\n    server_name app.example.com;\n    error_page 502 503 504 " + proxymodel.ErrorPageURI + ";\n    location = " + proxymodel.ErrorPageURI + " {\n        internal;\n        alias " + pageFile + ";\n    }\n    location / {\n        proxy_pass http://10.0.0.2:8080;\n    }\n}\n"
 	routes := append([]proxymodel.RouteIntent(nil), intent.Routes...)
 	routes[0].Route = proxymodel.Route{Host: "app.example.com", Raw: proxymodel.RawConfig{Backend: "nginx", Content: raw},
@@ -181,5 +192,99 @@ func TestManagedRawRouteNeverGetsErrorPage(t *testing.T) {
 	intent.Routes = routes
 	if _, err := action.compile(intent); err == nil {
 		t.Fatal("raw config with the error page directives compiled")
+	}
+}
+
+// TestManagedApplyErrorPageScalesWithRoutes: every route shows the same page
+// from one shared file, so the rollback snapshot carries the page at most
+// once. With one file per host, 200 hosts with a 64 KiB page put about 17 MiB
+// into the snapshot and every apply after the first failed the journal's
+// frame bound, switching the page off included.
+func TestManagedApplyErrorPageScalesWithRoutes(t *testing.T) {
+	action, intent, _ := newManagedApplyTest(t)
+	html := "<!doctype html><p>" + strings.Repeat("x", proxymodel.MaxErrorPageBytes-32) + "</p>"
+	page := proxymodel.ErrorPage{Digest: proxymodel.ErrorPageDigest(html), HTML: html}
+	if err := page.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	const hosts = 200
+	withHosts := func(operationID string, ref *proxymodel.ErrorPageRef) helperprotocol.ApplyIntent {
+		next := intent
+		next.OperationID = operationID
+		if err := os.MkdirAll(filepath.Join(action.layout.StagingDir, operationID), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		set := proxymodel.IntentSet{}
+		next.Resources = nil
+		for i := range hosts {
+			route := intent.Routes[0]
+			route.ArtifactID = fmt.Sprintf("domain-%d", i)
+			route.Route.Host = fmt.Sprintf("app%d.example.com", i)
+			route.Route.ErrorPage = ref
+			set.Intents = append(set.Intents, route)
+			next.Resources = append(next.Resources, route.ArtifactID)
+		}
+		next.Routes = helperprotocol.NormalizeManagedIntentSet(set).Intents
+		next.ErrorPages = nil
+		if ref != nil {
+			next.ErrorPages = []proxymodel.ErrorPage{page}
+		}
+		return next
+	}
+	ref := &proxymodel.ErrorPageRef{Digest: page.Digest}
+	pageFile := filepath.Join(action.layout.ErrorPageDir(), proxymodel.ErrorPageFileName(page.Digest))
+	for i, step := range []helperprotocol.ApplyIntent{
+		withHosts("apply-page-1", ref),
+		withHosts("apply-page-2", ref),
+		withHosts("apply-page-off", nil),
+	} {
+		_, prepared := runManagedApply(t, action, step)
+		payload, err := action.journal.LoadSnapshot(step.OperationID, prepared.SnapshotDigest)
+		if err != nil {
+			t.Fatalf("apply %d: snapshot: %v", i+1, err)
+		}
+		// The vhosts dominate; the page is in at most once (when it is removed).
+		if limit := hosts*4<<10 + 2*proxymodel.MaxErrorPageBytes; len(payload) > limit {
+			t.Fatalf("apply %d: snapshot is %d bytes, want at most %d", i+1, len(payload), limit)
+		}
+	}
+	if _, err := os.Lstat(pageFile); !os.IsNotExist(err) {
+		t.Fatalf("page left after every route dropped it: %v", err)
+	}
+}
+
+// TestManagedErrorPageDirIsNotTheBuiltinCaddyDir: on a default install the
+// helper's certificate dir is <data-dir>/certs, so its errorpages/ and the
+// built-in Caddy's page directory share a parent. They must differ, or a
+// switch between Caddy and a helper-managed proxy leaves one writer facing a
+// directory the other one owns.
+func TestManagedErrorPageDirIsNotTheBuiltinCaddyDir(t *testing.T) {
+	layout := ManagedApplyTargetConfig{CertificateDir: "/var/lib/nurproxy-agent/certs"}
+	if layout.ErrorPageDir() == filepath.Join("/var/lib/nurproxy-agent", proxy.BuiltinErrorPageDirName) {
+		t.Fatalf("helper and built-in Caddy share %s", layout.ErrorPageDir())
+	}
+}
+
+// TestManagedApplyIgnoresBuiltinCaddyPageDir: after a switch from the
+// built-in Caddy, its agent-owned page directory (here even a symlink, which
+// the helper refuses for its own directory) sits beside the helper's. The
+// apply neither refuses nor touches it.
+func TestManagedApplyIgnoresBuiltinCaddyPageDir(t *testing.T) {
+	action, intent, _ := newManagedApplyTest(t)
+	agentDir := t.TempDir()
+	stale := filepath.Join(agentDir, proxymodel.ErrorPageFileName(proxymodel.ErrorPageDigest("<p>caddy</p>")))
+	if err := os.WriteFile(stale, []byte("<p>caddy</p>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	caddyDir := filepath.Join(filepath.Dir(action.layout.CertificateDir), proxy.BuiltinErrorPageDirName)
+	if err := os.Symlink(agentDir, caddyDir); err != nil {
+		t.Fatal(err)
+	}
+	runManagedApply(t, action, withErrorPage(intent, errorPageTestHTML))
+	if _, err := os.Lstat(filepath.Join(action.layout.ErrorPageDir(), proxymodel.ErrorPageFileName(proxymodel.ErrorPageDigest(errorPageTestHTML)))); err != nil {
+		t.Fatalf("helper page not written: %v", err)
+	}
+	if entries, _ := os.ReadDir(agentDir); len(entries) != 1 {
+		t.Fatalf("helper touched the built-in Caddy's page directory: %v", entries)
 	}
 }

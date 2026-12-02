@@ -91,7 +91,9 @@ func (c ManagedApplyTargetConfig) AuthDir() string {
 // ErrorPageDir is where the helper writes the custom error pages of managed
 // routes: root:root 0755 beside the auth directory, under the same
 // privileged parent, so the proxy workers can read the pages and the
-// unprivileged agent cannot replace them.
+// unprivileged agent cannot replace them. The built-in Caddy uses its own
+// directory (proxy.BuiltinErrorPageDirName) in the same parent, so neither
+// writer ever meets a directory the other one owns.
 func (c ManagedApplyTargetConfig) ErrorPageDir() string {
 	return filepath.Join(filepath.Dir(c.CertificateDir), "errorpages")
 }

@@ -110,6 +110,15 @@ func TestValidateManagedRefusesOtherErrorPages(t *testing.T) {
 		{name: "missing alias", content: replace("    Alias "+proxymodel.ErrorPageURI+" "+testPage+"\n", "")},
 		{name: "proxypass exclusion of other path", content: replace("ProxyPass "+proxymodel.ErrorPageURI+" !", "ProxyPass /admin !")},
 		{name: "proxy error override", content: replace("    ProxyPreserveHost On\n", "    ProxyPreserveHost On\n    ProxyErrorOverride On\n")},
+		{name: "missing proxypass exclusion", content: replace("    ProxyPass "+proxymodel.ErrorPageURI+" !\n", "")},
+		{name: "proxypass exclusion after catch-all", content: strings.Replace(replace("    ProxyPass "+proxymodel.ErrorPageURI+" !\n", ""), "    ProxyPassReverse / ", "    ProxyPass "+proxymodel.ErrorPageURI+" !\n    ProxyPassReverse / ", 1)},
+		{name: "missing direct-request guard", content: replace("    RewriteCond %{ENV:REDIRECT_STATUS} ^$\n", "")},
+		{name: "missing direct-request rule", content: replace("    RewriteCond %{ENV:REDIRECT_STATUS} ^$\n    RewriteRule "+proxymodel.ErrorPageApacheDirectPattern+" - [R=404]\n", "")},
+		{name: "guard restricted further", content: replace("    RewriteCond %{ENV:REDIRECT_STATUS} ^$\n", "    RewriteCond %{HTTP:Upgrade} =websocket [NC]\n    RewriteCond %{ENV:REDIRECT_STATUS} ^$\n")},
+		{name: "guard on another rule", content: replace("    RewriteRule "+proxymodel.ErrorPageApacheDirectPattern+" - [R=404]\n", "    RewriteRule ^/?(.*)$ http://10.0.0.4:8080/$1 [P]\n    RewriteRule "+proxymodel.ErrorPageApacheDirectPattern+" - [R=404]\n")},
+		{name: "direct-request rule allows", content: replace("- [R=404]", "- [R=200]")},
+		{name: "direct-request rule narrower", content: replace(proxymodel.ErrorPageApacheDirectPattern, `^/__nurproxy_error\.html$`)},
+		{name: "rewrite engine off last", content: replace("    ProxyPass / ", "    RewriteEngine Off\n    ProxyPass / ")},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {

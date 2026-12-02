@@ -347,6 +347,7 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 		return errorLogErr
 	}
 	routeHosts := make(map[string]struct{}, len(intent.Routes))
+	usedPages := make(map[string]struct{}, len(intent.ErrorPages))
 	for host, pair := range certificates {
 		base := certstore.SanitizeHost(host)
 		compilation.Files = append(compilation.Files,
@@ -378,7 +379,7 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 			if !ok {
 				return managedCompilation{}, fmt.Errorf("managed route refers to an error page the intent does not carry")
 			}
-			pagePath, pageHTML = managedErrorPageFilePath(errorPageDir, route.Host), html
+			pagePath, pageHTML = filepath.Join(errorPageDir, proxymodel.ErrorPageFileName(route.ErrorPage.Digest)), html
 		}
 		available := filepath.Join(a.layout.AvailableDir, managedFileName(a.target.Kind, route.Host))
 		var content string
@@ -453,13 +454,14 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 				return managedCompilation{}, err
 			}
 		}
-		// The error page file is written only when the vhost serves it, and
-		// removed once the route no longer has a page.
+		// The page file is written only when the vhost serves it. Every route
+		// showing the same page shares one file, so the compilation (and the
+		// rollback snapshot) carries each page once, however many routes use
+		// it.
 		if pagePath != "" && bytes.Contains(compiledContent, []byte(pagePath)) {
-			compilation.Files = append(compilation.Files, compiledFile(pagePath, []byte(pageHTML), 0o644, "errorpage"))
-		} else if !bytes.Contains(compiledContent, []byte(managedErrorPageFilePath(errorPageDir, route.Host))) {
-			if err := appendExistingDeletion(&compilation, managedCompiledFile{Path: managedErrorPageFilePath(errorPageDir, route.Host), Class: "errorpage", Delete: true}); err != nil {
-				return managedCompilation{}, err
+			usedPages[pagePath] = struct{}{}
+			if !compilation.hasTarget(pagePath) {
+				compilation.Files = append(compilation.Files, compiledFile(pagePath, []byte(pageHTML), 0o644, "errorpage"))
 			}
 		}
 		if a.layout.EnabledDir != "" {
@@ -484,7 +486,6 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 		compilation.Files = append(compilation.Files,
 			managedCompiledFile{Path: managedAuthFilePath(authDir, deletion.Host), Class: "auth", Delete: true},
 			managedCompiledFile{Path: legacyManagedAuthFilePath(a.layout.CertificateDir, deletion.Host), Class: "secret", Delete: true},
-			managedCompiledFile{Path: managedErrorPageFilePath(errorPageDir, deletion.Host), Class: "errorpage", Delete: true},
 		)
 		if a.layout.EnabledDir != "" {
 			compilation.Links = append(compilation.Links, managedCompiledLink{Path: filepath.Join(a.layout.EnabledDir, filepath.Base(available)), Target: available, Delete: true})
@@ -539,18 +540,6 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 			}
 			authCandidates = append(authCandidates, managedCompiledFile{Path: path, Class: "auth", Delete: true})
 		}
-		pageEntries, err := os.ReadDir(errorPageDir)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return managedCompilation{}, fmt.Errorf("read managed error page directory: %w", err)
-		}
-		for _, entry := range pageEntries {
-			host, ok := managedErrorPageFileHost(entry.Name())
-			path := filepath.Join(errorPageDir, entry.Name())
-			if _, routed := routeHosts[host]; !ok || routed || compilation.hasTarget(path) {
-				continue
-			}
-			authCandidates = append(authCandidates, managedCompiledFile{Path: path, Class: "errorpage", Delete: true})
-		}
 		// Nothing that surviving config still references is pruned: not a
 		// certificate, and not the auth file of an unrouted host whose vhost
 		// stays on disk (an unmarked leftover, or a route omitted this push).
@@ -584,6 +573,9 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 			compilation.Files = append(compilation.Files, candidate)
 		}
 		sort.Strings(compilation.RetainedAuthFiles)
+	}
+	if err := a.pruneErrorPages(&compilation, usedPages); err != nil {
+		return managedCompilation{}, err
 	}
 	leftovers, err := a.leftoverManagedVhosts(compilation)
 	if err != nil {
@@ -822,24 +814,44 @@ func legacyManagedAuthFilePath(certificateDir, host string) string {
 	return filepath.Join(certificateDir, "auth-"+certstore.SanitizeHost(host)+".htpasswd")
 }
 
-// managedErrorPageFilePath is the custom error page of host's managed route.
-// The name derives from the host only, never from the page or other input.
-func managedErrorPageFilePath(errorPageDir, host string) string {
-	return filepath.Join(errorPageDir, "errorpage-"+certstore.SanitizeHost(host)+".html")
-}
-
-// managedErrorPageFileHost returns the sanitized host of an
-// errorpage-<host>.html name.
-func managedErrorPageFileHost(name string) (string, bool) {
-	host, ok := strings.CutPrefix(name, "errorpage-")
-	if !ok {
-		return "", false
+// pruneErrorPages deletes the page files no route of this compilation
+// serves and no surviving config references (a vhost this apply does not
+// touch may still show an older page). Unlike certificates this runs on
+// every apply, so switching the page off or changing it removes the old file.
+func (a *managedApplyAction) pruneErrorPages(compilation *managedCompilation, used map[string]struct{}) error {
+	dir := a.layout.ErrorPageDir()
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	host, ok = strings.CutSuffix(host, ".html")
-	if !ok || host == "" || strings.HasPrefix(host, ".") || certstore.SanitizeHost(host) != host {
-		return "", false
+	if err != nil {
+		return fmt.Errorf("read managed error page directory: %w", err)
 	}
-	return host, true
+	var candidates []managedCompiledFile
+	for _, entry := range entries {
+		path := filepath.Join(dir, entry.Name())
+		if _, ok := proxymodel.ErrorPageFileDigest(entry.Name()); !ok {
+			continue
+		}
+		if _, inUse := used[path]; inUse || compilation.hasTarget(path) {
+			continue
+		}
+		candidates = append(candidates, managedCompiledFile{Path: path, Class: "errorpage", Delete: true})
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	config, err := a.loadSurvivingConfig(*compilation)
+	if err != nil {
+		return err
+	}
+	for _, candidate := range candidates {
+		if config.references(filepath.Base(candidate.Path)) {
+			continue
+		}
+		compilation.Files = append(compilation.Files, candidate)
+	}
+	return nil
 }
 
 // managedAuthFileHost returns the sanitized host of an auth-<host>.htpasswd name.
@@ -966,8 +978,16 @@ func validateManagedCompilationTargets(compilation managedCompilation, layout Ma
 		if _, ok := managedAuthFileHost(filepath.Base(file.Path)); file.Class == "auth" && (!ok || filepath.Dir(file.Path) != layout.AuthDir()) {
 			return fmt.Errorf("managed auth file is outside the auth directory or has an unexpected name")
 		}
-		if _, ok := managedErrorPageFileHost(filepath.Base(file.Path)); file.Class == "errorpage" && (!ok || filepath.Dir(file.Path) != layout.ErrorPageDir()) {
-			return fmt.Errorf("managed error page is outside the error page directory or has an unexpected name")
+		if file.Class == "errorpage" {
+			digest, ok := proxymodel.ErrorPageFileDigest(filepath.Base(file.Path))
+			if !ok || filepath.Dir(file.Path) != layout.ErrorPageDir() {
+				return fmt.Errorf("managed error page is outside the error page directory or has an unexpected name")
+			}
+			// A page file is named after its content, so the name alone
+			// tells which page any vhost pointing at it shows.
+			if !file.Delete && file.SHA256 != digest {
+				return fmt.Errorf("managed error page content does not match its name")
+			}
 		}
 		if file.Class == "secret" && filepath.Dir(file.Path) != layout.CertificateDir {
 			return fmt.Errorf("managed secret is outside the certificate directory")
@@ -1225,6 +1245,18 @@ func captureManagedSnapshot(compilation managedCompilation, ownerUID uint32, lay
 	for _, file := range compilation.Files {
 		if file.Preserve {
 			continue
+		}
+		// A page file already holding its page (its name is its digest) is
+		// left alone by Execute, so there is nothing to restore and its
+		// content stays out of the journal's bounded snapshot.
+		if file.Class == "errorpage" && !file.Delete {
+			pending, err := managedFileChangePending(file, ownerUID)
+			if err != nil {
+				return managedApplySnapshot{}, err
+			}
+			if !pending {
+				continue
+			}
 		}
 		item, err := inspectManagedPath(file.Path, file.Class, "", ownerUID)
 		if err != nil {

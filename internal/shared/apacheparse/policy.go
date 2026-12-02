@@ -279,16 +279,73 @@ var errorPageFilesDirectives = map[string]argRule{
 	},
 }
 
+// redirectStatusCond is `RewriteCond %{ENV:REDIRECT_STATUS} ^$`: true only
+// for a client's own request, never for the ErrorDocument redirect.
+func redirectStatusCond(a []word) bool {
+	return len(a) == 2 && a[0].quote == 0 && a[0].source == "%{ENV:REDIRECT_STATUS}" && plainExact(a[1:], "^$")
+}
+
+// directPageRule is the rule that answers a client's own request for the
+// error page URL with 404.
+func directPageRule(a []word) bool {
+	return len(a) == 3 && a[0].quote == 0 && a[0].source == proxymodel.ErrorPageApacheDirectPattern && plainExact(a[1:2], "-") && plainExact(a[2:], "[R=404]")
+}
+
+func isRewriteCond(d directive) bool { return strings.EqualFold(d.name, "RewriteCond") }
+func isRewriteRule(d directive) bool { return strings.EqualFold(d.name, "RewriteRule") }
+
 // validateErrorPageSet requires the custom error page's parts together:
-// one ErrorDocument per status, one Alias and its <Directory> grant. A part
-// on its own is refused, so the page cannot be half-rendered.
+// one ErrorDocument per status, one Alias and its <Directory> grant, the
+// ProxyPass exclusion ahead of every other ProxyPass, and the 404 for a
+// client's own request with RewriteEngine on. A part on its own is refused,
+// so the page cannot be half-rendered or reachable from outside.
 func validateErrorPageSet(vhost section, directories int, count map[string]int) error {
 	documents, aliases := count["errordocument"], count["alias"]
-	if documents == 0 && aliases == 0 && directories == 0 {
+	exclusions, guards, rules := 0, 0, 0
+	for _, d := range vhost.directives {
+		switch {
+		case strings.EqualFold(d.name, "ProxyPass") && len(d.args) == 2 && plainExact(d.args[1:], "!"):
+			exclusions++
+		case isRewriteCond(d) && redirectStatusCond(d.args):
+			guards++
+		case isRewriteRule(d) && directPageRule(d.args):
+			rules++
+		}
+	}
+	if documents == 0 && aliases == 0 && directories == 0 && exclusions == 0 && guards == 0 && rules == 0 {
 		return nil
 	}
-	if aliases != 1 || directories != 1 || documents != len(proxymodel.ErrorPageStatuses) {
-		return refuse(vhost.line, "<VirtualHost>", "a custom error page needs one ErrorDocument per status, one Alias and one <Directory>")
+	if aliases != 1 || directories != 1 || documents != len(proxymodel.ErrorPageStatuses) || exclusions != 1 || guards != 1 || rules != 1 {
+		return refuse(vhost.line, "<VirtualHost>", "a custom error page needs one ErrorDocument per status, one Alias, one <Directory>, one ProxyPass exclusion and the 404 for direct requests")
+	}
+	engineOn := false
+	proxied := false
+	for i, d := range vhost.directives {
+		switch {
+		case strings.EqualFold(d.name, "RewriteEngine"):
+			// The last RewriteEngine wins for the whole vhost.
+			engineOn = plainFold(d.args, "on")
+		case strings.EqualFold(d.name, "ProxyPass") && len(d.args) == 2 && plainExact(d.args[1:], "!"):
+			if proxied {
+				return refuse(d.line, d.name, "the error page exclusion must come before every other ProxyPass")
+			}
+		case strings.EqualFold(d.name, "ProxyPass") || strings.EqualFold(d.name, "ProxyPassMatch"):
+			proxied = true
+		case isRewriteCond(d) && redirectStatusCond(d.args):
+			if i+1 >= len(vhost.directives) || !isRewriteRule(vhost.directives[i+1]) || !directPageRule(vhost.directives[i+1].args) {
+				return refuse(d.line, d.name, "must be followed by the error page's 404 rule")
+			}
+			if i > 0 && isRewriteCond(vhost.directives[i-1]) {
+				return refuse(vhost.directives[i-1].line, vhost.directives[i-1].name, "no other condition may restrict the error page's 404 rule")
+			}
+		case isRewriteRule(d) && directPageRule(d.args):
+			if i == 0 || !isRewriteCond(vhost.directives[i-1]) || !redirectStatusCond(vhost.directives[i-1].args) {
+				return refuse(d.line, d.name, "the error page's 404 rule needs its REDIRECT_STATUS condition")
+			}
+		}
+	}
+	if !engineOn {
+		return refuse(vhost.line, "<VirtualHost>", "a custom error page needs RewriteEngine On")
 	}
 	seen := map[string]bool{}
 	for _, d := range vhost.directives {
@@ -403,6 +460,9 @@ func rewriteCondRule(a []word, p ManagedPolicy) bool {
 	if p.ErrorPagePath != "" && len(a) == 2 && a[0].quote == 0 && a[0].source == "%{REQUEST_URI}" && plainExact(a[1:], "!="+proxymodel.ErrorPageURI) {
 		return true
 	}
+	if p.ErrorPagePath != "" && redirectStatusCond(a) {
+		return true
+	}
 	if len(a) != 2 && len(a) != 3 {
 		return false
 	}
@@ -416,7 +476,10 @@ func rewriteCondRule(a []word, p ManagedPolicy) bool {
 // proxies to an http(s) or ws(s) upstream. The flags must include P and may
 // only add L, NC, QSA or NE: H= and T= set a handler that can run programs,
 // E= sets environment variables.
-func rewriteRuleRule(a []word, _ ManagedPolicy) bool {
+func rewriteRuleRule(a []word, p ManagedPolicy) bool {
+	if p.ErrorPagePath != "" && directPageRule(a) {
+		return true
+	}
 	if len(a) != 3 || !rewritePattern(a[0]) || !upstreamURL(a[1], true) || !plain(a[2]) {
 		return false
 	}

@@ -335,10 +335,13 @@ func main() {
 	// same client (real or mock) and issues the same admin-API calls.
 	caddyBackend := caddybackend.New(caddyClient)
 	// Custom error pages are files under the data dir, which the Caddy child
-	// process (same user) reads; the HTML never enters the Caddy config.
+	// process (same user) reads; the HTML never enters the Caddy config. The
+	// directory is not the root helper's errorpages/, which sits in the same
+	// parent on a default install, so switching between Caddy and a
+	// helper-managed nginx or Apache never shares a directory between owners.
 	var errorPageDir string
 	if cfg.DataDir != "" {
-		errorPageDir = filepath.Join(cfg.DataDir, "errorpages")
+		errorPageDir = filepath.Join(cfg.DataDir, proxy.BuiltinErrorPageDirName)
 		caddyBackend.WithErrorPageDir(errorPageDir)
 	}
 

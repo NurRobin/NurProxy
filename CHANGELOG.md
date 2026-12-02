@@ -76,9 +76,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nginx and Apache; a 5xx the backend sends itself passes through unchanged,
   and raw configs stay as they are. Agents store the page as a file and the
   proxy config only names its path, so placeholders in the HTML are never
-  expanded. With the root helper the page lives in a root-owned
-  `errorpages/` directory beside `auth/`. Only agents from this release get
-  the page; older ones are listed in the settings card. New endpoints
+  expanded. Each page is stored once (`errorpage-<sha256>.html`) and shared
+  by all domains: the built-in Caddy keeps it in `errorpages-caddy/` in the
+  agent's data dir, the root helper in a root-owned `errorpages/` directory
+  beside `auth/`, and nginx or Apache without the helper in a
+  `nurproxy-errorpages/` subdirectory of the config dir, which agents before
+  this release ignore, so downgrading an agent does not read the page as a
+  vhost. On nginx (`internal`) and Apache (404 rule) the page URL cannot be
+  requested directly; on Apache the page needs `mod_headers` and
+  `mod_rewrite`. Only agents from this release get the page; older ones are
+  listed in the settings card. New endpoints
   `GET`/`PUT /api/v1/settings/error-page`.
 - Connection state per agent: `GET /api/v1/agents` reports
   `connection{stream_connected, since, last_ack_at, reconnects_24h, family,

@@ -13,6 +13,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/NurRobin/NurProxy/internal/agent/proxy"
+	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 )
 
 // errorPageHTML carries what Caddy would expand if the page ever reached its
@@ -113,7 +116,8 @@ func TestSandboxErrorPageLive(t *testing.T) {
 	}
 
 	// The page file is on disk before the backend goes away.
-	pageFile := filepath.Join(agentDataDir, "errorpages", "errorpage-"+fqdn+".html")
+	pageDir := filepath.Join(agentDataDir, proxy.BuiltinErrorPageDirName)
+	pageFile := filepath.Join(pageDir, proxymodel.ErrorPageFileName(proxymodel.ErrorPageDigest(errorPageHTML)))
 	waitFor(t, 90*time.Second, func() bool { return fileContent(pageFile) == errorPageHTML })
 	waitFor(t, 60*time.Second, func() bool {
 		a, err := fetch("/")
@@ -150,7 +154,7 @@ func TestSandboxErrorPageLive(t *testing.T) {
 	}
 	config, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if strings.Contains(string(config), "sandbox-error-page") || !strings.Contains(string(config), filepath.Join(agentDataDir, "errorpages")) {
+	if strings.Contains(string(config), "sandbox-error-page") || !strings.Contains(string(config), pageDir) {
 		t.Fatalf("caddy config inlines the page or misses its directory:\n%s", config)
 	}
 }
