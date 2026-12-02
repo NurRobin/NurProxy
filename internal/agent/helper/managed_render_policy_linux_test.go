@@ -31,7 +31,7 @@ func TestRenderRouteChecksRenderedNginxPolicy(t *testing.T) {
 	certPath := action.layout.CertificateDir + "/app.example.com.crt"
 	keyPath := action.layout.CertificateDir + "/app.example.com.key.plain"
 	authPath := managedAuthFilePath(action.layout.AuthDir(), route.Host)
-	content, err := action.renderRoute(route, certPath, keyPath, authPath)
+	content, err := action.renderRoute(route, certPath, keyPath, authPath, "")
 	if err != nil {
 		t.Fatalf("renderRoute: %v", err)
 	}
@@ -42,7 +42,7 @@ func TestRenderRouteChecksRenderedNginxPolicy(t *testing.T) {
 	}
 	// A certificate path nginx would read as two words cannot pass the
 	// policy, so the render is refused instead of written.
-	if _, err := action.renderRoute(route, certPath+" x", keyPath, authPath); err == nil || !strings.Contains(err.Error(), "managed policy") {
+	if _, err := action.renderRoute(route, certPath+" x", keyPath, authPath, ""); err == nil || !strings.Contains(err.Error(), "managed policy") {
 		t.Fatalf("renderRoute with a split certificate path = %v, want a policy error", err)
 	}
 }

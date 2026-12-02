@@ -468,6 +468,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/audit-log", s.requireAuth(s.handleAuditLog))
 	s.mux.HandleFunc("GET /api/v1/settings", s.requireAuth(s.handleListSettings))
 	s.mux.HandleFunc("PUT /api/v1/settings/{key}", s.requireAuth(s.handleUpdateSetting))
+	s.mux.HandleFunc("GET /api/v1/settings/error-page", s.requireAuth(s.handleGetErrorPage))
+	s.mux.HandleFunc("PUT /api/v1/settings/error-page", s.requireAuth(s.handleUpdateErrorPage))
 	s.mux.HandleFunc("GET /api/v1/notifications/webhook", s.requireAuth(s.handleGetWebhook))
 	s.mux.HandleFunc("POST /api/v1/notifications/webhook/test", s.requireAuth(s.handleTestWebhook))
 	s.mux.HandleFunc("GET /api/v1/api-key", s.requireAuth(s.handleGetAPIKey))

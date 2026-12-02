@@ -79,6 +79,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   family's own record is deleted; in DDNS mode an address the agent reports as
   gone three heartbeats in a row (`ip_state`) is forgotten and its record
   removed. Older agents send no `ip_state` and keep the previous behavior.
+- Custom error page instead of the proxy's bare 502, 503 or 504 when a
+  domain's backend is down or too slow (Settings → Error page): NurProxy's
+  own page (static, light and dark, no scripts or external resources) or
+  your own HTML up to 64 KiB. It applies to every domain on built-in Caddy,
+  nginx and Apache; a 5xx the backend sends itself passes through unchanged,
+  and raw configs stay as they are. Agents store the page as a file and the
+  proxy config only names its path, so placeholders in the HTML are never
+  expanded. Each page is stored once (`errorpage-<sha256>.html`) and shared
+  by all domains: the built-in Caddy keeps it in `errorpages-caddy/` in the
+  agent's data dir, the root helper in a root-owned `errorpages/` directory
+  beside `auth/`, and nginx or Apache without the helper in a
+  `nurproxy-errorpages/` subdirectory of the config dir, which agents before
+  this release ignore, so downgrading an agent does not read the page as a
+  vhost. On nginx (`internal`) and Apache (404 rule) the page URL cannot be
+  requested directly; on Apache the page needs `mod_headers` and
+  `mod_rewrite`. Only agents from this release get the page; older ones are
+  listed in the settings card. New endpoints
+  `GET`/`PUT /api/v1/settings/error-page`.
 - **DNS provider framework.** Each provider describes its settings, the
   permissions its credentials need and what it can do (`GET
   /api/v1/providers/types`). The dashboard builds the provider form, the

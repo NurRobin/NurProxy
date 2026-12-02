@@ -11,9 +11,10 @@ import (
 )
 
 // maxPushQueries is what one push of a built-in agent may read: the agent
-// (2), the snapshot (6) and the certificate bundles (1), however many domains
-// it serves (up to 500 per IN list).
-const maxPushQueries = 9
+// (2), the snapshot (7, one of them the global error page) and the
+// certificate bundles (1), however many domains it serves (up to 500 per IN
+// list).
+const maxPushQueries = 10
 
 // The queries a push sends do not grow with the agent's domains, and a push
 // whose statuses are already current writes nothing.

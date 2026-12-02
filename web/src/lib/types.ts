@@ -174,6 +174,8 @@ export interface ProxyCapabilities {
   path_routes?: boolean;
   /** True when the backend replaces ${NAME} in header values at config load (Apache). */
   header_config_vars?: boolean;
+  /** Absent on agents that predate custom error pages. */
+  error_page?: boolean;
 }
 
 /** The agent's live stream to the orchestrator; every time is the orchestrator's clock. */

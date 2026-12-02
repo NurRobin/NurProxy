@@ -427,7 +427,9 @@ func pathRouteExclusions(routes []proxymodel.PathRoute) string {
 // out to a local URL aliased to the page file. ProxyErrorOverride stays off,
 // so an error status the upstream sends passes through unchanged. The file is
 // granted through <Directory>/<Files> rather than a <Location>, so the
-// route's <Location /> access rules still apply to the page.
+// route's <Location /> access rules still apply to the page. A client asking
+// for the page URL itself gets 404, as nginx's `internal` answers: only the
+// ErrorDocument redirect sets REDIRECT_STATUS.
 func writeErrorPage(b *strings.Builder, pagePath string) {
 	b.WriteString("\n")
 	for _, code := range proxymodel.ErrorPageStatuses {
@@ -440,6 +442,9 @@ func writeErrorPage(b *strings.Builder, pagePath string) {
 	b.WriteString("            Header always set Cache-Control \"no-store\"\n")
 	b.WriteString("        </Files>\n")
 	b.WriteString("    </Directory>\n")
+	b.WriteString("    RewriteEngine On\n")
+	b.WriteString("    RewriteCond %{ENV:REDIRECT_STATUS} ^$\n")
+	fmt.Fprintf(b, "    RewriteRule %s - [R=404]\n", proxymodel.ErrorPageApacheDirectPattern)
 }
 
 // writeAccessControl renders the <Location /> block holding the route's

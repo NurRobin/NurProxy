@@ -1167,6 +1167,16 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 	}
 	var caddyArts []caddyArtifact
 
+	// Hand the backend the push's error pages before rendering: Render writes
+	// the page file a route refers to, and drops those of removed hosts.
+	if r, ok := c.caddy.(proxy.ErrorPageReceiver); ok {
+		hosts := make([]string, 0, len(intents))
+		for _, in := range intents {
+			hosts = append(hosts, in.Route.Host)
+		}
+		r.SetErrorPages(set.ErrorPages, hosts)
+	}
+
 	// Render every intent first. Rendering is read-only with respect to the live
 	// proxy (it produces the artifact bytes), so it can run before any mutation —
 	// which lets the suppression gate below compare the fully-rendered set against
@@ -1414,6 +1424,13 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 			failedSteps = append(failedSteps, "prune")
 		} else if n > 0 {
 			log.Printf("Stream: pruned %d orphaned vhost(s)", n)
+		}
+	}
+
+	// Once everything is live, no config names a page this push lacks.
+	if p, ok := c.caddy.(proxy.ErrorPagePruner); ok && clean {
+		if err := p.PruneErrorPages(); err != nil {
+			log.Printf("Stream: removing unused error pages failed: %v", err)
 		}
 	}
 
