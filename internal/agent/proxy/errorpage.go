@@ -36,6 +36,13 @@ type ErrorPageReceiver interface {
 	SetErrorPages(pages []proxymodel.ErrorPage, hosts []string)
 }
 
+// ErrorPagePruner is implemented by backends that keep page files. The
+// stream client calls it once a push has been applied cleanly, when no live
+// config can still name a page the push does not carry.
+type ErrorPagePruner interface {
+	PruneErrorPages() error
+}
+
 // ErrorPageFiles keeps the error pages of the latest push and writes the one
 // a route refers to into a file the proxy serves. The HTML is file content
 // only; renderers reference the file by its path and never inline the page.
@@ -71,6 +78,21 @@ func (f *ErrorPageFiles) Set(dir string, pages []proxymodel.ErrorPage) error {
 	if dir == "" {
 		return nil
 	}
+	return pruneErrorPageDir(dir, keep)
+}
+
+// Prune removes the page files in dir that the latest push does not carry.
+// Call it only after that push is live.
+func (f *ErrorPageFiles) Prune(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	f.mu.Lock()
+	keep := make(map[string]bool, len(f.pages))
+	for digest := range f.pages {
+		keep[digest] = true
+	}
+	f.mu.Unlock()
 	return pruneErrorPageDir(dir, keep)
 }
 

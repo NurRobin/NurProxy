@@ -612,6 +612,11 @@ func (b *Backend) errorPageDir() string {
 	return filepath.Join(b.layout.Available, proxy.ExistingErrorPageDirName)
 }
 
+// PruneErrorPages implements proxy.ErrorPagePruner.
+func (b *Backend) PruneErrorPages() error {
+	return b.errorPages.Prune(b.errorPageDir())
+}
+
 // SetErrorPages implements proxy.ErrorPageReceiver. It also removes the page
 // files no recent push carries.
 func (b *Backend) SetErrorPages(pages []proxymodel.ErrorPage, _ []string) {

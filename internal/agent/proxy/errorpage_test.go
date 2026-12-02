@@ -91,6 +91,19 @@ func TestErrorPageFilesSetPrunes(t *testing.T) {
 	if !present(proxymodel.ErrorPageFileName(pageA.Digest)) {
 		t.Fatal("previous push's page removed while its configs may still be live")
 	}
+	// Once the push is live, only its own pages stay.
+	if _, err := f.Sync(dir, &proxymodel.ErrorPageRef{Digest: pageB.Digest}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Prune(dir); err != nil {
+		t.Fatal(err)
+	}
+	if present(proxymodel.ErrorPageFileName(pageA.Digest)) || !present(proxymodel.ErrorPageFileName(pageB.Digest)) || !present("other.html") {
+		t.Fatal("Prune after a live push kept the old page or removed the current one")
+	}
+	if err := f.Set(dir, []proxymodel.ErrorPage{pageA}); err != nil {
+		t.Fatal(err)
+	}
 	if err := f.Set(dir, nil); err != nil {
 		t.Fatal(err)
 	}

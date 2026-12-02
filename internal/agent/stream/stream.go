@@ -1427,6 +1427,13 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 		}
 	}
 
+	// Once everything is live, no config names a page this push lacks.
+	if p, ok := c.caddy.(proxy.ErrorPagePruner); ok && clean {
+		if err := p.PruneErrorPages(); err != nil {
+			log.Printf("Stream: removing unused error pages failed: %v", err)
+		}
+	}
+
 	c.carryKeepManaged(set.Keep, managed)
 
 	// Replace the managed snapshot so the heartbeat reports exactly what is live

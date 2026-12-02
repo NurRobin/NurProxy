@@ -223,6 +223,15 @@ func (h *Holder) SetErrorPages(pages []proxymodel.ErrorPage, hosts []string) {
 	}
 }
 
+// PruneErrorPages forwards to the current backend when it keeps page files
+// (ErrorPagePruner), and is a no-op otherwise.
+func (h *Holder) PruneErrorPages() error {
+	if p, ok := h.Current().(ErrorPagePruner); ok {
+		return p.PruneErrorPages()
+	}
+	return nil
+}
+
 // EnsureServer forwards to the current backend's admin-API primitive, or is a
 // no-op when the current backend is not admin-API driven.
 func (h *Holder) EnsureServer(ctx context.Context) error {

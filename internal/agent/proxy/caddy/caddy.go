@@ -98,6 +98,11 @@ func (b *Backend) WithErrorPageDir(dir string) *Backend {
 	return b
 }
 
+// PruneErrorPages implements proxy.ErrorPagePruner.
+func (b *Backend) PruneErrorPages() error {
+	return b.errorPages.Prune(b.errorPageDir)
+}
+
 // SetErrorPages implements proxy.ErrorPageReceiver. It also removes the page
 // files no recent push carries.
 func (b *Backend) SetErrorPages(pages []proxymodel.ErrorPage, _ []string) {

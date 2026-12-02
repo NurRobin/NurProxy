@@ -39,6 +39,8 @@ import (
 	"time"
 
 	agentproxy "github.com/NurRobin/NurProxy/internal/agent/proxy"
+	"github.com/NurRobin/NurProxy/internal/shared/errorpage"
+	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 	"github.com/NurRobin/NurProxy/internal/shared/recoverymodel"
 )
 
@@ -425,10 +427,11 @@ func TestSandboxEndToEnd(t *testing.T) {
 		t.Fatalf("logging change on one domain rewrote another domain's vhost: err=%v", err)
 	}
 
-	// The global error page (#768) reaches the existing-mode nginx agent as a
-	// page file beside each vhost, referenced by path only.
+	// The global error page (#768) reaches the existing-mode nginx agent as
+	// one page file per digest in a subdirectory of the config dir (agents
+	// before #768 skip directories there), referenced by path only.
 	api.put("/api/v1/settings/error-page", map[string]any{"enabled": true, "mode": "builtin"}, nil)
-	appPage := filepath.Join(proxyConfigDir, "nurproxy-app.sandbox.test.errorpage.html")
+	appPage := filepath.Join(proxyConfigDir, agentproxy.ExistingErrorPageDirName, proxymodel.ErrorPageFileName(proxymodel.ErrorPageDigest(errorpage.Default())))
 	waitFor(t, 75*time.Second, func() bool {
 		content, err := os.ReadFile(appPath)
 		return err == nil && bytes.Contains(content, []byte("error_page 502 503 504 /__nurproxy_error.html;")) &&
