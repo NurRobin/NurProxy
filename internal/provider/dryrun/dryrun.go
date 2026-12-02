@@ -197,6 +197,9 @@ func (d *dryProvider) PatchRecord(ctx context.Context, config json.RawMessage, r
 	if patch.Proxied != nil {
 		rec.Proxied = *patch.Proxied
 	}
+	if patch.TTL != nil {
+		rec.TTL = *patch.TTL
+	}
 	if err := validateRecord(rec); err != nil {
 		shared.mu.Unlock()
 		return err
@@ -212,6 +215,7 @@ func (d *dryProvider) PatchRecord(ctx context.Context, config json.RawMessage, r
 		slog.String("name", rec.Name),
 		slog.String("content", rec.Content),
 		slog.Bool("proxied", rec.Proxied),
+		slog.Int("ttl", rec.TTL),
 	)
 	return nil
 }

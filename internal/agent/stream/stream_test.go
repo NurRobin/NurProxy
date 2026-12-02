@@ -1237,10 +1237,12 @@ func TestStreamWakeAndDetectEvents(t *testing.T) {
 		events     []string
 		wantWake   int32
 		wantDetect int32
+		wantIP     int32
 	}{
-		{"both events", []string{"recovery_wake", "detect_now"}, 1, 1},
-		{"unknown event is skipped", []string{"some_future_event", "detect_now", "recovery_wake", "recovery_wake"}, 2, 1},
-		{"only unknown events", []string{"some_future_event", "another_one"}, 0, 0},
+		{"both events", []string{"recovery_wake", "detect_now"}, 1, 1, 0},
+		{"unknown event is skipped", []string{"some_future_event", "detect_now", "recovery_wake", "recovery_wake"}, 2, 1, 0},
+		{"only unknown events", []string{"some_future_event", "another_one"}, 0, 0, 0},
+		{"ip refresh", []string{"ip_refresh", "detect_now", "ip_refresh"}, 0, 1, 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1259,11 +1261,12 @@ func TestStreamWakeAndDetectEvents(t *testing.T) {
 			ts := httptest.NewServer(mux)
 			defer ts.Close()
 
-			var wakes, detects, connects atomic.Int32
+			var wakes, detects, ips, connects atomic.Int32
 			marker := make(chan struct{}, 1)
 			c := New(ts.URL, "agent-1", "tok", caddybackend.New(caddy.NewMockClient()), health.New()).
 				WithRecoveryWake(func() { wakes.Add(1) }).
 				WithDetectNow(func() { detects.Add(1) }).
+				WithIPRefresh(func() { ips.Add(1) }).
 				OnConnect(func() { connects.Add(1) }).
 				WithProxyRestart(func() { marker <- struct{}{} })
 			ctx, cancel := context.WithCancel(context.Background())
@@ -1275,8 +1278,8 @@ func TestStreamWakeAndDetectEvents(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("stream stopped before the marker event")
 			}
-			if wakes.Load() != tt.wantWake || detects.Load() != tt.wantDetect || connects.Load() != 1 {
-				t.Fatalf("wakes=%d detects=%d connects=%d, want %d %d 1", wakes.Load(), detects.Load(), connects.Load(), tt.wantWake, tt.wantDetect)
+			if wakes.Load() != tt.wantWake || detects.Load() != tt.wantDetect || ips.Load() != tt.wantIP || connects.Load() != 1 {
+				t.Fatalf("wakes=%d detects=%d ip=%d connects=%d, want %d %d %d 1", wakes.Load(), detects.Load(), ips.Load(), connects.Load(), tt.wantWake, tt.wantDetect, tt.wantIP)
 			}
 		})
 	}
@@ -1285,7 +1288,7 @@ func TestStreamWakeAndDetectEvents(t *testing.T) {
 // Without handlers the new events are ignored.
 func TestStreamWakeEventsWithoutHandlers(t *testing.T) {
 	c := New("http://unused", "agent-1", "tok", caddybackend.New(caddy.NewMockClient()), health.New())
-	for _, ev := range []string{"recovery_wake", "detect_now", "some_future_event"} {
+	for _, ev := range []string{"recovery_wake", "detect_now", "ip_refresh", "some_future_event"} {
 		c.handleEvent(context.Background(), ev, "{}")
 	}
 }

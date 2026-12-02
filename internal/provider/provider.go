@@ -69,6 +69,11 @@ type ProviderInfo struct {
 	// PropagationTimeout is how long DNS-01 waits for a challenge record to be
 	// visible. Zero keeps the ACME client's default.
 	PropagationTimeout time.Duration `json:"-"`
+	// MinTTL is the shortest TTL in seconds the provider accepts; 0 means no
+	// limit beyond its own default. NurProxy asks for a short TTL on records
+	// that must move fast (DDNS anchors, failover CNAMEs) and raises it to
+	// this floor first (ClampTTL).
+	MinTTL int `json:"min_ttl,omitempty"`
 }
 
 // ConfigField is one setting of a provider's config object.
@@ -169,12 +174,27 @@ func PublicConfig(info ProviderInfo, config json.RawMessage) map[string]any {
 	return out
 }
 
+// ClampTTL returns ttl raised to the provider's MinTTL. 0 (provider default)
+// stays 0.
+func (i ProviderInfo) ClampTTL(ttl int) int {
+	if ttl > 0 && ttl < i.MinTTL {
+		return i.MinTTL
+	}
+	return ttl
+}
+
 // RecordPatch names the record fields NurProxy owns and wants changed. Nil
 // fields are left alone, and so is everything the provider stores beyond them
 // (Cloudflare comments, tags, per-record settings).
 type RecordPatch struct {
 	Content *string `json:"content,omitempty"`
 	Proxied *bool   `json:"proxied,omitempty"`
+	TTL     *int    `json:"ttl,omitempty"`
+}
+
+// Empty reports whether the patch changes nothing.
+func (p RecordPatch) Empty() bool {
+	return p.Content == nil && p.Proxied == nil && p.TTL == nil
 }
 
 // RecordPatcher is implemented by providers that can change selected fields of

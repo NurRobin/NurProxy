@@ -115,6 +115,10 @@ type Server struct {
 	// setupToken guards first-run setup; every setup request must carry it.
 	setupToken *setupTokenState
 
+	// ipRefreshPeers holds, per DDNS agent, the public peer address its
+	// last heartbeat came from (ddnsAddressCheck).
+	ipRefreshPeers sync.Map
+
 	// tokenBackfilled guards the once-per-agent encrypted-token backfill in
 	// requireAgentAuth (see backfillAgentToken).
 	tokenBackfilled sync.Map

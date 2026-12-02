@@ -304,6 +304,7 @@
       "dns_left_adopted": "Remaining DNS record taken over",
       "dns_left_changed": "Remaining DNS record changed elsewhere",
       "dns_proxied_updated": "Cloudflare proxy setting updated",
+      "dns_ttl_updated": "DNS record TTL updated",
       "dns_reclaimed": "DNS record reclaimed",
       "dns_takeover_failed": "DNS record could not be taken over",
       "dns_update_failed": "DNS update failed",

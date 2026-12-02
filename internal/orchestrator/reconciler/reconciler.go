@@ -78,6 +78,8 @@ type Reconciler struct {
 	dnsMu sync.Mutex
 	// domainDNSLocks holds one *sync.Mutex per domain id (domainDNSLock).
 	domainDNSLocks sync.Map
+	// agentDNSLocks holds one *sync.Mutex per agent id (agentDNSLock).
+	agentDNSLocks sync.Map
 	// dnsReadFailures counts consecutive transient failures to read a
 	// domain's DNS record (domain id -> int), so one provider hiccup does not
 	// put the domain in error (dnsReadFailureLimit).
@@ -1044,11 +1046,13 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 
 	// Resolve the CNAME target: the primary server's agent, or with failover
 	// backups the agent the failover decision picks (#74).
-	agent, aErr := r.selectDNSTarget(dom)
+	target, aErr := r.selectDNSTarget(dom)
 	if aErr != nil {
 		r.failDomainDNS(dom, fmt.Sprintf("DNS record for %s not created: cannot resolve the failover target: %v", fqdn, aErr), "")
 		return
 	}
+	agent := target.agent
+	ttl := dnsProvider.Info().ClampTTL(domainTTL(target.failover))
 
 	expectedTarget := agent.FQDN
 	if expectedTarget == "" {
@@ -1059,7 +1063,7 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 	if dom.DNSRecordID == "" {
 		// No record ID on file — resolve by name (adopt an identical existing
 		// record, flag a conflict, or create) instead of blind-creating.
-		r.ensureDomainCNAME(ctx, dom, fqdn, expectedTarget, dnsProvider, provConfig)
+		r.ensureDomainCNAME(ctx, dom, fqdn, expectedTarget, ttl, dnsProvider, provConfig)
 		return
 	}
 
@@ -1083,7 +1087,7 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 			return
 		}
 		log.Printf("reconciler: DNS record %s for domain %d no longer exists, re-resolving by name: %v", dom.DNSRecordID, dom.ID, gErr)
-		r.ensureDomainCNAME(ctx, dom, fqdn, expectedTarget, dnsProvider, provConfig)
+		r.ensureDomainCNAME(ctx, dom, fqdn, expectedTarget, ttl, dnsProvider, provConfig)
 		return
 	}
 
@@ -1095,11 +1099,17 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 	wantProxied := desiredProxied(dom, rec.Proxied)
 	contentDrift := rec.Content != expectedTarget
 	proxiedDrift := rec.Proxied != wantProxied
-	if contentDrift || proxiedDrift {
-		log.Printf("reconciler: DNS drift for %s: have %s (proxied=%t), want %s (proxied=%t)", fqdn, rec.Content, rec.Proxied, expectedTarget, wantProxied)
+	// The TTL only follows when it matters (failover); a proxied record has
+	// the provider's own TTL anyway.
+	ttlPatch := provider.RecordPatch{}
+	if !wantProxied {
+		ttlPatch = recordTTLPatch(rec, ttl)
+	}
+	if contentDrift || proxiedDrift || ttlPatch.TTL != nil {
+		log.Printf("reconciler: DNS drift for %s: have %s (proxied=%t, ttl=%d), want %s (proxied=%t, ttl=%d)", fqdn, rec.Content, rec.Proxied, rec.TTL, expectedTarget, wantProxied, ttl)
 		// Patch only the fields that drifted, so a provider that supports it
 		// keeps the record's comment, tags and settings.
-		var patch provider.RecordPatch
+		patch := ttlPatch
 		if contentDrift {
 			patch.Content = &expectedTarget
 		}
@@ -1110,7 +1120,7 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 			Type:    "CNAME",
 			Name:    fqdn,
 			Content: expectedTarget,
-			TTL:     0,
+			TTL:     ttl,
 			Proxied: wantProxied,
 		}); uErr != nil {
 			r.failDomainDNS(dom, fmt.Sprintf("DNS update failed for %s: %v", fqdn, uErr), "dns_update_failed")
@@ -1121,6 +1131,9 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 		}
 		if proxiedDrift {
 			r.auditDNS("domain", fmt.Sprintf("%d", dom.ID), "dns_proxied_updated", proxiedChangeDetail(fqdn, rec.Proxied, wantProxied))
+		}
+		if patch.TTL != nil {
+			r.auditDNS("domain", fmt.Sprintf("%d", dom.ID), "dns_ttl_updated", fmt.Sprintf("CNAME %s: TTL %s -> %d s", fqdn, ttlWord(rec.TTL), ttl))
 		}
 	}
 	r.dnsConverged(dom)
@@ -1134,7 +1147,7 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 //   - nothing present              -> create it
 //
 // It owns the domain's status + record ID + audit writes for this step.
-func (r *Reconciler) ensureDomainCNAME(ctx context.Context, dom *models.Domain, fqdn, target string, dnsProvider provider.Provider, provConfig json.RawMessage) {
+func (r *Reconciler) ensureDomainCNAME(ctx context.Context, dom *models.Domain, fqdn, target string, ttl int, dnsProvider provider.Provider, provConfig json.RawMessage) {
 	existing, lErr := lookupRecordsByName(ctx, dnsProvider, provConfig, fqdn)
 	if lErr != nil {
 		// Lookup failed (transient API/auth). Don't create blind — retry next cycle.
@@ -1224,7 +1237,10 @@ func (r *Reconciler) ensureDomainCNAME(ctx context.Context, dom *models.Domain, 
 		log.Printf("reconciler: not creating the DNS record for %s yet: %s", fqdn, wait)
 		return
 	}
-	recordID, cErr := dnsProvider.CreateRecord(ctx, provConfig, provider.Record{Type: "CNAME", Name: fqdn, Content: target, TTL: 0, Proxied: proxied})
+	if proxied {
+		ttl = 0
+	}
+	recordID, cErr := dnsProvider.CreateRecord(ctx, provConfig, provider.Record{Type: "CNAME", Name: fqdn, Content: target, TTL: ttl, Proxied: proxied})
 	if cErr != nil {
 		r.failDomainDNS(dom, fmt.Sprintf("DNS create failed for CNAME %s -> %s: %v", fqdn, target, cErr), "dns_create_failed")
 		return
@@ -1387,60 +1403,85 @@ func (r *Reconciler) reconcileAgentDNS(ctx context.Context) error {
 		if a.Status != models.AgentStatusAdopted && a.Status != models.AgentStatusOffline {
 			continue
 		}
-		if a.PublicIP == "" {
-			continue // nothing to point the record at yet
-		}
-
-		// Find the zone (among the agent's assigned zones) that the FQDN lives in.
-		zones, zErr := r.db.ListAgentZones(a.ID)
-		if zErr != nil {
-			log.Printf("reconciler: cannot list zones for agent %s: %v", a.ID, zErr)
-			continue
-		}
-		zone := matchZoneForFQDN(a.FQDN, zones)
-		if zone == nil {
-			// FQDN not covered by any assigned zone — we can't create its A record,
-			// and every domain CNAME pointing at this FQDN will dangle. Surface a
-			// clear, actionable error instead of failing silently.
-			msg := fmt.Sprintf("FQDN %q is not inside any assigned DNS zone — set the agent's anchor to a host within one of its zones (e.g. host.%s) or assign the matching zone", a.FQDN, firstZoneName(zones))
-			r.setAgentDNSError(a, msg)
-			continue
-		}
-		// FQDN is inside a managed zone — clear any prior "outside zone" error.
-		r.setAgentDNSError(a, "")
-
-		prov, pErr := r.db.GetProvider(zone.ProviderID)
-		if pErr != nil {
-			log.Printf("reconciler: cannot get provider %s for agent %s: %v", zone.ProviderID, a.ID, pErr)
-			continue
-		}
-		dnsProvider, gErr := provider.Get(prov.Type)
-		if gErr != nil {
-			log.Printf("reconciler: provider %s not registered: %v", prov.Type, gErr)
-			continue
-		}
-		dnsProvider = r.wrapDNS(dnsProvider)
-		provConfig := mergeZoneIDIntoConfig(prov.Config, zone.ExternalID)
-
-		// Always ensure the IPv4 A record. Also ensure an IPv6 AAAA record when the
-		// agent reported a routable IPv6 — both families coexist on the same FQDN,
-		// each tracked by its own provider record ID so DDNS updates them
-		// independently.
-		r.ensureAgentAddressRecord(ctx, a, dnsProvider, provConfig, "A", a.PublicIP, a.DNSRecordID, func(id string, owned bool) {
-			if stored, ok := r.persistAgentAnchor(a, "A", id, zone.ID, owned); ok {
-				a.DNSRecordID, a.DNSRecordOwned, a.DNSRecordZoneID = id, stored, zone.ID
-			}
-		})
-		if a.PublicIP6 != "" {
-			r.ensureAgentAddressRecord(ctx, a, dnsProvider, provConfig, "AAAA", a.PublicIP6, a.DNSRecordID6, func(id string, owned bool) {
-				if stored, ok := r.persistAgentAnchor(a, "AAAA", id, zone.ID, owned); ok {
-					a.DNSRecordID6, a.DNSRecordOwned6, a.DNSRecordZoneID6 = id, stored, zone.ID
-				}
-			})
-		}
+		r.reconcileAgentDNSByID(ctx, a.ID)
 	}
 
 	return nil
+}
+
+// reconcileAgentDNSByID ensures one agent's anchor records under the agent's
+// DNS lock, from a fresh read of the agent: the cycle and ReconcileAgentDNSNow
+// may run at the same time, and the one that comes second must see the record
+// the first one stored instead of adopting it as foreign.
+func (r *Reconciler) reconcileAgentDNSByID(ctx context.Context, agentID string) {
+	lk := r.agentDNSLock(agentID)
+	lk.Lock()
+	defer lk.Unlock()
+	a, err := r.db.GetAgent(agentID)
+	if err != nil {
+		log.Printf("reconciler: DNS pass for agent %s: %v", agentID, err)
+		return
+	}
+	r.reconcileOneAgentDNS(ctx, a)
+}
+
+// reconcileOneAgentDNS ensures the agent's A (and AAAA) record. Callers hold
+// the agent's DNS lock.
+func (r *Reconciler) reconcileOneAgentDNS(ctx context.Context, a *models.Agent) {
+	if a.Status != models.AgentStatusAdopted && a.Status != models.AgentStatusOffline {
+		return
+	}
+	if a.PublicIP == "" {
+		return // nothing to point the record at yet
+	}
+
+	// Find the zone (among the agent's assigned zones) that the FQDN lives in.
+	zones, zErr := r.db.ListAgentZones(a.ID)
+	if zErr != nil {
+		log.Printf("reconciler: cannot list zones for agent %s: %v", a.ID, zErr)
+		return
+	}
+	zone := matchZoneForFQDN(a.FQDN, zones)
+	if zone == nil {
+		// FQDN not covered by any assigned zone — we can't create its A record,
+		// and every domain CNAME pointing at this FQDN will dangle. Surface a
+		// clear, actionable error instead of failing silently.
+		msg := fmt.Sprintf("FQDN %q is not inside any assigned DNS zone — set the agent's anchor to a host within one of its zones (e.g. host.%s) or assign the matching zone", a.FQDN, firstZoneName(zones))
+		r.setAgentDNSError(a, msg)
+		return
+	}
+	// FQDN is inside a managed zone — clear any prior "outside zone" error.
+	r.setAgentDNSError(a, "")
+
+	prov, pErr := r.db.GetProvider(zone.ProviderID)
+	if pErr != nil {
+		log.Printf("reconciler: cannot get provider %s for agent %s: %v", zone.ProviderID, a.ID, pErr)
+		return
+	}
+	dnsProvider, gErr := provider.Get(prov.Type)
+	if gErr != nil {
+		log.Printf("reconciler: provider %s not registered: %v", prov.Type, gErr)
+		return
+	}
+	dnsProvider = r.wrapDNS(dnsProvider)
+	provConfig := mergeZoneIDIntoConfig(prov.Config, zone.ExternalID)
+
+	// Always ensure the IPv4 A record. Also ensure an IPv6 AAAA record when the
+	// agent reported a routable IPv6 — both families coexist on the same FQDN,
+	// each tracked by its own provider record ID so DDNS updates them
+	// independently.
+	r.ensureAgentAddressRecord(ctx, a, dnsProvider, provConfig, "A", a.PublicIP, a.DNSRecordID, func(id string, owned bool) {
+		if stored, ok := r.persistAgentAnchor(a, "A", id, zone.ID, owned); ok {
+			a.DNSRecordID, a.DNSRecordOwned, a.DNSRecordZoneID = id, stored, zone.ID
+		}
+	})
+	if a.PublicIP6 != "" {
+		r.ensureAgentAddressRecord(ctx, a, dnsProvider, provConfig, "AAAA", a.PublicIP6, a.DNSRecordID6, func(id string, owned bool) {
+			if stored, ok := r.persistAgentAnchor(a, "AAAA", id, zone.ID, owned); ok {
+				a.DNSRecordID6, a.DNSRecordOwned6, a.DNSRecordZoneID6 = id, stored, zone.ID
+			}
+		})
+	}
 }
 
 // ensureAgentAddressRecord creates, adopts, or (in DDNS mode) updates a single
@@ -1452,7 +1493,8 @@ func (r *Reconciler) reconcileAgentDNS(ctx context.Context) error {
 // and never abort the surrounding reconcile loop.
 func (r *Reconciler) ensureAgentAddressRecord(ctx context.Context, a *models.Agent, dnsProvider provider.Provider, provConfig json.RawMessage, recordType, ip, recordID string, persist func(id string, owned bool)) {
 	action := strings.ToLower(recordType) + "_record" // "a_record" | "aaaa_record"
-	rec := provider.Record{Type: recordType, Name: a.FQDN, Content: ip, TTL: 0}
+	ttl := dnsProvider.Info().ClampTTL(anchorTTL(a))
+	rec := provider.Record{Type: recordType, Name: a.FQDN, Content: ip, TTL: ttl}
 
 	if recordID == "" {
 		// Resolve by name before creating: the record may already exist (prior run /
@@ -1505,7 +1547,7 @@ func (r *Reconciler) ensureAgentAddressRecord(ctx context.Context, a *models.Age
 		return
 	}
 
-	// DDNS mode: update only when the IP actually changed.
+	// DDNS mode: update only when the IP or the TTL is off.
 	existing, gErr := dnsProvider.GetRecord(ctx, provConfig, recordID)
 	if gErr != nil {
 		// The provider gives a generic error for transient failures and genuine
@@ -1514,16 +1556,28 @@ func (r *Reconciler) ensureAgentAddressRecord(ctx context.Context, a *models.Age
 		log.Printf("reconciler: cannot read %s record %s for agent %s, skipping this cycle: %v", recordType, recordID, a.ID, gErr)
 		return
 	}
-	if existing.Content == ip {
+	var patch provider.RecordPatch
+	if !existing.Proxied {
+		patch = recordTTLPatch(existing, ttl)
+	}
+	if existing.Content != ip {
+		patch.Content = &ip
+	}
+	if patch.Empty() {
 		return // already up to date — avoid an unnecessary API call
 	}
 	rec.Proxied = existing.Proxied
-	if uErr := provider.PatchOrUpdate(ctx, dnsProvider, provConfig, recordID, provider.RecordPatch{Content: &ip}, rec); uErr != nil {
+	if uErr := provider.PatchOrUpdate(ctx, dnsProvider, provConfig, recordID, patch, rec); uErr != nil {
 		log.Printf("reconciler: failed to update %s record for agent %s: %v", recordType, a.ID, uErr)
 		r.auditDNS("agent", a.ID, action+"_update_failed", uErr.Error())
 		return
 	}
-	r.auditDNS("agent", a.ID, "ddns_updated", fmt.Sprintf("updated %s %s: %s -> %s", recordType, a.FQDN, existing.Content, ip))
+	if patch.Content != nil {
+		r.auditDNS("agent", a.ID, "ddns_updated", fmt.Sprintf("updated %s %s: %s -> %s", recordType, a.FQDN, existing.Content, ip))
+	}
+	if patch.TTL != nil {
+		r.auditDNS("agent", a.ID, "dns_ttl_updated", fmt.Sprintf("%s %s: TTL %s -> %d s", recordType, a.FQDN, ttlWord(existing.TTL), ttl))
+	}
 }
 
 // setAgentDNSError persists an orchestrator-side DNS error for the agent, but

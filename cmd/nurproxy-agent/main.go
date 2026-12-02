@@ -206,6 +206,11 @@ func main() {
 	}
 
 	mgr.SetVersion(version)
+	ipFile := dryRunPublicIPFile(cfg.DryRun)
+	if ipFile != nil {
+		log.Printf("dry-run: public addresses come from %s", ipFile.path)
+		mgr.WithIPDetectors(ipFile.lookup4, ipFile.lookup6)
+	}
 
 	// Phase 0 (§13.0, §2.1, §9): read-only proxy detection. This manages nothing,
 	// writes no files, and does not touch the running Caddy path; it only reports
@@ -601,7 +606,14 @@ func main() {
 	// Step 5: Start heartbeat loop. It carries the health snapshot so the
 	// dashboard always sees the agent and any problems it's reporting.
 	hb := ddns.New(cfg.OrchestratorURL, mgr.AgentID(), mgr.Token(), version, beatInterval(cfg.DryRun), hs.Snapshot)
-	features := []string{models.AgentFeatureBackendProbes, models.AgentFeatureProxyRestart, models.AgentFeatureDetectNow, models.AgentFeatureDesiredRevision}
+	features := []string{models.AgentFeatureBackendProbes, models.AgentFeatureProxyRestart, models.AgentFeatureDetectNow, models.AgentFeatureDesiredRevision, models.AgentFeatureIPRefresh}
+	// "ip_refresh": the orchestrator saw this agent from another public
+	// address; look it up again and report it now.
+	streamClient.WithIPRefresh(hb.Refresh)
+	if ipFile != nil {
+		hb.SetIPLookup(ipFile.lookup4, ipFile.lookup6)
+		go ipFile.watch(ctx, 500*time.Millisecond, hb.Refresh)
+	}
 	// Detection is cached per part, so host changes (e.g. a previously
 	// conflicting proxy releasing :443) show up within minutes; the port check
 	// runs on every beat while the built-in proxy is down. "detect_now" from

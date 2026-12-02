@@ -201,6 +201,7 @@ func TestPatchRecordKeepsOtherFields(t *testing.T) {
 	}
 	on := true
 	target := "edge.example.com"
+	ttl := 60
 	tests := []struct {
 		name  string
 		patch provider.RecordPatch
@@ -208,6 +209,7 @@ func TestPatchRecordKeepsOtherFields(t *testing.T) {
 	}{
 		{"proxy only", provider.RecordPatch{Proxied: &on}, provider.Record{Type: "CNAME", Name: "app.example.com", Content: "old.example.com", TTL: 300, Proxied: true}},
 		{"target only", provider.RecordPatch{Content: &target}, provider.Record{Type: "CNAME", Name: "app.example.com", Content: "edge.example.com", TTL: 300, Proxied: true}},
+		{"ttl only", provider.RecordPatch{TTL: &ttl}, provider.Record{Type: "CNAME", Name: "app.example.com", Content: "edge.example.com", TTL: 60, Proxied: true}},
 	}
 	for _, tc := range tests {
 		if err := rp.PatchRecord(ctx, cfg, id, tc.patch); err != nil {
