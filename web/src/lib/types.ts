@@ -6,6 +6,10 @@ export interface Provider {
   created_at: string;
   /** Whether zones of this provider can proxy records (Cloudflare orange cloud). */
   supports_proxied?: boolean;
+  /** False: zones are typed in by hand, the provider cannot list them. */
+  lists_zones?: boolean;
+  /** False: a domain on the zone apex is refused (no CNAME flattening). */
+  apex_cname?: boolean;
 }
 
 export interface Zone {

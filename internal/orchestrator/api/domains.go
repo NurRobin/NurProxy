@@ -318,6 +318,10 @@ func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := s.db.ValidateDomainApex(req.ZoneID, req.Subdomain, req.CertOnly); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	// Check subdomain uniqueness within zone
 	existing, _ := s.db.ListDomains(db.DomainFilter{})
@@ -619,6 +623,11 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	// Checked against the final zone, so moving a proxied domain into a zone
 	// whose provider cannot proxy is refused too.
 	if err := s.db.ValidateDomainProxied(dom.ZoneID, dom.CertOnly, dom.Proxied); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// A rename onto "@" or a move into a zone without CNAME flattening.
+	if err := s.db.ValidateDomainApex(dom.ZoneID, dom.Subdomain, dom.CertOnly); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

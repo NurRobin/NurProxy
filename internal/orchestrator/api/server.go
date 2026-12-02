@@ -331,6 +331,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/providers", s.requireAuth(s.handleListProviders))
 	s.mux.HandleFunc("POST /api/v1/providers", s.requireAuth(s.handleCreateProvider))
 	s.mux.HandleFunc("POST /api/v1/providers/test", s.requireAuth(s.handleTestProvider))
+	s.mux.HandleFunc("GET /api/v1/providers/types", s.requireAuth(s.handleListProviderTypes))
 	s.mux.HandleFunc("GET /api/v1/providers/{id}", s.requireAuth(s.handleGetProvider))
 	s.mux.HandleFunc("PUT /api/v1/providers/{id}", s.requireAuth(s.handleUpdateProvider))
 	s.mux.HandleFunc("DELETE /api/v1/providers/{id}", s.requireAuth(s.handleDeleteProvider))

@@ -110,15 +110,7 @@
     "tlsEmailInvalid": "This is not an email address. Let's Encrypt would refuse it.",
     "tlsSkip": "Continue without HTTPS",
     "providerTitle": "Connect your DNS provider",
-    "providerSub": "Paste an API token and we’ll detect the domains it can manage.",
-    "provider": "Provider",
-    "moreSoon": "more coming soon",
-    "apiToken": "API token",
-    "tokenHint": "Needs <0>Zone: Read</0> and <1>DNS: Edit</1>. Stored encrypted at rest.",
-    "tokenRequired": "Paste an API token first.",
-    "tokenPlaceholder": "Paste your Cloudflare API token",
-    "whereTitle": "Where do I get this?",
-    "whereBody": "In Cloudflare, open <0>My Profile → API Tokens</0>, click <1>Create Token</1>, and use the <2>“Edit zone DNS”</2> template. You can scope it to only the zones you want, or all zones in your account. <3>Full walkthrough →</3>",
+    "providerSub": "Enter the access for your DNS provider; NurProxy finds or asks for the zones it should manage.",
     "noZones": "Token is valid, but no zones were found. Make sure it has Zone: Read for the domains you want.",
     "connFailed": "Connection failed.",
     "skipForNow": "Skip for now",
@@ -1514,12 +1506,8 @@
     "editProvider": "Edit",
     "editProviderTitle": "Edit provider",
     "providerNameRequired": "Enter a name.",
-    "newToken": "New API token",
-    "newTokenPlaceholder": "Leave empty to keep the current token",
-    "newTokenHint": "Tested with the provider before it replaces the current one.",
     "tokenRejected": "Token rejected: {{message}}",
     "providerSaved": "Provider saved.",
-    "providerTokenRotated": "Token replaced.",
     "signOutEverywhere": "Sign out everywhere",
     "signOutEverywhereTitle": "Sign out everywhere?",
     "signOutEverywhereMsg": "Ends every session on every device, including this one and the wallboard.",
@@ -1613,9 +1601,6 @@
     "versionLabel": "Version",
     "statusLabel": "Status",
     "addProviderTitle": "Add DNS provider",
-    "tokenHint": "Needs <0>Zone → Read</0> and <1>DNS → Edit</1>. Stored encrypted at rest.",
-    "tokenPlaceholder": "Paste your API token",
-    "providerCallout": "Create a token with the “Edit zone DNS” template in <0>Cloudflare’s API token settings ↗</0>. New to this? Read the <1>step-by-step guide</1>.",
     "zonesToAdd": "Zones to add",
     "tokenNoZones": "Token is valid, but no zones were found. Check Zone → Read permission.",
     "intervalSaved": "Sync interval saved.",
@@ -2706,5 +2691,39 @@
     "notPublished": "No {{type}} record: the address families exclude it",
     "attention_one": "{{count}} agent reachable over IPv6 only",
     "attention_other": "{{count}} agents reachable over IPv6 only"
+  },
+  "providerForm": {
+    "type": "Provider",
+    "typesTitle": "provider types",
+    "typesFailed": "The provider types could not be loaded. Reload the page to try again.",
+    "optional": "{{label}} (optional)",
+    "required": "Required",
+    "secretKeep": "Leave empty to keep the stored value. A new value is tested before it replaces the old one.",
+    "secretUnchanged": "Unchanged",
+    "permissionsTitle": "Permissions the credentials need",
+    "manualZonesNote": "This provider cannot list its zones; you type the zone names in after connecting.",
+    "noApexNote": "This provider cannot put a CNAME on the zone apex, so domains go on subdomains such as www (cert-only domains work on the apex).",
+    "createCredentials": "Create credentials",
+    "guide": "Step-by-step guide",
+    "manualZones": "Zones",
+    "manualZonesHint": "One zone per line, e.g. example.com. NurProxy manages records below these names.",
+    "invalidZones": "Not a zone name: {{zones}}",
+    "zonesKnown": "Already connected, will be reused: {{zones}}",
+    "connected": "Connection works.",
+    "rejected": "The provider rejected these settings: {{message}}",
+    "settingsSaved": "Provider settings saved.",
+    "loadingSettings": "Loading settings…",
+    "typeUnavailable": "Provider type {{type}} is not available in this orchestrator; only the name can be changed.",
+    "apexRefused": "{{zone}} is the zone apex, and this zone's DNS provider cannot put a CNAME there. Use a subdomain such as www, or a cert-only domain.",
+    "types": {
+      "cloudflare": {
+        "fields": {
+          "api_token": {
+            "label": "API token",
+            "help": "Create it with the “Edit zone DNS” template under My Profile → API Tokens. Stored encrypted."
+          }
+        }
+      }
+    }
   }
 }

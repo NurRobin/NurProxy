@@ -1,12 +1,16 @@
 package api
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/google/uuid"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
+	"github.com/NurRobin/NurProxy/internal/provider"
+	"github.com/NurRobin/NurProxy/internal/shared/dnsname"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
@@ -41,8 +45,13 @@ func (s *Server) handleCreateZone(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate provider exists
-	if _, err := s.db.GetProvider(req.ProviderID); err != nil {
+	prov, err := s.db.GetProvider(req.ProviderID)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "provider not found")
+		return
+	}
+	if req.ExternalID, req.Name, err = manualZone(prov.Type, req.ExternalID, req.Name); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -101,9 +110,16 @@ func (s *Server) handleCreateZonesBatch(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Validate provider exists
-	if _, err := s.db.GetProvider(req.ProviderID); err != nil {
+	prov, err := s.db.GetProvider(req.ProviderID)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "provider not found")
 		return
+	}
+	for i := range req.Zones {
+		if req.Zones[i].ExternalID, req.Zones[i].Name, err = manualZone(prov.Type, req.Zones[i].ExternalID, req.Zones[i].Name); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 
 	existing, err := s.db.ListZones()
@@ -152,6 +168,28 @@ func (s *Server) handleCreateZonesBatch(w http.ResponseWriter, r *http.Request) 
 	}
 
 	writeJSON(w, http.StatusCreated, resp)
+}
+
+// manualZone prepares a zone of a provider that cannot list its zones: the
+// operator typed the name, so it is checked and normalised, and it doubles as
+// the external ID the provider calls are scoped with. Zones of providers that
+// list their zones pass through unchanged.
+func manualZone(providerType, externalID, name string) (string, string, error) {
+	prov, err := provider.Get(providerType)
+	if err != nil || prov.Info().ListsZones {
+		return externalID, name, nil
+	}
+	zone := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
+	if strings.HasPrefix(zone, "*") || !strings.Contains(zone, ".") {
+		return "", "", fmt.Errorf("invalid zone name %q: enter the zone itself, e.g. example.com", name)
+	}
+	if err := dnsname.ValidateSubdomain(zone); err != nil {
+		if inner := errors.Unwrap(err); inner != nil {
+			err = inner
+		}
+		return "", "", fmt.Errorf("invalid zone name %q: %w", name, err)
+	}
+	return zone, zone, nil
 }
 
 // findExistingZone returns the zone a create request would duplicate: one with
