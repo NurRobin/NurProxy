@@ -2688,6 +2688,7 @@
     "loadingSettings": "Loading settings…",
     "typeUnavailable": "Provider type {{type}} is not available in this orchestrator; only the name can be changed.",
     "apexRefused": "{{zone}} is the zone apex, and this zone's DNS provider cannot put a CNAME there. Use a subdomain such as www, or a cert-only domain.",
+    "minTTLNote": "Records here have a TTL of at least {{ttl}} seconds. Anchors in DDNS mode and records of domains with failover normally use 60 seconds; on this provider they get {{ttl}}, so resolvers may keep an old address for up to that long after a move.",
     "types": {
       "cloudflare": {
         "fields": {

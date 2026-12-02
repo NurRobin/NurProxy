@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Check, ExternalLink } from 'lucide-react';
 import { cn } from '../lib/cn';
-import { parseZoneNames, type ConfigValues, type ProviderConfigField, type ProviderType } from '../lib/provider-form';
+import { parseZoneNames, raisedFastTTL, type ConfigValues, type ProviderConfigField, type ProviderType } from '../lib/provider-form';
 import { Field, Input, PasswordInput, Textarea } from './Field';
 import { FieldError } from './SettingsSection';
 import Callout from './Callout';
@@ -120,6 +120,7 @@ export function ProviderPermissions({ type }: { type: ProviderType }) {
       )}
       {!type.lists_zones && <p className="mt-2">{t('providerForm.manualZonesNote')}</p>}
       {!type.apex_cname && <p className="mt-2">{t('providerForm.noApexNote')}</p>}
+      {raisedFastTTL(type) !== null && <p className="mt-2">{t('providerForm.minTTLNote', { ttl: raisedFastTTL(type) })}</p>}
       {(type.setup_url || type.help_page) && (
         <p className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
           {type.setup_url && (
