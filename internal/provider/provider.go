@@ -43,6 +43,20 @@ type ProviderInfo struct {
 	// provider (Cloudflare's orange cloud). Providers without it must never be
 	// asked to create a proxied record.
 	SupportsProxied bool `json:"supports_proxied"`
+	// MinTTL is the shortest TTL in seconds the provider accepts; 0 means no
+	// limit beyond its own default. NurProxy asks for a short TTL on records
+	// that must move fast (DDNS anchors, failover CNAMEs) and raises it to
+	// this floor first (ClampTTL).
+	MinTTL int `json:"min_ttl,omitempty"`
+}
+
+// ClampTTL returns ttl raised to the provider's MinTTL. 0 (provider default)
+// stays 0.
+func (i ProviderInfo) ClampTTL(ttl int) int {
+	if ttl > 0 && ttl < i.MinTTL {
+		return i.MinTTL
+	}
+	return ttl
 }
 
 // RecordPatch names the record fields NurProxy owns and wants changed. Nil
@@ -51,6 +65,12 @@ type ProviderInfo struct {
 type RecordPatch struct {
 	Content *string `json:"content,omitempty"`
 	Proxied *bool   `json:"proxied,omitempty"`
+	TTL     *int    `json:"ttl,omitempty"`
+}
+
+// Empty reports whether the patch changes nothing.
+func (p RecordPatch) Empty() bool {
+	return p.Content == nil && p.Proxied == nil && p.TTL == nil
 }
 
 // RecordPatcher is implemented by providers that can change selected fields of

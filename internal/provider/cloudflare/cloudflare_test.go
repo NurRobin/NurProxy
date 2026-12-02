@@ -309,6 +309,7 @@ func TestUpdateRecord(t *testing.T) {
 func TestPatchRecord(t *testing.T) {
 	target := "edge1.example.com"
 	off, on := false, true
+	ttl := 60
 	tests := []struct {
 		name     string
 		patch    provider.RecordPatch
@@ -318,6 +319,8 @@ func TestPatchRecord(t *testing.T) {
 		{"proxy only on", provider.RecordPatch{Proxied: &on}, `{"proxied":true}`},
 		{"target and proxy", provider.RecordPatch{Content: &target, Proxied: &on}, `{"content":"edge1.example.com","proxied":true}`},
 		{"target only", provider.RecordPatch{Content: &target}, `{"content":"edge1.example.com"}`},
+		{"ttl only", provider.RecordPatch{TTL: &ttl}, `{"ttl":60}`},
+		{"target and ttl", provider.RecordPatch{Content: &target, TTL: &ttl}, `{"content":"edge1.example.com","ttl":60}`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -345,6 +348,23 @@ func TestPatchRecord(t *testing.T) {
 				t.Errorf("body = %s, want %s", gotBody, tc.wantBody)
 			}
 		})
+	}
+}
+
+// TestPatchRecordEmptyIsNoop asserts an empty patch makes no API call.
+func TestPatchRecordEmptyIsNoop(t *testing.T) {
+	called := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.Write([]byte(`{"success": true}`))
+	}))
+	defer server.Close()
+	p := newTestProvider(server)
+	if err := p.PatchRecord(context.Background(), makeConfig("test-token", "zone-1"), "record-123", provider.RecordPatch{}); err != nil {
+		t.Fatalf("PatchRecord: %v", err)
+	}
+	if called {
+		t.Fatal("empty patch reached the API")
 	}
 }
 

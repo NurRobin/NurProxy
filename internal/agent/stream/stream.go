@@ -159,7 +159,10 @@ type Client struct {
 	// ignores them.
 	recoveryWake func()
 	detectNow    func()
-	onConnect    []func()
+	// ipRefresh is called for an "ip_refresh" event: the orchestrator saw
+	// this agent from another address. Nil ignores it.
+	ipRefresh func()
+	onConnect []func()
 
 	// live is the current connection, for the heartbeat's stream report and
 	// for DropStream.
@@ -240,6 +243,13 @@ func (c *Client) WithRecoveryWake(fn func()) *Client {
 // block the stream.
 func (c *Client) WithDetectNow(fn func()) *Client {
 	c.detectNow = fn
+	return c
+}
+
+// WithIPRefresh wires the handler of the "ip_refresh" event. It must not
+// block the stream.
+func (c *Client) WithIPRefresh(fn func()) *Client {
+	c.ipRefresh = fn
 	return c
 }
 
@@ -676,6 +686,10 @@ func (c *Client) handleEventID(ctx context.Context, eventType, data, id string) 
 	case "detect_now":
 		if c.detectNow != nil {
 			c.detectNow()
+		}
+	case "ip_refresh":
+		if c.ipRefresh != nil {
+			c.ipRefresh()
 		}
 	case "upgrade":
 		if c.upgrades == nil {

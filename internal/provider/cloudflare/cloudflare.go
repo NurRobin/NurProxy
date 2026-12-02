@@ -313,7 +313,7 @@ func (p *CloudflareProvider) PatchRecord(ctx context.Context, config json.RawMes
 	if cfg.ZoneID == "" {
 		return fmt.Errorf("cloudflare: zone_id is required to update a record")
 	}
-	if patch.Content == nil && patch.Proxied == nil {
+	if patch.Empty() {
 		return nil
 	}
 	payloadBytes, err := json.Marshal(patch)

@@ -312,6 +312,7 @@
       "dns_left_adopted": "Verbliebener DNS-Eintrag übernommen",
       "dns_left_changed": "Verbliebener DNS-Eintrag woanders geändert",
       "dns_proxied_updated": "Cloudflare-Proxy-Einstellung aktualisiert",
+      "dns_ttl_updated": "TTL des DNS-Eintrags angepasst",
       "dns_reclaimed": "DNS-Eintrag zurückgeholt",
       "dns_takeover_failed": "DNS-Eintrag konnte nicht übernommen werden",
       "dns_update_failed": "DNS-Update fehlgeschlagen",

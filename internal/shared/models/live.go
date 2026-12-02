@@ -24,6 +24,10 @@ const (
 	// local divergence, in every heartbeat. The orchestrator then pushes only
 	// on change instead of every reconcile cycle.
 	AgentFeatureDesiredRevision = "desired_revision"
+	// AgentFeatureIPRefresh: the agent looks its public address up again on
+	// an "ip_refresh" stream event and follows "ip_refresh_seconds" in the
+	// heartbeat answer as its lookup interval.
+	AgentFeatureIPRefresh = "ip_refresh"
 )
 
 // AgentSyncReport is the desired-state part of an agent's heartbeat: the

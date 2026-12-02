@@ -184,6 +184,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`Last-Event-ID`). When that is the current desired state, the orchestrator
   skips the connect push, so an orchestrator restart no longer pushes every
   agent. Older agents and older orchestrators keep the push as before.
+- DDNS follows an address change within seconds: when the orchestrator sees
+  a DDNS agent's heartbeat come from another public address, it asks the agent
+  (stream event `ip_refresh`) to look its address up again; a DDNS agent the
+  orchestrator cannot see from a public address (same LAN, VPN, reverse proxy)
+  is told to look it up every 60 s instead of every 5 min
+  (`ip_refresh_seconds`). A heartbeat that changes the address updates the
+  anchor record at once instead of at the next cycle. Anchors of DDNS agents
+  and CNAMEs of domains with failover backups get a TTL of 60 s; existing
+  records are patched to it. Older agents and orchestrators ignore the new
+  event and field. The dry-run agent can read its public addresses from a
+  file (`NP_DRY_RUN_PUBLIC_IP_FILE`).
 - Deleting a domain tears it down at once: its DNS record and its row are
   gone within seconds instead of after the next reconcile cycle (up to 60 s).
   The cycle still retries a teardown step that failed.
