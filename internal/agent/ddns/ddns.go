@@ -66,6 +66,10 @@ type Heartbeat struct {
 	ip4At, ip6At time.Time
 	// forgetIPs makes the next beat look the addresses up again (Refresh).
 	forgetIPs atomic.Bool
+	// ipRefreshEvery replaces ipRefresh while the orchestrator asks for a
+	// shorter lookup interval (ip_refresh_seconds); 0 uses ipRefresh. Only
+	// the beat loop touches it.
+	ipRefreshEvery time.Duration
 	// detectionSent and capabilitiesSent leave an unchanged report out of
 	// the beat; the orchestrator keeps its stored copy.
 	detectionSent    reportDedup
@@ -85,7 +89,20 @@ const (
 	// reportRefresh is the longest an unchanged detection or capability
 	// report is left out of the beat.
 	reportRefresh = 10 * time.Minute
+	// minIPRefresh is the shortest lookup interval the orchestrator may ask
+	// for, so a bad answer cannot make the agent hammer the lookup services.
+	minIPRefresh = 30 * time.Second
 )
+
+// ipRefreshInterval returns the lookup interval the orchestrator asked for in
+// seconds, bounded to [minIPRefresh, ipRefresh]; 0 (not asked, or an
+// orchestrator that predates the field) means ipRefresh.
+func ipRefreshInterval(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	return min(max(time.Duration(seconds)*time.Second, minIPRefresh), ipRefresh)
+}
 
 // reportDedup remembers the last report the orchestrator accepted.
 type reportDedup struct {
@@ -214,7 +231,11 @@ func (h *Heartbeat) publicIPs(ctx context.Context) (string, string) {
 		h.ip4At, h.ip6At = time.Time{}, time.Time{}
 	}
 	now := h.now()
-	if h.ip4 == "" || now.Sub(h.ip4At) >= ipRefresh {
+	refresh := ipRefresh
+	if h.ipRefreshEvery > 0 {
+		refresh = h.ipRefreshEvery
+	}
+	if h.ip4 == "" || now.Sub(h.ip4At) >= refresh {
 		ip, err := h.lookupIP4(ctx)
 		if err != nil {
 			log.Printf("Heartbeat: failed to detect public IP: %v", err)
@@ -222,7 +243,7 @@ func (h *Heartbeat) publicIPs(ctx context.Context) (string, string) {
 		}
 		h.ip4, h.ip4At = ip, now
 	}
-	retry := ipRefresh
+	retry := refresh
 	if h.ip6 == "" {
 		retry = ip6FailedRetry
 	}
@@ -234,6 +255,17 @@ func (h *Heartbeat) publicIPs(ctx context.Context) (string, string) {
 		h.ip6, h.ip6At = ip6, now
 	}
 	return h.ip4, h.ip6
+}
+
+// SetIPLookup replaces the public IPv4 and IPv6 lookups (the dry-run
+// address file). A nil function keeps the default.
+func (h *Heartbeat) SetIPLookup(v4, v6 func(context.Context) (string, error)) {
+	if v4 != nil {
+		h.lookupIP4 = v4
+	}
+	if v6 != nil {
+		h.lookupIP6 = v6
+	}
 }
 
 // SetModeFn supplies the agent's current live reverse-proxy mode ("built-in" |
@@ -530,6 +562,10 @@ func (h *Heartbeat) sendHeartbeat(ctx context.Context) {
 		// StreamReconnect: the orchestrator does not hold the stream this
 		// beat reported. Absent from an orchestrator that predates it.
 		StreamReconnect bool `json:"stream_reconnect"`
+		// IPRefreshSeconds is the lookup interval the orchestrator asks a
+		// DDNS agent for when it cannot see the agent's public address.
+		// Absent otherwise and from an orchestrator that predates it.
+		IPRefreshSeconds int `json:"ip_refresh_seconds"`
 	}
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if readErr == nil && len(bytes.TrimSpace(body)) > 0 && json.Unmarshal(body, &response) == nil {
@@ -542,6 +578,14 @@ func (h *Heartbeat) sendHeartbeat(ctx context.Context) {
 		h.orchFeaturesMu.Lock()
 		h.orchFeatures = response.Features
 		h.orchFeaturesMu.Unlock()
+		if every := ipRefreshInterval(response.IPRefreshSeconds); every != h.ipRefreshEvery {
+			h.ipRefreshEvery = every
+			if every > 0 {
+				log.Printf("Heartbeat: orchestrator asks for a public address check every %s", every)
+			} else {
+				log.Printf("Heartbeat: public address checked every %s again", ipRefresh)
+			}
+		}
 		if response.StreamReconnect && h.streamStaleFn != nil && payload.Stream != nil && payload.Stream.Connected {
 			log.Printf("Heartbeat: orchestrator does not hold this agent's stream; reconnecting")
 			h.streamStaleFn(payload.Stream.ID)

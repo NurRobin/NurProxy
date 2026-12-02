@@ -65,6 +65,11 @@ const (
 	// report a fresh one. No payload. Only sent to agents that announced
 	// models.AgentFeatureDetectNow.
 	EventDetectNow = "detect_now"
+	// EventIPRefresh asks a DDNS agent to look its public address up again
+	// and send a heartbeat now: the orchestrator saw it from another address.
+	// No payload. Only sent to agents that announced
+	// models.AgentFeatureIPRefresh.
+	EventIPRefresh = "ip_refresh"
 )
 
 // maxStreamsPerAgent caps how many concurrent SSE streams a single agent may

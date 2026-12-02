@@ -105,13 +105,14 @@ func (r *Reconciler) resolveTakeover(ctx context.Context, domID int64, apply boo
 	// The currently active agent: the primary, or a backup after a failover
 	// (#74).
 	var agent *models.Agent
+	var t *dnsTarget
 	if apply {
-		agent, err = r.selectDNSTarget(dom)
+		t, err = r.selectDNSTarget(dom)
 	} else {
-		var t *dnsTarget
-		if t, err = r.decideDNSTarget(dom); err == nil {
-			agent = t.agent
-		}
+		t, err = r.decideDNSTarget(dom)
+	}
+	if err == nil {
+		agent = t.agent
 	}
 	if err != nil {
 		return nil, fmt.Errorf("resolving the DNS target for domain %d: %w", domID, err)

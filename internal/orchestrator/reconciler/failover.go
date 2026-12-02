@@ -55,7 +55,7 @@ func (r *Reconciler) decideDNSTarget(dom *models.Domain) (*dnsTarget, error) {
 // backups added later start from the primary. Callers hold the domain's DNS
 // lock (domainDNSLock): the state and the record it describes change
 // together.
-func (r *Reconciler) selectDNSTarget(dom *models.Domain) (*models.Agent, error) {
+func (r *Reconciler) selectDNSTarget(dom *models.Domain) (*dnsTarget, error) {
 	t, err := r.decideDNSTarget(dom)
 	if err != nil {
 		return nil, err
@@ -68,7 +68,7 @@ func (r *Reconciler) selectDNSTarget(dom *models.Domain) (*models.Agent, error) 
 				return nil, err
 			}
 		}
-		return t.agent, nil
+		return t, nil
 	}
 	if err := r.db.SaveDomainFailover(t.dec.State); err != nil {
 		return nil, err
@@ -81,7 +81,7 @@ func (r *Reconciler) selectDNSTarget(dom *models.Domain) (*models.Agent, error) 
 	for _, ev := range t.dec.Events {
 		r.audit("domain", fmt.Sprintf("%d", dom.ID), string(ev), failoverDetail(ev, dom, prev, next))
 	}
-	return t.agent, nil
+	return t, nil
 }
 
 func agentLabel(c *db.DomainCandidate) string {
