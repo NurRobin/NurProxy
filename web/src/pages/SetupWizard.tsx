@@ -7,7 +7,7 @@ import type { Agent, Zone } from '../lib/types';
 import type { TestProviderZone } from '../lib/api';
 import { Check, ChevronRight, Minus, Plus, TriangleAlert, ListChecks } from 'lucide-react';
 import Button, { Spinner } from '../components/Button';
-import { Field, Input, PasswordInput } from '../components/Field';
+import { Field, Input } from '../components/Field';
 import Callout from '../components/Callout';
 import HelpTip from '../components/HelpTip';
 import BrandMark from '../components/BrandMark';
@@ -15,6 +15,8 @@ import MultiSelect from '../components/MultiSelect';
 import { AddAgentBody, ApproveAgentDialog } from '../components/AddAgentPanel';
 import { useHelp } from '../components/help-context';
 import { errMessage } from '../components/toast-context';
+import { buildConfig, initialValues, missingField, parseZoneNames, type ConfigValues, type ProviderType } from '../lib/provider-form';
+import { ManualZonesInput, ProviderConfigFields, ProviderPermissions, ProviderTypePicker } from '../components/ProviderConfigForm';
 
 interface SetupWizardProps {
   onComplete: () => void;
@@ -37,7 +39,6 @@ const STEP_STATE_LABEL: Record<StepState, string> = {
   upcoming: 'setup.stepStateUpcoming',
 };
 
-const CF_TOKEN_URL = 'https://dash.cloudflare.com/?to=/:account/api-tokens';
 
 interface Summary {
   zones: string[];
@@ -80,17 +81,39 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
   const [skipped, setSkipped] = useState<Set<StepKey>>(new Set());
 
   // Provider step
-  const [provApiToken, setProvApiToken] = useState('');
+  const [providerTypes, setProviderTypes] = useState<ProviderType[]>([]);
+  const [providerTypesFailed, setProviderTypesFailed] = useState(false);
+  const [provTypeId, setProvTypeId] = useState('');
+  const [provValues, setProvValues] = useState<ConfigValues>({});
+  const [provFieldError, setProvFieldError] = useState<{ key: string; message: string } | null>(null);
+  const [provZoneText, setProvZoneText] = useState('');
   const [provTestLoading, setProvTestLoading] = useState(false);
   const [provTestError, setProvTestError] = useState('');
   const [provZones, setProvZones] = useState<TestProviderZone[]>([]);
   const [selectedZones, setSelectedZones] = useState<Set<string>>(new Set());
   const [provSaveLoading, setProvSaveLoading] = useState(false);
   const [provError, setProvError] = useState('');
-  const [createdProvider, setCreatedProvider] = useState<{ id: string; token: string } | null>(null);
+  // The config the created provider was saved with, so a retry reuses it.
+  const [createdProvider, setCreatedProvider] = useState<{ id: string; config: string } | null>(null);
   const [zonesCreated, setZonesCreated] = useState<string[]>([]);
   const [provStep, setProvStep] = useState<'token' | 'zones' | 'saved'>('token');
-  const provType = 'cloudflare';
+  const provType = providerTypes.find((p) => p.id === provTypeId) ?? providerTypes[0];
+  const provManual = !!provType && !provType.lists_zones;
+  const provManualZones = parseZoneNames(provZoneText);
+
+  useEffect(() => {
+    api.listProviderTypes()
+      .then((types) => {
+        setProviderTypes(types);
+        if (types[0]) { setProvTypeId(types[0].id); setProvValues(initialValues(types[0])); }
+      })
+      .catch(() => setProviderTypesFailed(true));
+  }, []);
+
+  function pickProviderType(id: string) {
+    const type = providerTypes.find((p) => p.id === id);
+    setProvTypeId(id); setProvValues(type ? initialValues(type) : {}); setProvFieldError(null); setProvTestError(''); setProvZoneText('');
+  }
 
   // Agent step
   const [agents, setAgents] = useState<Agent[]>([]);
@@ -198,14 +221,18 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
   }
 
   async function handleTestToken() {
-    if (!provApiToken.trim()) { setProvTestError(t('setup.tokenRequired')); return; }
+    if (!provType) return;
+    const missing = missingField(provType, provValues);
+    if (missing) { setProvFieldError({ key: missing.key, message: t('providerForm.required') }); return; }
     setProvTestLoading(true);
     setProvTestError('');
     setProvZones([]);
     try {
-      const result = await api.testProvider({ type: provType, config: { api_token: provApiToken } });
+      const result = await api.testProvider({ type: provType.id, config: buildConfig(provType, provValues) });
       if (!result.valid) { setProvTestError(result.message); return; }
-      if (result.zones && result.zones.length > 0) {
+      if (!provType.lists_zones || result.lists_zones === false) {
+        setProvStep('zones');
+      } else if (result.zones && result.zones.length > 0) {
         setProvZones(result.zones);
         setSelectedZones(new Set(result.zones.map((z) => z.id)));
         setProvStep('zones');
@@ -219,21 +246,28 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     }
   }
 
+  const provChosenZones = provManual
+    ? provManualZones.zones.map((name) => ({ external_id: name, name }))
+    : provZones.filter((z) => selectedZones.has(z.id)).map((z) => ({ external_id: z.id, name: z.name }));
+  const provZonesReady = provChosenZones.length > 0 && (!provManual || provManualZones.invalid.length === 0);
+
   async function handleSaveZones() {
-    if (selectedZones.size === 0) return;
+    if (!provType || !provZonesReady) return;
     setProvSaveLoading(true);
     setProvError('');
     try {
-      const chosen = provZones.filter((z) => selectedZones.has(z.id)).map((z) => ({ external_id: z.id, name: z.name }));
-      // Zones that are already connected (the same token entered again) are
+      const chosen = provChosenZones;
+      // Zones that are already connected (the same account entered again) are
       // reused; a provider is only added for zones that are new.
       const known = new Set((await api.listAllZones()).map((z) => z.external_id));
       const fresh = chosen.filter((z) => !known.has(z.external_id));
       if (fresh.length > 0) {
         // A retry after the zones failed reuses the provider the first attempt created.
-        const provider = createdProvider?.token === provApiToken
+        const config = buildConfig(provType, provValues);
+        const key = JSON.stringify({ type: provType.id, config });
+        const provider = createdProvider?.config === key
           ? createdProvider
-          : { id: (await api.createProvider({ type: provType, name: provType, config: { api_token: provApiToken } })).id, token: provApiToken };
+          : { id: (await api.createProvider({ type: provType.id, name: provType.id, config })).id, config: key };
         setCreatedProvider(provider);
         await api.createZonesBatch({ provider_id: provider.id, zones: fresh });
       }
@@ -365,47 +399,29 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
 
               {provStep === 'token' && (
                 <>
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
-                    <span className="text-fg-muted">{t('setup.provider')}:</span>
-                    <span className="font-medium text-fg">Cloudflare</span>
-                    <span className="rounded bg-surface-2 px-1.5 py-0.5 text-xs text-fg-muted">{t('setup.moreSoon')}</span>
-                  </div>
-
-                  <Field
-                    label={t('setup.apiToken')}
-                    htmlFor="wiz-token"
-                    help="api-token"
-                    hint={<Trans i18nKey="setup.tokenHint" components={[<strong className="font-semibold text-fg-muted" />, <strong className="font-semibold text-fg-muted" />]} />}
-                  >
-                    <PasswordInput
-                      id="wiz-token"
-                      value={provApiToken}
-                      onChange={(e) => { setProvApiToken(e.target.value); setProvTestError(''); }}
-                      className="font-mono placeholder:font-sans"
-                      placeholder={t('setup.tokenPlaceholder')}
-                      autoComplete="off"
-                      aria-invalid={provTestError ? true : undefined}
-                      onKeyDown={(e) => { if (e.key === 'Enter') handleTestToken(); }}
-                    />
-                  </Field>
-
-                  {provTestError && <div role="alert"><Callout tone="danger">{provTestError}</Callout></div>}
-
-                  <Callout tone="neutral" title={<span className="font-semibold text-fg">{t('setup.whereTitle')}</span>}>
-                    <Trans
-                      i18nKey="setup.whereBody"
-                      components={[
-                        <a href={CF_TOKEN_URL} target="_blank" rel="noreferrer" className="font-medium text-accent hover:underline" />,
-                        <strong className="font-semibold text-fg" />,
-                        <strong className="font-semibold text-fg" />,
-                        <button type="button" onClick={() => openHelp('cloudflare-token')} className={helpLink} />,
-                      ]}
-                    />
-                  </Callout>
+                  {!provType ? (
+                    providerTypesFailed
+                      ? <div role="alert"><Callout tone="danger">{t('providerForm.typesFailed')}</Callout></div>
+                      : <div className="flex justify-center py-6 text-fg-muted"><Spinner className="h-5 w-5" /></div>
+                  ) : (
+                    <>
+                      <ProviderTypePicker types={providerTypes} value={provType.id} onChange={pickProviderType} />
+                      <ProviderConfigFields
+                        type={provType}
+                        values={provValues}
+                        onChange={(v) => { setProvValues(v); setProvFieldError(null); setProvTestError(''); }}
+                        fieldError={provFieldError}
+                        onSubmit={handleTestToken}
+                        idPrefix="wiz-provider"
+                      />
+                      {provTestError && <div role="alert"><Callout tone="danger">{provTestError}</Callout></div>}
+                      <ProviderPermissions type={provType} />
+                    </>
+                  )}
 
                   <WizardFooter>
                     <Button variant="secondary" onClick={skipStep}>{t('setup.skipForNow')}</Button>
-                    <Button onClick={handleTestToken} loading={provTestLoading}>
+                    <Button onClick={handleTestToken} loading={provTestLoading} disabled={!provType}>
                       {provTestLoading ? t('common.connecting') : t('common.connect')}
                     </Button>
                   </WizardFooter>
@@ -414,21 +430,25 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
 
               {provStep === 'zones' && (
                 <>
-                  <Callout tone="success">{t('setup.tokenValid', { count: provZones.length })}</Callout>
-                  <div>
-                    <span className="mb-2 flex items-center gap-1.5 text-sm font-medium text-fg">
-                      {t('setup.zonesToManage')} <HelpTip term="zone" />
-                    </span>
-                    <MultiSelect
-                      items={provZones.map((z) => ({ id: z.id, label: z.name, meta: `${z.id.slice(0, 8)}…` }))}
-                      selected={selectedZones}
-                      onChange={setSelectedZones}
-                    />
-                    <p className="mt-1.5 text-xs text-fg-muted">{t('setup.manageHint')}</p>
-                  </div>
+                  <Callout tone="success">{provManual ? t('providerForm.connected') : t('setup.tokenValid', { count: provZones.length })}</Callout>
+                  {provManual ? (
+                    <ManualZonesInput id="wiz-zones" value={provZoneText} onChange={setProvZoneText} />
+                  ) : (
+                    <div>
+                      <span className="mb-2 flex items-center gap-1.5 text-sm font-medium text-fg">
+                        {t('setup.zonesToManage')} <HelpTip term="zone" />
+                      </span>
+                      <MultiSelect
+                        items={provZones.map((z) => ({ id: z.id, label: z.name, meta: `${z.id.slice(0, 8)}…` }))}
+                        selected={selectedZones}
+                        onChange={setSelectedZones}
+                      />
+                      <p className="mt-1.5 text-xs text-fg-muted">{t('setup.manageHint')}</p>
+                    </div>
+                  )}
                   <WizardFooter onBack={() => { setProvStep('token'); setProvZones([]); }}>
-                    <Button onClick={handleSaveZones} loading={provSaveLoading} disabled={selectedZones.size === 0}>
-                      {provSaveLoading ? t('setup.adding') : t('setup.addZones', { count: selectedZones.size })}
+                    <Button onClick={handleSaveZones} loading={provSaveLoading} disabled={!provZonesReady}>
+                      {provSaveLoading ? t('setup.adding') : t('setup.addZones', { count: provChosenZones.length })}
                     </Button>
                   </WizardFooter>
                 </>

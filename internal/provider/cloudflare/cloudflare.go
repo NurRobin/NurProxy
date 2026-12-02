@@ -85,6 +85,19 @@ func (p *CloudflareProvider) Info() provider.ProviderInfo {
 		RecordTypes: []string{"A", "AAAA", "CNAME", "TXT"},
 		// Orange-cloud proxying (#126).
 		SupportsProxied: true,
+		ConfigFields: []provider.ConfigField{
+			{Key: "api_token", Label: "API token", Secret: true, Required: true, Help: "Create it with the \"Edit zone DNS\" template under My Profile → API Tokens"},
+		},
+		Permissions: []string{
+			"Zone → Zone → Read",
+			"Zone → DNS → Edit",
+			"Zone resources: the zones NurProxy should manage (or all zones)",
+		},
+		SetupURL:   "https://dash.cloudflare.com/?to=/:account/api-tokens",
+		HelpPage:   "cloudflare-token",
+		ListsZones: true,
+		// CNAME flattening answers a CNAME at the apex with its addresses.
+		ApexCNAME: true,
 	}
 }
 

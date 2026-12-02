@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "test": "npm run test:recovery && npm run test:proxy-config && npm run test:discovery && npm run test:upgrade && npm run test:diff && npm run test:install && npm run test:attention && npm run test:activity && npm run test:status && npm run test:certificates && npm run test:access && npm run test:reasons && npm run test:navigation-guard && npm run test:latest && npm run test:settings-timing && npm run test:chunk-reload && npm run test:follow-up",
+    "test": "npm run test:recovery && npm run test:proxy-config && npm run test:discovery && npm run test:upgrade && npm run test:diff && npm run test:install && npm run test:attention && npm run test:activity && npm run test:status && npm run test:certificates && npm run test:access && npm run test:reasons && npm run test:navigation-guard && npm run test:latest && npm run test:settings-timing && npm run test:chunk-reload && npm run test:follow-up && npm run test:provider-form",
     "test:latest": "node --experimental-strip-types --test test/latest.test.ts",
     "test:follow-up": "node --experimental-strip-types --test test/followUp.test.ts",
     "test:chunk-reload": "node --experimental-strip-types --test test/chunk-reload.test.ts",
@@ -25,7 +25,8 @@
     "test:diff": "node --experimental-strip-types --test test/diff.test.ts",
     "test:install": "node --experimental-strip-types --test test/install.test.ts",
     "test:access": "node --experimental-strip-types --test test/access.test.ts",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:provider-form": "node --experimental-strip-types --test test/provider-form.test.ts"
   },
   "dependencies": {
     "i18next": "^26.3.0",
