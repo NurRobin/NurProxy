@@ -24,6 +24,12 @@ const maxErrorPagePathBytes = 512
 // (`internal`) and is excluded from proxying on Apache.
 const ErrorPageURI = "/__nurproxy_error.html"
 
+// ErrorPageApacheDirectPattern is the mod_rewrite pattern Apache uses to
+// answer a client's own request for ErrorPageURI with 404, so only the
+// ErrorDocument redirect (which sets REDIRECT_STATUS) reaches the page. Like
+// Alias, it accepts repeated leading slashes and a trailing path.
+const ErrorPageApacheDirectPattern = `^/+__nurproxy_error\.html(/|$)`
+
 // ErrorPageStatuses are the upstream failure statuses a custom error page
 // replaces: the proxy could not reach the backend (502, 503) or it did not
 // answer in time (504). An error status the backend itself sends is passed
@@ -72,6 +78,34 @@ func (p ErrorPage) Validate() error {
 		return fmt.Errorf("error page digest %s does not match its content", p.Digest)
 	}
 	return nil
+}
+
+// ErrorPageFileName is the on-disk name of the page with digest. Pages are
+// stored once per digest, shared by every route that shows them, so the
+// number of page files does not grow with the number of routes.
+func ErrorPageFileName(digest string) string {
+	return "errorpage-" + digest + ".html"
+}
+
+// ErrorPageFileDigest returns the digest an ErrorPageFileName names, and
+// false for any other name.
+func ErrorPageFileDigest(name string) (string, bool) {
+	digest, ok := strings.CutPrefix(name, "errorpage-")
+	if !ok {
+		return "", false
+	}
+	digest, ok = strings.CutSuffix(digest, ".html")
+	if !ok || !validDigest(digest) {
+		return "", false
+	}
+	return digest, true
+}
+
+// ValidateErrorPages checks a set of pages and the routes that refer to them
+// the way IntentSet.Validate does, for a carrier other than an IntentSet (the
+// root helper's signed apply intent).
+func ValidateErrorPages(pages []ErrorPage, intents []RouteIntent) error {
+	return validateErrorPages(pages, intents)
 }
 
 // validateErrorPages checks every page of an IntentSet, the total size and

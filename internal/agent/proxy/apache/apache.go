@@ -79,6 +79,9 @@ type Runner interface {
 // interface. It owns files under sites-available / conf.d and reloads via the
 // injected Runner.
 type Backend struct {
+	// errorPages holds the custom error pages of the latest push; Render
+	// writes a route's page into errorPageDir.
+	errorPages proxy.ErrorPageFiles
 	// layout is the resolved sites-available/sites-enabled (Debian) or conf.d
 	// (RHEL) directory layout (§9).
 	layout Layout
@@ -180,6 +183,7 @@ func (b *Backend) Capabilities() proxy.Capabilities {
 		// httpd substitutes ${NAME} in every config line; apachegen refuses
 		// such header values and the orchestrator checks them on save.
 		HeaderConfigVars: true,
+		ErrorPage:        true,
 	}
 }
 
@@ -210,6 +214,18 @@ func (b *Backend) Render(ctx context.Context, route proxymodel.Route) (proxy.Art
 		} else {
 			in.AuthFile = authPath
 		}
+	}
+
+	// Write the route's custom error page into the page directory. A failure
+	// renders the route without the page, and the renderer reports that as a
+	// dropped option.
+	if !route.IsRaw() && route.Host != "" {
+		pagePath, err := b.errorPages.Sync(b.errorPageDir(), route.ErrorPage)
+		if err != nil {
+			slog.WarnContext(ctx, "apache: could not write the custom error page; serving without it",
+				slog.String("host", route.Host), slog.Any("err", err))
+		}
+		in.ErrorPagePath = pagePath
 	}
 
 	res, err := apachegen.Render(in)
@@ -587,6 +603,27 @@ func (b *Backend) enabledLinkFor(availablePath string) string {
 // managed config (not a .conf, so Apache's Include glob never loads it and
 // ReadManaged/Prune treat it as auxiliary).
 const htpasswdSuffix = ".htpasswd"
+
+// errorPageDir holds the custom error pages, one file per page digest, in a
+// subdirectory of the config dir: the workers can read it, no include
+// pattern loads it, and agents before the error page feature skip
+// directories when they read the config dir.
+func (b *Backend) errorPageDir() string {
+	return filepath.Join(b.layout.Available, proxy.ExistingErrorPageDirName)
+}
+
+// PruneErrorPages implements proxy.ErrorPagePruner.
+func (b *Backend) PruneErrorPages() error {
+	return b.errorPages.Prune(b.errorPageDir())
+}
+
+// SetErrorPages implements proxy.ErrorPageReceiver. It also removes the page
+// files no recent push carries.
+func (b *Backend) SetErrorPages(pages []proxymodel.ErrorPage, _ []string) {
+	if err := b.errorPages.Set(b.errorPageDir(), pages); err != nil {
+		slog.Warn("apache: could not remove error pages no route uses", slog.Any("err", err))
+	}
+}
 
 // authFilePath is the htpasswd path for a host's managed vhost.
 func (b *Backend) authFilePath(host string) string {

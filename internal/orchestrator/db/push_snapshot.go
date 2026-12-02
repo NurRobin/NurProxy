@@ -12,6 +12,7 @@ import (
 
 	"github.com/NurRobin/NurProxy/internal/shared/caddygen"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
+	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 )
 
 // AgentPushSnapshot holds every row the reconciler reads to build one
@@ -33,6 +34,8 @@ type AgentPushSnapshot struct {
 	// host, without the certificate and key material (CertPEM and KeyPEM are
 	// empty). LoadCertBundles reads those for the hosts that are pushed.
 	Certs map[string]models.Certificate
+	// ErrorPage is the global custom error page, nil while it is off.
+	ErrorPage *proxymodel.ErrorPage
 }
 
 // Cert returns the stored certificate head for host, or nil.
@@ -127,6 +130,11 @@ func (d *DB) LoadAgentPushSnapshot(agentID string) (*AgentPushSnapshot, error) {
 	}
 	if snap.Certs, err = d.certHeads(keysOf(hosts)); err != nil {
 		return nil, err
+	}
+	if snap.ErrorPage, err = d.GlobalErrorPage(); err != nil {
+		// A broken setting must not stop the push: serve without the page.
+		log.Printf("db: global error page setting is unreadable, pushing without it: %v", err)
+		snap.ErrorPage = nil
 	}
 	return snap, nil
 }

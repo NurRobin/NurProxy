@@ -2,6 +2,7 @@ import type { ProviderType } from './provider-form';
 import type { Provider, Zone, Agent, Server, DiscoveryType, DiscoverySource, DiscoveryView, DiscoveryImportResult, Domain, DNSTakeoverPlan, DomainFailoverStatus, AuditLogEntry, Setting, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, LogTailPoll, AdminOpType, PreparedAdminOp, AdminOpView, RecoveryAction, RecoveryDiagnostic, RecoveryOperation, HardRecoveryPlan, RecoveryHelperInstance, RecoveryHelperStatus, AgentUpgrade, UpgradeRollout, CertCandidates } from './types';
 import type { ProxyConfigUpdate } from './proxy-config';
 import type { CertificateView } from './certificates';
+import type { ErrorPageSetting, ErrorPageView } from './error-page';
 
 const BASE = '/api/v1';
 
@@ -417,6 +418,9 @@ export const api = {
   getSettings: () => request<Setting[]>('/settings'),
   updateSetting: (key: string, value: string) =>
     request<{ key: string; value: string }>(`/settings/${key}`, { method: 'PUT', body: JSON.stringify({ value }) }),
+  getErrorPage: () => request<ErrorPageView>('/settings/error-page'),
+  updateErrorPage: (setting: ErrorPageSetting) =>
+    request<ErrorPageView>('/settings/error-page', { method: 'PUT', body: JSON.stringify(setting) }),
 
   // On-demand log tailing (§15): open → poll → close. The agent tails the file
   // and posts chunks back up its stream; the dashboard never reaches the agent.

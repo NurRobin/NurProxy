@@ -68,7 +68,7 @@ func (r *Reconciler) gatherCerts(desired map[string]desiredRoute) []proxymodel.C
 			needs = append(needs, certNeed{host: fqdn, storeHost: fqdn, materialize: d.intent.IsRaw()})
 		}
 	}
-	return assembleIntentSet(&models.Agent{}, nil, nil, needs, nil, snapCerts).Certs
+	return assembleIntentSet(&models.Agent{}, nil, nil, needs, nil, snapCerts, nil).Certs
 }
 
 // applyIntentFromSet normalizes set and binds it to the helper the way

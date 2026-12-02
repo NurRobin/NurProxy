@@ -66,6 +66,10 @@ type Backend struct {
 	// real binary; the default shells out to the caddy binary (§8). An error or a
 	// missing binary yields a nil list — the probe degrades gracefully.
 	listModules func(ctx context.Context) ([]string, error)
+	// errorPageDir is where the custom error pages of routes are written,
+	// one file per page digest. Empty leaves error pages unsupported.
+	errorPageDir string
+	errorPages   proxy.ErrorPageFiles
 }
 
 // New wraps an already-constructed admin-API client (real or mock) as a Proxy
@@ -84,6 +88,27 @@ func New(client *agentcaddy.Client) *Backend {
 func (b *Backend) WithCertStore(s *certstore.Store) *Backend {
 	b.certs = s
 	return b
+}
+
+// WithErrorPageDir enables custom error pages, written as one file per page
+// digest under dir (proxy.BuiltinErrorPageDirName in the agent's data dir,
+// which the Caddy process can read). Returns the receiver for chaining.
+func (b *Backend) WithErrorPageDir(dir string) *Backend {
+	b.errorPageDir = dir
+	return b
+}
+
+// PruneErrorPages implements proxy.ErrorPagePruner.
+func (b *Backend) PruneErrorPages() error {
+	return b.errorPages.Prune(b.errorPageDir)
+}
+
+// SetErrorPages implements proxy.ErrorPageReceiver. It also removes the page
+// files no recent push carries.
+func (b *Backend) SetErrorPages(pages []proxymodel.ErrorPage, _ []string) {
+	if err := b.errorPages.Set(b.errorPageDir, pages); err != nil {
+		slog.Warn("caddy: could not remove error pages no route uses", slog.Any("err", err))
+	}
 }
 
 // Info reports the backend's static identity. The bundled Caddy is admin-API
@@ -127,6 +152,7 @@ func (b *Backend) Capabilities() proxy.Capabilities {
 		AccessLog:     true,
 		ErrorLogLevel: false,
 		PathRoutes:    true,
+		ErrorPage:     b.errorPageDir != "",
 	}
 }
 
@@ -196,11 +222,19 @@ func listInstalledModules(ctx context.Context) ([]string, error) {
 // is the Caddy route JSON produced by caddygen (the pure renderer), and the
 // target is the virtual caddy-route handle keyed by the route's admin-API @id.
 func (b *Backend) Render(ctx context.Context, route proxymodel.Route) (proxy.Artifact, error) {
-	raw, err := caddygen.GenerateRouteWith(route, caddygen.RouteOptions{HTTPSPort: b.client.HTTPSPort()})
+	opts := caddygen.RouteOptions{HTTPSPort: b.client.HTTPSPort()}
+	var warnings []string
+	if !route.IsRaw() && route.Host != "" && b.errorPageDir != "" {
+		pagePath, err := b.errorPages.Sync(b.errorPageDir, route.ErrorPage)
+		if err != nil {
+			warnings = append(warnings, "error_page: "+err.Error())
+		}
+		opts.ErrorPagePath = pagePath
+	}
+	raw, err := caddygen.GenerateRouteWith(route, opts)
 	if err != nil {
 		return proxy.Artifact{}, fmt.Errorf("rendering caddy route: %w", err)
 	}
-	var warnings []string
 	if !route.IsRaw() && route.ErrorLogLevel != "" {
 		warnings = append(warnings, "error_log_level: the built-in Caddy has one process-wide error log; per-domain level dropped")
 	}
