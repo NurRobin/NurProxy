@@ -619,3 +619,58 @@ func TestHeartbeatRefreshForgetsIPs(t *testing.T) {
 		t.Fatal("Refresh did not ask for a beat now")
 	}
 }
+
+// The orchestrator's ip_refresh_seconds sets the lookup interval, bounded to
+// [30 s, 5 min]; an answer without it (older orchestrator, or one that sees
+// the agent's address) keeps or restores the default.
+func TestHeartbeatIPRefreshSeconds(t *testing.T) {
+	tests := []struct {
+		name    string
+		answers []string
+		want    time.Duration
+	}{
+		{"older orchestrator", []string{`{"status":"adopted"}`}, 0},
+		{"asked for 60 s", []string{`{"ip_refresh_seconds":60}`}, time.Minute},
+		{"too short is raised", []string{`{"ip_refresh_seconds":1}`}, minIPRefresh},
+		{"too long is capped", []string{`{"ip_refresh_seconds":86400}`}, ipRefresh},
+		{"negative is ignored", []string{`{"ip_refresh_seconds":-5}`}, 0},
+		{"dropped again", []string{`{"ip_refresh_seconds":60}`, `{"status":"adopted"}`}, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var beat atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tt.answers[int(beat.Add(1))-1]))
+			}))
+			defer server.Close()
+			h := New(server.URL, "agent-1", "token", "v1", time.Hour, nil)
+			h.lookupIP4 = func(context.Context) (string, error) { return "203.0.113.1", nil }
+			h.lookupIP6 = func(context.Context) (string, error) { return "", fmt.Errorf("no IPv6") }
+			for range tt.answers {
+				h.sendHeartbeat(context.Background())
+			}
+			if h.ipRefreshEvery != tt.want {
+				t.Fatalf("ipRefreshEvery = %s, want %s", h.ipRefreshEvery, tt.want)
+			}
+		})
+	}
+}
+
+// With a shorter interval asked for, the address is looked up that often.
+func TestHeartbeatShortIPRefresh(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	lookups := 0
+	h := New("http://unused", "agent-1", "token", "v1", time.Hour, nil)
+	h.now = func() time.Time { return now }
+	h.lookupIP4 = func(context.Context) (string, error) { lookups++; return "203.0.113.1", nil }
+	h.lookupIP6 = func(context.Context) (string, error) { return "", fmt.Errorf("no IPv6") }
+	h.ipRefreshEvery = time.Minute
+	for i := 0; i < 5; i++ {
+		h.publicIPs(context.Background())
+		now = now.Add(30 * time.Second)
+	}
+	// Beats at 0, 30 s, 60 s, 90 s, 120 s: lookups at 0, 60 s and 120 s.
+	if lookups != 3 {
+		t.Fatalf("lookups = %d, want 3", lookups)
+	}
+}

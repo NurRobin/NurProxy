@@ -621,6 +621,9 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if prev.Status == models.AgentStatusOffline {
 		s.audit(r, "agent", id, "status_change", "agent came back online (heartbeat)")
 	}
+	if agent.PublicIP != prev.PublicIP || agent.PublicIP6 != prev.PublicIP6 {
+		s.triggerAgentDNS(id)
+	}
 
 	// Audit the built-in proxy stopping and starting. An agent that runs an
 	// existing proxy has its built-in one off on purpose (and reports that
@@ -685,6 +688,10 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		"probe_targets": probeTargets(pairs),
 		// Stream events this orchestrator sends; an older agent ignores it.
 		"features": models.OrchestratorFeatures(),
+	}
+	if secs := s.ddnsAddressCheck(r, agent, req.Features); secs > 0 {
+		// An older agent ignores it.
+		resp["ip_refresh_seconds"] = secs
 	}
 	if s.checkStreamReport(id, req.Stream) {
 		// Only sent when set; an older agent ignores it anyway.
