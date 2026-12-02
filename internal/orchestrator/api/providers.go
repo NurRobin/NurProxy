@@ -28,6 +28,79 @@ func (s *Server) dnsProvider(p provider.Provider) provider.Provider {
 	return p
 }
 
+// providerTypeResponse is one installable provider type: its metadata
+// (capabilities, form fields, required permissions) and its JSON schema.
+type providerTypeResponse struct {
+	provider.ProviderInfo
+	ConfigSchema json.RawMessage `json:"config_schema"`
+}
+
+// GET /api/v1/providers/types — the provider types this orchestrator can use,
+// so the dashboard builds its forms from data instead of per-provider code.
+func (s *Server) handleListProviderTypes(w http.ResponseWriter, r *http.Request) {
+	infos := provider.List()
+	out := make([]providerTypeResponse, 0, len(infos))
+	for _, info := range infos {
+		p, err := provider.Get(info.ID)
+		if err != nil {
+			continue
+		}
+		if info.ConfigFields == nil {
+			info.ConfigFields = []provider.ConfigField{}
+		}
+		if info.Permissions == nil {
+			info.Permissions = []string{}
+		}
+		if info.RecordTypes == nil {
+			info.RecordTypes = []string{}
+		}
+		schema := p.ConfigSchema()
+		if !json.Valid(schema) {
+			schema = json.RawMessage(`{}`)
+		}
+		out = append(out, providerTypeResponse{ProviderInfo: info, ConfigSchema: schema})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// checkProviderConfig runs the checks every provider config goes through
+// before it is stored or tested: required fields first (a clear "X is
+// required" instead of an API error), then the provider's own validation.
+func (s *Server) checkProviderConfig(ctx context.Context, prov provider.Provider, cfg json.RawMessage) error {
+	if err := provider.CheckRequiredConfig(prov.Info(), cfg); err != nil {
+		return err
+	}
+	return s.dnsProvider(prov).ValidateConfig(ctx, cfg)
+}
+
+// configChanges names what an edit changed, for the activity log: "token
+// replaced" when a secret field changed, "settings changed" for any other
+// declared field.
+func configChanges(info provider.ProviderInfo, stored, next json.RawMessage) []string {
+	var a, b map[string]any
+	_ = json.Unmarshal(stored, &a)
+	_ = json.Unmarshal(next, &b)
+	secret, other := false, false
+	for _, f := range info.ConfigFields {
+		if fmt.Sprint(a[f.Key]) == fmt.Sprint(b[f.Key]) {
+			continue
+		}
+		if f.Secret {
+			secret = true
+		} else {
+			other = true
+		}
+	}
+	var out []string
+	if secret {
+		out = append(out, "token replaced")
+	}
+	if other {
+		out = append(out, "settings changed")
+	}
+	return out
+}
+
 // GET /api/v1/providers
 func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
 	providers, err := s.db.ListProviders()
@@ -48,9 +121,17 @@ func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
 		// SupportsProxied tells the dashboard whether to offer the per-domain
 		// proxy setting for this provider's zones (#126).
 		SupportsProxied bool `json:"supports_proxied"`
+		// ListsZones false means zones are entered by hand; ApexCNAME false
+		// means the zones' apex cannot carry a domain.
+		ListsZones bool `json:"lists_zones"`
+		ApexCNAME  bool `json:"apex_cname"`
 	}
 	resp := make([]providerResponse, len(providers))
 	for i, p := range providers {
+		var info provider.ProviderInfo
+		if prov, err := provider.Get(p.Type); err == nil {
+			info = prov.Info()
+		}
 		resp[i] = providerResponse{
 			ID:        p.ID,
 			Type:      p.Type,
@@ -58,7 +139,9 @@ func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
 			IsDefault: p.IsDefault,
 			CreatedAt: p.CreatedAt,
 
-			SupportsProxied: provider.SupportsProxied(p.Type),
+			SupportsProxied: info.SupportsProxied,
+			ListsZones:      info.ListsZones,
+			ApexCNAME:       info.ApexCNAME,
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -92,9 +175,8 @@ func (s *Server) handleCreateProvider(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "unknown provider type: "+req.Type)
 		return
 	}
-	prov = s.dnsProvider(prov)
-	if err := prov.ValidateConfig(context.Background(), req.Config); err != nil {
-		writeError(w, http.StatusBadRequest, "config validation failed: "+err.Error())
+	if err := s.checkProviderConfig(r.Context(), prov, req.Config); err != nil {
+		writeConfigError(w, err)
 		return
 	}
 
@@ -126,9 +208,28 @@ func (s *Server) handleGetProvider(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "provider not found")
 		return
 	}
-	// Strip config
+	// Only the declared non-secret fields go back, so an edit form can start
+	// from them; secrets and the zone ID never leave the server.
+	public := map[string]any{}
+	if prov, err := provider.Get(p.Type); err == nil {
+		public = provider.PublicConfig(prov.Info(), json.RawMessage(p.Config))
+	}
 	p.Config = ""
-	writeJSON(w, http.StatusOK, p)
+	writeJSON(w, http.StatusOK, struct {
+		*models.Provider
+		PublicConfig map[string]any `json:"public_config"`
+	}{p, public})
+}
+
+// writeConfigError answers a rejected provider config with 400, naming the
+// missing field when there is one.
+func writeConfigError(w http.ResponseWriter, err error) {
+	body := map[string]string{"error": "config validation failed: " + err.Error(), "field": "config"}
+	var mf *provider.MissingFieldError
+	if errors.As(err, &mf) {
+		body["config_field"] = mf.Field
+	}
+	writeJSON(w, http.StatusBadRequest, body)
 }
 
 // PUT /api/v1/providers/{id}
@@ -164,19 +265,24 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 		existing.Name = name
 	}
 	if req.Config != nil {
-		// Validate new config
 		prov, err := provider.Get(existing.Type)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "unknown provider type")
 			return
 		}
-		prov = s.dnsProvider(prov)
-		if err := prov.ValidateConfig(r.Context(), *req.Config); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "config validation failed: " + err.Error(), "field": "config"})
+		// Secret fields left empty keep their stored value, so changing the
+		// server address does not mean typing the key again.
+		cfg, err := provider.KeepSecrets(prov.Info(), json.RawMessage(existing.Config), *req.Config)
+		if err != nil {
+			writeConfigError(w, err)
 			return
 		}
-		existing.Config = string(*req.Config)
-		changes = append(changes, "token replaced")
+		if err := s.checkProviderConfig(r.Context(), prov, cfg); err != nil {
+			writeConfigError(w, err)
+			return
+		}
+		changes = append(changes, configChanges(prov.Info(), json.RawMessage(existing.Config), cfg)...)
+		existing.Config = string(cfg)
 	}
 
 	if err := s.db.UpdateProvider(existing); err != nil {
@@ -289,22 +395,27 @@ func (s *Server) handleTestExistingProvider(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
-	cfg := json.RawMessage(p.Config)
-	if len(req.Config) > 0 && string(req.Config) != "null" {
-		cfg = req.Config
-	}
-
 	prov, err := provider.Get(p.Type)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "unknown provider type: "+p.Type)
 		return
 	}
-	prov = s.dnsProvider(prov)
-	if err := prov.ValidateConfig(r.Context(), cfg); err != nil {
+	cfg := json.RawMessage(p.Config)
+	if len(req.Config) > 0 && string(req.Config) != "null" {
+		if cfg, err = provider.KeepSecrets(prov.Info(), cfg, req.Config); err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"valid": false, "message": err.Error()})
+			return
+		}
+	}
+	if err := s.checkProviderConfig(r.Context(), prov, cfg); err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"valid": false, "message": err.Error()})
 		return
 	}
-	zones, err := prov.ListZones(r.Context(), cfg)
+	if !prov.Info().ListsZones {
+		writeJSON(w, http.StatusOK, map[string]any{"valid": true, "message": "Credentials are valid", "lists_zones": false})
+		return
+	}
+	zones, err := s.dnsProvider(prov).ListZones(r.Context(), cfg)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"valid":   true,
@@ -357,18 +468,21 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "unknown provider type: "+req.Type)
 		return
 	}
-	prov = s.dnsProvider(prov)
-
-	if err := prov.ValidateConfig(context.Background(), req.Config); err != nil {
+	if err := s.checkProviderConfig(r.Context(), prov, req.Config); err != nil {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"valid":   false,
 			"message": err.Error(),
 		})
 		return
 	}
+	// A provider that cannot list zones has its zones typed in next.
+	if !prov.Info().ListsZones {
+		writeJSON(w, http.StatusOK, map[string]any{"valid": true, "message": "Credentials are valid", "lists_zones": false})
+		return
+	}
 
 	// On success, also return available zones so the frontend can offer selection
-	zones, err := prov.ListZones(context.Background(), req.Config)
+	zones, err := s.dnsProvider(prov).ListZones(r.Context(), req.Config)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"valid":   true,

@@ -110,15 +110,7 @@
     "tlsEmailInvalid": "Das ist keine E-Mail-Adresse. Let's Encrypt würde sie ablehnen.",
     "tlsSkip": "Ohne HTTPS weiter",
     "providerTitle": "DNS-Provider verbinden",
-    "providerSub": "Füge einen API-Token ein und wir erkennen die verwaltbaren Domains.",
-    "provider": "Provider",
-    "moreSoon": "weitere folgen",
-    "apiToken": "API-Token",
-    "tokenHint": "Benötigt <0>Zone: Lesen</0> und <1>DNS: Bearbeiten</1>. Verschlüsselt gespeichert.",
-    "tokenRequired": "Füge zuerst einen API-Token ein.",
-    "tokenPlaceholder": "Cloudflare API-Token einfügen",
-    "whereTitle": "Wo bekomme ich den?",
-    "whereBody": "Öffne in Cloudflare <0>Mein Profil → API-Tokens</0>, klicke auf <1>Token erstellen</1> und verwende die Vorlage <2>„Edit zone DNS“</2>. Du kannst ihn auf nur die gewünschten Zonen oder alle Zonen deines Kontos beschränken. <3>Komplette Anleitung →</3>",
+    "providerSub": "Gib den Zugang zu deinem DNS-Anbieter ein; NurProxy findet die Zonen oder fragt nach ihnen.",
     "noZones": "Token ist gültig, aber es wurden keine Zonen gefunden. Stelle sicher, dass er Zone: Lesen für die gewünschten Domains hat.",
     "connFailed": "Verbindung fehlgeschlagen.",
     "skipForNow": "Vorerst überspringen",
@@ -1511,12 +1503,8 @@
     "editProvider": "Bearbeiten",
     "editProviderTitle": "Provider bearbeiten",
     "providerNameRequired": "Gib einen Namen ein.",
-    "newToken": "Neuer API-Token",
-    "newTokenPlaceholder": "Leer lassen, um den aktuellen Token zu behalten",
-    "newTokenHint": "Wird beim Provider geprüft, bevor er den aktuellen ersetzt.",
     "tokenRejected": "Token abgelehnt: {{message}}",
     "providerSaved": "Provider gespeichert.",
-    "providerTokenRotated": "Token ersetzt.",
     "signOutEverywhere": "Überall abmelden",
     "signOutEverywhereTitle": "Überall abmelden?",
     "signOutEverywhereMsg": "Beendet jede Sitzung auf jedem Gerät, auch diese und das Wallboard.",
@@ -1636,9 +1624,6 @@
     "versionLabel": "Version",
     "statusLabel": "Status",
     "addProviderTitle": "DNS-Provider hinzufügen",
-    "tokenHint": "Benötigt <0>Zone → Lesen</0> und <1>DNS → Bearbeiten</1>. Verschlüsselt gespeichert.",
-    "tokenPlaceholder": "API-Token einfügen",
-    "providerCallout": "Erstelle einen Token mit der Vorlage „Edit zone DNS“ in den <0>API-Token-Einstellungen von Cloudflare ↗</0>. Zum ersten Mal? Lies die <1>Schritt-für-Schritt-Anleitung</1>.",
     "zonesToAdd": "Hinzuzufügende Zonen",
     "tokenNoZones": "Token ist gültig, aber es wurden keine Zonen gefunden. Prüfe die Berechtigung Zone → Lesen.",
     "intervalSaved": "Abgleich-Intervall gespeichert.",
@@ -2705,5 +2690,64 @@
     "streamMissingBody": "Der Agent meldet sich, hält aber seit {{time}} keinen Stream offen. Änderungen erreichen ihn erst, wenn er sich wieder verbindet. Häufige Ursache: ein Proxy vor dem Orchestrator, der lange Verbindungen kappt oder puffert.",
     "attention_one": "{{count}} Agent ohne Stream",
     "attention_other": "{{count}} Agents ohne Stream"
+  },
+  "providerForm": {
+    "type": "Anbieter",
+    "typesTitle": "Anbietertypen",
+    "typesFailed": "Die Anbietertypen konnten nicht geladen werden. Lade die Seite neu und versuch es noch einmal.",
+    "optional": "{{label}} (optional)",
+    "required": "Pflichtfeld",
+    "secretKeep": "Leer lassen, um den gespeicherten Wert zu behalten. Ein neuer Wert wird geprüft, bevor er den alten ersetzt.",
+    "secretUnchanged": "Unverändert",
+    "permissionsTitle": "Rechte, die der Zugang braucht",
+    "manualZonesNote": "Dieser Anbieter kann seine Zonen nicht auflisten; du gibst die Zonennamen nach dem Verbinden selbst ein.",
+    "noApexNote": "Dieser Anbieter kann keinen CNAME auf den Zonen-Apex legen. Domains kommen deshalb auf Subdomains wie www (reine Zertifikats-Domains gehen auch auf dem Apex).",
+    "createCredentials": "Zugang anlegen",
+    "guide": "Schritt-für-Schritt-Anleitung",
+    "manualZones": "Zonen",
+    "manualZonesHint": "Eine Zone pro Zeile, z. B. example.com. NurProxy verwaltet Einträge unterhalb dieser Namen.",
+    "invalidZones": "Kein Zonenname: {{zones}}",
+    "zonesKnown": "Schon verbunden, wird wiederverwendet: {{zones}}",
+    "connected": "Verbindung funktioniert.",
+    "rejected": "Der Anbieter hat diese Einstellungen abgelehnt: {{message}}",
+    "settingsSaved": "Anbieter-Einstellungen gespeichert.",
+    "loadingSettings": "Einstellungen werden geladen …",
+    "typeUnavailable": "Der Anbietertyp {{type}} ist in diesem Orchestrator nicht verfügbar; nur der Name lässt sich ändern.",
+    "apexRefused": "{{zone}} ist der Zonen-Apex, und der DNS-Anbieter dieser Zone kann dort keinen CNAME anlegen. Nimm eine Subdomain wie www oder eine reine Zertifikats-Domain.",
+    "types": {
+      "cloudflare": {
+        "fields": {
+          "api_token": {
+            "label": "API-Token",
+            "help": "Mit der Vorlage „Edit zone DNS“ unter My Profile → API Tokens anlegen. Wird verschlüsselt gespeichert."
+          }
+        },
+        "permissions": [
+          "Zone → Zone → Read",
+          "Zone → DNS → Edit",
+          "Zone Resources: die Zonen, die NurProxy verwalten soll (oder alle Zonen)"
+        ]
+      },
+      "fakedns": {
+        "name": "Fake-DNS (Sandbox)",
+        "fields": {
+          "server": {
+            "label": "Server",
+            "help": "Host und Port des primären Nameservers"
+          },
+          "key_name": {
+            "label": "Schlüsselname"
+          },
+          "secret": {
+            "label": "Schlüssel-Geheimnis",
+            "help": "Jeder Wert funktioniert außer „wrong“"
+          }
+        },
+        "permissions": [
+          "Update-Rechte für jede Zone, die NurProxy verwalten soll",
+          "A-, AAAA-, CNAME- und TXT-Einträge unterhalb des Zonen-Apex"
+        ]
+      }
+    }
   }
 }

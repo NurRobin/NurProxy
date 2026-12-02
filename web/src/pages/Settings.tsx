@@ -28,8 +28,8 @@ import { ErrorPageSettings } from '../components/ErrorPageSettings';
 import DnsCleanupDetails from '../components/DnsCleanupDetails';
 import { serverErrorText } from '../lib/server-errors';
 import { useUnsavedGuard } from '../lib/useUnsavedGuard';
-
-const CF_TOKEN_URL = 'https://dash.cloudflare.com/?to=/:account/api-tokens';
+import { buildConfig, configChanged, initialValues, missingField, parseZoneNames, type ConfigValues, type ProviderType } from '../lib/provider-form';
+import { ManualZonesInput, ProviderConfigFields, ProviderPermissions, ProviderTypePicker } from '../components/ProviderConfigForm';
 
 // Let's Encrypt staging directory — issued certs are untrusted, but issuance
 // does not count against production rate limits (#76).
@@ -96,9 +96,14 @@ export default function Settings() {
   const [loading, setLoading] = useState(true);
   const [activeSection, setActiveSection] = useState(SECTION_IDS[0]);
 
-  // Add provider modal
+  // Add provider modal. Its form comes from the provider type's description.
+  const [providerTypes, setProviderTypes] = useState<ProviderType[]>([]);
+  const [providerTypesError, setProviderTypesError] = useState<unknown>(null);
   const [showAddProvider, setShowAddProvider] = useState(false);
-  const [provApiToken, setProvApiToken] = useState('');
+  const [provTypeId, setProvTypeId] = useState('');
+  const [provValues, setProvValues] = useState<ConfigValues>({});
+  const [provFieldError, setProvFieldError] = useState<{ key: string; message: string } | null>(null);
+  const [provZoneText, setProvZoneText] = useState('');
   const [provTestLoading, setProvTestLoading] = useState(false);
   const [provTestError, setProvTestError] = useState('');
   const [provZones, setProvZones] = useState<TestProviderZone[]>([]);
@@ -107,7 +112,9 @@ export default function Settings() {
   const [provModalStep, setProvModalStep] = useState<'token' | 'zones'>('token');
   // Optional; prefilled from the first zone so two accounts don't both read "cloudflare".
   const [provName, setProvName] = useState('');
-  const provType = 'cloudflare';
+  const provType = providerTypes.find((p) => p.id === provTypeId) ?? providerTypes[0];
+  const provManual = !!provType && !provType.lists_zones;
+  const provManualZones = parseZoneNames(provZoneText);
 
   const [deleteProviderId, setDeleteProviderId] = useState<string | null>(null);
   // A provider that still has zones: each zone with how many domains use it.
@@ -115,16 +122,19 @@ export default function Settings() {
   const [providerZonesBusy, setProviderZonesBusy] = useState(false);
   const [providerZonesTyped, setProviderZonesTyped] = useState('');
 
-  // Edit provider (rename / rotate token) and add-zones modals.
+  // Edit provider (rename / change settings) and add-zones modals.
   const [editProvider, setEditProvider] = useState<Provider | null>(null);
   const [editName, setEditName] = useState('');
-  const [editToken, setEditToken] = useState('');
-  const [editErrors, setEditErrors] = useState<{ name?: string; token?: string }>({});
+  const [editValues, setEditValues] = useState<ConfigValues>({});
+  // The stored non-secret settings; null while they load.
+  const [editStored, setEditStored] = useState<Record<string, unknown> | null>(null);
+  const [editErrors, setEditErrors] = useState<{ name?: string; config?: string; field?: { key: string; message: string } }>({});
   const [editSaving, setEditSaving] = useState(false);
   const [zonesProvider, setZonesProvider] = useState<Provider | null>(null);
   const [zoneCandidates, setZoneCandidates] = useState<ProviderZoneCandidate[] | null>(null);
   const [zoneCandidatesError, setZoneCandidatesError] = useState('');
   const [zonePick, setZonePick] = useState<Set<string>>(new Set());
+  const [zoneText, setZoneText] = useState('');
   const [zonesSaving, setZonesSaving] = useState(false);
   const [deleteZoneId, setDeleteZoneId] = useState<string | null>(null);
   const [zoneCascadeDomains, setZoneCascadeDomains] = useState<string[] | null>(null);
@@ -175,6 +185,8 @@ export default function Settings() {
     try {
       const [p, z] = await Promise.all([api.listProviders(), api.listAllZones()]);
       setProviders(p); setZones(z); setProvidersError(null);
+      // The types only shape the forms; the list above still shows without them.
+      api.listProviderTypes().then((types) => { setProviderTypes(types); setProviderTypesError(null); }).catch(setProviderTypesError);
     } catch (err) {
       setProvidersError(err);
     }
@@ -270,18 +282,25 @@ export default function Settings() {
   const passwordDirty = !!(currentPassword || newPassword || confirmPassword);
   const guard = useUnsavedGuard(syncDirty || sessionDirty || retentionDirty || errorPageDirty || repairDirty || acmeDirty || passwordDirty || notifDirty);
 
-  function resetProviderModal() {
-    setProvApiToken(''); setProvTestLoading(false); setProvTestError('');
+  function resetProviderModal(typeId = provType?.id ?? '') {
+    const type = providerTypes.find((p) => p.id === typeId);
+    setProvTypeId(typeId); setProvValues(type ? initialValues(type) : {}); setProvFieldError(null); setProvZoneText('');
+    setProvTestLoading(false); setProvTestError('');
     setProvZones([]); setSelectedZones(new Set()); setProvSaveLoading(false); setProvModalStep('token'); setProvName('');
   }
 
   async function handleTestToken() {
+    if (!provType) return;
+    const missing = missingField(provType, provValues);
+    if (missing) { setProvFieldError({ key: missing.key, message: t('providerForm.required') }); return; }
     setProvTestLoading(true);
     setProvTestError('');
     try {
-      const result = await api.testProvider({ type: provType, config: { api_token: provApiToken } });
+      const result = await api.testProvider({ type: provType.id, config: buildConfig(provType, provValues) });
       if (!result.valid) { setProvTestError(serverErrorText(t, result.message)); return; }
-      if (result.zones && result.zones.length > 0) {
+      if (!provType.lists_zones || result.lists_zones === false) {
+        setProvModalStep('zones');
+      } else if (result.zones && result.zones.length > 0) {
         setProvZones(result.zones);
         setSelectedZones(new Set(result.zones.map((z) => z.id)));
         setProvName((prev) => prev || result.zones![0].name);
@@ -296,15 +315,21 @@ export default function Settings() {
     }
   }
 
+  // Zones to add in the second step: the ones picked from the provider's list,
+  // or the names typed in for a provider that cannot list them.
+  const provChosenZones = provManual
+    ? provManualZones.zones.map((name) => ({ external_id: name, name }))
+    : provZones.filter((z) => selectedZones.has(z.id)).map((z) => ({ external_id: z.id, name: z.name }));
+  const provZonesReady = provChosenZones.length > 0 && (!provManual || provManualZones.invalid.length === 0);
+
   async function handleSaveZones() {
-    if (selectedZones.size === 0) return;
+    if (!provType || !provZonesReady) return;
     setProvSaveLoading(true);
     try {
-      const name = provName.trim() || provType;
-      const provider = await api.createProvider({ type: provType, name, config: { api_token: provApiToken } });
-      const zonesToCreate = provZones.filter((z) => selectedZones.has(z.id)).map((z) => ({ external_id: z.id, name: z.name }));
-      await api.createZonesBatch({ provider_id: provider.id, zones: zonesToCreate });
-      toast.success(t('settings.providerAdded', { name: provider.name || name, count: zonesToCreate.length }));
+      const name = provName.trim() || provChosenZones[0]?.name || provType.id;
+      const provider = await api.createProvider({ type: provType.id, name, config: buildConfig(provType, provValues) });
+      await api.createZonesBatch({ provider_id: provider.id, zones: provChosenZones });
+      toast.success(t('settings.providerAdded', { name: provider.name || name, count: provChosenZones.length }));
       setShowAddProvider(false);
       resetProviderModal();
       loadProviders();
@@ -365,37 +390,55 @@ export default function Settings() {
     }
   }
 
+  const editType = editProvider ? providerTypes.find((p) => p.id === editProvider.type) : undefined;
+  const editConfigChanged = !!editType && editStored !== null && configChanged(editType, editValues, editStored);
+
   function openEditProvider(p: Provider) {
-    setEditProvider(p); setEditName(p.name); setEditToken(''); setEditErrors({});
+    setEditProvider(p); setEditName(p.name); setEditErrors({}); setEditStored(null);
+    const type = providerTypes.find((x) => x.id === p.type);
+    setEditValues(type ? initialValues(type) : {});
+    api.getProvider(p.id)
+      .then((full) => {
+        const stored = full.public_config ?? {};
+        setEditStored(stored);
+        if (type) setEditValues(initialValues(type, stored));
+      })
+      .catch(() => setEditStored({}));
   }
 
-  // A new token is tested against the provider before anything is saved, so a
-  // typo never replaces a working token.
+  // Changed settings are tested against the provider before anything is
+  // saved, so a typo never replaces a working configuration. Secret fields
+  // left empty keep their stored value.
   async function handleSaveProvider() {
     if (!editProvider) return;
     const name = editName.trim();
     if (!name) { setEditErrors({ name: t('settings.providerNameRequired') }); return; }
+    if (editType && editConfigChanged) {
+      const missing = missingField(editType, editValues, true);
+      if (missing) { setEditErrors({ field: { key: missing.key, message: t('providerForm.required') } }); return; }
+    }
     setEditErrors({});
     setEditSaving(true);
     try {
       const data: { name?: string; config?: unknown } = {};
       if (name !== editProvider.name) data.name = name;
-      if (editToken.trim()) {
-        const config = { api_token: editToken.trim() };
+      if (editType && editConfigChanged) {
+        const config = buildConfig(editType, editValues);
         const res = await api.testExistingProvider(editProvider.id, config);
-        if (!res.valid) { setEditErrors({ token: t('settings.tokenRejected', { message: serverErrorText(t, res.message) }) }); return; }
+        if (!res.valid) { setEditErrors({ config: t('providerForm.rejected', { message: serverErrorText(t, res.message) }) }); return; }
         data.config = config;
       }
       if (data.name !== undefined || data.config !== undefined) {
         await api.renameOrRotateProvider(editProvider.id, data);
-        toast.success(data.config ? t('settings.providerTokenRotated') : t('settings.providerSaved'));
+        toast.success(data.config ? t('providerForm.settingsSaved') : t('settings.providerSaved'));
         loadProviders();
       }
       setEditProvider(null);
     } catch (err) {
-      const field = err instanceof ApiError ? (err.data as { field?: string } | undefined)?.field : undefined;
-      if (field === 'name') setEditErrors({ name: serverErrorText(t, err) });
-      else if (field === 'config') setEditErrors({ token: serverErrorText(t, err) });
+      const body = err instanceof ApiError ? (err.data as { field?: string; config_field?: string } | undefined) : undefined;
+      if (body?.field === 'name') setEditErrors({ name: serverErrorText(t, err) });
+      else if (body?.config_field) setEditErrors({ field: { key: body.config_field, message: serverErrorText(t, err) } });
+      else if (body?.field === 'config') setEditErrors({ config: serverErrorText(t, err) });
       else toast.error(serverErrorText(t, err, t('settings.saveFailedGeneric')));
     } finally {
       setEditSaving(false);
@@ -405,7 +448,9 @@ export default function Settings() {
   // New zones come preselected, like in Add provider: the usual reason to open
   // this is "the token can see a zone I just created".
   async function openAddZones(p: Provider) {
-    setZonesProvider(p); setZoneCandidates(null); setZoneCandidatesError(''); setZonePick(new Set());
+    setZonesProvider(p); setZoneCandidates(null); setZoneCandidatesError(''); setZonePick(new Set()); setZoneText('');
+    // Without a zone list the names are typed in; nothing to fetch.
+    if (p.lists_zones === false) return;
     try {
       const res = await api.testExistingProvider(p.id);
       if (!res.valid) { setZoneCandidatesError(t('settings.tokenRejected', { message: serverErrorText(t, res.message) })); return; }
@@ -417,11 +462,18 @@ export default function Settings() {
     }
   }
 
+  const zonesManual = zonesProvider?.lists_zones === false;
+  const zonesTyped = parseZoneNames(zoneText);
+  const zonesToAdd = zonesManual
+    ? zonesTyped.zones.map((name) => ({ external_id: name, name }))
+    : (zoneCandidates ?? []).filter((z) => zonePick.has(z.id)).map((z) => ({ external_id: z.id, name: z.name }));
+  const zonesAddReady = zonesToAdd.length > 0 && (!zonesManual || zonesTyped.invalid.length === 0);
+
   async function handleAddZones() {
-    if (!zonesProvider || !zoneCandidates || zonePick.size === 0) return;
+    if (!zonesProvider || !zonesAddReady) return;
     setZonesSaving(true);
     try {
-      const picked = zoneCandidates.filter((z) => zonePick.has(z.id)).map((z) => ({ external_id: z.id, name: z.name }));
+      const picked = zonesToAdd;
       await api.createZonesBatch({ provider_id: zonesProvider.id, zones: picked });
       toast.success(t('setup.zonesAdded', { count: picked.length }));
       setZonesProvider(null);
@@ -950,53 +1002,57 @@ export default function Settings() {
         footer={provModalStep === 'token' ? (
           <>
             <Button variant="secondary" onClick={() => setShowAddProvider(false)}>{t('common.cancel')}</Button>
-            <Button onClick={handleTestToken} loading={provTestLoading} disabled={!provApiToken}>{t('common.connect')}</Button>
+            <Button onClick={handleTestToken} loading={provTestLoading} disabled={!provType}>{t('common.connect')}</Button>
           </>
         ) : (
           <>
-            {selectedZones.size === 0 && <span className="mr-auto text-xs text-fg-muted">{t('settings.zonesNeeded')}</span>}
+            {!provZonesReady && <span className="mr-auto text-xs text-fg-muted">{t('settings.zonesNeeded')}</span>}
             <Button variant="secondary" onClick={() => { setProvModalStep('token'); setProvZones([]); }}>{t('common.back')}</Button>
-            <Button onClick={handleSaveZones} loading={provSaveLoading} disabled={selectedZones.size === 0}>{t('setup.addZones', { count: selectedZones.size })}</Button>
+            <Button onClick={handleSaveZones} loading={provSaveLoading} disabled={!provZonesReady}>{t('setup.addZones', { count: provChosenZones.length })}</Button>
           </>
         )}
       >
         <div className="space-y-4">
           {provModalStep === 'token' && (
-            <>
-              <div>
-                <span className="mb-1.5 block text-sm font-medium text-fg">{t('setup.provider')}</span>
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-                  <span className="inline-flex items-center gap-2 rounded-lg border border-accent bg-accent-soft px-3 py-1.5 text-sm font-medium text-fg">
-                    <Check className="h-4 w-4 text-accent" aria-hidden="true" />
-                    Cloudflare
-                  </span>
-                  <span className="rounded-full border border-dashed border-border-strong px-2.5 py-0.5 text-xs text-fg-muted">{t('setup.moreSoon')}</span>
-                </div>
-              </div>
-              <Field label={t('setup.apiToken')} help="api-token" hint={<Trans i18nKey="settings.tokenHint" components={[<strong />, <strong />]} />}>
-                <PasswordInput value={provApiToken} onChange={(e) => { setProvApiToken(e.target.value); setProvTestError(''); }} onKeyDown={(e) => { if (e.key === 'Enter' && provApiToken) handleTestToken(); }} className="font-mono placeholder:font-sans" placeholder={t('settings.tokenPlaceholder')} autoComplete="off" />
-              </Field>
-              <Callout tone="neutral">
-                <Trans i18nKey="settings.providerCallout" components={[<a href={CF_TOKEN_URL} target="_blank" rel="noreferrer" className="font-medium text-fg underline" />, <Link to="/help/cloudflare-token" className="font-medium text-fg underline" />]} />
-              </Callout>
-              {provTestError && <Callout tone="danger">{provTestError}</Callout>}
-            </>
+            !provType ? (
+              providerTypesError
+                ? <LoadError error={providerTypesError} onRetry={loadProviders} what={t('providerForm.typesTitle')} />
+                : <p className="text-sm text-fg-muted">{t('settings.zonesLoading')}</p>
+            ) : (
+              <>
+                <ProviderTypePicker types={providerTypes} value={provType.id} onChange={(id) => resetProviderModal(id)} />
+                <ProviderConfigFields
+                  type={provType}
+                  values={provValues}
+                  onChange={(v) => { setProvValues(v); setProvFieldError(null); setProvTestError(''); }}
+                  fieldError={provFieldError}
+                  onSubmit={handleTestToken}
+                  idPrefix="new-provider"
+                />
+                <ProviderPermissions type={provType} />
+                {provTestError && <Callout tone="danger">{provTestError}</Callout>}
+              </>
+            )
           )}
-          {provModalStep === 'zones' && (
+          {provModalStep === 'zones' && provType && (
             <>
-              <Callout tone="success">{t('setup.tokenValid', { count: provZones.length })}</Callout>
+              <Callout tone="success">{provManual ? t('providerForm.connected') : t('setup.tokenValid', { count: provZones.length })}</Callout>
               {provTestError && <Callout tone="danger">{provTestError}</Callout>}
               <Field label={t('settings.providerName')} htmlFor="new-provider-name" className="max-w-sm">
-                <Input id="new-provider-name" value={provName} onChange={(e) => setProvName(e.target.value)} placeholder={provType} autoComplete="off" />
+                <Input id="new-provider-name" value={provName} onChange={(e) => setProvName(e.target.value)} placeholder={provChosenZones[0]?.name ?? provType.id} autoComplete="off" />
               </Field>
-              <div>
-                <span className="mb-2 block text-sm font-medium text-fg">{t('settings.zonesToAdd')}</span>
-                <MultiSelect
-                  items={provZones.map((z) => ({ id: z.id, label: z.name, meta: `${z.id.slice(0, 8)}…` }))}
-                  selected={selectedZones}
-                  onChange={setSelectedZones}
-                />
-              </div>
+              {provManual ? (
+                <ManualZonesInput id="new-provider-zones" value={provZoneText} onChange={setProvZoneText} already={zones.map((z) => z.name)} />
+              ) : (
+                <div>
+                  <span className="mb-2 block text-sm font-medium text-fg">{t('settings.zonesToAdd')}</span>
+                  <MultiSelect
+                    items={provZones.map((z) => ({ id: z.id, label: z.name, meta: `${z.id.slice(0, 8)}…` }))}
+                    selected={selectedZones}
+                    onChange={setSelectedZones}
+                  />
+                </div>
+              )}
             </>
           )}
         </div>
@@ -1009,7 +1065,7 @@ export default function Settings() {
         footer={(
           <>
             <Button variant="secondary" onClick={() => setEditProvider(null)}>{t('common.cancel')}</Button>
-            <Button onClick={handleSaveProvider} loading={editSaving} disabled={!editName.trim() || (editName.trim() === editProvider?.name && !editToken.trim())}>{t('common.save')}</Button>
+            <Button onClick={handleSaveProvider} loading={editSaving} disabled={!editName.trim() || (editName.trim() === editProvider?.name && !editConfigChanged)}>{t('common.save')}</Button>
           </>
         )}
       >
@@ -1018,10 +1074,26 @@ export default function Settings() {
             <Input id="provider-name" value={editName} onChange={(e) => { setEditName(e.target.value); setEditErrors((p) => ({ ...p, name: undefined })); }} aria-invalid={!!editErrors.name} />
             <FieldError>{editErrors.name}</FieldError>
           </Field>
-          <Field label={t('settings.newToken')} htmlFor="provider-token" help="api-token" hint={editErrors.token ? undefined : t('settings.newTokenHint')}>
-            <PasswordInput id="provider-token" value={editToken} onChange={(e) => { setEditToken(e.target.value); setEditErrors((p) => ({ ...p, token: undefined })); }} className="font-mono placeholder:font-sans" placeholder={t('settings.newTokenPlaceholder')} autoComplete="off" aria-invalid={!!editErrors.token} />
-            <FieldError>{editErrors.token}</FieldError>
-          </Field>
+          {editType ? (
+            editStored === null ? (
+              <p className="text-sm text-fg-muted">{t('providerForm.loadingSettings')}</p>
+            ) : (
+              <>
+                <ProviderConfigFields
+                  type={editType}
+                  values={editValues}
+                  onChange={(v) => { setEditValues(v); setEditErrors((p) => ({ ...p, config: undefined, field: undefined })); }}
+                  editing
+                  fieldError={editErrors.field}
+                  idPrefix="provider"
+                />
+                <ProviderPermissions type={editType} />
+              </>
+            )
+          ) : editProvider && (
+            <p className="text-sm text-fg-muted">{t('providerForm.typeUnavailable', { type: editProvider.type })}</p>
+          )}
+          {editErrors.config && <Callout tone="danger">{editErrors.config}</Callout>}
           <button type="submit" hidden />
         </form>
       </Modal>
@@ -1033,30 +1105,36 @@ export default function Settings() {
         footer={(
           <>
             <Button variant="secondary" onClick={() => setZonesProvider(null)}>{t('common.cancel')}</Button>
-            <Button onClick={handleAddZones} loading={zonesSaving} disabled={zonePick.size === 0}>{t('setup.addZones', { count: zonePick.size })}</Button>
+            <Button onClick={handleAddZones} loading={zonesSaving} disabled={!zonesAddReady}>{t('setup.addZones', { count: zonesToAdd.length })}</Button>
           </>
         )}
       >
         <div className="space-y-3">
           {zoneCandidatesError && <Callout tone="danger">{zoneCandidatesError}</Callout>}
-          {!zoneCandidates && !zoneCandidatesError && <p className="text-sm text-fg-muted">{t('settings.zonesLoading')}</p>}
-          {zoneCandidates && (
-            zoneCandidates.every((z) => z.added) ? (
-              <p className="text-sm text-fg-muted">{t('settings.allZonesAdded')}</p>
-            ) : (
-              <ul className="max-h-72 space-y-0.5 overflow-y-auto">
-                {zoneCandidates.map((z) => (
-                  <li key={z.id}>
-                    <Checkbox
-                      label={<span className="flex items-center gap-2">{z.name}{z.added && <span className="rounded border border-border px-1.5 text-xs text-fg-faint">{t('settings.zoneAlreadyAdded')}</span>}</span>}
-                      checked={z.added || zonePick.has(z.id)}
-                      disabled={z.added}
-                      onChange={(e) => setZonePick((prev) => { const next = new Set(prev); if (e.target.checked) next.add(z.id); else next.delete(z.id); return next; })}
-                    />
-                  </li>
-                ))}
-              </ul>
-            )
+          {zonesManual ? (
+            <ManualZonesInput id="add-zones-manual" value={zoneText} onChange={setZoneText} already={zones.filter((z) => z.provider_id === zonesProvider?.id).map((z) => z.name)} />
+          ) : (
+            <>
+              {!zoneCandidates && !zoneCandidatesError && <p className="text-sm text-fg-muted">{t('settings.zonesLoading')}</p>}
+              {zoneCandidates && (
+                zoneCandidates.every((z) => z.added) ? (
+                  <p className="text-sm text-fg-muted">{t('settings.allZonesAdded')}</p>
+                ) : (
+                  <ul className="max-h-72 space-y-0.5 overflow-y-auto">
+                    {zoneCandidates.map((z) => (
+                      <li key={z.id}>
+                        <Checkbox
+                          label={<span className="flex items-center gap-2">{z.name}{z.added && <span className="rounded border border-border px-1.5 text-xs text-fg-faint">{t('settings.zoneAlreadyAdded')}</span>}</span>}
+                          checked={z.added || zonePick.has(z.id)}
+                          disabled={z.added}
+                          onChange={(e) => setZonePick((prev) => { const next = new Set(prev); if (e.target.checked) next.add(z.id); else next.delete(z.id); return next; })}
+                        />
+                      </li>
+                    ))}
+                  </ul>
+                )
+              )}
+            </>
           )}
         </div>
       </Modal>

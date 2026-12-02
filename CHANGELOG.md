@@ -87,6 +87,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `mod_rewrite`. Only agents from this release get the page; older ones are
   listed in the settings card. New endpoints
   `GET`/`PUT /api/v1/settings/error-page`.
+- **DNS provider framework.** Each provider describes its settings, the
+  permissions its credentials need and what it can do (`GET
+  /api/v1/providers/types`). The dashboard builds the provider form, the
+  permission hint and the zone step from that description; a provider that
+  cannot list its zones gets a field to type zone names in. A domain on the
+  zone apex is refused on providers without CNAME flattening (only Cloudflare
+  has it); cert-only domains are still allowed there. Editing a provider keeps
+  secret fields that are left empty. Cloudflare works as before. In DNS
+  dry-run a "Fake DNS (sandbox)" provider with these limits is available.
 - Connection state per agent: `GET /api/v1/agents` reports
   `connection{stream_connected, since, last_ack_at, reconnects_24h, family,
   via_proxy}` (additive). The agent detail shows it in one line with the

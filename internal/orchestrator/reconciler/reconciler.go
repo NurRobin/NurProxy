@@ -1032,6 +1032,12 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 		r.failDomainDNS(dom, fmt.Sprintf("DNS not managed: DNS provider type %s of zone %s is not available: %v", prov.Type, zone.Name, pErr), "")
 		return
 	}
+	// The API refuses these; a domain from before (or a provider whose
+	// capabilities changed) gets the same reason instead of a provider error.
+	if dom.IsApex() && !dnsProvider.Info().ApexCNAME {
+		r.failDomainDNS(dom, "DNS record not created: "+db.ApexUnsupportedError(zone.Name, prov.Type).Error(), "")
+		return
+	}
 	dnsProvider = r.wrapDNS(dnsProvider)
 
 	// Merge zone's external ID into provider config for DNS API calls.

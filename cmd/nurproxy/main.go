@@ -29,7 +29,8 @@ import (
 	"github.com/NurRobin/NurProxy/internal/orchestrator/reconciler"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/recoveryauth"
 	orchtls "github.com/NurRobin/NurProxy/internal/orchestrator/tls"
-	_ "github.com/NurRobin/NurProxy/internal/provider/cloudflare"
+	_ "github.com/NurRobin/NurProxy/internal/provider/all"
+	"github.com/NurRobin/NurProxy/internal/provider/fakedns"
 	"github.com/NurRobin/NurProxy/internal/shared/crypto"
 	"github.com/NurRobin/NurProxy/internal/shared/logging"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
@@ -113,6 +114,12 @@ func main() {
 	discoveryDryRun := envBoolDefault("NP_DISCOVERY_DRY_RUN", dryRunAll)
 	if dnsDryRun || acmeDryRun || discoveryDryRun {
 		log.Printf("DRY-RUN MODE: dns=%v acme=%v discovery=%v fail=%q — no external DNS/ACME/discovery calls will be made", dnsDryRun, acmeDryRun, discoveryDryRun, acmeFailMode)
+	}
+	// The fake DNS provider (no zone listing, no apex CNAME, no proxy mode)
+	// exists only in the DNS sandbox, so a provider other than Cloudflare can be
+	// tried without credentials.
+	if dnsDryRun {
+		fakedns.Register()
 	}
 
 	// Optional loopback-only pprof endpoint (NP_PPROF_ADDR, off by default). It

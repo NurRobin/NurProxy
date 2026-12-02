@@ -7,6 +7,9 @@ import (
 	"testing"
 
 	"github.com/NurRobin/NurProxy/internal/provider"
+	"github.com/NurRobin/NurProxy/internal/provider/cloudflare"
+	"github.com/NurRobin/NurProxy/internal/provider/fakedns"
+	"github.com/NurRobin/NurProxy/internal/provider/providertest"
 )
 
 // fakeInner is a minimal provider.Provider used only for its static metadata;
@@ -278,5 +281,41 @@ func TestZoneIsolation(t *testing.T) {
 	recsB, _ := d.ListRecords(ctx, cfgB, "app.example.com", "CNAME")
 	if len(recsB) != 1 || recsB[0].Content != "b.edge" {
 		t.Fatalf("zone B lookup wrong: %+v", recsB)
+	}
+}
+
+func TestContract(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+	for _, inner := range []provider.Provider{&cloudflare.CloudflareProvider{}, fakedns.New()} {
+		t.Run(inner.Info().ID, func(t *testing.T) {
+			providertest.Run(t, Wrap(inner, nil), providertest.Options{
+				Config:      json.RawMessage(`{"zone_id":"contract.test"}`),
+				Zone:        "contract.test",
+				NoApexCheck: true,
+			})
+		})
+	}
+}
+
+func TestValidateConfigOffline(t *testing.T) {
+	tests := []struct {
+		name    string
+		inner   provider.Provider
+		config  string
+		wantErr bool
+	}{
+		{"online provider accepts anything", &cloudflare.CloudflareProvider{}, `{}`, false},
+		{"offline provider validates", fakedns.New(), `{"server":"ns:53","key_name":"k","secret":"` + fakedns.RejectedSecret + `"}`, true},
+		{"offline provider accepts valid", fakedns.New(), `{"server":"ns:53","key_name":"k","secret":"s"}`, false},
+		{"offline provider missing field", fakedns.New(), `{"server":"ns:53"}`, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := Wrap(tc.inner, nil).ValidateConfig(context.Background(), json.RawMessage(tc.config))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
 	}
 }

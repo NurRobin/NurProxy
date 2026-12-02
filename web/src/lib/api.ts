@@ -1,3 +1,4 @@
+import type { ProviderType } from './provider-form';
 import type { Provider, Zone, Agent, Server, DiscoveryType, DiscoverySource, DiscoveryView, DiscoveryImportResult, Domain, DNSTakeoverPlan, DomainFailoverStatus, AuditLogEntry, Setting, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, LogTailPoll, AdminOpType, PreparedAdminOp, AdminOpView, RecoveryAction, RecoveryDiagnostic, RecoveryOperation, HardRecoveryPlan, RecoveryHelperInstance, RecoveryHelperStatus, AgentUpgrade, UpgradeRollout, CertCandidates } from './types';
 import type { ProxyConfigUpdate } from './proxy-config';
 import type { CertificateView } from './certificates';
@@ -225,7 +226,11 @@ export const api = {
   /** Deletes the provider and its zones; refused (409, zones_with_domains) while a zone still has domains. */
   deleteProviderWithZones: (id: string) => request<{ message: string }>(`/providers/${id}?with_zones=true`, { method: 'DELETE' }),
   testProvider: (data: { type: string; config: unknown }) =>
-    request<{ valid: boolean; message: string; zones?: TestProviderZone[] }>('/providers/test', { method: 'POST', body: JSON.stringify(data) }),
+    request<{ valid: boolean; message: string; zones?: TestProviderZone[]; lists_zones?: boolean }>('/providers/test', { method: 'POST', body: JSON.stringify(data) }),
+  /** The provider types this orchestrator offers, with their form fields and capabilities. */
+  listProviderTypes: () => request<ProviderType[]>('/providers/types'),
+  /** One provider; public_config holds its non-secret settings, never a secret. */
+  getProvider: (id: string) => request<Provider & { public_config?: Record<string, unknown> }>(`/providers/${id}`),
 
   // Zones
   listAllZones: () => request<Zone[]>('/zones'),
@@ -456,7 +461,7 @@ export const api = {
   // Provider maintenance: test the stored token (no config) or a candidate
   // token (config) and list the zones it sees, marked when already added.
   testExistingProvider: (id: string, config?: unknown) =>
-    request<{ valid: boolean; message: string; zones?: ProviderZoneCandidate[] }>(`/providers/${id}/test`, {
+    request<{ valid: boolean; message: string; zones?: ProviderZoneCandidate[]; lists_zones?: boolean }>(`/providers/${id}/test`, {
       method: 'POST',
       body: JSON.stringify(config === undefined ? {} : { config }),
     }),
