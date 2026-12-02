@@ -2728,6 +2728,18 @@
           "Zone Resources: die Zonen, die NurProxy verwalten soll (oder alle Zonen)"
         ]
       },
+      "hetzner": {
+        "fields": {
+          "api_token": {
+            "label": "API-Token",
+            "help": "Ein Token mit „Read & Write“ aus dem Projekt in der Hetzner Console, in dem deine Zonen liegen (Security → API tokens). Wird verschlüsselt gespeichert."
+          }
+        },
+        "permissions": [
+          "API-Token des Projekts, in dem die Zonen liegen, mit der Berechtigung „Read & Write“",
+          "Feinere Rechte gibt es bei Hetzner nicht: Das Token darf alle Ressourcen dieses Projekts ändern, nicht nur DNS"
+        ]
+      },
       "fakedns": {
         "name": "Fake-DNS (Sandbox)",
         "fields": {
