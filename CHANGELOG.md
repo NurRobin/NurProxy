@@ -78,6 +78,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has it); cert-only domains are still allowed there. Editing a provider keeps
   secret fields that are left empty. Cloudflare works as before. In DNS
   dry-run a "Fake DNS (sandbox)" provider with these limits is available.
+- **Hetzner DNS provider.** Zones in the Hetzner Console are managed through
+  the Hetzner Cloud API (`api.hetzner.cloud`) with a Read & Write project
+  token: zones are listed, A, AAAA, CNAME and TXT are written, and
+  certificates are issued over DNS-01. The old `dns.hetzner.com` API was shut
+  down by Hetzner and is not supported. Apex domains are refused (Hetzner has
+  no CNAME flattening), TTLs below 60 s are raised to 60 s. Wiki page
+  "Hetzner DNS API token".
 - Connection state per agent: `GET /api/v1/agents` reports
   `connection{stream_connected, since, last_ack_at, reconnects_24h, family,
   via_proxy}` (additive). The agent detail shows it in one line with the
