@@ -24,6 +24,7 @@ export interface Topic {
 export const TOPICS: Topic[] = [
   { slug: 'getting-started', title: 'Getting started', group: 'start', blurb: 'The two-step setup, end to end.' },
   { slug: 'cloudflare-token', title: 'Cloudflare API token', group: 'start', blurb: 'Exactly which permissions, and where to click.' },
+  { slug: 'rfc2136', title: 'RFC 2136 DNS servers', group: 'start', blurb: 'BIND, PowerDNS and others with a TSIG key.' },
   { slug: 'agents', title: 'Agents', group: 'concepts', blurb: 'Register, approve, and manage edge servers.' },
   { slug: 'servers', title: 'Servers', group: 'concepts', blurb: 'Backends an agent forwards to, and config suggestions.' },
   { slug: 'domains', title: 'Domains', group: 'concepts', blurb: 'Proxy a subdomain to a server, plus advanced config.' },

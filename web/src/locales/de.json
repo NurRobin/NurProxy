@@ -2702,6 +2702,38 @@
           "Zone Resources: die Zonen, die NurProxy verwalten soll (oder alle Zonen)"
         ]
       },
+      "rfc2136": {
+        "fields": {
+          "server": {
+            "label": "Server",
+            "help": "Host und Port des primären Servers, der die Updates annimmt. Ohne Port gilt 53."
+          },
+          "tsig_key_name": {
+            "label": "TSIG-Schlüsselname",
+            "help": "Der Name des Schlüssels genau so, wie ihn der Server kennt."
+          },
+          "tsig_algorithm": {
+            "label": "TSIG-Algorithmus",
+            "help": "Leer bedeutet hmac-sha256. hmac-sha512 geht auch; hmac-sha1 nur für Server, die nichts Neueres kennen."
+          },
+          "tsig_secret": {
+            "label": "TSIG-Geheimnis",
+            "help": "Das Base64-Geheimnis des Schlüssels."
+          },
+          "default_ttl": {
+            "label": "Standard-TTL",
+            "help": "TTL in Sekunden für Einträge ohne eigene TTL."
+          }
+        },
+        "permissions": [
+          "Dynamische Updates mit diesem Schlüssel für jede Zone, die NurProxy verwalten soll: A, AAAA, CNAME und TXT unterhalb des Zonen-Apex",
+          "Abfragen von der Adresse des Orchestrators für diese Zonen (kein Zonentransfer nötig)",
+          "BIND: update-policy { grant <key> zonesub ANY; }; in jeder Zone",
+          "PowerDNS: dnsupdate=yes, Schlüssel per pdnsutil importiert, in jeder Zone TSIG-ALLOW-DNSUPDATE auf den Schlüssel und ALLOW-DNSUPDATE-FROM auf die Adresse des Orchestrators",
+          "Knot: eine ACL mit dem Schlüssel und action update, in jeder Zone eingetragen",
+          "Technitium: Schlüssel unter Settings → TSIG, in der Zone Dynamic Updates mit diesem Schlüssel erlauben"
+        ]
+      },
       "fakedns": {
         "name": "Fake-DNS (Sandbox)",
         "fields": {

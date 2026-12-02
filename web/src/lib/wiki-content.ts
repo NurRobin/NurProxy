@@ -1,6 +1,7 @@
 // The wiki pages as raw Markdown, split from wiki.ts so they load only when help opens.
 import gettingStarted from '../../../wiki/getting-started.md?raw';
 import cloudflareToken from '../../../wiki/cloudflare-token.md?raw';
+import rfc2136Doc from '../../../wiki/rfc2136.md?raw';
 import agentReachability from '../../../wiki/agent-reachability.md?raw';
 import dnsModes from '../../../wiki/dns-modes.md?raw';
 import domainsDoc from '../../../wiki/domains.md?raw';
@@ -24,6 +25,7 @@ import activityDoc from '../../../wiki/activity.md?raw';
 export const WIKI_CONTENT: Record<string, string> = {
   'getting-started': gettingStarted,
   'cloudflare-token': cloudflareToken,
+  'rfc2136': rfc2136Doc,
   'agents': agentsDoc,
   'servers': serversDoc,
   'domains': domainsDoc,
