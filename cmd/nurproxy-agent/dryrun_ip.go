@@ -8,6 +8,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/NurRobin/NurProxy/internal/agent/ddns"
 )
 
 // publicIPFile is NP_DRY_RUN_PUBLIC_IP_FILE for a dry-run agent: the agent's
@@ -19,9 +21,10 @@ import (
 //	v6=2001:db8::10
 //	none
 //
-// A missing family means the host has no address of it; "none" (or an empty
-// file) means no address at all. Blank lines and lines starting with # are
-// skipped.
+// A missing family means the host has no address of it (the lookup returns
+// ddns.ErrNoAddress); "none" (or an empty file) means no address at all. A
+// file that cannot be read or parsed is a failed lookup. Blank lines and
+// lines starting with # are skipped.
 type publicIPFile struct {
 	path string
 }
@@ -77,7 +80,7 @@ func (f *publicIPFile) read() (v4, v6 string, err error) {
 func (f *publicIPFile) lookup4(context.Context) (string, error) {
 	v4, _, err := f.read()
 	if err == nil && v4 == "" {
-		err = fmt.Errorf("dry-run: no IPv4 in %s", f.path)
+		err = fmt.Errorf("%w: dry-run: no IPv4 in %s", ddns.ErrNoAddress, f.path)
 	}
 	return v4, err
 }
@@ -85,7 +88,7 @@ func (f *publicIPFile) lookup4(context.Context) (string, error) {
 func (f *publicIPFile) lookup6(context.Context) (string, error) {
 	_, v6, err := f.read()
 	if err == nil && v6 == "" {
-		err = fmt.Errorf("dry-run: no IPv6 in %s", f.path)
+		err = fmt.Errorf("%w: dry-run: no IPv6 in %s", ddns.ErrNoAddress, f.path)
 	}
 	return v6, err
 }

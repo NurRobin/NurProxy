@@ -30,6 +30,11 @@ export const glossary: Record<string, GlossaryEntry> = {
     short: 'Static keeps a fixed IP in DNS. DDNS lets the agent update its record automatically when its IP changes.',
     doc: 'dns-modes',
   },
+  'anchor-families': {
+    term: 'Address families',
+    short: 'Which records the agent\'s anchor name gets: A (IPv4), AAAA (IPv6) or both. IPv6 only suits IPv6-only and DS-Lite hosts, but visitors without IPv6 cannot reach their domains.',
+    doc: 'dns-modes',
+  },
   adoption: {
     term: 'Adopting an agent',
     short: 'Approving a server that has registered itself, so NurProxy trusts it and starts managing its proxy + DNS.',

@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/NurRobin/NurProxy/internal/agent/ddns"
 )
 
 func TestParsePublicIPFile(t *testing.T) {
@@ -50,8 +53,8 @@ func TestPublicIPFileReadsEveryLookup(t *testing.T) {
 		t.Fatal("file source not set up")
 	}
 	ctx := context.Background()
-	if _, err := f.lookup4(ctx); err == nil {
-		t.Fatal("missing file gave an address")
+	if _, err := f.lookup4(ctx); err == nil || errors.Is(err, ddns.ErrNoAddress) {
+		t.Fatalf("missing file: err = %v, want a failed lookup", err)
 	}
 	if err := os.WriteFile(path, []byte("v4=203.0.113.10\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -59,8 +62,8 @@ func TestPublicIPFileReadsEveryLookup(t *testing.T) {
 	if ip, err := f.lookup4(ctx); err != nil || ip != "203.0.113.10" {
 		t.Fatalf("lookup4 = %q, %v", ip, err)
 	}
-	if _, err := f.lookup6(ctx); err == nil {
-		t.Fatal("file without v6 gave an IPv6")
+	if _, err := f.lookup6(ctx); !errors.Is(err, ddns.ErrNoAddress) {
+		t.Fatalf("file without v6: err = %v, want ErrNoAddress", err)
 	}
 	if err := os.WriteFile(path, []byte("v4=203.0.113.20\nv6=2001:db8::20\n"), 0o600); err != nil {
 		t.Fatal(err)

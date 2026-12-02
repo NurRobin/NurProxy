@@ -247,6 +247,9 @@
       "status_change": "Status changed",
       "caddy_state": "Proxy state reported",
       "proxy_mode": "Proxy mode changed",
+      "anchor_families": "Address families changed",
+      "a_record_released": "A record no longer published",
+      "aaaa_record_released": "AAAA record no longer published",
       "a_record_created": "A record created",
       "aaaa_record_created": "AAAA record created",
       "dns_created": "DNS records created",
@@ -2570,6 +2573,7 @@
       "proxy_stopped": "{{name}}: proxy stopped",
       "proxy_running": "{{name}}: proxy running",
       "proxy_mode": "{{name}}: proxy mode changed",
+      "anchor_families": "{{name}}: address families changed",
       "proxy_restart": "{{name}}: proxy restart requested",
       "a_record_created": "{{name}}: DNS record created",
       "aaaa_record_created": "{{name}}: DNS record created",
@@ -2679,5 +2683,28 @@
     "streamMissingBody": "The agent checks in but has held no stream open since {{time}}. Changes reach it only once it reconnects. A common cause is a proxy in front of the orchestrator that cuts or buffers long-lived connections.",
     "attention_one": "{{count}} agent without stream",
     "attention_other": "{{count}} agents without stream"
+  },
+  "anchorFamilies": {
+    "label": "Address families",
+    "option": {
+      "both": "IPv4 and IPv6",
+      "v4": "IPv4 only",
+      "v6": "IPv6 only"
+    },
+    "hint": {
+      "both": "A and AAAA for every address the agent reports.",
+      "v4": "Only an A record, even if the agent has IPv6.",
+      "v6": "Only an AAAA record. For IPv6-only hosts and DS-Lite lines, where the IPv4 the agent sees belongs to the provider and never reaches it."
+    },
+    "hintOnlyV6Reported": "The agent reports no IPv4, so its anchor gets only an AAAA record. On DS-Lite, choose IPv6 only so no A record lands on the provider's address later.",
+    "warnTitle": "Reachable over IPv6 only",
+    "warnBody": "Visitors without IPv6 cannot reach this agent's domains.",
+    "warnBodyCount_one": "Visitors without IPv6 cannot reach the {{count}} domain on this agent.",
+    "warnBodyCount_other": "Visitors without IPv6 cannot reach the {{count}} domains on this agent.",
+    "warnTunnel": "To reach IPv4 visitors too, serve the domains from an agent with public IPv4 or, once available, through a tunnel edge.",
+    "chip": "IPv6 only",
+    "notPublished": "No {{type}} record: the address families exclude it",
+    "attention_one": "{{count}} agent reachable over IPv6 only",
+    "attention_other": "{{count}} agents reachable over IPv6 only"
   }
 }

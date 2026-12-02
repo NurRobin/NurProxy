@@ -152,8 +152,8 @@ nurproxy zone delete <zone-id>
 ```bash
 nurproxy agent list
 nurproxy agent status <agent-id|name|fqdn>  # status, last seen, version, last error
-nurproxy agent adopt  <agent-id> [--name n] [--fqdn f] [--zones id,id] [--dns-mode m] [--ddns-interval s]
-nurproxy agent update <agent-id> [--name n] [--fqdn f] [--zones id,id] [--dns-mode m] [--ddns-interval s]
+nurproxy agent adopt  <agent-id> [--name n] [--fqdn f] [--zones id,id] [--dns-mode m] [--ddns-interval s] [--anchor-families both|v4|v6]
+nurproxy agent update <agent-id> [--name n] [--fqdn f] [--zones id,id] [--dns-mode m] [--ddns-interval s] [--anchor-families both|v4|v6]
 nurproxy agent reject <agent-id>            # only while pending
 nurproxy agent delete <agent-id>
 nurproxy agent upgrade <agent-id> [--version X] [--allow-prerelease] [--wait]   # default: the orchestrator's version
@@ -161,6 +161,12 @@ nurproxy agent upgrade --all-outdated [--version X] [--allow-prerelease] [--wait
 nurproxy agent upgrades <agent-id>          # upgrade history
 nurproxy agent auto-upgrade <agent-id> --enabled=true|false
 ```
+
+`--anchor-families` picks the records of the agent's anchor name: `both`
+(default, A and AAAA for every address the agent reports), `v4` (A only) or
+`v6` (AAAA only). Use `v6` for IPv6-only and DS-Lite hosts, whose IPv4 is the
+provider's shared gateway. Visitors without IPv6 then cannot reach the agent's
+domains; a tunnel edge serves them.
 
 Upgrades are covered in [Agent upgrades](agent-upgrades).
 

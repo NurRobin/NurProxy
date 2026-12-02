@@ -102,6 +102,8 @@ function attentionChipList(a: Attention, t: TFunction): Chip[] {
     a.backendDownDomains ? `${backends} · ${t('servers.domainCount', { count: a.backendDownDomains })}` : backends);
   add('cant-apply', a.agentsCantApply, agentLink(a.cantApplyAgentId, '/agents?status=degraded'), 'warning', t('attention.cantApply', { count: a.agentsCantApply }));
   add('stream-down', a.agentsStreamDown, agentLink(a.streamDownAgentId, '/agents'), 'warning', t('agentConnection.attention', { count: a.agentsStreamDown }));
+  add('ipv6-only', a.agentsIPv6Only, agentLink(a.ipv6OnlyAgentId, '/agents'), 'warning',
+    a.ipv6OnlyDomains ? `${t('anchorFamilies.attention', { count: a.agentsIPv6Only })} · ${t('servers.domainCount', { count: a.ipv6OnlyDomains })}` : t('anchorFamilies.attention', { count: a.agentsIPv6Only }));
   add('acme-email', a.noAcmeEmail ? 1 : 0, '/settings#tls', 'warning', t('attention.noAcmeEmail'));
   add('certs-expiring', a.certsExpiring, '/certificates?filter=expiring', 'warning', t('attention.certsExpiring', { count: a.certsExpiring }));
   add('domains-limited', a.domainDegraded, '/domains?status=degraded', 'warning', t('attention.domainDegraded', { count: a.domainDegraded }));

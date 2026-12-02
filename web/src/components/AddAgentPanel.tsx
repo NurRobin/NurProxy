@@ -14,6 +14,8 @@ import Modal from './Modal';
 import Button, { Spinner } from './Button';
 import Callout from './Callout';
 import { CommandBlock } from './CommandBlock';
+import { AnchorFamiliesField } from './AnchorFamilies';
+import type { AnchorFamilies } from '../lib/anchorFamilies';
 import MultiSelect from './MultiSelect';
 import { Checkbox, Field, Input } from './Field';
 import { useHelp } from './help-context';
@@ -234,6 +236,7 @@ export function ApproveAgentDialog({ agent: opened, agents, zones, onClose, onAp
   const [zoneIds, setZoneIds] = useState<Set<string>>(new Set());
   const [dnsMode, setDnsMode] = useState<'static' | 'ddns'>('static');
   const [ddnsInterval, setDdnsInterval] = useState(60);
+  const [families, setFamilies] = useState<AnchorFamilies>('both');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -245,6 +248,7 @@ export function ApproveAgentDialog({ agent: opened, agents, zones, onClose, onAp
     setFqdn(agent.fqdn);
     setDnsMode('static');
     setDdnsInterval(60);
+    setFamilies('both');
     setError('');
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only when another agent is opened
   }, [agentId]);
@@ -265,6 +269,7 @@ export function ApproveAgentDialog({ agent: opened, agents, zones, onClose, onAp
         zone_ids: zoneIds.size > 0 ? [...zoneIds] : undefined,
         dns_mode: dnsMode,
         ddns_interval: dnsMode === 'ddns' ? ddnsInterval : undefined,
+        anchor_families: families !== 'both' ? families : undefined,
       });
       const shown = name.trim() || agent.fqdn;
       toast.success(t('agents.adopted', { name: shown }));
@@ -325,6 +330,7 @@ export function ApproveAgentDialog({ agent: opened, agents, zones, onClose, onAp
             <DnsModeToggle name="adopt-dns-mode" value={dnsMode} onChange={setDnsMode} />
           </Field>
           {dnsMode === 'ddns' && <DdnsIntervalField value={ddnsInterval} onChange={setDdnsInterval} />}
+          <AnchorFamiliesField name="adopt-anchor-families" value={families} onChange={setFamilies} agent={agent} />
         </div>
       )}
     </Modal>

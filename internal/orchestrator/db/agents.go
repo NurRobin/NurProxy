@@ -38,7 +38,7 @@ func (d *DB) CreateAgent(a *models.Agent) error {
 
 	_, err = d.sql.Exec(`
 		INSERT INTO agents (id, name, fqdn, api_url, token_hash, dns_mode,
-			ddns_interval, public_ip, public_ip6, dns_record_id, dns_record_id6,
+			ddns_interval, anchor_families, public_ip, public_ip6, dns_record_id, dns_record_id6,
 			dns_record_owned, dns_record_owned6, dns_record_zone_id, dns_record_zone_id6,
 			status, last_seen, version,
 			caddy_running, last_error, dns_error,
@@ -48,9 +48,9 @@ func (d *DB) CreateAgent(a *models.Agent) error {
 			detected_installed, detected_at, detected_capabilities,
 			auto_reconcile_config, safe_auto_repair_override, recovery_capability,
 			created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		a.ID, a.Name, a.FQDN, a.APIURL, a.TokenHash,
-		string(a.DNSMode), a.DDNSInterval, a.PublicIP, a.PublicIP6, a.DNSRecordID, a.DNSRecordID6,
+		string(a.DNSMode), a.DDNSInterval, string(anchorFamiliesOrDefault(a.AnchorFamilies)), a.PublicIP, a.PublicIP6, a.DNSRecordID, a.DNSRecordID6,
 		boolToInt(a.DNSRecordOwned), boolToInt(a.DNSRecordOwned6), a.DNSRecordZoneID, a.DNSRecordZoneID6,
 		string(a.Status), lastSeen, a.Version,
 		boolToInt(a.CaddyRunning), a.LastError, a.DNSError,
@@ -278,7 +278,7 @@ func scanAgent(sc interface {
 
 	err := sc.Scan(
 		&a.ID, &a.Name, &a.FQDN, &a.APIURL, &a.TokenHash,
-		&a.DNSMode, &a.DDNSInterval, &a.PublicIP, &a.PublicIP6, &a.DNSRecordID, &a.DNSRecordID6,
+		&a.DNSMode, &a.DDNSInterval, &a.AnchorFamilies, &a.PublicIP, &a.PublicIP6, &a.DNSRecordID, &a.DNSRecordID6,
 		&owned, &owned6, &a.DNSRecordZoneID, &a.DNSRecordZoneID6,
 		&a.Status, &lastSeen, &a.Version, &caddyRunning, &a.LastError,
 		&a.DNSError,
@@ -324,7 +324,7 @@ func scanAgent(sc interface {
 }
 
 const agentColumns = `id, name, fqdn, api_url, token_hash, dns_mode,
-	ddns_interval, public_ip, public_ip6, dns_record_id, dns_record_id6,
+	ddns_interval, anchor_families, public_ip, public_ip6, dns_record_id, dns_record_id6,
 	dns_record_owned, dns_record_owned6, dns_record_zone_id, dns_record_zone_id6,
 	status, last_seen, version,
 	caddy_running, last_error, dns_error,
@@ -335,6 +335,14 @@ const agentColumns = `id, name, fqdn, api_url, token_hash, dns_mode,
 	auto_reconcile_config, safe_auto_repair_override, recovery_capability,
 	proxy_mode, proxy_permissions,
 	created_at, updated_at`
+
+// anchorFamiliesOrDefault stores an unset choice as "both".
+func anchorFamiliesOrDefault(f models.AnchorFamilies) models.AnchorFamilies {
+	if f == "" {
+		return models.AnchorFamiliesBoth
+	}
+	return f
+}
 
 // boolToInt maps a bool to SQLite's integer boolean representation.
 func boolToInt(b bool) int {
@@ -417,7 +425,7 @@ func (d *DB) listAgents(columns string) ([]models.Agent, error) {
 // conflicts, upstreams, networks, certificates) read as empty, so scanning a
 // row does not decode them.
 const agentColumnsBrief = `id, name, fqdn, api_url, token_hash, dns_mode,
-	ddns_interval, public_ip, public_ip6, dns_record_id, dns_record_id6,
+	ddns_interval, anchor_families, public_ip, public_ip6, dns_record_id, dns_record_id6,
 	dns_record_owned, dns_record_owned6, dns_record_zone_id, dns_record_zone_id6,
 	status, last_seen, version,
 	caddy_running, last_error, dns_error,
@@ -489,7 +497,7 @@ func (d *DB) UpdateAgent(a *models.Agent) error {
 	res, err := tx.Exec(`
 		UPDATE agents
 		SET name = ?, fqdn = ?, api_url = ?, token_hash = ?,
-			dns_mode = ?, ddns_interval = ?, public_ip = ?, public_ip6 = ?,
+			dns_mode = ?, ddns_interval = ?, anchor_families = ?, public_ip = ?, public_ip6 = ?,
 			status = ?, last_seen = ?, version = ?, caddy_running = ?,
 			last_error = ?, dns_error = ?,
 			detected_proxy_kind = ?, detected_proxy_version = ?,
@@ -501,7 +509,7 @@ func (d *DB) UpdateAgent(a *models.Agent) error {
 			updated_at = ?
 		WHERE id = ?`,
 		a.Name, a.FQDN, a.APIURL, a.TokenHash,
-		string(a.DNSMode), a.DDNSInterval, a.PublicIP, a.PublicIP6,
+		string(a.DNSMode), a.DDNSInterval, string(anchorFamiliesOrDefault(a.AnchorFamilies)), a.PublicIP, a.PublicIP6,
 		string(a.Status), lastSeen, a.Version, boolToInt(a.CaddyRunning),
 		a.LastError, a.DNSError,
 		det.kind, det.version, det.binaryPath, det.configDir,

@@ -1419,14 +1419,25 @@ func (r *Reconciler) reconcileAgentDNSByID(ctx context.Context, agentID string) 
 	r.reconcileOneAgentDNS(ctx, a)
 }
 
-// reconcileOneAgentDNS ensures the agent's A (and AAAA) record. Callers hold
-// the agent's DNS lock.
+// reconcileOneAgentDNS ensures the agent's A and AAAA records: each one when
+// the agent reported an address of that family and its anchor families allow
+// it, so an IPv6-only host gets an anchor with only AAAA. A record of a family
+// the agent no longer publishes is released first. Callers hold the agent's
+// DNS lock.
 func (r *Reconciler) reconcileOneAgentDNS(ctx context.Context, a *models.Agent) {
 	if a.Status != models.AgentStatusAdopted && a.Status != models.AgentStatusOffline {
 		return
 	}
-	if a.PublicIP == "" {
-		return // nothing to point the record at yet
+	wantA := a.PublicIP != "" && a.AnchorFamilies.Publishes("A")
+	wantAAAA := a.PublicIP6 != "" && a.AnchorFamilies.Publishes("AAAA")
+	if !wantA {
+		r.releaseAnchorFamily(a, "A")
+	}
+	if !wantAAAA {
+		r.releaseAnchorFamily(a, "AAAA")
+	}
+	if !wantA && !wantAAAA {
+		return // nothing to point a record at yet
 	}
 
 	// Find the zone (among the agent's assigned zones) that the FQDN lives in.
@@ -1460,16 +1471,16 @@ func (r *Reconciler) reconcileOneAgentDNS(ctx context.Context, a *models.Agent) 
 	dnsProvider = r.wrapDNS(dnsProvider)
 	provConfig := mergeZoneIDIntoConfig(prov.Config, zone.ExternalID)
 
-	// Always ensure the IPv4 A record. Also ensure an IPv6 AAAA record when the
-	// agent reported a routable IPv6 — both families coexist on the same FQDN,
-	// each tracked by its own provider record ID so DDNS updates them
-	// independently.
-	r.ensureAgentAddressRecord(ctx, a, dnsProvider, provConfig, "A", a.PublicIP, a.DNSRecordID, func(id string, owned bool) {
-		if stored, ok := r.persistAgentAnchor(a, "A", id, zone.ID, owned); ok {
-			a.DNSRecordID, a.DNSRecordOwned, a.DNSRecordZoneID = id, stored, zone.ID
-		}
-	})
-	if a.PublicIP6 != "" {
+	// A and AAAA coexist on the same FQDN, each tracked by its own provider
+	// record ID so DDNS updates them independently.
+	if wantA {
+		r.ensureAgentAddressRecord(ctx, a, dnsProvider, provConfig, "A", a.PublicIP, a.DNSRecordID, func(id string, owned bool) {
+			if stored, ok := r.persistAgentAnchor(a, "A", id, zone.ID, owned); ok {
+				a.DNSRecordID, a.DNSRecordOwned, a.DNSRecordZoneID = id, stored, zone.ID
+			}
+		})
+	}
+	if wantAAAA {
 		r.ensureAgentAddressRecord(ctx, a, dnsProvider, provConfig, "AAAA", a.PublicIP6, a.DNSRecordID6, func(id string, owned bool) {
 			if stored, ok := r.persistAgentAnchor(a, "AAAA", id, zone.ID, owned); ok {
 				a.DNSRecordID6, a.DNSRecordOwned6, a.DNSRecordZoneID6 = id, stored, zone.ID
