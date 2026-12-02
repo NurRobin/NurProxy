@@ -2,6 +2,7 @@ package provider
 
 import (
 	"fmt"
+	"sort"
 	"sync"
 )
 
@@ -27,6 +28,7 @@ func Get(id string) (Provider, error) {
 	return p, nil
 }
 
+// List returns the registered providers' metadata, ordered by ID.
 func List() []ProviderInfo {
 	mu.RLock()
 	defer mu.RUnlock()
@@ -34,5 +36,6 @@ func List() []ProviderInfo {
 	for _, p := range providers {
 		result = append(result, p.Info())
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
 	return result
 }

@@ -444,6 +444,12 @@ export default function Domains() {
     return !!zone && !!providers.find((p) => p.id === zone.provider_id)?.supports_proxied;
   };
 
+  // A domain on the zone apex needs CNAME flattening (only Cloudflare has it).
+  const zoneAllowsApex = (zoneId: string) => {
+    const zone = zones.find((z) => z.id === zoneId);
+    return !zone || providers.find((p) => p.id === zone.provider_id)?.apex_cname !== false;
+  };
+
   // Resolve the agent that will serve a domain (via its server) so the edit form
   // can grey out options the agent's selected backend can't honor (§8). Returns
   // undefined when the agent is unknown or hasn't reported its capability matrix
@@ -698,6 +704,9 @@ export default function Domains() {
   const createDuplicate = createZone && createSub.trim()
     ? domains.find((d) => d.zone_id === createZone && d.subdomain.toLowerCase() === createSub.trim().toLowerCase())
     : undefined;
+  // A served domain on the apex of a zone whose provider cannot put a CNAME
+  // there; the server refuses it, the form says so first.
+  const createApexRefused = !!createZone && !createCertOnly && createSub.trim() === '@' && !zoneAllowsApex(createZone);
   // "+ Add server" carries what the server form can hand back; the rest of
   // the form is lost on the way, so only then does it ask first.
   const addServerHref = (() => {
@@ -1680,7 +1689,7 @@ export default function Domains() {
             )}
             <div className="ml-auto flex flex-shrink-0 gap-2">
               <Button variant="secondary" onClick={requestCloseCreate}>{t('common.cancel')}</Button>
-              <Button onClick={handleCreate} loading={createLoading} disabled={createMissing.length > 0 || createPortInvalid || !!createDuplicate}>{t('domains.create')}</Button>
+              <Button onClick={handleCreate} loading={createLoading} disabled={createMissing.length > 0 || createPortInvalid || !!createDuplicate || createApexRefused}>{t('domains.create')}</Button>
             </div>
           </>
         }
@@ -1720,10 +1729,12 @@ export default function Domains() {
                     else { closeCreate(); openDetail(dup); }
                   }}>{t('domains.duplicateOpen')}</button>
               </span>
-            ) : createStripped
+            ) : createApexRefused
+              ? <span className="text-danger-fg">{t('providerForm.apexRefused', { zone: getZoneName(createZone) })}</span>
+              : createStripped
               ? <span className="text-info-fg">{t('domains.zoneStripped', { zone: createStripped })}</span>
               : createSub && createZone ? t('domains.fqdnPreview', { fqdn: domainFqdn(createSub, getZoneName(createZone)) }) : t('domains.subdomainApexHint')}>
-            <Input id="create-subdomain" value={createSub} aria-invalid={!!createDuplicate} onChange={(e) => applySubdomain(e.target.value, createZone)} placeholder={t('domains.subdomainPh')} />
+            <Input id="create-subdomain" value={createSub} aria-invalid={!!createDuplicate || createApexRefused} onChange={(e) => applySubdomain(e.target.value, createZone)} placeholder={t('domains.subdomainPh')} />
           </Field>
           <Field label={t('domains.zone')} help="zone" htmlFor="create-zone">
             <Select id="create-zone" value={createZone} onChange={(e) => { setCreateZone(e.target.value); if (createSub) applySubdomain(createSub, e.target.value); }}>

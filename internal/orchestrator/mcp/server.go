@@ -402,6 +402,9 @@ func toolCreateDomain(d *db.DB, args json.RawMessage) (any, error) {
 	if err := d.ValidateDomainProxied(in.ZoneID, false, in.Proxied); err != nil {
 		return nil, err
 	}
+	if err := d.ValidateDomainApex(in.ZoneID, in.Subdomain, false); err != nil {
+		return nil, err
+	}
 	existing, _ := d.ListDomains(db.DomainFilter{})
 	for i := range existing {
 		if existing[i].Subdomain == in.Subdomain && existing[i].ZoneID == in.ZoneID {
@@ -508,6 +511,9 @@ func toolUpdateDomain(d *db.DB, args json.RawMessage) (any, error) {
 		dom.Proxied = in.Proxied.Value
 	}
 	if err := d.ValidateDomainProxied(dom.ZoneID, dom.CertOnly, dom.Proxied); err != nil {
+		return nil, err
+	}
+	if err := d.ValidateDomainApex(dom.ZoneID, dom.Subdomain, dom.CertOnly); err != nil {
 		return nil, err
 	}
 	applyLoggingArgs(&dom.ProxyConfig, in.AccessLog, in.ErrorLogLevel)
