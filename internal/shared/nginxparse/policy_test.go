@@ -457,7 +457,7 @@ var policyTestNginxRejects = map[string]bool{
 	"proxy_buffer_size alone": true, "proxy_busy_buffers_size alone": true, "proxy_buffers one buffer": true,
 	"busy above buffers minus one": true, "busy below buffer size": true, "busy below one buffer": true,
 	"location overrides into bad set": true,
-	"set_real_ip_from bad address": true, "real_ip_header two names": true, "duplicate real_ip_header": true,
+	"set_real_ip_from bad address":    true, "real_ip_header two names": true, "duplicate real_ip_header": true,
 }
 
 func TestPolicyTestNginxRejectsNamesRefusedCases(t *testing.T) {
