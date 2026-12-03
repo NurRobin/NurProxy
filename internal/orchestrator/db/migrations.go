@@ -1090,6 +1090,36 @@ var migrations = []string{
 		PRIMARY KEY (agent_id, vantage, family, port)
 	);
 	`,
+
+	// Migration 52: tunnel edges (REQ-766). tunnel_providers holds the
+	// tunnel accesses, kept apart from the DNS providers, with their config
+	// encrypted like a provider config. agent_tunnels is the tunnel of one
+	// tunnel edge; token is its connector token, encrypted. Both foreign keys
+	// RESTRICT: the tunnel has to be deleted at the provider before its agent
+	// or access can go, or the connector token keeps working.
+	`
+	CREATE TABLE IF NOT EXISTS tunnel_providers (
+		id         TEXT PRIMARY KEY,
+		type       TEXT NOT NULL,
+		name       TEXT NOT NULL,
+		config     TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS agent_tunnels (
+		agent_id           TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE RESTRICT,
+		tunnel_provider_id TEXT NOT NULL REFERENCES tunnel_providers(id) ON DELETE RESTRICT,
+		external_id        TEXT NOT NULL DEFAULT '',
+		target             TEXT NOT NULL DEFAULT '',
+		token              TEXT NOT NULL DEFAULT '',
+		status             TEXT NOT NULL DEFAULT 'pending'
+			CHECK (status IN ('pending', 'active', 'degraded', 'down', 'error')),
+		status_detail      TEXT NOT NULL DEFAULT '',
+		connections        INTEGER NOT NULL DEFAULT 0,
+		status_at          TEXT NOT NULL DEFAULT '',
+		created_at         TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_agent_tunnels_provider ON agent_tunnels(tunnel_provider_id);
+	`,
 }
 
 // migrationRestrictParentFKs is the placeholder text of the migration that

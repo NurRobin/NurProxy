@@ -139,6 +139,8 @@ type Server struct {
 	// the dashboard to show a "dry-run — no external calls" banner (#93).
 	dnsDryRun  bool
 	acmeDryRun bool
+	// tunnelDryRun simulates every tunnel provider call (tunnelProvider).
+	tunnelDryRun bool
 
 	// caStatus reports the latest ACME-CA reachability observation (#91), wired
 	// from the tls.CAProber. Nil (never wired, or ACME dry-run) omits the check.
@@ -185,6 +187,12 @@ func (s *Server) lifetimeContext() context.Context {
 func (s *Server) SetDryRun(dns, acme bool) {
 	s.dnsDryRun = dns
 	s.acmeDryRun = acme
+}
+
+// SetTunnelDryRun switches the tunnel provider sandbox on: every tunnel call
+// goes to the in-memory dry provider.
+func (s *Server) SetTunnelDryRun(on bool) {
+	s.tunnelDryRun = on
 }
 
 // SetCAStatus wires the ACME-CA reachability probe into the health endpoint
@@ -349,6 +357,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/providers/{id}", s.requireAuth(s.handleDeleteProvider))
 	s.mux.HandleFunc("GET /api/v1/providers/{id}/zones", s.requireAuth(s.handleListProviderZones))
 	s.mux.HandleFunc("POST /api/v1/providers/{id}/test", s.requireAuth(s.handleTestExistingProvider))
+
+	// Tunnel accesses (REQ-766), apart from the DNS providers.
+	s.mux.HandleFunc("GET /api/v1/tunnel-providers", s.requireAuth(s.handleListTunnelProviders))
+	s.mux.HandleFunc("POST /api/v1/tunnel-providers", s.requireAuth(s.handleCreateTunnelProvider))
+	s.mux.HandleFunc("POST /api/v1/tunnel-providers/test", s.requireAuth(s.handleTestTunnelProvider))
+	s.mux.HandleFunc("GET /api/v1/tunnel-providers/types", s.requireAuth(s.handleListTunnelTypes))
+	s.mux.HandleFunc("GET /api/v1/tunnel-providers/{id}", s.requireAuth(s.handleGetTunnelProvider))
+	s.mux.HandleFunc("PUT /api/v1/tunnel-providers/{id}", s.requireAuth(s.handleUpdateTunnelProvider))
+	s.mux.HandleFunc("DELETE /api/v1/tunnel-providers/{id}", s.requireAuth(s.handleDeleteTunnelProvider))
+	s.mux.HandleFunc("POST /api/v1/tunnel-providers/{id}/test", s.requireAuth(s.handleTestExistingTunnelProvider))
 
 	// Server discovery sources (#25)
 	s.mux.HandleFunc("GET /api/v1/discovery/types", s.requireAuth(s.handleListDiscoveryTypes))

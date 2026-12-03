@@ -84,9 +84,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		// since: when a failing check was first seen failing (RFC 3339), so the
 		// dashboard can say "since 14:20" instead of only "failing".
 		"since":        since,
-		"dry_run":      s.dnsDryRun || s.acmeDryRun || (s.discovery != nil && s.discovery.DryRun()),
+		"dry_run":      s.dnsDryRun || s.acmeDryRun || s.tunnelDryRun || (s.discovery != nil && s.discovery.DryRun()),
 		"dns_dry_run":  s.dnsDryRun,
 		"acme_dry_run": s.acmeDryRun,
+		// tunnel_dry_run: tunnel provider calls are simulated.
+		"tunnel_dry_run": s.tunnelDryRun,
 		// discovery_dry_run: discovery sources return a fixed sandbox set.
 		"discovery_dry_run": s.discovery != nil && s.discovery.DryRun(),
 	}
