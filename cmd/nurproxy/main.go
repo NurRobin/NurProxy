@@ -36,6 +36,7 @@ import (
 	"github.com/NurRobin/NurProxy/internal/shared/logging"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/pprofserver"
+	_ "github.com/NurRobin/NurProxy/internal/tunnel/all"
 	"github.com/NurRobin/NurProxy/web"
 )
 
