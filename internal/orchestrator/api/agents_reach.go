@@ -437,6 +437,7 @@ func (s *Server) alertReach(agent *models.Agent, rows []models.AgentReachability
 	}
 	rr := &s.reach
 	rr.mu.Lock()
+	rr.init()
 	if len(down) == 0 {
 		delete(rr.confirm, agent.ID)
 		delete(rr.alerted, agent.ID)
