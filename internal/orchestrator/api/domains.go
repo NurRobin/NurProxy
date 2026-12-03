@@ -19,6 +19,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/reconciler"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/tls"
 	"github.com/NurRobin/NurProxy/internal/shared/apachegen"
 	"github.com/NurRobin/NurProxy/internal/shared/caddygen"
@@ -378,6 +379,11 @@ func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// A domain on a tunnel edge must be in a zone the tunnel can route.
+	tunnelWarnings, ok := s.checkDomainForTunnel(w, r, dom, true)
+	if !ok {
+		return
+	}
 
 	if err := s.db.CreateDomain(dom); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to create domain")
@@ -393,10 +399,15 @@ func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	s.triggerAgentPush(dom.ServerID)
 	s.triggerCertIssuance(dom)
+	s.triggerTunnelRoutes(dom.ServerID)
 	if !dom.CertOnly {
 		s.triggerDNSReconcile(dom.ID)
 	}
 
+	if tunnelWarnings != nil {
+		writeJSON(w, http.StatusCreated, domainTunnelResponse{Domain: redactDomain(*dom), Warnings: tunnelWarnings})
+		return
+	}
 	writeJSON(w, http.StatusCreated, redactDomain(*dom))
 }
 
@@ -651,6 +662,13 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// On a tunnel edge the settings must work through the tunnel; a new
+	// name, zone or agent also needs a zone the tunnel can route.
+	tunnelWarnings, ok := s.checkDomainForTunnel(w, r, dom,
+		dom.Subdomain != before.Subdomain || dom.ZoneID != before.ZoneID || dom.ServerID != before.ServerID)
+	if !ok {
+		return
+	}
 
 	// Mark as pending for reconciler to pick up
 	dom.Status = models.DomainStatusPending
@@ -726,6 +744,13 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	if rename != nil {
 		s.triggerDNSReconcile(dom.ID)
 	}
+	// A tunnel edge's routes follow its domains' names and TLS settings.
+	s.triggerTunnelRoutes(before.ServerID, dom.ServerID)
+	if before.ServerID != dom.ServerID && rename == nil {
+		// A move between an anchored edge and a tunnel edge changes the
+		// record's target.
+		s.triggerDNSReconcile(dom.ID)
+	}
 
 	// A hand-configured domain is served from its manual config, so the proxy
 	// settings just saved are stored but do not reach the host. Say so instead
@@ -740,6 +765,10 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if tunnelWarnings != nil {
+		writeJSON(w, http.StatusOK, domainTunnelResponse{Domain: shown, Warnings: tunnelWarnings})
+		return
+	}
 	writeJSON(w, http.StatusOK, shown)
 }
 
@@ -929,6 +958,7 @@ func (s *Server) handleDeleteDomain(w http.ResponseWriter, r *http.Request) {
 	// drops the route at once; DNS record + row cleanup follow right after in
 	// the background teardown.
 	s.triggerAgentPush(dom.ServerID)
+	s.triggerTunnelRoutes(dom.ServerID)
 	for _, agentID := range standbyAgents {
 		s.pushAgent(agentID)
 	}
@@ -1058,9 +1088,7 @@ func (s *Server) renderDomainPreview(dom *models.Domain, srv *models.Server, fqd
 		return s.backendForDomain(srv), nil, err
 	}
 	route := caddygen.ConfigFromDomain(*dom, fqdn, srv.Address, routeAddrs)
-	if !s.serverRendersClientIP(srv) {
-		route.ClientIP = nil
-	}
+	s.applyServerClientIP(srv, &route)
 	backend = s.backendForDomain(srv)
 	certPath, keyPath := previewCertPaths(fqdn)
 
@@ -1086,15 +1114,15 @@ func (s *Server) renderDomainPreview(dom *models.Domain, srv *models.Server, fqd
 	}
 }
 
-// serverRendersClientIP reports whether the agent of srv renders
-// Route.ClientIP, mirroring the reconciler: the preview and the pushed route
-// leave it out for the same agents.
-func (s *Server) serverRendersClientIP(srv *models.Server) bool {
+// applyServerClientIP sets route.ClientIP for the agent of srv exactly as the
+// reconciler does (reconciler.ApplyAgentClientIP), so the preview and the
+// pushed route agree.
+func (s *Server) applyServerClientIP(srv *models.Server, route *proxymodel.Route) {
 	agent, err := s.db.GetAgent(srv.AgentID)
 	if err != nil {
-		return false
+		agent = nil
 	}
-	return agent.ProxyCapabilities != nil && agent.ProxyCapabilities.ClientIPHeader
+	reconciler.ApplyAgentClientIP(agent, route)
 }
 
 // backendForDomain reports the proxy backend the domain's serving agent renders

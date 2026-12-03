@@ -118,6 +118,20 @@ func (r *Reconciler) resolveTakeover(ctx context.Context, domID int64, apply boo
 		return nil, fmt.Errorf("resolving the DNS target for domain %d: %w", domID, err)
 	}
 	target := agent.FQDN
+	// A tunnel edge's domain takes the name over for the tunnel's target.
+	tun, err := r.tunnelDNSTarget(t)
+	if err != nil {
+		return nil, fmt.Errorf("resolving the DNS target for domain %d: %w", domID, err)
+	}
+	if tun.wait != "" {
+		return nil, fmt.Errorf("resolving the DNS target for domain %d: %s; try again in a moment", domID, tun.wait)
+	}
+	if tun.target != "" {
+		target = tun.target
+		if tun.proxied {
+			dom = withProxied(dom)
+		}
+	}
 
 	existing, err := lookupRecordsByName(ctx, dnsProvider, provConfig, fqdn)
 	if err != nil {

@@ -72,7 +72,7 @@ const (
 // SQL so the result filter and the pagination total agree.
 const auditSeveritySQL = `(CASE
 	WHEN action LIKE '%\_failed' ESCAPE '\' OR action LIKE '%\_error' ESCAPE '\'
-		OR action IN ('failover_all_down', 'cert_ca_unreachable', 'cert_rate_limited', 'backend_down')
+		OR action IN ('failover_all_down', 'cert_ca_unreachable', 'cert_rate_limited', 'backend_down', 'tunnel_down')
 		THEN 'error'
 	WHEN action IN ('drifted', 'drift_detected', 'failover', 'option_dropped', 'unmanaged_route',
 			'renew_repush_deferred', 'dns_left_changed')

@@ -262,6 +262,9 @@ func (s *Server) handleAdoptAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.DNSMode != "" {
+		if refuseTunnelModeChange(w, agent.DNSMode, req.DNSMode) {
+			return
+		}
 		agent.DNSMode = req.DNSMode
 	}
 	if req.DDNSInterval > 0 {
@@ -354,6 +357,9 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.DNSMode != nil {
+		if refuseTunnelModeChange(w, agent.DNSMode, *req.DNSMode) {
+			return
+		}
 		agent.DNSMode = *req.DNSMode
 	}
 	if req.DDNSInterval != nil {
@@ -403,6 +409,11 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 	if s.guardChildDomains(w, "agent", db.DomainFilter{AgentID: id}) {
 		return
 	}
+	// The tunnel goes first: its row restricts the agent delete, and a
+	// tunnel left at the provider keeps its connector token working.
+	if !s.removeTunnelBeforeAgentDelete(w, id) {
+		return
+	}
 
 	if err := s.db.DeleteAgent(id); err != nil {
 		writeParentDeleteError(w, "agent", err)
@@ -410,6 +421,10 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.live.forget(id)
+	s.tunnelWatch.forget(id)
+	if s.tunnels != nil {
+		s.tunnels.ForgetTunnelAgent(id)
+	}
 	s.backends.forget(id)
 	s.ipGone.forget(id)
 	s.offlineStarts.forget(id)
@@ -601,6 +616,9 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		// orchestrator was unreachable. Sent until a beat carrying it is
 		// accepted; an older agent never sends it.
 		OfflineStart *models.OfflineStart `json:"offline_start"`
+		// Tunnel is the agent's tunnel connector report; absent when no
+		// connector runs (models.TunnelReport).
+		Tunnel *models.TunnelReport `json:"tunnel"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -724,6 +742,7 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		}
 		s.watchBackends(r, agent, pairs, req.BackendProbes)
 	}
+	s.noteTunnelReport(r, agent, req.Features, req.Tunnel)
 
 	resp := map[string]interface{}{
 		"status":                     agent.Status,

@@ -186,7 +186,7 @@ func (s *Server) sweepReachDue() {
 		return
 	}
 	for _, a := range agents {
-		if a.Status != models.AgentStatusAdopted || (a.PublicIP == "" && a.PublicIP6 == "") {
+		if a.Status != models.AgentStatusAdopted || (a.PublicIP == "" && a.PublicIP6 == "") || a.DNSMode == models.DNSModeTunnel {
 			continue
 		}
 		if at, ok := last[a.ID]; !ok || time.Since(at) >= reachEvery {
@@ -350,6 +350,10 @@ func (s *Server) runReachCheck(ctx context.Context, agentID string) {
 	}()
 	agent, err := s.db.GetAgent(agentID)
 	if err != nil || agent.Status != models.AgentStatusAdopted {
+		return
+	}
+	// A tunnel edge has no open ports by design.
+	if agent.DNSMode == models.DNSModeTunnel {
 		return
 	}
 	rows := s.checkAgentReach(ctx, agent)

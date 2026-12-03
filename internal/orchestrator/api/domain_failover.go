@@ -61,6 +61,9 @@ func (s *Server) handleSetDomainBackups(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "failed to read backup servers")
 		return
 	}
+	if dom, gErr := s.db.GetDomain(id); gErr == nil && s.refuseTunnelBackups(w, dom, req.ServerIDs) {
+		return
+	}
 	removed, err := s.db.SetDomainBackups(id, req.ServerIDs, time.Now().UTC())
 	switch {
 	case errors.Is(err, db.ErrDomainNotFound):

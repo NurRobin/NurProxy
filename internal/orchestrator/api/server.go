@@ -159,6 +159,12 @@ type Server struct {
 	live liveStore
 	// backends follows the agents' backend checks to audit outages.
 	backends backendWatch
+	// tunnelWatch follows tunnel edges' connector reports to audit outages
+	// (tunnel_down / tunnel_recovered).
+	tunnelWatch tunnelWatchState
+	// tunnels is the reconciler's tunnel side (SetTunnelReconciler); nil
+	// when not wired.
+	tunnels TunnelReconciler
 	// offlineStarts holds the agents' latest offline start reports.
 	offlineStarts offlineStarts
 	// adoptionWaits wakes an agent's status long-poll when it is adopted,
@@ -367,6 +373,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/tunnel-providers/{id}", s.requireAuth(s.handleUpdateTunnelProvider))
 	s.mux.HandleFunc("DELETE /api/v1/tunnel-providers/{id}", s.requireAuth(s.handleDeleteTunnelProvider))
 	s.mux.HandleFunc("POST /api/v1/tunnel-providers/{id}/test", s.requireAuth(s.handleTestExistingTunnelProvider))
+	// An agent's tunnel: make it a tunnel edge, show the tunnel, switch back.
+	s.mux.HandleFunc("GET /api/v1/agents/{id}/tunnel", s.requireAuth(s.handleGetAgentTunnel))
+	s.mux.HandleFunc("PUT /api/v1/agents/{id}/tunnel", s.requireAuth(s.handlePutAgentTunnel))
+	s.mux.HandleFunc("DELETE /api/v1/agents/{id}/tunnel", s.requireAuth(s.handleDeleteAgentTunnel))
 
 	// Server discovery sources (#25)
 	s.mux.HandleFunc("GET /api/v1/discovery/types", s.requireAuth(s.handleListDiscoveryTypes))

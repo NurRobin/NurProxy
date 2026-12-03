@@ -136,11 +136,12 @@ func (r *Reconciler) renamedAnchorStillNeeded(ctx context.Context, c *db.AgentAn
 	// The agent must have its own anchor of this family at its current name
 	// first, or names that CNAME to it would stop resolving. A family the agent
 	// no longer reports an address for will never get one; don't wait for it.
+	// A tunnel edge never gets an anchor again.
 	ip, current := agent.PublicIP, agent.DNSRecordID
 	if c.RecordType == "AAAA" {
 		ip, current = agent.PublicIP6, agent.DNSRecordID6
 	}
-	if ip != "" && agent.AnchorFamilies.Publishes(c.RecordType) && (current == "" || current == c.RecordID) {
+	if agent.DNSMode != models.DNSModeTunnel && ip != "" && agent.AnchorFamilies.Publishes(c.RecordType) && (current == "" || current == c.RecordID) {
 		return "agent has no " + c.RecordType + " record at " + agent.FQDN + " yet"
 	}
 

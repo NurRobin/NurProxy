@@ -522,6 +522,7 @@ func normalizeFailure(msg string) string {
 // state backs off; a resync the agent started asking for after the failure
 // does not wait for the backoff.
 func (r *Reconciler) NoteAgentSync(agentID string, rep models.AgentSyncReport) {
+	r.noteTunnelFeatures(agentID, rep.Features)
 	now := r.clock()
 	revisions := slices.Contains(rep.Features, models.AgentFeatureDesiredRevision)
 	var push bool

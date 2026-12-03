@@ -156,9 +156,7 @@ func buildDesired(agent *models.Agent, snap *db.AgentPushSnapshot, now time.Time
 			}
 		}
 
-		if !servesClientIP(agent) {
-			intent.ClientIP = nil
-		}
+		ApplyAgentClientIP(agent, &intent)
 
 		if !intent.IsRaw() && servesErrorPages(agent) {
 			if page := pages.pick(dom, fqdn); page != nil {
@@ -218,14 +216,6 @@ func buildDesired(agent *models.Agent, snap *db.AgentPushSnapshot, now time.Time
 // whole apply over an unknown field.
 func servesErrorPages(agent *models.Agent) bool {
 	return agent != nil && agent.ProxyCapabilities != nil && agent.ProxyCapabilities.ErrorPage
-}
-
-// servesClientIP reports whether agent announced that it renders
-// Route.ClientIP. Any other agent never gets the field: its root helper
-// decodes strictly, and its proxy might not have the module (nginx realip,
-// Caddy before 2.7), so its routes keep the TCP peer.
-func servesClientIP(agent *models.Agent) bool {
-	return agent != nil && agent.ProxyCapabilities != nil && agent.ProxyCapabilities.ClientIPHeader
 }
 
 // applyDesiredWrites stores what buildDesired found out of date. Failures are

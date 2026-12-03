@@ -104,6 +104,17 @@ type Reconciler struct {
 	// agent had a chance to heartbeat yet.
 	startedAt time.Time
 
+	// tunnelDryRun routes every tunnel provider call through the in-memory
+	// sandbox (SetDryRunTunnel).
+	tunnelDryRun bool
+	// agentTunnelLocks holds one *sync.Mutex per agent id (agentTunnelLock).
+	agentTunnelLocks sync.Map
+	// tunnels is what is remembered about tunnel edges (tunnel.go).
+	tunnels tunnelTracker
+	// tunnelAsync runs a send a heartbeat triggered; nil starts a goroutine.
+	// Tests run it inline.
+	tunnelAsync func(func())
+
 	// pushes coalesces stream pushes per agent while the loop runs.
 	pushes *pushScheduler
 	// sync tracks which desired state each agent runs (pushgate.go).
@@ -611,7 +622,21 @@ func (r *Reconciler) RunOnce(ctx context.Context) error {
 		}
 	}
 
+	// Tunnel edges: their tunnels must exist before their domains' records
+	// point at them (tunnel.go).
+	if err := r.reconcileTunnels(ctx); err != nil {
+		log.Printf("reconciler: tunnel phase failed: %v", err)
+		failed++
+	}
+
 	r.runDomainDNSPhases(ctx)
+
+	// Tunnels of agents that left tunnel mode go once their domains' records
+	// point back at the anchor.
+	if err := r.removeLeftTunnels(ctx); err != nil {
+		log.Printf("reconciler: tunnel removal phase failed: %v", err)
+		failed++
+	}
 
 	if err := r.reconcileAgentDNS(ctx); err != nil {
 		log.Printf("reconciler: agent DNS phase failed: %v", err)
@@ -1055,7 +1080,27 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 	agent := target.agent
 	ttl := dnsProvider.Info().ClampTTL(domainTTL(target.failover))
 
+	// A tunnel edge's domains point at its tunnel instead of its anchor.
+	tun, tErr := r.tunnelDNSTarget(target)
+	if tErr != nil {
+		r.failDomainDNS(dom, fmt.Sprintf("DNS record for %s not created: %v", fqdn, tErr), "")
+		return
+	}
+	if tun.wait != "" {
+		log.Printf("reconciler: not writing the DNS record for %s yet: %s", fqdn, tun.wait)
+		return
+	}
 	expectedTarget := agent.FQDN
+	if tun.target != "" {
+		if tun.proxied && !dnsProvider.Info().SupportsProxied {
+			r.failDomainDNS(dom, fmt.Sprintf("DNS record for %s not created: the tunnel needs a proxied record, which DNS provider %s of zone %s cannot write", fqdn, prov.Type, zone.Name), "")
+			return
+		}
+		expectedTarget, ttl = tun.target, 0
+		if tun.proxied {
+			dom = withProxied(dom)
+		}
+	}
 	if expectedTarget == "" {
 		r.failDomainDNS(dom, fmt.Sprintf("DNS record for %s not created: agent %s has no FQDN to point the CNAME at", fqdn, agent.ID), "")
 		return
@@ -1433,6 +1478,10 @@ func (r *Reconciler) reconcileAgentDNSByID(ctx context.Context, agentID string) 
 // DNS lock.
 func (r *Reconciler) reconcileOneAgentDNS(ctx context.Context, a *models.Agent) {
 	if a.Status != models.AgentStatusAdopted && a.Status != models.AgentStatusOffline {
+		return
+	}
+	if a.DNSMode == models.DNSModeTunnel {
+		r.releaseAnchorsForTunnel(a)
 		return
 	}
 	wantA := a.PublicIP != "" && a.AnchorFamilies.Publishes("A")
@@ -2065,7 +2114,19 @@ func (r *Reconciler) finalizePendingParentDeletions() {
 		case "server":
 			delErr = r.db.DeleteServer(p.EntityID)
 		case "agent":
+			// Its tunnel goes first: the row restricts the delete, and a
+			// tunnel left at the provider keeps its connector token working.
+			ctx, cancel := context.WithTimeout(context.Background(), tunnelOpTimeout)
+			tErr := r.RemoveAgentTunnel(ctx, p.EntityID)
+			cancel()
+			if tErr != nil {
+				log.Printf("reconciler: cascade delete of agent %s waits for its tunnel: %v", p.EntityID, tErr)
+				continue
+			}
 			delErr = r.db.DeleteAgent(p.EntityID)
+			if delErr == nil {
+				r.ForgetTunnelAgent(p.EntityID)
+			}
 		case "zone":
 			delErr = r.db.DeleteZone(p.EntityID)
 		}
