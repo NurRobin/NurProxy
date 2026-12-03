@@ -52,6 +52,9 @@ const anchorCleanupWarnEvery = time.Hour
 // removed only once the delete succeeded or the record is already gone, so any
 // other failure is retried next cycle (same rule as domain teardown).
 //
+// Records released because the agent stopped publishing their family keep
+// the agent's name and are deleted at once.
+//
 // A record released by a rename (or created for a name the agent already left)
 // is only deleted once nothing NurProxy can see still depends on it: the grace
 // period has passed, the agent has its new anchor of that type, and no domain
@@ -87,7 +90,7 @@ func (r *Reconciler) reconcileAgentAnchorCleanups(ctx context.Context) error {
 			r.removeAnchorCleanup(c)
 			continue
 		}
-		if c.Reason != "delete" {
+		if c.Reason != "delete" && c.Reason != db.AnchorReleaseFamily && c.Reason != db.AnchorReleaseAddressGone {
 			if wait := r.renamedAnchorStillNeeded(ctx, c, agentsByID[c.AgentID], now, stillTargeted); wait != "" {
 				log.Printf("reconciler: keeping old %s record %s at %s for agent %s: %s", c.RecordType, c.RecordID, c.FQDN, c.AgentID, wait)
 				continue
@@ -137,7 +140,7 @@ func (r *Reconciler) renamedAnchorStillNeeded(ctx context.Context, c *db.AgentAn
 	if c.RecordType == "AAAA" {
 		ip, current = agent.PublicIP6, agent.DNSRecordID6
 	}
-	if ip != "" && (current == "" || current == c.RecordID) {
+	if ip != "" && agent.AnchorFamilies.Publishes(c.RecordType) && (current == "" || current == c.RecordID) {
 		return "agent has no " + c.RecordType + " record at " + agent.FQDN + " yet"
 	}
 
@@ -240,6 +243,51 @@ func (r *Reconciler) removeAnchorCleanup(c *db.AgentAnchorCleanup) {
 	if err := r.db.RemoveAgentAnchorCleanup(c.ID); err != nil {
 		log.Printf("reconciler: %v", err)
 	}
+}
+
+// releaseAnchorFamily queues the agent's stored record of recordType for
+// cleanup because the agent no longer publishes it: its anchor families
+// exclude the family, or the address is gone. A gone address only releases
+// the record in DDNS mode; a static anchor is never changed by itself.
+// Callers hold the agent's DNS lock.
+func (r *Reconciler) releaseAnchorFamily(a *models.Agent, recordType string) {
+	recordID, ip := a.DNSRecordID, a.PublicIP
+	if recordType == "AAAA" {
+		recordID, ip = a.DNSRecordID6, a.PublicIP6
+	}
+	if recordID == "" {
+		return
+	}
+	reason, why := db.AnchorReleaseFamily, "anchor families are "+string(a.AnchorFamilies)
+	if a.AnchorFamilies.Publishes(recordType) {
+		if ip != "" || a.DNSMode != models.DNSModeDDNS {
+			return
+		}
+		reason, why = db.AnchorReleaseAddressGone, "the agent reports no "+familyWord(recordType)+" address any more"
+	}
+	ok, err := r.db.ReleaseAgentAnchorRecord(a.ID, a.FQDN, recordType, recordID, reason)
+	if err != nil {
+		log.Printf("reconciler: releasing %s record %s of agent %s: %v", recordType, recordID, a.ID, err)
+		return
+	}
+	if !ok {
+		return
+	}
+	if recordType == "AAAA" {
+		a.DNSRecordID6, a.DNSRecordOwned6, a.DNSRecordZoneID6 = "", false, ""
+	} else {
+		a.DNSRecordID, a.DNSRecordOwned, a.DNSRecordZoneID = "", false, ""
+	}
+	r.auditDNS("agent", a.ID, anchorAction(recordType, "released"),
+		fmt.Sprintf("%s record %s at %s released: %s", recordType, recordID, a.FQDN, why))
+}
+
+// familyWord names the address family of an anchor record type.
+func familyWord(recordType string) string {
+	if recordType == "AAAA" {
+		return "IPv6"
+	}
+	return "IPv4"
 }
 
 // anchorAction builds the audit action for an anchor record, matching the

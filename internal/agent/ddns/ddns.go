@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -64,6 +66,9 @@ type Heartbeat struct {
 	// touches these.
 	ip4, ip6     string
 	ip4At, ip6At time.Time
+	// ip4State and ip6State are the models.IPState* outcome of the last
+	// lookup of each family, reported as ip_state.
+	ip4State, ip6State string
 	// forgetIPs makes the next beat look the addresses up again (Refresh).
 	forgetIPs atomic.Bool
 	// ipRefreshEvery replaces ipRefresh while the orchestrator asks for a
@@ -183,6 +188,10 @@ type heartbeatPayload struct {
 	// can close a stream nobody reads and tell the agent about one it does
 	// not hold.
 	Stream *models.AgentStreamReport `json:"stream,omitempty"`
+	// IPState says per family whether the last address lookup found one,
+	// found that the host has none, or failed. The orchestrator forgets a
+	// stored address only after several "none" in a row.
+	IPState *models.PublicIPState `json:"ip_state,omitempty"`
 }
 
 // SyncReport is the agent's desired-state revision report for one beat.
@@ -241,7 +250,7 @@ func (h *Heartbeat) publicIPs(ctx context.Context) (string, string) {
 			log.Printf("Heartbeat: failed to detect public IP: %v", err)
 			ip = ""
 		}
-		h.ip4, h.ip4At = ip, now
+		h.ip4, h.ip4At, h.ip4State = ip, now, lookupState(err)
 	}
 	retry := refresh
 	if h.ip6 == "" {
@@ -252,9 +261,34 @@ func (h *Heartbeat) publicIPs(ctx context.Context) (string, string) {
 		if err != nil {
 			ip6 = ""
 		}
-		h.ip6, h.ip6At = ip6, now
+		h.ip6, h.ip6At, h.ip6State = ip6, now, lookupState(err)
 	}
 	return h.ip4, h.ip6
+}
+
+// ipState is the outcome of the last lookups, nil before the first one.
+func (h *Heartbeat) ipState() *models.PublicIPState {
+	if h.ip4State == "" && h.ip6State == "" {
+		return nil
+	}
+	return &models.PublicIPState{V4: h.ip4State, V6: h.ip6State}
+}
+
+// ErrNoAddress is returned by an address lookup when the host has no address
+// of the family at all, as opposed to a lookup that failed. The orchestrator
+// forgets a stored address only after several of these in a row.
+var ErrNoAddress = errors.New("host has no address of this family")
+
+// lookupState maps a lookup result to its models.IPState* value.
+func lookupState(err error) string {
+	switch {
+	case err == nil:
+		return models.IPStateOK
+	case errors.Is(err, ErrNoAddress):
+		return models.IPStateNone
+	default:
+		return models.IPStateError
+	}
 }
 
 // SetIPLookup replaces the public IPv4 and IPv6 lookups (the dry-run
@@ -497,6 +531,7 @@ func (h *Heartbeat) sendHeartbeat(ctx context.Context) {
 		ArtifactChecksums:  checksums,
 		RecoveryCapability: recoveryCapability,
 		Features:           h.features,
+		IPState:            h.ipState(),
 	}
 	if h.probesFn != nil {
 		if probes := h.probesFn(); probes != nil {
@@ -634,15 +669,61 @@ var defaultServices6 = []string{
 }
 
 // DetectPublicIP tries multiple services to determine the agent's public IPv4.
+// When all fail and the host has no IPv4 address at all, the error wraps
+// ErrNoAddress.
 func DetectPublicIP(ctx context.Context) (string, error) {
-	return detectPublicIPFromServices(ctx, defaultServices, wantIPv4)
+	ip, err := detectPublicIPFromServices(ctx, defaultServices, wantIPv4)
+	if err != nil && !hostHasAddress(wantIPv4) {
+		return "", fmt.Errorf("%w: %v", ErrNoAddress, err)
+	}
+	return ip, err
 }
 
 // DetectPublicIP6 tries IPv6-only services to determine the agent's public
 // IPv6. It returns an error (not a v4 fallback) when the host has no routable
-// IPv6, so the caller simply omits the AAAA update.
+// IPv6, so the caller simply omits the AAAA update; the error wraps
+// ErrNoAddress when no interface has a global IPv6 address.
 func DetectPublicIP6(ctx context.Context) (string, error) {
-	return detectPublicIPFromServices(ctx, defaultServices6, wantIPv6)
+	ip, err := detectPublicIPFromServices(ctx, defaultServices6, wantIPv6)
+	if err != nil && !hostHasAddress(wantIPv6) {
+		return "", fmt.Errorf("%w: %v", ErrNoAddress, err)
+	}
+	return ip, err
+}
+
+// hostHasAddress reports whether any interface of the host has an address of
+// the family that could reach the internet: for IPv4 any non-loopback,
+// non-link-local address (NAT may hide it), for IPv6 a global unicast address
+// outside fc00::/7. A host whose interfaces cannot be read counts as having
+// one, so a lookup failure there is never taken for a missing address.
+var hostHasAddress = func(family ipFamily) bool {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return true
+	}
+	for _, a := range addrs {
+		prefix, err := netip.ParsePrefix(a.String())
+		if err != nil {
+			continue
+		}
+		if addrCounts(prefix.Addr(), family) {
+			return true
+		}
+	}
+	return false
+}
+
+// addrCounts reports whether addr is an address of family that hostHasAddress
+// counts.
+func addrCounts(addr netip.Addr, family ipFamily) bool {
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() {
+		return false
+	}
+	if family == wantIPv6 {
+		return addr.Is6() && !addr.IsPrivate()
+	}
+	return addr.Is4()
 }
 
 type ipFamily int

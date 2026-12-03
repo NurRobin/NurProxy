@@ -118,6 +118,9 @@ type Server struct {
 	// ipRefreshPeers holds, per DDNS agent, the public peer address its
 	// last heartbeat came from (ddnsAddressCheck).
 	ipRefreshPeers sync.Map
+	// ipGone counts, per agent, the heartbeats in a row that reported an
+	// address family as gone.
+	ipGone ipGoneCounter
 
 	// tokenBackfilled guards the once-per-agent encrypted-token backfill in
 	// requireAgentAuth (see backfillAgentToken).

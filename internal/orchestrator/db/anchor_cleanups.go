@@ -26,11 +26,24 @@ type AgentAnchorCleanup struct {
 	ZoneID         string
 	ProviderID     string
 	ZoneExternalID string
-	Reason         string // "rename", "delete" or "stale"
-	Attempts       int
-	LastError      string
-	CreatedAt      time.Time
+	// Reason is "rename", "delete", "stale", or, for a family the agent no
+	// longer publishes, AnchorReleaseFamily or AnchorReleaseAddressGone.
+	Reason    string
+	Attempts  int
+	LastError string
+	CreatedAt time.Time
 }
+
+// Reasons for releasing a single anchor family (ReleaseAgentAnchorRecord).
+// Records released for them are deleted at once: the agent keeps its name,
+// so nothing has to move first.
+const (
+	// AnchorReleaseFamily: the operator deselected the family.
+	AnchorReleaseFamily = "family"
+	// AnchorReleaseAddressGone: the agent reported that it has no address of
+	// the family any more.
+	AnchorReleaseAddressGone = "address_gone"
+)
 
 // anchorColumns maps an address record type to its agent columns.
 func anchorColumns(recordType string) (idCol, ownedCol, zoneCol string, err error) {
@@ -119,6 +132,54 @@ func (d *DB) SetAgentAnchorRecord(agentID, fqdn, recordType, recordID, zoneID st
 		return false, fmt.Errorf("committing anchor update: %w", err)
 	}
 	return owned, nil
+}
+
+// ReleaseAgentAnchorRecord moves one anchor record of the agent (A or AAAA)
+// into agent_anchor_cleanups and clears its columns, because the agent no
+// longer publishes that family: the operator deselected it, or the agent
+// reported that the address is gone. reason is stored on the cleanup row.
+//
+// It only acts when the agent still has fqdn and recordID stored for the
+// family, so a rename or a newer record stored meanwhile is left alone; ok
+// reports whether the record was released.
+func (d *DB) ReleaseAgentAnchorRecord(agentID, fqdn, recordType, recordID, reason string) (ok bool, err error) {
+	idCol, ownedCol, zoneCol, err := anchorColumns(recordType)
+	if err != nil {
+		return false, err
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return false, fmt.Errorf("beginning anchor release: %w", err)
+	}
+	defer tx.Rollback()
+
+	var curFQDN, curID, zoneID string
+	var owned int
+	qErr := tx.QueryRow(`SELECT fqdn, `+idCol+`, `+ownedCol+`, `+zoneCol+` FROM agents WHERE id = ?`, agentID).
+		Scan(&curFQDN, &curID, &owned, &zoneID)
+	if errors.Is(qErr, sql.ErrNoRows) {
+		return false, nil
+	}
+	if qErr != nil {
+		return false, fmt.Errorf("reading agent %s record: %w", recordType, qErr)
+	}
+	if curFQDN != fqdn || curID != recordID || recordID == "" {
+		return false, nil
+	}
+	if err := queueAnchorCleanupTx(tx, AgentAnchorCleanup{
+		AgentID: agentID, FQDN: fqdn, RecordType: recordType, RecordID: recordID,
+		Owned: owned != 0, ZoneID: zoneID, Reason: reason,
+	}); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`UPDATE agents SET `+idCol+` = '', `+ownedCol+` = 0, `+zoneCol+` = '', updated_at = ? WHERE id = ?`,
+		time.Now().UTC().Format(time.RFC3339), agentID); err != nil {
+		return false, fmt.Errorf("clearing agent %s record: %w", recordType, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("committing anchor release: %w", err)
+	}
+	return true, nil
 }
 
 // releaseAgentAnchorsTx moves the agent's current A/AAAA anchor records into
