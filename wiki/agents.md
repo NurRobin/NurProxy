@@ -41,6 +41,21 @@ to reach the agent — only the agent needs outbound access to the orchestrator,
 agents work behind NAT and firewalls. Liveness is judged by the agent's heartbeats,
 not by reaching it inbound.
 
+## Reachability from outside
+
+Whether visitors can reach an edge on 80 and 443 is checked from outside, per
+address family. Another agent does it when one sits in a different network
+(another public IPv4 address, another IPv6 /64); otherwise the orchestrator
+does. The result names where it was checked from. A peer's view also counts
+when the orchestrator runs in the edge's own network or behind a reverse
+proxy, where its own check says little.
+
+An agent checks other agents only when the orchestrator asks, only the address
+the orchestrator names and only if it is public, only on 80 and 443, with one
+short request per port and no redirects, at most two checks at once and six per
+minute. To keep an agent out of this, set `no_reach_prober: true` in
+`agent.yaml` (or `NP_NO_REACH_PROBER=true`) and restart it.
+
 ## Health and errors
 
 An agent reports its own health on every heartbeat. If something is wrong but the

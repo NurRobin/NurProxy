@@ -87,7 +87,11 @@ NP_DRY_RUN=true NP_DRY_RUN_REACH=v4:down,v6:up ./nurproxy-agent ...
                                            # dials no address outside loopback and takes this
                                            # simulated outcome per family (up, down, refused,
                                            # timeout, foreign); a reported 127.0.0.1 is really
-                                           # dialed on the agent's -caddy-http/https-port
+                                           # dialed on the agent's -caddy-http/https-port.
+                                           # Every dry agent also checks other agents as a
+                                           # peer (reach_prober): it dials only loopback and
+                                           # passes the simulation on for any other target;
+                                           # NP_NO_REACH_PROBER=true keeps an agent out of it
 ```
 Provider setup (validate + list-zones) is mocked too, so a Cloudflare provider
 created with a dummy token works end-to-end.
