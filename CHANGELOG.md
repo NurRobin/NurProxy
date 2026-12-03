@@ -427,6 +427,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Cloudflare-proxied domains now see the real visitor. Until now IP allow and
+  block lists, the rate limit, the access log and the `X-Real-IP` /
+  `X-Forwarded-For` sent to the server used the connection's address, which
+  behind the orange cloud is always a Cloudflare edge: blocking an attacker
+  did nothing, and fail2ban or app login limits on the server banned
+  Cloudflare. For a domain set to *Proxied* the proxy now takes the address
+  from `CF-Connecting-IP`, but only from Cloudflare's published networks;
+  anyone else's header is ignored. Domains set to *DNS only* or *Not set*
+  render exactly as before. Needs a new agent with built-in Caddy 2.7+, nginx
+  with the realip module or Apache with `mod_remoteip` (without the module
+  Apache keeps the old behavior and the domain shows a warning); older agents
+  keep the old behavior. The same mechanism trusts a local tunnel connector
+  (loopback) for tunnel edges.
 - Upgrading the agent package no longer prints "Finish setup with: sudo
   nurproxy-agent setup" for an agent that is already set up. It prints
   "nurproxy-agent upgraded to <version>, service restarted." instead; the
