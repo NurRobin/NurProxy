@@ -48,7 +48,9 @@ type Heartbeat struct {
 	streamFn             func() models.AgentStreamReport
 	streamStaleFn        func(id string)
 	features             []string
-	onSuccess            func()
+	onSuccess            []func()
+	offlineStartFn       func() *models.OfflineStart
+	offlineDeliveredFn   func(*models.OfflineStart)
 	kick                 chan struct{}
 	client               *http.Client
 	// lastSent is the address pair of the last logged successful heartbeat;
@@ -192,6 +194,9 @@ type heartbeatPayload struct {
 	// found that the host has none, or failed. The orchestrator forgets a
 	// stored address only after several "none" in a row.
 	IPState *models.PublicIPState `json:"ip_state,omitempty"`
+	// OfflineStart reports, until a beat carrying it is accepted, that the
+	// agent started from its stored state without reaching the orchestrator.
+	OfflineStart *models.OfflineStart `json:"offline_start,omitempty"`
 }
 
 // SyncReport is the agent's desired-state revision report for one beat.
@@ -386,10 +391,19 @@ func (h *Heartbeat) SetFeatures(features ...string) {
 	h.features = features
 }
 
-// SetOnSuccess registers a callback run after every heartbeat the orchestrator
-// accepted: proof that this process reaches its orchestrator.
+// SetOnSuccess adds a callback run after every heartbeat the orchestrator
+// accepted: proof that this process reaches its orchestrator. Callbacks run
+// in the order they were added.
 func (h *Heartbeat) SetOnSuccess(fn func()) {
-	h.onSuccess = fn
+	h.onSuccess = append(h.onSuccess, fn)
+}
+
+// SetOfflineStartFn supplies the offline_start report for each beat (nil
+// when there is none) and delivered, called with the report once a beat that
+// carried it was accepted.
+func (h *Heartbeat) SetOfflineStartFn(fn func() *models.OfflineStart, delivered func(*models.OfflineStart)) {
+	h.offlineStartFn = fn
+	h.offlineDeliveredFn = delivered
 }
 
 func (h *Heartbeat) Start(ctx context.Context) {
@@ -549,6 +563,9 @@ func (h *Heartbeat) sendHeartbeat(ctx context.Context) {
 		st := h.streamFn()
 		payload.Stream = &st
 	}
+	if h.offlineStartFn != nil {
+		payload.OfflineStart = h.offlineStartFn()
+	}
 
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -584,8 +601,11 @@ func (h *Heartbeat) sendHeartbeat(ctx context.Context) {
 	if capabilities != nil {
 		h.capabilitiesSent.accepted(capabilitiesSum, now)
 	}
-	if h.onSuccess != nil {
-		h.onSuccess()
+	for _, fn := range h.onSuccess {
+		fn()
+	}
+	if payload.OfflineStart != nil && h.offlineDeliveredFn != nil {
+		h.offlineDeliveredFn(payload.OfflineStart)
 	}
 	var response struct {
 		SafeAutoRepairEffective *bool `json:"safe_auto_repair_effective"`

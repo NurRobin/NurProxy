@@ -485,3 +485,37 @@ func TestWaitForAdoption_returnsOnCancel(t *testing.T) {
 		})
 	}
 }
+
+// OnPending runs for every "pending" answer and never for an error or the
+// adopted answer.
+func TestWaitForAdoption_onPending(t *testing.T) {
+	statuses := []int{http.StatusServiceUnavailable, 0, 0, http.StatusOK}
+	var reqs atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := min(int(reqs.Add(1))-1, len(statuses)-1)
+		switch statuses[n] {
+		case http.StatusServiceUnavailable:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case http.StatusOK:
+			_ = json.NewEncoder(w).Encode(statusResponse{Status: "adopted"})
+		default:
+			_ = json.NewEncoder(w).Encode(statusResponse{Status: "pending"})
+		}
+	}))
+	defer srv.Close()
+	m, err := New(srv.URL, "edge.example.com", t.TempDir(), 8780)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.pollInterval = 5 * time.Millisecond
+	var pending atomic.Int32
+	m.OnPending(func() { pending.Add(1) })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := m.WaitForAdoption(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := pending.Load(); got != 2 {
+		t.Errorf("OnPending ran %d times, want 2", got)
+	}
+}

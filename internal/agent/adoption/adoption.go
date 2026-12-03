@@ -54,6 +54,9 @@ type Manager struct {
 	// adopted is set once WaitForAdoption saw the agent adopted; the late
 	// address report is then left to the regular heartbeat.
 	adopted atomic.Bool
+	// onPending is called each time the orchestrator answers that the agent
+	// is pending (WaitForAdoption). Nil ignores it.
+	onPending func()
 
 	// lastRegister is when Register last ran (successful or not), and
 	// registerRetry the wait before WaitForAdoption may register again after
@@ -161,6 +164,13 @@ func New(orchestratorURL, fqdn, dataDir string, apiPort int) (*Manager, error) {
 	m.agentID = agentID
 
 	return m, nil
+}
+
+// OnPending sets fn to run each time WaitForAdoption hears from the
+// orchestrator that this agent is pending, i.e. not adopted. An agent that
+// started from its stored state takes that as the end of its adoption.
+func (m *Manager) OnPending(fn func()) {
+	m.onPending = fn
 }
 
 // SetVersion records the agent build version sent during registration.
@@ -421,6 +431,9 @@ func (m *Manager) WaitForAdoption(ctx context.Context) error {
 			log.Printf("Agent adopted (status: %s)", status)
 			return nil
 		case err == nil:
+			if m.onPending != nil {
+				m.onPending()
+			}
 			if !logged {
 				log.Printf("Waiting for adoption... (agent ID: %s)", m.agentID)
 				logged = true
