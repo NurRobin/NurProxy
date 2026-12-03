@@ -62,6 +62,7 @@ func (d *DB) AssignAgentTunnel(agentID, providerID string) (*models.AgentTunnel,
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("committing tunnel assignment: %w", err)
 	}
+	d.agentChanged(agentID)
 	return d.GetAgentTunnel(agentID)
 }
 
@@ -77,6 +78,7 @@ func (d *DB) SetAgentDNSMode(agentID string, mode models.DNSMode) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("agent not found: %s", agentID)
 	}
+	d.agentChanged(agentID)
 	return nil
 }
 
@@ -191,6 +193,9 @@ func (d *DB) RestoreTunnelAnchors(agentID string) (int, error) {
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("committing anchor restore: %w", err)
+	}
+	if restored > 0 {
+		d.agentChanged(agentID)
 	}
 	return restored, nil
 }

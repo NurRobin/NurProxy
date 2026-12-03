@@ -17,6 +17,7 @@ import (
 	"github.com/NurRobin/NurProxy/internal/orchestrator/agenthub"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
+	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 	"github.com/NurRobin/NurProxy/internal/tunnel"
 	tunneldry "github.com/NurRobin/NurProxy/internal/tunnel/dryrun"
 )
@@ -473,6 +474,10 @@ func (r *Reconciler) TunnelModeEntered(agentID string) {
 	r.ensureAgentTunnelByID(ctx, agentID)
 	r.reconcileAgentDomainsDNS(ctx, agentID)
 	r.reconcileAgentDNSByID(ctx, agentID)
+	// The routes' client IP source changes with the mode.
+	if err := r.PushAgentRoutes(agentID); err != nil {
+		log.Printf("reconciler: pushing agent %s after it became a tunnel edge: %v", agentID, err)
+	}
 }
 
 // TunnelModeLeft runs, right after an agent stopped being a tunnel edge, the
@@ -485,6 +490,9 @@ func (r *Reconciler) TunnelModeLeft(agentID string) {
 	r.reconcileAgentDomainsDNS(ctx, agentID)
 	if err := r.RemoveAgentTunnel(ctx, agentID); err != nil {
 		log.Printf("reconciler: removing the tunnel of agent %s, retrying next cycle: %v", agentID, err)
+	}
+	if err := r.PushAgentRoutes(agentID); err != nil {
+		log.Printf("reconciler: pushing agent %s after it left tunnel mode: %v", agentID, err)
 	}
 }
 
@@ -750,5 +758,23 @@ func (r *Reconciler) sendTunnelAssignmentLocked(agentID string, force bool) {
 		log.Printf("reconciler: told agent %s to run no tunnel connector", agentID)
 	} else {
 		log.Printf("reconciler: sent tunnel %s (%s) to agent %s", a.TunnelID, a.Type, agentID)
+	}
+}
+
+// ApplyAgentClientIP sets route.ClientIP for the agent that serves it. Every
+// request a tunnel edge serves arrives from its local connector, so all its
+// generated routes trust the visitor header from loopback only
+// (ClientIPSourceTunnel), whatever the domain's proxy setting; a proxied
+// domain elsewhere keeps the Cloudflare source caddygen gave it. One source
+// per agent also keeps Caddy's per-server trusted proxies unmixed. An agent
+// without the client_ip_header capability gets no ClientIP at all: its root
+// helper decodes strictly. Raw routes are left alone.
+func ApplyAgentClientIP(agent *models.Agent, route *proxymodel.Route) {
+	if agent == nil || agent.ProxyCapabilities == nil || !agent.ProxyCapabilities.ClientIPHeader {
+		route.ClientIP = nil
+		return
+	}
+	if agent.DNSMode == models.DNSModeTunnel && !route.IsRaw() {
+		route.ClientIP = &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceTunnel}
 	}
 }

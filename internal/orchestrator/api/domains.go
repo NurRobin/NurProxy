@@ -19,6 +19,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/reconciler"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/tls"
 	"github.com/NurRobin/NurProxy/internal/shared/apachegen"
 	"github.com/NurRobin/NurProxy/internal/shared/caddygen"
@@ -1087,9 +1088,7 @@ func (s *Server) renderDomainPreview(dom *models.Domain, srv *models.Server, fqd
 		return s.backendForDomain(srv), nil, err
 	}
 	route := caddygen.ConfigFromDomain(*dom, fqdn, srv.Address, routeAddrs)
-	if !s.serverRendersClientIP(srv) {
-		route.ClientIP = nil
-	}
+	s.applyServerClientIP(srv, &route)
 	backend = s.backendForDomain(srv)
 	certPath, keyPath := previewCertPaths(fqdn)
 
@@ -1115,15 +1114,15 @@ func (s *Server) renderDomainPreview(dom *models.Domain, srv *models.Server, fqd
 	}
 }
 
-// serverRendersClientIP reports whether the agent of srv renders
-// Route.ClientIP, mirroring the reconciler: the preview and the pushed route
-// leave it out for the same agents.
-func (s *Server) serverRendersClientIP(srv *models.Server) bool {
+// applyServerClientIP sets route.ClientIP for the agent of srv exactly as the
+// reconciler does (reconciler.ApplyAgentClientIP), so the preview and the
+// pushed route agree.
+func (s *Server) applyServerClientIP(srv *models.Server, route *proxymodel.Route) {
 	agent, err := s.db.GetAgent(srv.AgentID)
 	if err != nil {
-		return false
+		agent = nil
 	}
-	return agent.ProxyCapabilities != nil && agent.ProxyCapabilities.ClientIPHeader
+	reconciler.ApplyAgentClientIP(agent, route)
 }
 
 // backendForDomain reports the proxy backend the domain's serving agent renders

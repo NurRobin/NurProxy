@@ -179,6 +179,7 @@ func (d *DB) UpsertAgentTunnel(t *models.AgentTunnel) error {
 		t.Status, t.StatusDetail, t.Connections, statusAt, t.CreatedAt.Format(time.RFC3339)); err != nil {
 		return fmt.Errorf("storing agent tunnel: %w", err)
 	}
+	d.agentChanged(t.AgentID)
 	return nil
 }
 
@@ -194,6 +195,7 @@ func (d *DB) SetAgentTunnelStatus(agentID, status, detail string, connections in
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("%w: %s", ErrAgentTunnelNotFound, agentID)
 	}
+	d.agentChanged(agentID)
 	return nil
 }
 
@@ -260,5 +262,6 @@ func (d *DB) DeleteAgentTunnel(agentID string) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("%w: %s", ErrAgentTunnelNotFound, agentID)
 	}
+	d.agentChanged(agentID)
 	return nil
 }

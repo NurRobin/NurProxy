@@ -13,6 +13,7 @@ import (
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/provider"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
+	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 	"github.com/NurRobin/NurProxy/internal/tunnel"
 	_ "github.com/NurRobin/NurProxy/internal/tunnel/cloudflare" // registers "cloudflare"
 	tunneldry "github.com/NurRobin/NurProxy/internal/tunnel/dryrun"
@@ -465,5 +466,41 @@ func TestTunnelCascadeAgentDelete(t *testing.T) {
 	}
 	if tunneldry.Default().Routes(row.ExternalID) != nil {
 		t.Fatal("tunnel kept at the provider")
+	}
+}
+
+// TestApplyAgentClientIP (AC-766.7): every generated route of a tunnel edge
+// trusts the visitor header from the local connector only, a proxied domain
+// elsewhere keeps the Cloudflare source, and an agent without the capability
+// gets none.
+func TestApplyAgentClientIP(t *testing.T) {
+	capable := &models.ProxyCapabilities{ClientIPHeader: true}
+	cloudflare := &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceCloudflare}
+	tests := []struct {
+		name  string
+		agent *models.Agent
+		route proxymodel.Route
+		want  proxymodel.ClientIPSource // "" = no ClientIP
+	}{
+		{"tunnel edge, unset proxy setting", &models.Agent{DNSMode: models.DNSModeTunnel, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net"}, proxymodel.ClientIPSourceTunnel},
+		{"tunnel edge, proxied domain", &models.Agent{DNSMode: models.DNSModeTunnel, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net", ClientIP: cloudflare}, proxymodel.ClientIPSourceTunnel},
+		{"tunnel edge without capability", &models.Agent{DNSMode: models.DNSModeTunnel}, proxymodel.Route{Host: "a.example.net"}, ""},
+		{"tunnel edge, raw route", &models.Agent{DNSMode: models.DNSModeTunnel, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net", Raw: proxymodel.RawConfig{Backend: "caddy", Content: "{}"}}, ""},
+		{"anchored, proxied", &models.Agent{DNSMode: models.DNSModeStatic, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net", ClientIP: cloudflare}, proxymodel.ClientIPSourceCloudflare},
+		{"anchored, not proxied", &models.Agent{DNSMode: models.DNSModeStatic, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net"}, ""},
+		{"anchored without capability", &models.Agent{DNSMode: models.DNSModeStatic}, proxymodel.Route{Host: "a.example.net", ClientIP: cloudflare}, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			route := tc.route
+			ApplyAgentClientIP(tc.agent, &route)
+			var got proxymodel.ClientIPSource
+			if route.ClientIP != nil {
+				got = route.ClientIP.Source
+			}
+			if got != tc.want {
+				t.Fatalf("source = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
