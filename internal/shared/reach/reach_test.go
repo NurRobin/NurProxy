@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -214,8 +216,53 @@ func TestRunTLSHandshakeFails(t *testing.T) {
 	}
 }
 
+// TestRunAnswerDigest: a peer prober knows only the answer's digest; it
+// still recognizes the answer and hands the body back for the orchestrator
+// to verify, and a wrong body does not pass.
+func TestRunAnswerDigest(t *testing.T) {
+	srv := httptest.NewServer(probeHandler(answer))
+	defer srv.Close()
+	c := loopbackCheck(t, srv, 80)
+	c.Nonce, c.AnswerSHA256 = nonce, AnswerDigest(answer)
+	res := Run(context.Background(), c, (&net.Dialer{}).DialContext)
+	if res.State != models.ReachReachable || res.Body != answer {
+		t.Fatalf("got %+v", res)
+	}
+	c.AnswerSHA256 = AnswerDigest("something else")
+	res = Run(context.Background(), c, (&net.Dialer{}).DialContext)
+	if res.Cause != models.ReachCauseForeign || res.Body != "" {
+		t.Fatalf("wrong digest: got %+v", res)
+	}
+}
+
+// TestRunWithRetry: the second attempt finds the route that the first
+// missed (a route apply cleared it for a moment).
+func TestRunWithRetry(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, answer)
+	}))
+	defer srv.Close()
+	c := loopbackCheck(t, srv, 80)
+	c.Nonce, c.Answer = nonce, answer
+	res := RunWithRetry(context.Background(), c, (&net.Dialer{}).DialContext, 10*time.Millisecond)
+	if res.State != models.ReachReachable || calls.Load() != 2 {
+		t.Fatalf("got %+v after %d calls", res, calls.Load())
+	}
+}
+
 func row(family string, port int, state models.ReachState, cause string) Row {
 	return Row{Family: family, Port: port, Result: Result{State: state, Cause: cause}}
+}
+
+func hairpinRow(family string, port int, state models.ReachState, cause string) Row {
+	r := row(family, port, state, cause)
+	r.Hairpin = true
+	return r
 }
 
 func TestFinalize(t *testing.T) {
@@ -225,6 +272,12 @@ func TestFinalize(t *testing.T) {
 		hairpin bool
 		want    []string
 	}{
+		{"peer v4 refused, orchestrator v6 hairpin success: no DS-Lite from a hairpin row",
+			[]Row{row("v4", 80, models.ReachUnreachable, models.ReachCauseRefused), hairpinRow("v6", 80, models.ReachReachable, models.ReachCauseOK)},
+			false, []string{"unreachable/refused", "reachable/hairpin"}},
+		{"peer v6 open, orchestrator v4 hairpin refused: v4 stays inconclusive",
+			[]Row{hairpinRow("v4", 80, models.ReachUnreachable, models.ReachCauseRefused), row("v6", 80, models.ReachReachable, models.ReachCauseOK)},
+			false, []string{"unknown/hairpin_inconclusive", "reachable/ok"}},
 		{"v4 refused, v6 open: DS-Lite",
 			[]Row{row("v4", 80, models.ReachUnreachable, models.ReachCauseRefused), row("v4", 443, models.ReachUnreachable, models.ReachCauseTimeout), row("v6", 80, models.ReachReachable, models.ReachCauseOK)},
 			false, []string{"unreachable/ds_lite", "unreachable/ds_lite", "reachable/ok"}},
@@ -240,13 +293,19 @@ func TestFinalize(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			out := Finalize(tc.in, tc.hairpin)
+			in := slices.Clone(tc.in)
+			if tc.hairpin {
+				for i := range in {
+					in[i].Hairpin = true
+				}
+			}
+			out := Finalize(in)
 			for i, r := range out {
 				if got := string(r.State) + "/" + r.Cause; got != tc.want[i] {
 					t.Errorf("row %d = %s, want %s", i, got, tc.want[i])
 				}
 			}
-			if strings.Contains(tc.in[0].Cause, "ds_lite") || strings.Contains(tc.in[0].Cause, "hairpin") {
+			if strings.Contains(in[0].Cause, "ds_lite") || strings.Contains(in[0].Cause, "hairpin") {
 				t.Error("Finalize changed its input")
 			}
 		})

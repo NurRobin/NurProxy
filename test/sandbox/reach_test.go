@@ -17,8 +17,8 @@ import (
 
 	"github.com/NurRobin/NurProxy/internal/agent/caddy"
 	"github.com/NurRobin/NurProxy/internal/agent/reachprobe"
-	"github.com/NurRobin/NurProxy/internal/orchestrator/reach"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
+	"github.com/NurRobin/NurProxy/internal/shared/reach"
 )
 
 type reachView struct {
@@ -33,15 +33,73 @@ type reachView struct {
 	} `json:"results"`
 }
 
-// verdicts maps "v4/80" to "state/cause".
-func (v reachView) verdicts() map[string]string {
+// verdicts maps "v4/80" to "state/cause" for the rows checked from vantage.
+func (v reachView) verdicts(vantage string) map[string]string {
 	out := map[string]string{}
 	for _, r := range v.Results {
-		if r.Vantage == models.ReachVantageOrchestrator {
+		if r.Vantage == vantage {
 			out[fmt.Sprintf("%s/%d", r.Family, r.Port)] = r.State + "/" + r.Cause
 		}
 	}
 	return out
+}
+
+// reachSandbox is the dry stack of the reachability tests with helpers to
+// start agents and wait for verdicts.
+type reachSandbox struct {
+	t     *testing.T
+	root  string
+	bin   binaries
+	stack *sandboxStack
+	orch  *orchProcess
+}
+
+func newReachSandbox(t *testing.T) *reachSandbox {
+	t.Helper()
+	bin := buildBinaries(t, repoRoot(t))
+	root := t.TempDir()
+	stack, orch := startDryOrchestratorEnv(t, bin, root)
+	return &reachSandbox{t: t, root: root, bin: bin, stack: stack, orch: orch}
+}
+
+func (rs *reachSandbox) startAgent(fqdn, ipContent string, extraArgs []string, env ...string) *process {
+	t := rs.t
+	t.Helper()
+	ipFile := filepath.Join(rs.root, fqdn+".ip")
+	if err := os.WriteFile(ipFile, []byte(ipContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := append([]string{
+		"-dry-run", "-orchestrator", rs.stack.base, "-fqdn", fqdn,
+		"-api-port", fmt.Sprint(freePort(t)), "-data-dir", filepath.Join(rs.root, fqdn),
+	}, extraArgs...)
+	p := startProcess(t, rs.bin.agent, args, append([]string{"NP_DRY_RUN_PUBLIC_IP_FILE=" + ipFile, "NP_DRY_RUN_HEARTBEAT_INTERVAL=1s"}, env...)...)
+	t.Cleanup(p.stop)
+	return p
+}
+
+func (rs *reachSandbox) waitVerdicts(agentID string, agent *process, vantage string, want map[string]string) {
+	t := rs.t
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	var got map[string]string
+	for {
+		var view reachView
+		rs.stack.api.get("/api/v1/agents/"+agentID+"/reachability", &view)
+		got = view.verdicts(vantage)
+		match := len(got) == len(want)
+		for k, v := range want {
+			match = match && got[k] == v
+		}
+		if match {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("reachability from %s = %v, want %v\nall rows: %+v\nagent:\n%s\norchestrator:\n%s",
+				vantage, got, want, view.Results, agent.logTail(30), rs.orch.proc.logTail(60))
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
 }
 
 // TestSandboxReachability (REQ-769): the orchestrator checks each agent from
@@ -55,50 +113,17 @@ func (v reachView) verdicts() map[string]string {
 //     foreign answer, a closed HTTPS port is refused.
 func TestSandboxReachability(t *testing.T) {
 	t.Parallel()
-	bin := buildBinaries(t, repoRoot(t))
-	root := t.TempDir()
-	stack, orch := startDryOrchestratorEnv(t, bin, root)
-
-	startAgent := func(fqdn, ipContent string, extraArgs []string, env ...string) *process {
-		t.Helper()
-		ipFile := filepath.Join(root, fqdn+".ip")
-		if err := os.WriteFile(ipFile, []byte(ipContent), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		args := append([]string{
-			"-dry-run", "-orchestrator", stack.base, "-fqdn", fqdn,
-			"-api-port", fmt.Sprint(freePort(t)), "-data-dir", filepath.Join(root, fqdn),
-		}, extraArgs...)
-		p := startProcess(t, bin.agent, args, append([]string{"NP_DRY_RUN_PUBLIC_IP_FILE=" + ipFile, "NP_DRY_RUN_HEARTBEAT_INTERVAL=1s"}, env...)...)
-		t.Cleanup(p.stop)
-		return p
-	}
-	waitVerdicts := func(agentID string, agent *process, want map[string]string) {
-		t.Helper()
-		deadline := time.Now().Add(60 * time.Second)
-		var got map[string]string
-		for {
-			var view reachView
-			stack.api.get("/api/v1/agents/"+agentID+"/reachability", &view)
-			got = view.verdicts()
-			match := len(got) == len(want)
-			for k, v := range want {
-				match = match && got[k] == v
-			}
-			if match {
-				return
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("reachability = %v, want %v\nagent:\n%s\norchestrator:\n%s", got, want, agent.logTail(30), orch.proc.logTail(60))
-			}
-			time.Sleep(300 * time.Millisecond)
-		}
-	}
+	rs := newReachSandbox(t)
+	stack := rs.stack
+	orchestrator := models.ReachVantageOrchestrator
+	// These agents do not check each other (NP_NO_REACH_PROBER): this test
+	// is about the orchestrator's own view.
+	const noPeer = "NP_NO_REACH_PROBER=true"
 
 	// 1. Simulated: DS-Lite. The agent is adopted with a domain; the
 	// adoption and the first address report schedule the check.
 	const dsFQDN = "dslite.sandbox.test"
-	dsAgent := startAgent(dsFQDN, "v4=192.0.2.44\nv6=2001:db8::66\n", nil, "NP_DRY_RUN_REACH=v4:down,v6:up")
+	dsAgent := rs.startAgent(dsFQDN, "v4=192.0.2.44\nv6=2001:db8::66\n", nil, "NP_DRY_RUN_REACH=v4:down,v6:up", noPeer)
 	dsID := stack.adoptAgent(t, dsFQDN, "dslite")
 	var srv struct {
 		ID string `json:"id"`
@@ -110,17 +135,15 @@ func TestSandboxReachability(t *testing.T) {
 	stack.api.post("/api/v1/domains", map[string]any{
 		"subdomain": "reachapp", "zone_id": stack.zone.ID, "server_id": srv.ID, "port": 8080, "ssl_mode": "central",
 	}, &dom)
-	waitVerdicts(dsID, dsAgent, map[string]string{
+	dsWant := map[string]string{
 		"v4/80": "unreachable/ds_lite", "v4/443": "unreachable/ds_lite",
 		"v6/80": "reachable/ok", "v6/443": "reachable/ok",
-	})
+	}
+	rs.waitVerdicts(dsID, dsAgent, orchestrator, dsWant)
 	stack.waitDomainActive(t, dom.ID)
 	// On request it runs again; the domain is still active after it.
 	stack.api.post("/api/v1/agents/"+dsID+"/reachability/check", nil, nil)
-	waitVerdicts(dsID, dsAgent, map[string]string{
-		"v4/80": "unreachable/ds_lite", "v4/443": "unreachable/ds_lite",
-		"v6/80": "reachable/ok", "v6/443": "reachable/ok",
-	})
+	rs.waitVerdicts(dsID, dsAgent, orchestrator, dsWant)
 	stack.waitDomainActive(t, dom.ID)
 
 	// 2. Loopback stands in for a public address and is really dialed.
@@ -131,14 +154,77 @@ func TestSandboxReachability(t *testing.T) {
 	routerPort := router.Listener.Addr().(*net.TCPAddr).Port
 	closedPort := freePort(t)
 	const lbFQDN = "loopback.sandbox.test"
-	lbAgent := startAgent(lbFQDN, "v4=127.0.0.1\n", []string{
+	lbAgent := rs.startAgent(lbFQDN, "v4=127.0.0.1\n", []string{
 		"-caddy-http-port", fmt.Sprint(routerPort), "-caddy-https-port", fmt.Sprint(closedPort),
 		"-caddy-listen-host", "127.0.0.1",
-	})
+	}, noPeer)
 	lbID := stack.adoptAgent(t, lbFQDN, "loopback")
-	waitVerdicts(lbID, lbAgent, map[string]string{
+	rs.waitVerdicts(lbID, lbAgent, orchestrator, map[string]string{
 		"v4/80": "unreachable/foreign_answer", "v4/443": "unreachable/refused",
 	})
+}
+
+// TestSandboxReachabilityPeer (REQ-769, 11b): a dry agent with reach_prober
+// checks other agents for the orchestrator, and its view is stored with the
+// prober as vantage.
+//
+//   - The prober reports 127.0.0.2 and 2001:db8:2::1: another IPv4 address
+//     and another /64 than every target, so it qualifies for both families.
+//   - A target with documentation addresses is not dialed (dry-run); the
+//     orchestrator hands the target's NP_DRY_RUN_REACH outcome to the prober,
+//     which reports it: refused on IPv4 with IPv6 up reads as DS-Lite.
+//   - A target on 127.0.0.1 is really dialed by the prober, on the ports the
+//     target reports: a foreign web server and a closed port.
+//
+// The targets run with NP_NO_REACH_PROBER, so the prober is the only peer
+// and they never check each other.
+func TestSandboxReachabilityPeer(t *testing.T) {
+	t.Parallel()
+	rs := newReachSandbox(t)
+	stack := rs.stack
+	const noPeer = "NP_NO_REACH_PROBER=true"
+
+	const prFQDN = "prober.sandbox.test"
+	rs.startAgent(prFQDN, "v4=127.0.0.2\nv6=2001:db8:2::1\n", nil)
+	prID := stack.adoptAgent(t, prFQDN, "prober")
+
+	const simFQDN = "simulated.sandbox.test"
+	simAgent := rs.startAgent(simFQDN, "v4=192.0.2.50\nv6=2001:db8:1::50\n", nil, "NP_DRY_RUN_REACH=v4:refused,v6:up", noPeer)
+	simID := stack.adoptAgent(t, simFQDN, "simulated")
+	rs.waitVerdicts(simID, simAgent, prID, map[string]string{
+		"v4/80": "unreachable/ds_lite", "v4/443": "unreachable/ds_lite",
+		"v6/80": "reachable/ok", "v6/443": "reachable/ok",
+	})
+
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "<html>router login</html>")
+	}))
+	t.Cleanup(router.Close)
+	routerPort := router.Listener.Addr().(*net.TCPAddr).Port
+	const lbFQDN = "peerloop.sandbox.test"
+	lbAgent := rs.startAgent(lbFQDN, "v4=127.0.0.1\n", []string{
+		"-caddy-http-port", fmt.Sprint(routerPort), "-caddy-https-port", fmt.Sprint(freePort(t)),
+		"-caddy-listen-host", "127.0.0.1",
+	}, noPeer)
+	lbID := stack.adoptAgent(t, lbFQDN, "peerloop")
+	rs.waitVerdicts(lbID, lbAgent, prID, map[string]string{
+		"v4/80": "unreachable/foreign_answer", "v4/443": "unreachable/refused",
+	})
+
+	// The API names the prober, and nothing of the targets was checked
+	// from the orchestrator.
+	var view struct {
+		Results []struct {
+			Vantage     string `json:"vantage"`
+			VantageName string `json:"vantage_name"`
+		} `json:"results"`
+	}
+	stack.api.get("/api/v1/agents/"+lbID+"/reachability", &view)
+	for _, r := range view.Results {
+		if r.Vantage != prID || r.VantageName != "prober" {
+			t.Fatalf("row from %q (%q), want the prober", r.Vantage, r.VantageName)
+		}
+	}
 }
 
 // TestSandboxReachProbeRealCaddy: the probe route goes into a real Caddy in

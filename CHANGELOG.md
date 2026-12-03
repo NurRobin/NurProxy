@@ -79,7 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cause (carrier-grade NAT, DS-Lite, connection refused, timeout, another
   device answering) and the point it was checked from ("orchestrator").
   The built-in Caddy answers a one-time value under
-  `/.well-known/nurproxy-probe/` for 30 seconds; an existing nginx or
+  `/.well-known/nurproxy-probe/` for 75 seconds; an existing nginx or
   Apache is not touched, there the certificate of an active central-TLS
   domain proves who answered. When the agent's heartbeat comes from a
   private address the orchestrator sits in the same network, so a failure
@@ -91,6 +91,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `POST /api/v1/agents/{id}/reachability/check`; agents from this release
   announce `reach_probe`, older ones are checked by TCP and TLS only. The
   sandbox simulates outcomes with `NP_DRY_RUN_REACH=v4:down,v6:up`.
+- Reachability check from another agent: when an agent with another public
+  IPv4 address (or another IPv6 /64) is connected, it checks the edge instead
+  of the orchestrator, per family, and the result names that agent as the
+  point it was checked from. Its view also counts where the orchestrator sits
+  in the edge's network or behind a reverse proxy. The orchestrator checks
+  itself when no agent qualifies, when the agent does not report within 30
+  seconds, and for every port the agent left unknown. A peer cannot fake a
+  success: it only knows a digest of the one-time value and has to send the
+  value back. On the agent the checks are bounded: only the address the
+  orchestrator names and only if it is public, only 80/443, no redirects,
+  256 bytes of answer, two runs at once and six per minute. Agents from this
+  release announce `reach_prober`; `no_reach_prober: true` in `agent.yaml`
+  (or `NP_NO_REACH_PROBER=true`) turns it off. New agent endpoint
+  `POST /api/v1/agents/{id}/reach/report`.
 - Dashboard: the agent page shows the outside check per family and port,
   from which point it ran and when, with the likely cause in plain words
   and the next step (CGNAT: IPv6 or a tunnel edge; DS-Lite: publish AAAA

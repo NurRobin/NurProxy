@@ -498,3 +498,32 @@ func TestLoadCaddyListen(t *testing.T) {
 		})
 	}
 }
+
+// TestLoadNoReachProber: an agent probes peers by default; the config file
+// or NP_NO_REACH_PROBER turns that off.
+func TestLoadNoReachProber(t *testing.T) {
+	base := "orchestrator: http://o:8080\nfqdn: edge.example.com\n"
+	for _, tc := range []struct {
+		name, file, env string
+		want            bool
+	}{
+		{"default", base, "", false},
+		{"file", base + "no_reach_prober: true\n", "", true},
+		{"env", base, "true", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "agent.yaml"), []byte(tc.file), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("NP_NO_REACH_PROBER", tc.env)
+			cfg, err := Load(Flags{DataDir: dir})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.NoReachProber != tc.want {
+				t.Errorf("NoReachProber = %v, want %v", cfg.NoReachProber, tc.want)
+			}
+		})
+	}
+}

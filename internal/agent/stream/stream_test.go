@@ -25,6 +25,7 @@ import (
 	"github.com/NurRobin/NurProxy/internal/agent/recovery"
 	"github.com/NurRobin/NurProxy/internal/agent/recoverycontrol"
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
+	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 	"github.com/NurRobin/NurProxy/internal/shared/recoverymodel"
 )
@@ -1290,5 +1291,20 @@ func TestStreamWakeEventsWithoutHandlers(t *testing.T) {
 	c := New("http://unused", "agent-1", "tok", caddybackend.New(caddy.NewMockClient()), health.New())
 	for _, ev := range []string{"recovery_wake", "detect_now", "ip_refresh", "some_future_event"} {
 		c.handleEvent(context.Background(), ev, "{}")
+	}
+}
+
+// reach_probe_run reaches its handler with the decoded run; a payload that
+// does not decode and an agent without a prober ignore the event.
+func TestStreamReachProbeRunEvent(t *testing.T) {
+	c := New("http://unused", "agent-1", "tok", caddybackend.New(caddy.NewMockClient()), health.New())
+	c.handleEvent(context.Background(), "reach_probe_run", `{"run":"x"}`)
+
+	var got []models.ReachProbeRun
+	c.WithReachProbeRun(func(r models.ReachProbeRun) { got = append(got, r) })
+	c.handleEvent(context.Background(), "reach_probe_run", `{"run":"00112233445566778899aabbccddeeff","target":"203.0.113.9","family":"v4","ports":[{"port":443}]}`)
+	c.handleEvent(context.Background(), "reach_probe_run", `not json`)
+	if len(got) != 1 || got[0].Target != "203.0.113.9" || got[0].Ports[0].Port != 443 {
+		t.Fatalf("handled %+v", got)
 	}
 }

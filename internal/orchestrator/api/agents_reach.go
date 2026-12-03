@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -18,8 +19,8 @@ import (
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/agenthub"
-	"github.com/NurRobin/NurProxy/internal/orchestrator/reach"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
+	"github.com/NurRobin/NurProxy/internal/shared/reach"
 )
 
 // Reachability checks from the orchestrator (REQ-769). A check runs after
@@ -27,8 +28,10 @@ import (
 // reachEvery; it never changes a domain's status.
 const (
 	reachEvery = 6 * time.Hour
-	// reachProbeTTL is how long the agent keeps its probe route up.
-	reachProbeTTL = 30
+	// reachProbeTTL is how long the agent keeps its probe route up. It
+	// covers a peer's run, the wait for its report and the orchestrator's
+	// own check when the peer does not report.
+	reachProbeTTL = 75
 	// reachMaxParallel bounds how many agents are checked at once.
 	reachMaxParallel = 4
 	// reachAlertQuiet is the least time between two edge_unreachable alerts
@@ -46,6 +49,8 @@ type reachRunner struct {
 	// waiting maps a probe nonce to its agent and the channel of its ready
 	// message.
 	waiting map[string]reachWait
+	// runs maps a peer run ID to its prober and the channel of its report.
+	runs map[string]reachRunWait
 	// privatePeer is set for agents whose last heartbeat came from a
 	// private address: the orchestrator then sits in the agent's network.
 	privatePeer map[string]bool
@@ -57,6 +62,7 @@ type reachRunner struct {
 
 	// Knobs, zero for the defaults (tests shorten them).
 	readyWait    time.Duration
+	reportWait   time.Duration
 	retryAfter   time.Duration
 	confirmAfter time.Duration
 	tick         time.Duration
@@ -73,6 +79,7 @@ func (rr *reachRunner) init() {
 		rr.due = map[string]time.Time{}
 		rr.running = map[string]bool{}
 		rr.waiting = map[string]reachWait{}
+		rr.runs = map[string]reachRunWait{}
 		rr.privatePeer = map[string]bool{}
 		rr.confirm = map[string]bool{}
 		rr.alerted = map[string]time.Time{}
@@ -168,7 +175,7 @@ func (s *Server) takeDueReach() []string {
 // sweepReachDue makes every adopted agent with an address due whose last
 // check is older than reachEvery.
 func (s *Server) sweepReachDue() {
-	last, err := s.db.LastReachabilityChecks(models.ReachVantageOrchestrator)
+	last, err := s.db.LastReachabilityChecks()
 	if err != nil {
 		log.Printf("reachability: %v", err)
 		return
@@ -259,6 +266,10 @@ func (s *Server) askReachProbe(ctx context.Context, agentID string) (*models.Rea
 // nonce the orchestrator sent to this very agent is accepted.
 func (s *Server) handleAgentReachReady(w http.ResponseWriter, r *http.Request) {
 	id := pathParam(r, "id")
+	if callerID, _ := r.Context().Value(ctxAgentID).(string); callerID != id {
+		writeError(w, http.StatusForbidden, "agent token does not match")
+		return
+	}
 	var ready models.ReachProbeReady
 	if err := readJSON(r, &ready); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -342,14 +353,46 @@ func (s *Server) runReachCheck(ctx context.Context, agentID string) {
 		return
 	}
 	rows := s.checkAgentReach(ctx, agent)
-	if err := s.db.ReplaceAgentReachability(agentID, models.ReachVantageOrchestrator, rows); err != nil {
+	if err := s.db.ReplaceAgentReachability(agentID, rows); err != nil {
 		log.Printf("reachability: agent %s: %v", agentID, err)
 		return
 	}
 	s.alertReach(agent, rows)
 }
 
-// checkAgentReach probes every reported family on 80 and 443.
+// reachTarget is what a check of one agent needs besides the address: the
+// probe route it serves (if any) and what proves its identity on 443.
+type reachTarget struct {
+	ready        *models.ReachProbeReady
+	nonce        string
+	answer       string
+	sni          string
+	fingerprints []string
+}
+
+// dialPort is the port to dial for port on a loopback address in dry-run:
+// the one the agent's Caddy listens on.
+func (t reachTarget) dialPort(port int) int {
+	if t.ready == nil {
+		return 0
+	}
+	if port == 80 {
+		return t.ready.HTTPPort
+	}
+	return t.ready.HTTPSPort
+}
+
+// familyReach is the outcome of one address family.
+type familyReach struct {
+	rows []reach.Row
+	// peerName is the name of the peer agent that checked it; empty when the
+	// orchestrator did.
+	peerName string
+}
+
+// checkAgentReach probes every reported family on 80 and 443: from a peer
+// agent in another network when there is one, else from the orchestrator.
+// The families run side by side so both fit in the probe route's TTL.
 func (s *Server) checkAgentReach(ctx context.Context, agent *models.Agent) []models.AgentReachability {
 	type family struct{ name, addr string }
 	var families []family
@@ -363,44 +406,88 @@ func (s *Server) checkAgentReach(ctx context.Context, agent *models.Agent) []mod
 	}
 	dry := s.reachDryRun()
 	ready, answer := s.askReachProbe(ctx, agent.ID)
-	nonce := ""
+	t := reachTarget{ready: ready, answer: answer}
 	if ready != nil && answer != "" {
-		nonce = ready.Nonce
+		t.nonce = ready.Nonce
 	}
-	sni, fingerprints := s.reachIdentity(agent.ID)
-	dial := s.reach.dial
-	if dial == nil {
-		dial = (&net.Dialer{}).DialContext
-	}
-
-	var rows []reach.Row
-	for _, f := range families {
-		addr, err := netip.ParseAddr(f.addr)
-		for _, port := range []int{80, 443} {
-			res := s.reachOne(ctx, addr, err == nil, port, dry, ready, nonce, answer, sni, fingerprints, dial, f.name)
-			rows = append(rows, reach.Row{Family: f.name, Port: port, Result: res})
-		}
-	}
+	t.sni, t.fingerprints = s.reachIdentity(agent.ID)
 	// A dry-run orchestrator stands in loopback for a public address, so
 	// the sandbox is never treated as a hairpin.
 	s.reach.mu.Lock()
 	hairpin := !dry && s.reach.privatePeer[agent.ID]
 	s.reach.mu.Unlock()
-	rows = reach.Finalize(rows, hairpin)
+
+	results := make([]familyReach, len(families))
+	var wg sync.WaitGroup
+	for i, f := range families {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i] = s.checkFamilyReach(ctx, agent, f.name, f.addr, dry, hairpin, t)
+		}()
+	}
+	wg.Wait()
+
+	var rows []reach.Row
+	names := map[string]string{}
+	for _, fr := range results {
+		rows = append(rows, fr.rows...)
+		for _, r := range fr.rows {
+			if r.Vantage != models.ReachVantageOrchestrator {
+				names[r.Vantage] = fr.peerName
+			}
+		}
+	}
+	rows = reach.Finalize(rows)
 
 	now := time.Now().UTC()
 	out := make([]models.AgentReachability, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, models.AgentReachability{
 			AgentID: agent.ID, Family: r.Family, Port: r.Port, State: r.State, Cause: r.Cause,
-			Vantage: models.ReachVantageOrchestrator, Detail: truncateRunes(r.Detail, 300), CheckedAt: now,
+			Vantage: r.Vantage, VantageName: names[r.Vantage],
+			Detail: truncateRunes(r.Detail, models.ReachRunMaxDetail), CheckedAt: now,
 		})
 	}
 	return out
 }
 
+// checkFamilyReach checks one family: a peer first, the orchestrator when
+// no peer qualifies or the peer did not report in time. A port the peer
+// left unknown is checked by the orchestrator too, so a peer cannot hide a
+// failure the orchestrator would see.
+func (s *Server) checkFamilyReach(ctx context.Context, agent *models.Agent, family, rawAddr string,
+	dry, hairpin bool, t reachTarget) familyReach {
+	addr, err := netip.ParseAddr(rawAddr)
+	dial := s.reach.dial
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	own := func(port int) reach.Row {
+		return reach.Row{Family: family, Port: port, Hairpin: hairpin, Vantage: models.ReachVantageOrchestrator,
+			Result: s.reachOne(ctx, addr, err == nil, port, dry, t, dial, family)}
+	}
+	if err == nil {
+		if rows, peer := s.peerReach(ctx, agent, family, addr, dry, t); peer != nil {
+			for i, r := range rows {
+				if r.State == models.ReachUnknown {
+					if mine := own(r.Port); mine.State != models.ReachUnknown {
+						rows[i] = mine
+					}
+				}
+			}
+			return familyReach{rows: rows, peerName: peer.Name}
+		}
+	}
+	var rows []reach.Row
+	for _, port := range []int{80, 443} {
+		rows = append(rows, own(port))
+	}
+	return familyReach{rows: rows}
+}
+
 func (s *Server) reachOne(ctx context.Context, addr netip.Addr, parsed bool, port int, dry bool,
-	ready *models.ReachProbeReady, nonce, answer, sni string, fingerprints []string, dial reach.Dialer, family string) reach.Result {
+	t reachTarget, dial reach.Dialer, family string) reach.Result {
 	if !parsed {
 		return reach.Result{State: models.ReachUnknown, Cause: models.ReachCauseNotPublic, Detail: "the reported address does not parse"}
 	}
@@ -411,31 +498,16 @@ func (s *Server) reachOne(ctx context.Context, addr netip.Addr, parsed bool, por
 	if dry && !loopback {
 		// The sandbox has no network: an address outside loopback is never
 		// dialed. A dry-run agent may say what an outside prober would see.
-		if ready != nil {
-			return reach.Simulate(ready.Simulated[family])
+		if t.ready != nil {
+			return reach.Simulate(t.ready.Simulated[family])
 		}
 		return reach.Simulate("")
 	}
-	check := reach.Check{Addr: addr, Port: port, Nonce: nonce, Answer: answer, SNI: sni, Fingerprints: fingerprints}
-	if loopback && ready != nil {
-		if port == 80 {
-			check.DialPort = ready.HTTPPort
-		} else {
-			check.DialPort = ready.HTTPSPort
-		}
+	check := reach.Check{Addr: addr, Port: port, Nonce: t.nonce, Answer: t.answer, SNI: t.sni, Fingerprints: t.fingerprints}
+	if loopback {
+		check.DialPort = t.dialPort(port)
 	}
-	res := reach.Run(ctx, check, dial)
-	if res.State != models.ReachReachable && nonce != "" {
-		// A route apply on the agent clears the probe route for a moment;
-		// one retry rules that out.
-		select {
-		case <-time.After(durationOr(s.reach.retryAfter, 2*time.Second)):
-		case <-ctx.Done():
-			return res
-		}
-		res = reach.Run(ctx, check, dial)
-	}
-	return res
+	return reach.RunWithRetry(ctx, check, dial, durationOr(s.reach.retryAfter, 2*time.Second))
 }
 
 // alertReach writes the debounced edge_unreachable alert: a check that finds
@@ -445,7 +517,11 @@ func (s *Server) alertReach(agent *models.Agent, rows []models.AgentReachability
 	var down []string
 	for _, r := range rows {
 		if r.State == models.ReachUnreachable {
-			down = append(down, fmt.Sprintf("IPv%s port %d: %s", strings.TrimPrefix(r.Family, "v"), r.Port, r.Cause))
+			from := "the orchestrator"
+			if r.Vantage != models.ReachVantageOrchestrator {
+				from = "agent " + cmp.Or(r.VantageName, r.Vantage)
+			}
+			down = append(down, fmt.Sprintf("IPv%s port %d: %s (seen from %s)", strings.TrimPrefix(r.Family, "v"), r.Port, r.Cause, from))
 		}
 	}
 	rr := &s.reach
@@ -472,7 +548,7 @@ func (s *Server) alertReach(agent *models.Agent, rows []models.AgentReachability
 	rr.mu.Unlock()
 	if err := s.db.InsertAuditLog(&models.AuditLogEntry{
 		EntityType: "agent", EntityID: agent.ID, Action: "edge_unreachable", Actor: "system", Source: "system",
-		Details: "not reachable from the orchestrator: " + strings.Join(down, ", "),
+		Details: "not reachable from outside: " + strings.Join(down, ", "),
 	}); err != nil {
 		log.Printf("failed to insert audit log: %v", err)
 	}
@@ -485,7 +561,8 @@ type reachabilityResponse struct {
 	Checking bool                       `json:"checking"`
 	Results  []models.AgentReachability `json:"results"`
 	// Hairpin is set when the agent's heartbeat comes from a private
-	// address, so the orchestrator's view is from inside its network.
+	// address, so the orchestrator's view is from inside its network. Rows
+	// checked by a peer agent are never hairpin.
 	Hairpin bool `json:"hairpin"`
 }
 
@@ -500,6 +577,21 @@ func (s *Server) handleGetAgentReachability(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load reachability")
 		return
+	}
+	names := map[string]string{}
+	for i := range rows {
+		v := rows[i].Vantage
+		if v == models.ReachVantageOrchestrator {
+			continue
+		}
+		if _, ok := names[v]; !ok {
+			if a, err := s.db.GetAgent(v); err == nil {
+				names[v] = a.Name
+			} else {
+				names[v] = ""
+			}
+		}
+		rows[i].VantageName = names[v]
 	}
 	s.reach.mu.Lock()
 	hairpin := !s.reachDryRun() && s.reach.privatePeer[id]

@@ -124,18 +124,151 @@ const (
 )
 
 // ReachVantageOrchestrator names the orchestrator as the point the probe ran
-// from ("aus Sicht des Orchestrators").
+// from ("aus Sicht des Orchestrators"). A row checked by a peer agent has
+// that agent's ID as its vantage.
 const ReachVantageOrchestrator = "orchestrator"
 
 // AgentReachability is the latest verdict for one agent, family and port as
 // seen from one vantage point.
 type AgentReachability struct {
-	AgentID   string     `json:"agent_id"`
-	Family    string     `json:"family"` // "v4" or "v6"
-	Port      int        `json:"port"`   // 80 or 443
-	State     ReachState `json:"state"`
-	Cause     string     `json:"cause"`
-	Vantage   string     `json:"vantage"`
-	Detail    string     `json:"detail,omitempty"`
-	CheckedAt time.Time  `json:"checked_at"`
+	AgentID string     `json:"agent_id"`
+	Family  string     `json:"family"` // "v4" or "v6"
+	Port    int        `json:"port"`   // 80 or 443
+	State   ReachState `json:"state"`
+	Cause   string     `json:"cause"`
+	Vantage string     `json:"vantage"`
+	// VantageName is the name of the peer agent the row was checked from;
+	// empty for the orchestrator. Filled when the API lists the rows.
+	VantageName string    `json:"vantage_name,omitempty"`
+	Detail      string    `json:"detail,omitempty"`
+	CheckedAt   time.Time `json:"checked_at"`
+}
+
+// AgentFeatureReachProber: on a "reach_probe_run" stream event the agent
+// checks another agent from its own network and reports the result with
+// POST /api/v1/agents/{id}/reach/report. The orchestrator prefers such a
+// peer over its own view when the peer has another public IPv4 address or
+// another IPv6 /64 than the agent it checks.
+const AgentFeatureReachProber = "reach_prober"
+
+// Limits of a peer probe run, checked on both sides.
+const (
+	// ReachRunMaxFingerprints is the most certificate fingerprints one run
+	// carries.
+	ReachRunMaxFingerprints = 4
+	// ReachRunMaxDetail is the most bytes of a result's detail text.
+	ReachRunMaxDetail = 300
+)
+
+// ReachRunPort is one port of a run. DialPort is only honored by a dry-run
+// prober for a loopback target (the sandbox's agents listen on other ports);
+// any other run goes to Port, which is 80 or 443.
+type ReachRunPort struct {
+	Port     int `json:"port"`
+	DialPort int `json:"dial_port,omitempty"`
+}
+
+// ReachProbeRun is the payload of the "reach_probe_run" stream event: check
+// Target, an address of Family, on Ports. The run ID ties the report to this
+// event and this prober.
+type ReachProbeRun struct {
+	Run    string         `json:"run"`
+	Target string         `json:"target"`
+	Family string         `json:"family"`
+	Ports  []ReachRunPort `json:"ports"`
+	// Host is sent as SNI on 443 and as the Host header (an active domain of
+	// the target); empty sends the address.
+	Host string `json:"host,omitempty"`
+	// Nonce is the path of the target's probe route; AnswerSHA256 is the hex
+	// SHA-256 of the answer it serves. Both empty when the target serves no
+	// route (existing mode): then only Fingerprints prove its identity.
+	Nonce        string   `json:"nonce,omitempty"`
+	AnswerSHA256 string   `json:"answer_sha256,omitempty"`
+	Fingerprints []string `json:"fingerprints,omitempty"`
+	// Simulated is set by a dry-run orchestrator for a target that is not on
+	// loopback: the outcome the target's NP_DRY_RUN_REACH asks for. Only a
+	// dry-run prober takes it; any other prober refuses the run.
+	Simulated string `json:"simulated,omitempty"`
+}
+
+var (
+	sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	// probeHost is a plain DNS name: it goes into the SNI and the Host
+	// header, so no port, path, user info or whitespace.
+	probeHost = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+)
+
+// Valid reports whether the run is well formed. It does not judge the
+// target address; the prober does that with its own rules.
+func (r ReachProbeRun) Valid() bool {
+	if !ValidReachToken(r.Run) || (r.Family != "v4" && r.Family != "v6") || r.Target == "" || len(r.Target) > 64 {
+		return false
+	}
+	if len(r.Ports) == 0 || len(r.Ports) > 2 {
+		return false
+	}
+	seen := map[int]bool{}
+	for _, p := range r.Ports {
+		if (p.Port != 80 && p.Port != 443) || seen[p.Port] || p.DialPort < 0 || p.DialPort > 65535 {
+			return false
+		}
+		seen[p.Port] = true
+	}
+	if r.Host != "" && (len(r.Host) > 253 || !probeHost.MatchString(r.Host)) {
+		return false
+	}
+	if (r.Nonce == "") != (r.AnswerSHA256 == "") {
+		return false
+	}
+	if r.Nonce != "" && (!ValidReachToken(r.Nonce) || !sha256Hex.MatchString(r.AnswerSHA256)) {
+		return false
+	}
+	if len(r.Fingerprints) > ReachRunMaxFingerprints {
+		return false
+	}
+	for _, fp := range r.Fingerprints {
+		if !sha256Hex.MatchString(fp) {
+			return false
+		}
+	}
+	switch r.Simulated {
+	case "", ReachSimUp, ReachSimDown, ReachSimRefused, ReachSimTimeout, ReachSimForeign:
+	default:
+		return false
+	}
+	return true
+}
+
+// ReachRunResult is the verdict of a prober on one port.
+type ReachRunResult struct {
+	Port   int        `json:"port"`
+	State  ReachState `json:"state"`
+	Cause  string     `json:"cause"`
+	Detail string     `json:"detail,omitempty"`
+	// Body is the probe answer the prober read when it matched the digest.
+	// The orchestrator only believes a "probe answered" when Body is the
+	// answer it handed to the target.
+	Body string `json:"body,omitempty"`
+}
+
+// ReachProbeReport is the body of POST /api/v1/agents/{id}/reach/report.
+type ReachProbeReport struct {
+	Run     string           `json:"run"`
+	Results []ReachRunResult `json:"results"`
+}
+
+// ValidReachState reports whether s is one of the three verdicts.
+func ValidReachState(s ReachState) bool {
+	return s == ReachReachable || s == ReachUnreachable || s == ReachUnknown
+}
+
+// ValidReachCause reports whether c is a cause a prober may report. Hairpin
+// and DS-Lite are only ever set by the orchestrator.
+func ValidReachCause(c string) bool {
+	switch c {
+	case ReachCauseOK, ReachCauseCGNAT, ReachCauseRefused, ReachCauseTimeout, ReachCauseUnroutable,
+		ReachCauseForeign, ReachCauseIdentityUnknown, ReachCauseNotPublic, ReachCauseNotDialed:
+		return true
+	}
+	return false
 }
