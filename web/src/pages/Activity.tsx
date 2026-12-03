@@ -429,7 +429,7 @@ export default function Activity() {
       setLoaded(true);
     }
   }, [latest, query, range, wanted, type, problems]);
-  usePolling(fetchLog, 30000);
+  usePolling(fetchLog, 30000, { topics: ['audit'] });
 
   const loadingMore = loaded && entries.length < Math.min(wanted, total);
 

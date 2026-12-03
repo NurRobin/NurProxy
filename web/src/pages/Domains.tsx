@@ -440,7 +440,7 @@ export default function Domains() {
   // Poll instead of fetching once: domain status flips out-of-band (agent
   // apply-ACKs, DNS reconciliation, TLS issuance) and the table should reflect
   // that without a reload. Pauses while the tab is hidden.
-  usePolling(fetchData, 10000);
+  usePolling(fetchData, 10000, { topics: ['domain', 'cert', 'agent', 'server'] });
   // The outside check of each agent that serves a domain: only a failure shows, as a quiet chip.
   const reachByAgent = useAgentsReachability(agents.filter((a) => a.status !== 'pending').map((a) => a.id));
   // Test mode issues self-signed certificates, so the "no email" warning does not apply there.
