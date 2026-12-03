@@ -363,6 +363,7 @@
       "tunnel_error": "Tunnel error",
       "tunnel_down": "Tunnel down",
       "tunnel_recovered": "Tunnel connected again",
+      "anchor_restored": "Anchor records taken back",
       "reachability_check": "Reachability check requested",
       "reachability_external_check": "External reachability check requested",
       "webhook_delivery_failed": "Notification not delivered",

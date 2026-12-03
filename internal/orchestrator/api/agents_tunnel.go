@@ -458,6 +458,13 @@ func (s *Server) handleDeleteAgentTunnel(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		s.audit(r, "agent", id, "tunnel_unassign", fmt.Sprintf("dns_mode tunnel -> %s; the tunnel is deleted once the domains point at the anchor again", mode))
+		// Anchor records still waiting for their cleanup are the agent's
+		// own again.
+		if n, err := s.db.RestoreTunnelAnchors(id); err != nil {
+			log.Printf("tunnel: restoring the anchor records of agent %s: %v", id, err)
+		} else if n > 0 {
+			s.audit(r, "agent", id, "anchor_restored", fmt.Sprintf("%d anchor record(s) taken back from the cleanup queue", n))
+		}
 	}
 	if s.tunnels != nil {
 		go s.tunnels.TunnelModeLeft(id)

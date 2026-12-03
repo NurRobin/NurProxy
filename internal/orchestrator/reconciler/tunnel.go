@@ -617,7 +617,13 @@ func (r *Reconciler) noteTunnelFeatures(agentID string, features []string) {
 	_, delivered := t.sent[agentID]
 	t.mu.Unlock()
 	if !delivered && hasTunnelConnector(features) {
-		go r.sendTunnelAssignment(agentID)
+		// Not on the heartbeat's goroutine: the send waits for the agent's
+		// tunnel lock, which a provider call may hold for a while.
+		run := r.tunnelAsync
+		if run == nil {
+			run = func(f func()) { go f() }
+		}
+		run(func() { r.sendTunnelAssignment(agentID) })
 	}
 }
 

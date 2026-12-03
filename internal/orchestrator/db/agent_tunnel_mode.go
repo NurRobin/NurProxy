@@ -123,3 +123,74 @@ func (d *DB) LastAgentTunnelEvent(agentID string) (action string, at time.Time, 
 	at, _ = time.Parse(time.RFC3339, createdAt)
 	return action, at, nil
 }
+
+// RestoreTunnelAnchors puts the anchor records released when the agent
+// became a tunnel edge back on the agent, for the families whose columns are
+// still empty, and takes them out of the cleanup queue. An agent that leaves
+// tunnel mode before the cleanup ran then keeps its records (and their
+// ownership) instead of finding them as foreign records at its own name. It
+// returns how many records came back.
+func (d *DB) RestoreTunnelAnchors(agentID string) (int, error) {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("beginning anchor restore: %w", err)
+	}
+	defer tx.Rollback()
+	var fqdn, id4, id6 string
+	qErr := tx.QueryRow(`SELECT fqdn, dns_record_id, dns_record_id6 FROM agents WHERE id = ?`, agentID).Scan(&fqdn, &id4, &id6)
+	if errors.Is(qErr, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if qErr != nil {
+		return 0, fmt.Errorf("reading agent %s: %w", agentID, qErr)
+	}
+	rows, err := tx.Query(`
+		SELECT id, record_type, record_id, owned, zone_id FROM agent_anchor_cleanups
+		WHERE agent_id = ? AND fqdn = ? AND reason = ? ORDER BY id DESC`, agentID, fqdn, AnchorReleaseTunnel)
+	if err != nil {
+		return 0, fmt.Errorf("listing tunnel anchor cleanups: %w", err)
+	}
+	type queued struct {
+		id                         int64
+		recordType, recordID, zone string
+		owned                      int
+	}
+	var found []queued
+	for rows.Next() {
+		var q queued
+		if err := rows.Scan(&q.id, &q.recordType, &q.recordID, &q.owned, &q.zone); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scanning tunnel anchor cleanup: %w", err)
+		}
+		found = append(found, q)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	restored := 0
+	taken := map[string]bool{"A": id4 != "", "AAAA": id6 != ""}
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, q := range found {
+		if taken[q.recordType] {
+			continue
+		}
+		idCol, ownedCol, zoneCol, err := anchorColumns(q.recordType)
+		if err != nil {
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE agents SET `+idCol+` = ?, `+ownedCol+` = ?, `+zoneCol+` = ?, updated_at = ? WHERE id = ?`,
+			q.recordID, q.owned, q.zone, now, agentID); err != nil {
+			return 0, fmt.Errorf("restoring %s anchor of agent %s: %w", q.recordType, agentID, err)
+		}
+		if _, err := tx.Exec(`DELETE FROM agent_anchor_cleanups WHERE id = ?`, q.id); err != nil {
+			return 0, fmt.Errorf("unqueueing %s anchor of agent %s: %w", q.recordType, agentID, err)
+		}
+		taken[q.recordType] = true
+		restored++
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("committing anchor restore: %w", err)
+	}
+	return restored, nil
+}

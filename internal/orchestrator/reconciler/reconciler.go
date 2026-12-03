@@ -111,6 +111,9 @@ type Reconciler struct {
 	agentTunnelLocks sync.Map
 	// tunnels is what is remembered about tunnel edges (tunnel.go).
 	tunnels tunnelTracker
+	// tunnelAsync runs a send a heartbeat triggered; nil starts a goroutine.
+	// Tests run it inline.
+	tunnelAsync func(func())
 
 	// pushes coalesces stream pushes per agent while the loop runs.
 	pushes *pushScheduler

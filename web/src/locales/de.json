@@ -363,6 +363,7 @@
       "tunnel_error": "Tunnel-Fehler",
       "tunnel_down": "Tunnel ausgefallen",
       "tunnel_recovered": "Tunnel wieder verbunden",
+      "anchor_restored": "Anker-Records zurückgeholt",
       "reachability_check": "Erreichbarkeitsprüfung angefordert",
       "reachability_external_check": "Externe Erreichbarkeitsprüfung angefordert",
       "webhook_delivery_failed": "Benachrichtigung nicht zugestellt",
