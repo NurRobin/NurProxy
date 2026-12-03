@@ -61,6 +61,7 @@ func buildDesired(agent *models.Agent, snap *db.AgentPushSnapshot, now time.Time
 		}
 	}
 	backend := backendForAgent(agent)
+	pages := newErrorPageBudget(snap)
 
 	for _, src := range sources {
 		dom := src.domain
@@ -155,10 +156,9 @@ func buildDesired(agent *models.Agent, snap *db.AgentPushSnapshot, now time.Time
 			}
 		}
 
-		if !intent.IsRaw() && snap.ErrorPage != nil && servesErrorPages(agent) {
-			intent.ErrorPage = &proxymodel.ErrorPageRef{Digest: snap.ErrorPage.Digest}
-			if len(b.errorPages) == 0 {
-				b.errorPages = []proxymodel.ErrorPage{*snap.ErrorPage}
+		if !intent.IsRaw() && servesErrorPages(agent) {
+			if page := pages.pick(dom, fqdn); page != nil {
+				intent.ErrorPage = &proxymodel.ErrorPageRef{Digest: page.Digest}
 			}
 		}
 
@@ -186,6 +186,9 @@ func buildDesired(agent *models.Agent, snap *db.AgentPushSnapshot, now time.Time
 			standby:    src.standby,
 		}
 	}
+
+	b.errorPages = errorPagesOf(b.desired, snap)
+	pages.logFallbacks(agent)
 
 	// A cert-only domain is "ready" once its certificate is stored: it then
 	// rides every push, so the domain shows active.
@@ -323,18 +326,26 @@ func (r *Reconciler) intentSet(agent *models.Agent, snap *db.AgentPushSnapshot, 
 	return assembleIntentSet(agent, desired, keepExtra, needs, keep, bundles, errorPagesOf(desired, snap))
 }
 
-// errorPagesOf returns the error page desired routes refer to, for callers
+// errorPagesOf returns the error pages desired routes refer to, for callers
 // that only kept the routes of a desiredBuild.
 func errorPagesOf(desired map[string]desiredRoute, snap *db.AgentPushSnapshot) []proxymodel.ErrorPage {
-	if snap == nil || snap.ErrorPage == nil {
+	if snap == nil {
 		return nil
 	}
+	seen := map[string]bool{}
+	var out []proxymodel.ErrorPage
 	for _, d := range desired {
-		if d.intent.ErrorPage != nil {
-			return []proxymodel.ErrorPage{*snap.ErrorPage}
+		ref := d.intent.ErrorPage
+		if ref == nil || seen[ref.Digest] {
+			continue
+		}
+		seen[ref.Digest] = true
+		if p, ok := snap.ErrorPageByDigest(ref.Digest); ok {
+			out = append(out, p)
 		}
 	}
-	return nil
+	sortErrorPages(out)
+	return out
 }
 
 func assembleIntentSet(agent *models.Agent, desired map[string]desiredRoute, keepExtra []string, needs []certNeed, keep []string, bundles map[string]*models.Certificate, errorPages []proxymodel.ErrorPage) proxymodel.IntentSet {

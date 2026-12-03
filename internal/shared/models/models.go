@@ -680,10 +680,14 @@ type Domain struct {
 	// domain's CNAME points at: the primary (ServerID) unless the reconciler
 	// failed over. Both live outside the domains row and are filled in by the
 	// API (db.FillDomainFailover); a bare row read leaves them empty.
-	BackupServerIDs []string     `json:"backup_server_ids,omitempty"`
-	ActiveServerID  string       `json:"active_server_id,omitempty"`
-	Status          DomainStatus `json:"status"`
-	ErrorMsg        string       `json:"error_msg,omitempty"`
+	BackupServerIDs []string `json:"backup_server_ids,omitempty"`
+	ActiveServerID  string   `json:"active_server_id,omitempty"`
+	// ErrorPage describes the domain's own custom error page (size and
+	// digest, never the HTML), nil when it has none. It lives outside the
+	// domains row and is filled in by the API.
+	ErrorPage *DomainErrorPageInfo `json:"error_page,omitempty"`
+	Status    DomainStatus         `json:"status"`
+	ErrorMsg  string               `json:"error_msg,omitempty"`
 	// DNSError is why the domain's public DNS record could not be created,
 	// adopted or corrected in the last DNS pass. While it is set the domain
 	// stays in error with this reason, whatever the route apply reports.
@@ -691,6 +695,14 @@ type Domain struct {
 	LastSynced *time.Time `json:"last_synced,omitempty"`
 	CreatedAt  time.Time  `json:"created_at"`
 	UpdatedAt  time.Time  `json:"updated_at"`
+}
+
+// DomainErrorPageInfo describes a domain's own custom error page without its
+// content.
+type DomainErrorPageInfo struct {
+	Digest    string    `json:"digest"`
+	Size      int       `json:"size"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // DomainFailoverState is the reconciler's stored failover decision for a domain

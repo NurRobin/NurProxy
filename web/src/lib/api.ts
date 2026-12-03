@@ -2,7 +2,7 @@ import type { ProviderType } from './provider-form';
 import type { Provider, Zone, Agent, Server, DiscoveryType, DiscoverySource, DiscoveryView, DiscoveryImportResult, Domain, DNSTakeoverPlan, DomainFailoverStatus, AuditLogEntry, Setting, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, LogTailPoll, AdminOpType, PreparedAdminOp, AdminOpView, RecoveryAction, RecoveryDiagnostic, RecoveryOperation, HardRecoveryPlan, RecoveryHelperInstance, RecoveryHelperStatus, AgentUpgrade, UpgradeRollout, CertCandidates } from './types';
 import type { ProxyConfigUpdate } from './proxy-config';
 import type { CertificateView } from './certificates';
-import type { ErrorPageSetting, ErrorPageView } from './error-page';
+import type { DomainErrorPageView, ErrorPageSetting, ErrorPageView } from './error-page';
 
 const BASE = '/api/v1';
 
@@ -323,6 +323,10 @@ export const api = {
     request<Domain>(`/domains/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteDomain: (id: number) => request<{ message: string }>(`/domains/${id}`, { method: 'DELETE' }),
   getDomainFailover: (id: number) => request<DomainFailoverStatus>(`/domains/${id}/failover`),
+  getDomainErrorPage: (id: number) => request<DomainErrorPageView>(`/domains/${id}/error-page`),
+  /** html null removes the domain's own page; it then shows the global one. */
+  updateDomainErrorPage: (id: number, html: string | null) =>
+    request<DomainErrorPageView>(`/domains/${id}/error-page`, { method: 'PUT', body: JSON.stringify({ html }) }),
   setDomainBackups: (id: number, serverIds: string[]) =>
     request<DomainFailoverStatus>(`/domains/${id}/backups`, { method: 'PUT', body: JSON.stringify({ server_ids: serverIds }) }),
   getDomainConfig: (id: number) => request<DomainConfig>(`/domains/${id}/config`),

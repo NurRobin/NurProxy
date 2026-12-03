@@ -338,6 +338,8 @@
       "route_pushed": "Konfiguration an den Agent gesendet",
       "state_changed": "Zustand geändert",
       "tls_wildcard_set": "Wildcard-Zertifikat geändert",
+      "error_page_set": "Eigene Fehlerseite gesetzt",
+      "error_page_removed": "Eigene Fehlerseite entfernt",
       "unmanaged_route": "Route auf dem Host, die NurProxy nicht verwaltet",
       "update_config": "Konfiguration auf manuell gestellt",
       "upgrade_done": "Update abgeschlossen",
@@ -2614,6 +2616,8 @@
       "update_config": "{{name}}: Konfiguration auf manuell gestellt",
       "reset_config": "{{name}}: manuelle Konfiguration entfernt",
       "tls_wildcard_set": "{{name}}: Wildcard-Zertifikat geändert",
+      "error_page_set": "{{name}}: eigene Fehlerseite gesetzt",
+      "error_page_removed": "{{name}}: eigene Fehlerseite entfernt",
       "renewed": "{{name}}: Zertifikat erneuert",
       "cert_issued": "{{name}}: Zertifikat ausgestellt",
       "renew_failed": "{{name}}: Zertifikat konnte nicht erneuert werden",
@@ -2834,5 +2838,16 @@
         ]
       }
     }
+  },
+  "domainErrorPage": {
+    "title": "Eigene Fehlerseite",
+    "description": "Ersetzt für diese Domain die globale Fehlerseite, wenn ihr Backend ausfällt oder nicht rechtzeitig antwortet (502, 503, 504).",
+    "enabled": "Eigene Fehlerseite für diese Domain",
+    "enabledHint": "Ohne eigene Seite zeigt diese Domain die globale Fehlerseite (Einstellungen, Fehlerseite), wenn sie eingeschaltet ist.",
+    "removeNote": "Beim Speichern wird die Seite dieser Domain entfernt; sie zeigt dann wieder die globale Fehlerseite.",
+    "manualConfig": "Diese Domain nutzt eine von Hand geschriebene Konfiguration, die die Fehlerseite nicht bekommt.",
+    "unsupported_one": "{{agents}} bedient diese Domain und kann noch keine Fehlerseiten ausliefern; nach einem Update des Agents erscheint die Seite auch dort.",
+    "unsupported_other": "{{count}} Agents bedienen diese Domain und können noch keine Fehlerseiten ausliefern ({{agents}}); nach einem Update erscheint die Seite auch dort.",
+    "loadFailed": "Die Fehlerseite dieser Domain konnte nicht geladen werden."
   }
 }

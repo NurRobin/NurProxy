@@ -288,3 +288,77 @@ func TestManagedApplyIgnoresBuiltinCaddyPageDir(t *testing.T) {
 		t.Fatalf("helper touched the built-in Caddy's page directory: %v", entries)
 	}
 }
+
+// TestManagedApplyDistinctErrorPagesStayBounded: pages per domain (AC-768.2)
+// put many distinct pages into one apply. The orchestrator bounds a push to
+// proxymodel.MaxErrorPagesBytes of pages; at that bound the rollback snapshot
+// holds the replaced pages once and stays far below the journal frame, even
+// when every page changes or all of them go at once (KN-5278).
+func TestManagedApplyDistinctErrorPagesStayBounded(t *testing.T) {
+	action, intent, _ := newManagedApplyTest(t)
+	const hosts = 200
+	pagesPerSet := proxymodel.MaxErrorPagesBytes / proxymodel.MaxErrorPageBytes
+	pageSet := func(tag string) []proxymodel.ErrorPage {
+		var out []proxymodel.ErrorPage
+		for i := range pagesPerSet {
+			head := fmt.Sprintf("<!doctype html><p>%s-%02d</p>", tag, i)
+			html := head + strings.Repeat("x", proxymodel.MaxErrorPageBytes-len(head))
+			out = append(out, proxymodel.ErrorPage{Digest: proxymodel.ErrorPageDigest(html), HTML: html})
+		}
+		return out
+	}
+	withPages := func(operationID string, pages []proxymodel.ErrorPage) helperprotocol.ApplyIntent {
+		next := intent
+		next.OperationID = operationID
+		if err := os.MkdirAll(filepath.Join(action.layout.StagingDir, operationID), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		set := proxymodel.IntentSet{ErrorPages: pages}
+		next.Resources = nil
+		for i := range hosts {
+			route := intent.Routes[0]
+			route.ArtifactID = fmt.Sprintf("domain-%d", i)
+			route.Route.Host = fmt.Sprintf("app%d.example.com", i)
+			route.Route.ErrorPage = nil
+			if len(pages) > 0 {
+				route.Route.ErrorPage = &proxymodel.ErrorPageRef{Digest: pages[i%len(pages)].Digest}
+			}
+			set.Intents = append(set.Intents, route)
+			next.Resources = append(next.Resources, route.ArtifactID)
+		}
+		if err := set.Validate(); err != nil {
+			t.Fatalf("%s: intent set: %v", operationID, err)
+		}
+		next.Routes = helperprotocol.NormalizeManagedIntentSet(set).Intents
+		next.ErrorPages = pages
+		return next
+	}
+	first, second := pageSet("a"), pageSet("b")
+	for i, step := range []helperprotocol.ApplyIntent{
+		withPages("apply-pages-a", first),
+		withPages("apply-pages-b", second),
+		withPages("apply-pages-off", nil),
+	} {
+		_, prepared := runManagedApply(t, action, step)
+		payload, err := action.journal.LoadSnapshot(step.OperationID, prepared.SnapshotDigest)
+		if err != nil {
+			t.Fatalf("apply %d: snapshot: %v", i+1, err)
+		}
+		// The vhosts plus the replaced page set once, base64-encoded.
+		if limit := hosts*4<<10 + 2*proxymodel.MaxErrorPagesBytes; len(payload) > limit {
+			t.Fatalf("apply %d: snapshot is %d bytes, want at most %d", i+1, len(payload), limit)
+		}
+		if len(payload) >= helperprotocol.MaxFrameBytes/2 {
+			t.Fatalf("apply %d: snapshot is %d bytes, too close to the %d byte frame", i+1, len(payload), helperprotocol.MaxFrameBytes)
+		}
+	}
+	entries, err := os.ReadDir(action.layout.ErrorPageDir())
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if _, ok := proxymodel.ErrorPageFileDigest(e.Name()); ok {
+			t.Fatalf("page %s left after every route dropped its page", e.Name())
+		}
+	}
+}

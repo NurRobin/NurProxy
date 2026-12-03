@@ -338,6 +338,8 @@
       "route_pushed": "Config sent to the agent",
       "state_changed": "State changed",
       "tls_wildcard_set": "Wildcard certificate setting changed",
+      "error_page_set": "Own error page set",
+      "error_page_removed": "Own error page removed",
       "unmanaged_route": "Route on the host not managed by NurProxy",
       "update_config": "Config set to manual",
       "upgrade_done": "Upgrade finished",
@@ -2614,6 +2616,8 @@
       "update_config": "{{name}}: config set to manual",
       "reset_config": "{{name}}: manual config removed",
       "tls_wildcard_set": "{{name}}: wildcard certificate setting changed",
+      "error_page_set": "{{name}}: own error page set",
+      "error_page_removed": "{{name}}: own error page removed",
       "renewed": "{{name}}: certificate renewed",
       "cert_issued": "{{name}}: certificate issued",
       "renew_failed": "{{name}}: certificate renewal failed",
@@ -2752,5 +2756,16 @@
         }
       }
     }
+  },
+  "domainErrorPage": {
+    "title": "Own error page",
+    "description": "Replaces the global error page for this domain when its backend is down or does not answer in time (502, 503, 504).",
+    "enabled": "Use an own error page for this domain",
+    "enabledHint": "Without one, this domain shows the global error page (Settings, Error page) if that is on.",
+    "removeNote": "Saving removes this domain's page; it then shows the global error page again.",
+    "manualConfig": "This domain uses a hand-written config, which does not get the error page.",
+    "unsupported_one": "{{agents}} serves this domain and cannot serve error pages yet; update the agent to show the page there.",
+    "unsupported_other": "{{count}} agents serve this domain and cannot serve error pages yet ({{agents}}); update them to show the page there.",
+    "loadFailed": "Could not load this domain's error page."
   }
 }

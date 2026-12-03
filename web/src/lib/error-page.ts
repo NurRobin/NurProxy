@@ -40,3 +40,29 @@ export function sameErrorPage(a: ErrorPageSetting, b: ErrorPageSetting): boolean
 export function servedHtml(form: ErrorPageSetting, defaultHtml: string): string {
   return form.mode === 'custom' ? form.html ?? '' : defaultHtml;
 }
+
+/** A domain's own error page (AC-768.2), as the domain dialog edits it. */
+export interface DomainErrorPageView {
+  /** Whether the domain has its own page; without one it shows the global page. */
+  set: boolean;
+  html?: string;
+  digest?: string;
+  size?: number;
+  updated_at?: string;
+  max_bytes: number;
+  /** The page NurProxy ships, as a starting point. */
+  default_html: string;
+  /** Agents serving the domain that cannot serve custom error pages. */
+  unsupported_agents: string[];
+}
+
+/** The stored draft of a view: its HTML, or null without an own page. */
+export function domainErrorPageDraft(view: DomainErrorPageView): string | null {
+  return view.set ? view.html ?? '' : null;
+}
+
+/** The problem that keeps a domain page draft from being saved, or ''. null means no own page. */
+export function domainErrorPageProblem(html: string | null, maxBytes: number): '' | 'empty' | 'tooLarge' {
+  if (html === null) return '';
+  return errorPageProblem({ enabled: true, mode: 'custom', html }, maxBytes);
+}

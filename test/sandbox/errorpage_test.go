@@ -23,10 +23,15 @@ import (
 // The response must carry it byte for byte.
 const errorPageHTML = `<!doctype html><title>down</title><p>sandbox-error-page {env.HOME} {file./etc/hostname} $host ${X} "; }</p>`
 
+// domainErrorPageHTML is the own page of the second domain (AC-768.2): it
+// replaces the global page there and nowhere else.
+const domainErrorPageHTML = `<!doctype html><title>own</title><p>sandbox-domain-page {env.HOME} $host</p>`
+
 // TestSandboxErrorPageLive runs a real Caddy behind a live agent: with the
 // global error page on, a request to a stopped backend gets the custom page
 // with status 502, while a 502 the backend sends itself passes through
-// unchanged. It skips without a caddy binary.
+// unchanged. A second domain with its own page gets that page instead of the
+// global one until its page is removed. It skips without a caddy binary.
 func TestSandboxErrorPageLive(t *testing.T) {
 	caddyBin := sandboxCaddy()
 	if caddyBin == "" {
@@ -81,9 +86,19 @@ func TestSandboxErrorPageLive(t *testing.T) {
 		"subdomain": "page", "zone_id": stack.zone.ID, "server_id": server.ID,
 		"port": mustAtoi(t, port), "ssl_mode": "central",
 	}, nil)
+	var ownDomain struct {
+		ID int64 `json:"id"`
+	}
+	stack.api.post("/api/v1/domains", map[string]any{
+		"subdomain": "own-page", "zone_id": stack.zone.ID, "server_id": server.ID,
+		"port": mustAtoi(t, port), "ssl_mode": "central",
+	}, &ownDomain)
 	stack.api.put("/api/v1/settings/error-page", map[string]any{"enabled": true, "mode": "custom", "html": errorPageHTML}, nil)
+	ownPagePath := fmt.Sprintf("/api/v1/domains/%d/error-page", ownDomain.ID)
+	stack.api.put(ownPagePath, map[string]any{"html": domainErrorPageHTML}, nil)
 
 	const fqdn = "page.sandbox.test"
+	const ownFQDN = "own-page.sandbox.test"
 	var stored string
 	waitFor(t, 90*time.Second, func() bool {
 		stored = findFile(agentDataDir, fqdn+".crt")
@@ -97,16 +112,30 @@ func TestSandboxErrorPageLive(t *testing.T) {
 	if !roots.AppendCertsFromPEM(storedPEM) {
 		t.Fatalf("installed cert %s is not PEM", stored)
 	}
+	var ownStored string
+	waitFor(t, 90*time.Second, func() bool {
+		ownStored = findFile(agentDataDir, ownFQDN+".crt")
+		return ownStored != ""
+	})
+	ownPEM, err := os.ReadFile(ownStored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !roots.AppendCertsFromPEM(ownPEM) {
+		t.Fatalf("installed cert %s is not PEM", ownStored)
+	}
 	cli, _ := loopbackHTTPSClient(fmt.Sprintf("127.0.0.1:%d", httpsPort), fqdn, roots)
+	ownCli, _ := loopbackHTTPSClient(fmt.Sprintf("127.0.0.1:%d", httpsPort), ownFQDN, roots)
 	base := fmt.Sprintf("https://%s:%d", fqdn, httpsPort)
+	ownBase := fmt.Sprintf("https://%s:%d", ownFQDN, httpsPort)
 
 	type answer struct {
 		status int
 		body   string
 		header http.Header
 	}
-	fetch := func(path string) (answer, error) {
-		resp, err := cli.Get(base + path)
+	fetchFrom := func(c *http.Client, url string) (answer, error) {
+		resp, err := c.Get(url)
 		if err != nil {
 			return answer{}, err
 		}
@@ -114,11 +143,19 @@ func TestSandboxErrorPageLive(t *testing.T) {
 		b, err := io.ReadAll(resp.Body)
 		return answer{resp.StatusCode, string(b), resp.Header}, err
 	}
+	fetch := func(path string) (answer, error) { return fetchFrom(cli, base+path) }
+	fetchOwn := func(path string) (answer, error) { return fetchFrom(ownCli, ownBase+path) }
 
 	// The page file is on disk before the backend goes away.
 	pageDir := filepath.Join(agentDataDir, proxy.BuiltinErrorPageDirName)
 	pageFile := filepath.Join(pageDir, proxymodel.ErrorPageFileName(proxymodel.ErrorPageDigest(errorPageHTML)))
+	ownPageFile := filepath.Join(pageDir, proxymodel.ErrorPageFileName(proxymodel.ErrorPageDigest(domainErrorPageHTML)))
 	waitFor(t, 90*time.Second, func() bool { return fileContent(pageFile) == errorPageHTML })
+	waitFor(t, 90*time.Second, func() bool { return fileContent(ownPageFile) == domainErrorPageHTML })
+	waitFor(t, 60*time.Second, func() bool {
+		a, err := fetchOwn("/")
+		return err == nil && a.status == http.StatusOK && strings.Contains(a.body, upstreamMarker)
+	})
 	waitFor(t, 60*time.Second, func() bool {
 		a, err := fetch("/")
 		return err == nil && a.status == http.StatusOK && strings.Contains(a.body, upstreamMarker)
@@ -147,6 +184,27 @@ func TestSandboxErrorPageLive(t *testing.T) {
 		t.Errorf("error page Cache-Control = %q, want no-store", cc)
 	}
 
+	// The domain with its own page shows that page, not the global one.
+	ownDown, err := fetchOwn("/anything")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ownDown.status != http.StatusBadGateway || ownDown.body != domainErrorPageHTML {
+		t.Fatalf("domain with its own page answered %d with %q, want its own page verbatim", ownDown.status, ownDown.body)
+	}
+
+	// Removing the domain's page brings the global page back there, and the
+	// unused page file goes once that push is live.
+	stack.api.put(ownPagePath, map[string]any{"html": nil}, nil)
+	waitFor(t, 60*time.Second, func() bool {
+		a, err := fetchOwn("/anything")
+		return err == nil && a.status == http.StatusBadGateway && a.body == errorPageHTML
+	})
+	waitFor(t, 60*time.Second, func() bool {
+		_, err := os.Lstat(ownPageFile)
+		return os.IsNotExist(err)
+	})
+
 	// The HTML is file content: the live Caddy config never holds it.
 	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/config/", adminPort))
 	if err != nil {
@@ -154,7 +212,7 @@ func TestSandboxErrorPageLive(t *testing.T) {
 	}
 	config, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if strings.Contains(string(config), "sandbox-error-page") || !strings.Contains(string(config), pageDir) {
+	if strings.Contains(string(config), "sandbox-error-page") || strings.Contains(string(config), "sandbox-domain-page") || !strings.Contains(string(config), pageDir) {
 		t.Fatalf("caddy config inlines the page or misses its directory:\n%s", config)
 	}
 }

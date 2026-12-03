@@ -32,6 +32,8 @@ import HelpTip from '../components/HelpTip';
 import CertificateChip from '../components/CertificateChip';
 import CertificateSection from '../components/CertificateSection';
 import DomainFailoverPanel, { MAX_BACKUPS } from '../components/DomainFailoverPanel';
+import DomainErrorPagePanel from '../components/DomainErrorPagePanel';
+import { domainErrorPageDraft, domainErrorPageProblem, type DomainErrorPageView } from '../lib/error-page';
 import { IPv6OnlyWarning } from '../components/AnchorFamilies';
 import { anchorIPv6Only } from '../lib/anchorFamilies';
 import { Field, Input, Select, Checkbox } from '../components/Field';
@@ -350,6 +352,11 @@ export default function Domains() {
   // count as unsaved edits and go out with the one footer Save.
   const [editBackups, setEditBackups] = useState<string[]>([]);
   const [backupsBaseline, setBackupsBaseline] = useState<string[]>([]);
+  // The domain's own error page: loaded separately (the domain list carries
+  // only its size and digest), a draft like the backups. null = no own page.
+  const [errorPageView, setErrorPageView] = useState<DomainErrorPageView | null>(null);
+  const [errorPageLoadError, setErrorPageLoadError] = useState('');
+  const [editErrorPage, setEditErrorPage] = useState<string | null>(null);
   const [accessDraft, setAccessDraft] = useState<AccessDraft | null>(null);
   const [accessBaseline, setAccessBaseline] = useState<AccessDraft | null>(null);
   // A field the API refused on the last Save; cleared by the next edit there.
@@ -843,6 +850,20 @@ export default function Domains() {
     if (!d.cert_only) api.getDomainConfig(d.id)
       .then((cfg) => { if (openDomainId.current === d.id) setConfigManual(cfg.manual); })
       .catch(() => { /* keep the list flag */ });
+    setErrorPageView(null);
+    setEditErrorPage(null);
+    if (!d.cert_only) loadErrorPage(d.id);
+  }
+
+  function loadErrorPage(id: number) {
+    setErrorPageLoadError('');
+    api.getDomainErrorPage(id)
+      .then((v) => {
+        if (openDomainId.current !== id) return;
+        setErrorPageView(v);
+        setEditErrorPage(domainErrorPageDraft(v));
+      })
+      .catch((err) => { if (openDomainId.current === id) setErrorPageLoadError(errMessage(err, t('domainErrorPage.loadFailed'))); });
   }
 
   // Deep links: ?new=1 (optionally &server=<id>&port=<n>&subdomain=<label>&zone=<id|name>) opens the create
@@ -908,6 +929,8 @@ export default function Domains() {
   const routePortInvalid = editRoutes.map((r) => r.port.trim() !== '' && !validPort(r.port));
   const routesInvalid = routeProblems.some(Boolean) || routePortInvalid.some(Boolean);
   const backupsDirty = editBackups.join(',') !== backupsBaseline.join(',');
+  const errorPageDirty = !!errorPageView && editErrorPage !== domainErrorPageDraft(errorPageView);
+  const errorPageInvalid = !!errorPageView && domainErrorPageProblem(editErrorPage, errorPageView.max_bytes) !== '';
   const accessTabsDirty = accessDraft && accessBaseline ? accessDirtyTabs(accessDraft, accessBaseline) : { headers: false, access: false };
   const accessChanged = accessTabsDirty.headers || accessTabsDirty.access;
   const accessProblems = accessDraft ? accessErrors(accessDraft) : {};
@@ -919,7 +942,7 @@ export default function Domains() {
   }
   // Every tab with an unsaved edit, in tab order, for the footer and the dots.
   const unsavedLabels: EditTab[] = EDIT_TABS.filter((tab) =>
-    (dirtyTabs as EditTab[]).includes(tab) || (tab === 'failover' && backupsDirty)
+    (dirtyTabs as EditTab[]).includes(tab) || (tab === 'failover' && backupsDirty) || (tab === 'advanced' && errorPageDirty)
     || (tab === 'access' && accessTabsDirty.access) || (tab === 'headers' && accessTabsDirty.headers));
   const detailDirty = !!detailDomain && unsavedLabels.length > 0;
   // Problems per tab. The form fields mark themselves as they are typed; the
@@ -927,13 +950,13 @@ export default function Domains() {
   const errorCount: Partial<Record<EditTab, number>> = {};
   const addErrors = (tab: EditTab, n: number) => { if (n > 0) errorCount[tab] = (errorCount[tab] ?? 0) + n; };
   addErrors('general', portInvalid ? 1 : 0);
-  addErrors('advanced', bodyInvalid ? 1 : 0);
+  addErrors('advanced', (bodyInvalid ? 1 : 0) + (errorPageInvalid ? 1 : 0));
   addErrors('routes', routeProblems.filter((p, i) => p && (editRoutes[i].path !== '' || saveAttempted)).length + routePortInvalid.filter(Boolean).length);
   for (const key of Object.keys(accessShown)) addErrors(accessErrorTab(key), 1);
   const errorTabs = EDIT_TABS.filter((tab) => (errorCount[tab] ?? 0) > 0);
   const shownErrors = errorTabs.reduce((n, tab) => n + (errorCount[tab] ?? 0), 0);
   // Any problem at all, shown or not yet: Save then goes to it instead of the API.
-  const saveBlocked = portInvalid || bodyInvalid || routesInvalid || Object.keys(accessProblems).length > 0;
+  const saveBlocked = portInvalid || bodyInvalid || routesInvalid || errorPageInvalid || Object.keys(accessProblems).length > 0;
   // Links inside the dialog (Edit in Config, Open agent, …) ask first while
   // something is unsaved.
   const guard = useUnsavedGuard(detailDirty);
@@ -1093,7 +1116,7 @@ export default function Domains() {
       setSaveAttempted(true);
       const accessTabs = new Set<EditTab>(Object.keys(accessProblems).map(accessErrorTab));
       const firstTab = EDIT_TABS.find((tab) =>
-        (tab === 'general' && portInvalid) || (tab === 'advanced' && bodyInvalid) || (tab === 'routes' && routesInvalid) || accessTabs.has(tab));
+        (tab === 'general' && portInvalid) || (tab === 'advanced' && (bodyInvalid || errorPageInvalid)) || (tab === 'routes' && routesInvalid) || accessTabs.has(tab));
       if (firstTab) selectTab(firstTab);
       window.setTimeout(() => {
         const el = document.querySelector<HTMLElement>('[role="dialog"] [aria-invalid="true"]');
@@ -1141,6 +1164,13 @@ export default function Domains() {
         formSaved = true;
       }
       if (backupsDirty) await api.setDomainBackups(id, editBackups);
+      if (errorPageDirty) {
+        const v = await api.updateDomainErrorPage(id, editErrorPage);
+        if (openDomainId.current === id) {
+          setErrorPageView(v);
+          setEditErrorPage(domainErrorPageDraft(v));
+        }
+      }
       const fresh = await api.getDomain(id).catch(() => null);
       if (openDomainId.current === id && fresh) {
         setDetailDomain(fresh);
@@ -2194,6 +2224,20 @@ export default function Domains() {
                         </Select>
                       </div>
                     </div>
+                  </div>
+                )}
+
+                {!d.cert_only && (
+                  <div className="border-t border-border pt-4">
+                    <DomainErrorPagePanel
+                      view={errorPageView}
+                      loadError={errorPageLoadError}
+                      onRetry={() => loadErrorPage(d.id)}
+                      value={editErrorPage}
+                      onChange={setEditErrorPage}
+                      manualConfig={configManual}
+                      disabled={editLoading}
+                    />
                   </div>
                 )}
 

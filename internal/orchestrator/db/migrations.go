@@ -1059,6 +1059,20 @@ var migrations = []string{
 	ALTER TABLE agents ADD COLUMN anchor_families TEXT NOT NULL DEFAULT 'both'
 		CHECK (anchor_families IN ('both', 'v4', 'v6'));
 	`,
+
+	// Migration 50: a domain's own custom error page (REQ-768). Kept out of
+	// domains.proxy_config, which every domain list carries, so a 64 KiB page
+	// never rides along there. digest is the SHA-256 of html and lets the
+	// reconciler send a page shared by several domains once.
+	`
+	CREATE TABLE IF NOT EXISTS domain_error_pages (
+		domain_id  INTEGER PRIMARY KEY REFERENCES domains(id) ON DELETE CASCADE,
+		html       TEXT NOT NULL,
+		digest     TEXT NOT NULL,
+		size       INTEGER NOT NULL,
+		updated_at TEXT NOT NULL
+	);
+	`,
 }
 
 // migrationRestrictParentFKs is the placeholder text of the migration that

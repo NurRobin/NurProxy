@@ -48,6 +48,7 @@ func (s *Server) handleListDomains(w http.ResponseWriter, r *http.Request) {
 	s.fillFailover(domains)
 	s.fillManualArtifacts(domains)
 	s.fillConfirmedSync(domains)
+	s.fillErrorPages(domains)
 	writeJSON(w, http.StatusOK, redactDomains(domains))
 }
 
@@ -483,6 +484,7 @@ func (s *Server) handleGetDomain(w http.ResponseWriter, r *http.Request) {
 	one := []models.Domain{*dom}
 	s.fillFailover(one)
 	s.fillConfirmedSync(one)
+	s.fillErrorPages(one)
 
 	writeJSON(w, http.StatusOK, redactDomain(one[0]))
 }
