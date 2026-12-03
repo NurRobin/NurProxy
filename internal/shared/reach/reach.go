@@ -286,6 +286,9 @@ type Row struct {
 	// (the orchestrator next to the agent). A peer prober is never chosen
 	// from the agent's network, so its rows never are.
 	Hairpin bool
+	// Vantage is where the check ran from (models.ReachVantageOrchestrator
+	// or the peer agent's ID).
+	Vantage string
 	Result
 }
 

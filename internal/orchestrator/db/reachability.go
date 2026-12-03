@@ -8,11 +8,12 @@ import (
 )
 
 // ReplaceAgentReachability stores the result of one complete check of an
-// agent from one vantage point: the rows of that vantage are replaced, so a
-// family the agent no longer reports disappears with the next check. Rows of
-// a deleted agent are dropped by the foreign key; a check that finishes after
-// the delete stores nothing.
-func (d *DB) ReplaceAgentReachability(agentID, vantage string, rows []models.AgentReachability) error {
+// agent. Each row carries its own vantage (the orchestrator or the peer agent
+// that checked that family); every earlier row of the agent is replaced, so a
+// family the agent no longer reports, or a peer that no longer checks it,
+// disappears with the next check. Rows of a deleted agent are dropped by the
+// foreign key; a check that finishes after the delete stores nothing.
+func (d *DB) ReplaceAgentReachability(agentID string, rows []models.AgentReachability) error {
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return fmt.Errorf("storing reachability: %w", err)
@@ -25,14 +26,14 @@ func (d *DB) ReplaceAgentReachability(agentID, vantage string, rows []models.Age
 	if exists == 0 {
 		return nil
 	}
-	if _, err := tx.Exec(`DELETE FROM agent_reachability WHERE agent_id = ? AND vantage = ?`, agentID, vantage); err != nil {
+	if _, err := tx.Exec(`DELETE FROM agent_reachability WHERE agent_id = ?`, agentID); err != nil {
 		return fmt.Errorf("storing reachability: %w", err)
 	}
 	for _, r := range rows {
 		if _, err := tx.Exec(`
 			INSERT INTO agent_reachability (agent_id, family, port, state, cause, vantage, detail, checked_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			agentID, r.Family, r.Port, string(r.State), r.Cause, vantage, r.Detail,
+			agentID, r.Family, r.Port, string(r.State), r.Cause, r.Vantage, r.Detail,
 			r.CheckedAt.UTC().Format(time.DateTime)); err != nil {
 			return fmt.Errorf("storing reachability %s/%d: %w", r.Family, r.Port, err)
 		}
@@ -66,11 +67,11 @@ func (d *DB) ListAgentReachability(agentID string) ([]models.AgentReachability, 
 }
 
 // LastReachabilityChecks returns, per agent, when it was last checked from
-// vantage. Agents never checked are missing.
-func (d *DB) LastReachabilityChecks(vantage string) (map[string]time.Time, error) {
+// any vantage. Agents never checked are missing.
+func (d *DB) LastReachabilityChecks() (map[string]time.Time, error) {
 	rows, err := d.read.Query(`
 		SELECT agent_id, MAX(checked_at) FROM agent_reachability
-		WHERE vantage = ? GROUP BY agent_id`, vantage)
+		GROUP BY agent_id`)
 	if err != nil {
 		return nil, fmt.Errorf("listing reachability checks: %w", err)
 	}

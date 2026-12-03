@@ -74,6 +74,11 @@ const (
 	// reachability check (payload models.ReachProbeRequest). Only sent to an
 	// agent that announced models.AgentFeatureReachProbe.
 	EventReachProbe = "reach_probe"
+	// EventReachProbeRun asks an agent to check another agent from its own
+	// network (payload models.ReachProbeRun) and report over POST
+	// .../reach/report. Only sent to an agent that announced
+	// models.AgentFeatureReachProber.
+	EventReachProbeRun = "reach_probe_run"
 )
 
 // maxStreamsPerAgent caps how many concurrent SSE streams a single agent may

@@ -639,6 +639,13 @@ func main() {
 	}
 	streamClient.WithReachProbe(reach.Handle, reach.Reinstall)
 	features = append(features, models.AgentFeatureReachProbe)
+	// "reach_probe_run": check another agent from this network, so the
+	// orchestrator gets a view from outside that edge's network.
+	if !cfg.NoReachProber && !disabled[models.AgentFeatureReachProber] {
+		prober := reachprobe.NewProber(ctx, reachprobe.HTTPRunReporter(cfg.OrchestratorURL, mgr.AgentID(), mgr.Token()), cfg.DryRun)
+		streamClient.WithReachProbeRun(prober.Handle)
+		features = append(features, models.AgentFeatureReachProber)
+	}
 	if ipFile != nil {
 		hb.SetIPLookup(ipFile.lookup4, ipFile.lookup6)
 		go ipFile.watch(ctx, 500*time.Millisecond, hb.Refresh)
