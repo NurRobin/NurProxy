@@ -106,6 +106,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has it); cert-only domains are still allowed there. Editing a provider keeps
   secret fields that are left empty. Cloudflare works as before. In DNS
   dry-run a "Fake DNS (sandbox)" provider with these limits is available.
+- **RFC 2136 DNS provider** for BIND, PowerDNS, Knot, Technitium and other
+  servers that take TSIG-signed dynamic updates: A, AAAA, CNAME and TXT
+  records, DNS-01 for certificates, zones entered by name. Reads with plain
+  queries, no zone transfer needed. The TSIG secret is stored encrypted and
+  never returned or logged. Setup for BIND and PowerDNS in the wiki page
+  "RFC 2136 DNS servers".
 - **deSEC as DNS provider.** Connects with one API token, lists the account's
   domains and writes A, AAAA, CNAME and TXT records (including DNS-01) into
   deSEC's record sets. Records get at least the domain's minimum TTL (usually
