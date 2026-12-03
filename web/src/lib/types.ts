@@ -258,6 +258,12 @@ export interface Agent {
   proxy_retry?: { attempts: number; next_at?: string; last_error?: string } | null;
   /** What the agent announced it can do ("backend_probes", "proxy_restart"); absent for older agents. */
   features?: string[];
+  /**
+   * Set for some days after the agent restarted while the orchestrator was
+   * unreachable and served its last applied state until it got through
+   * (GET /agents only; absent for older agents and orchestrators).
+   */
+  offline_start?: { since: string; served_seconds: number; reported_at: string };
   /** The agent's stream as the orchestrator sees it (GET /agents only; absent for pending agents and older orchestrators). */
   connection?: AgentConnection;
   created_at: string;

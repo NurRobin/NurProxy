@@ -61,6 +61,7 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	}
 	s.attachUpgradeInfo(agents)
 	s.attachLive(agents)
+	s.offlineStarts.attach(agents, time.Now())
 
 	// Build response with zones included
 	type agentResponse struct {
@@ -411,6 +412,7 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 	s.live.forget(id)
 	s.backends.forget(id)
 	s.ipGone.forget(id)
+	s.offlineStarts.forget(id)
 	s.adoptionWaits.wake(id)
 	s.audit(r, "agent", id, "delete", "")
 
@@ -595,6 +597,10 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		// IPState is the outcome of the agent's address lookups. An older
 		// agent sends none and its stored addresses are never forgotten.
 		IPState *models.PublicIPState `json:"ip_state"`
+		// OfflineStart: the agent started from its stored state while this
+		// orchestrator was unreachable. Sent until a beat carrying it is
+		// accepted; an older agent never sends it.
+		OfflineStart *models.OfflineStart `json:"offline_start"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -652,6 +658,7 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		s.audit(r, "agent", id, "status_change", "agent came back online (heartbeat)")
 	}
 	s.noteReachPeer(id, r)
+	s.noteOfflineStart(r, id, req.OfflineStart, time.Now())
 	if agent.PublicIP != prev.PublicIP || agent.PublicIP6 != prev.PublicIP6 {
 		s.triggerAgentDNS(id)
 		// An external check was about the old address.

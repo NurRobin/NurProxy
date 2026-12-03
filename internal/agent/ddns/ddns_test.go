@@ -674,3 +674,56 @@ func TestHeartbeatShortIPRefresh(t *testing.T) {
 		t.Fatalf("lookups = %d, want 3", lookups)
 	}
 }
+
+// The offline_start report rides every beat until one is accepted; a refused
+// beat keeps it for the next.
+func TestHeartbeatOfflineStart(t *testing.T) {
+	since := time.Date(2026, 12, 3, 4, 0, 0, 0, time.UTC)
+	status := http.StatusInternalServerError
+	var bodies []map[string]json.RawMessage
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]json.RawMessage
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		bodies = append(bodies, body)
+		w.WriteHeader(status)
+	}))
+	defer server.Close()
+
+	report := &models.OfflineStart{Since: since, ServedSeconds: 5400}
+	var delivered []*models.OfflineStart
+	successes := 0
+	h := New(server.URL, "agent-1", "token", "v1", time.Hour, nil)
+	h.lookupIP4 = func(context.Context) (string, error) { return "203.0.113.1", nil }
+	h.lookupIP6 = func(context.Context) (string, error) { return "", fmt.Errorf("no IPv6") }
+	h.SetOnSuccess(func() { successes++ })
+	h.SetOnSuccess(func() { successes += 10 })
+	h.SetOfflineStartFn(func() *models.OfflineStart { return report }, func(r *models.OfflineStart) {
+		delivered = append(delivered, r)
+		report = nil
+	})
+
+	h.sendHeartbeat(context.Background()) // refused
+	status = http.StatusOK
+	h.sendHeartbeat(context.Background()) // accepted
+	h.sendHeartbeat(context.Background()) // nothing left to report
+
+	if len(bodies) != 3 {
+		t.Fatalf("beats sent = %d", len(bodies))
+	}
+	for i, want := range []bool{true, true, false} {
+		_, has := bodies[i]["offline_start"]
+		if has != want {
+			t.Errorf("beat %d carries offline_start = %t, want %t", i, has, want)
+		}
+	}
+	var sent models.OfflineStart
+	if err := json.Unmarshal(bodies[1]["offline_start"], &sent); err != nil || !sent.Since.Equal(since) || sent.ServedSeconds != 5400 {
+		t.Errorf("offline_start sent = %s (%v)", bodies[1]["offline_start"], err)
+	}
+	if len(delivered) != 1 || delivered[0].ServedSeconds != 5400 {
+		t.Errorf("delivered = %+v, want the report once", delivered)
+	}
+	if successes != 22 {
+		t.Errorf("success callbacks ran %d, want both on each of 2 accepted beats (22)", successes)
+	}
+}

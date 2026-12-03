@@ -148,6 +148,14 @@ type Client struct {
 	// lastRev is its revision.
 	lastSet *proxymodel.IntentSet
 	lastRev string
+	// lastStored: lastSet came from the state file (ApplyStored), not from
+	// the orchestrator, so Reapply must apply it the stored way too.
+	lastStored bool
+	// state persists each cleanly applied set for the offline start; nil
+	// keeps nothing on disk. savedRev and savedFP name what it holds.
+	state    StateStore
+	savedRev string
+	savedFP  string
 	// applyMu serializes applies: one runs per pushed set on the stream's read
 	// loop, and Reapply may ask for another from the proxy supervisor.
 	applyMu sync.Mutex
@@ -289,13 +297,13 @@ func (c *Client) OnConnect(fn func()) *Client {
 // the orchestrator has not pushed a set yet (its next push fills the proxy).
 func (c *Client) Reapply(ctx context.Context) bool {
 	c.applyStateMu.Lock()
-	set, rev := c.lastSet, c.lastRev
+	set, rev, stored := c.lastSet, c.lastRev, c.lastStored
 	c.lastApplyClean = false
 	c.applyStateMu.Unlock()
 	if set == nil {
 		return false
 	}
-	c.applyIntentsRev(ctx, *set, rev)
+	c.apply(ctx, *set, rev, stored)
 	return true
 }
 
@@ -850,6 +858,9 @@ func (c *Client) sendManagedAck(ctx context.Context, set proxymodel.IntentSet, a
 		// The helper's certificate directory is root-only: its files are
 		// checked by the orchestrator's periodic full sync, not here.
 		c.setApplied(rev, nil, reportsClean(reports))
+		if reportsClean(reports) {
+			c.persist(set, rev, setFingerprint(reports, set))
+		}
 	}
 	c.sendAckRev(ctx, reports, rev)
 }
@@ -1121,11 +1132,20 @@ func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
 // applyIntentsRev is applyIntents for a set with revision rev (empty without
 // one).
 func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, rev string) {
+	c.apply(ctx, set, rev, false)
+}
+
+// apply puts set with revision rev live. stored marks a set read from the
+// state file at an offline start (ApplyStored): it carries no private keys,
+// so the certificates already in the cert store are used and none is
+// installed or pruned; nothing is pruned, no recovery runs, file artifacts
+// are left alone, and no ACK is sent.
+func (c *Client) apply(ctx context.Context, set proxymodel.IntentSet, rev string, stored bool) {
 	c.applyMu.Lock()
 	defer c.applyMu.Unlock()
 	c.applyStateMu.Lock()
 	kept := set
-	c.lastSet, c.lastRev = &kept, rev
+	c.lastSet, c.lastRev, c.lastStored = &kept, rev, stored
 	c.applyStateMu.Unlock()
 	c.setApplied("", nil, false)
 	desired := recovery.DesiredState{Recovery: proxy.RecoveryDesired{KeepCertHosts: append([]string(nil), set.CertKeep...)}, Bundles: recoveryBundles(set.Certs)}
@@ -1147,7 +1167,7 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 			desired.Classification.DesiredResources = append(desired.Classification.DesiredResources, recovery.DesiredResource{ArtifactID: intent.ArtifactID, Host: intent.Route.Host, Target: target, Source: models.ArtifactSourceGenerated, ApplyState: models.ArtifactStateLive, ValidBundle: validBundle})
 		}
 	}
-	if c.recovery != nil {
+	if c.recovery != nil && !stored {
 		initialDesired := desired
 		c.recovery.SetDesired(func() recovery.DesiredState { return initialDesired })
 		diagnostics, err := c.recovery.Inspect(ctx)
@@ -1168,14 +1188,14 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 		}
 		c.syncRecoveryHealth()
 	}
-	certsOK := c.installCerts(ctx, set.Certs)
+	certsOK := stored || c.installCerts(ctx, set.Certs)
 
 	// On a full push, scrub cert-store entries for hosts no longer managed (§7) —
 	// notably a deleted cert-only host, which has no vhost to drive cleanup. Only
 	// runs when the orchestrator marked this a complete cert set (both the instant
 	// push and the periodic tick do). Runs BEFORE the change-suppression gate so a
 	// suppressed re-apply still converges the cert store.
-	if set.PruneCerts && c.certStore != nil {
+	if set.PruneCerts && c.certStore != nil && !stored {
 		if n, err := c.certStore.Prune(set.CertKeep); err != nil {
 			log.Printf("Stream: cert prune failed: %v", err)
 		} else if n > 0 {
@@ -1272,7 +1292,7 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 	// Inspect the backend's owned artifacts after the desired set has been fully
 	// rendered, but before the route apply. A successful safe repair is followed
 	// by this same invocation's normal reconcile; no recursive apply is scheduled.
-	if c.recovery != nil {
+	if c.recovery != nil && !stored {
 		for _, fa := range fileArts {
 			desired.Recovery.KeepTargets = append(desired.Recovery.KeepTargets, fa.art.Target)
 		}
@@ -1291,7 +1311,7 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 	// a retry on the next push.
 	fp := setFingerprint(reports, set)
 	c.applyStateMu.Lock()
-	suppress := certsOK && c.lastApplyClean && fp == c.lastApplyFP && time.Since(c.lastFullApply) < suppressionTTL
+	suppress := !stored && certsOK && c.lastApplyClean && fp == c.lastApplyFP && time.Since(c.lastFullApply) < suppressionTTL
 	c.applyStateMu.Unlock()
 	if suppress {
 		for _, ca := range caddyArts {
@@ -1309,6 +1329,9 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 		c.carryKeepManaged(set.Keep, managed)
 		c.setManaged(managed)
 		c.setApplied(rev, c.stampCerts(set.Certs), reportsClean(reports))
+		if reportsClean(reports) {
+			c.persist(set, rev, fp)
+		}
 		log.Printf("Stream: set unchanged since last apply, suppressed re-apply of %d intent(s)", len(intents))
 		c.sendAckRev(ctx, reports, rev)
 		return
@@ -1405,6 +1428,13 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 	for _, p := range set.Keep {
 		fileKeep = append(fileKeep, proxy.Target{Kind: proxy.TargetKindFile, Path: p})
 	}
+	if stored && len(fileArts) > 0 {
+		// The stored state never rewrites a host proxy's files: they still
+		// hold what the last confirmed apply wrote.
+		log.Printf("Stream: stored state has %d file artifact(s); leaving the host proxy's files as they are", len(fileArts))
+		clean = false
+		fileArts = nil
+	}
 	if len(fileArts) > 0 {
 		if n, err := c.caddy.Prune(ctx, fileKeep); err != nil {
 			log.Printf("Stream: prune of orphaned vhosts failed: %v", err)
@@ -1458,7 +1488,7 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 	// The built-in Caddy path still prunes after AddRoute, because its live route
 	// targets are only known once the additions above have succeeded. File-backed
 	// agents were already pruned before batch validation.
-	if len(fileArts) == 0 && fileApplyOK {
+	if len(fileArts) == 0 && fileApplyOK && !stored {
 		keep := append([]proxy.Target(nil), fileKeep...)
 		// Built-in-Caddy routes applied above are admin-API targets, not files; include
 		// them so Prune retains their (still-wanted) cert material instead of scrubbing it.
@@ -1474,7 +1504,7 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 	}
 
 	// Once everything is live, no config names a page this push lacks.
-	if p, ok := c.caddy.(proxy.ErrorPagePruner); ok && clean {
+	if p, ok := c.caddy.(proxy.ErrorPagePruner); ok && clean && !stored {
 		if err := p.PruneErrorPages(); err != nil {
 			log.Printf("Stream: removing unused error pages failed: %v", err)
 		}
@@ -1490,10 +1520,12 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 	// skip its apply phase — but only because this one completed cleanly.
 	c.applyStateMu.Lock()
 	c.lastApplyFP = fp
-	c.lastApplyClean = clean
+	// A stored set lacks the private keys, so the first push must apply in
+	// full (and install them) whatever it fingerprints to.
+	c.lastApplyClean = clean && !stored
 	c.lastFullApply = time.Now()
 	c.applyStateMu.Unlock()
-	if clean && c.recovery != nil {
+	if clean && c.recovery != nil && !stored {
 		if err := c.recovery.ReconcileSucceeded(ctx); err != nil {
 			log.Printf("Stream: post-reconcile recovery inspection failed: %v", err)
 		}
@@ -1506,6 +1538,17 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 	}
 	c.setApplied(rev, certHosts, clean && reportsClean(reports))
 
+	if stored {
+		log.Printf("Stream: applied %d/%d intents of the stored state (revision %q)", applied, len(intents), rev)
+		if !clean || !reportsClean(reports) {
+			log.Printf("WARNING: the stored state did not apply cleanly (failed steps: %s; failed artifacts: %d)",
+				strings.Join(failedSteps, ", "), failedReports(reports))
+		}
+		return
+	}
+	if clean && reportsClean(reports) {
+		c.persist(set, rev, fp)
+	}
 	log.Printf("Stream: applied %d/%d intents", applied, len(intents))
 	c.sendAckErr(ctx, reports, rev, stepsError(failedSteps, reports))
 }

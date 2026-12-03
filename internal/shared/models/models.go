@@ -375,8 +375,12 @@ type Agent struct {
 	// since the orchestrator started.
 	ProxyRetry *ProxyRetry `json:"proxy_retry,omitempty"`
 	Features   []string    `json:"features,omitempty"`
-	CreatedAt  time.Time   `json:"created_at"`
-	UpdatedAt  time.Time   `json:"updated_at"`
+	// OfflineStart is set for some days after the agent reported that it
+	// served its stored state without reaching the orchestrator (memory only,
+	// like ProxyRetry; the audit log keeps the event).
+	OfflineStart *OfflineStartNotice `json:"offline_start,omitempty"`
+	CreatedAt    time.Time           `json:"created_at"`
+	UpdatedAt    time.Time           `json:"updated_at"`
 }
 
 // Server represents a backend server managed by an agent.

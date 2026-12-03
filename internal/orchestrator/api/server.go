@@ -156,6 +156,8 @@ type Server struct {
 	live liveStore
 	// backends follows the agents' backend checks to audit outages.
 	backends backendWatch
+	// offlineStarts holds the agents' latest offline start reports.
+	offlineStarts offlineStarts
 	// adoptionWaits wakes an agent's status long-poll when it is adopted,
 	// rejected or deleted.
 	adoptionWaits adoptionWaker

@@ -4,6 +4,7 @@ import { ChevronDown } from 'lucide-react';
 import { clockTime, streamMissing } from '../lib/attention';
 import type { Agent, AgentConnection } from '../lib/types';
 import { formatDateTime, formatRelativeTime } from '../lib/utils';
+import { formatSpan, OFFLINE_WARN_SECONDS } from '../lib/offlineStart';
 import { cn } from '../lib/cn';
 import Callout from './Callout';
 
@@ -81,6 +82,32 @@ function ConnectionDetails({ id, c }: { id: string; c: AgentConnection }) {
         c.last_ack_at ? <span title={formatDateTime(c.last_ack_at)}>{formatRelativeTime(c.last_ack_at)}</span> : t('agentConnection.noAck'),
       )}
     </dl>
+  );
+}
+
+/**
+ * The agent restarted while the orchestrator was unreachable and served its
+ * last applied state until it got through. Changes made meanwhile reached it
+ * only then.
+ */
+export function OfflineStartCallout({ agent }: { agent: Agent }) {
+  const { t, i18n } = useTranslation();
+  const o = agent.offline_start;
+  if (!o) return null;
+  const long = o.served_seconds >= OFFLINE_WARN_SECONDS;
+  return (
+    <div className="mt-4">
+      <Callout tone={long ? 'warning' : 'info'} title={t('agentConnection.offlineStartTitle')}>
+        <span title={formatDateTime(o.since)}>
+          {t('agentConnection.offlineStartBody', {
+            time: clockTime(o.since),
+            duration: formatSpan(o.served_seconds, i18n.resolvedLanguage || 'en'),
+            reconnected: formatRelativeTime(o.reported_at),
+          })}
+        </span>
+        {long && <> {t('agentConnection.offlineStartLong')}</>}
+      </Callout>
+    </div>
   );
 }
 

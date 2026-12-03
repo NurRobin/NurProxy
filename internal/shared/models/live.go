@@ -28,7 +28,27 @@ const (
 	// an "ip_refresh" stream event and follows "ip_refresh_seconds" in the
 	// heartbeat answer as its lookup interval.
 	AgentFeatureIPRefresh = "ip_refresh"
+	// AgentFeatureOfflineStart: after a restart the agent serves its stored
+	// last applied state before it reaches the orchestrator, and reports a
+	// start without the orchestrator once in offline_start.
+	AgentFeatureOfflineStart = "offline_start"
 )
+
+// OfflineStart is the heartbeat report of an agent that started from its
+// stored state while the orchestrator was unreachable: since when it served
+// that state and for how many seconds it did so before it reached the
+// orchestrator again.
+type OfflineStart struct {
+	Since         time.Time `json:"since"`
+	ServedSeconds int64     `json:"served_seconds"`
+}
+
+// OfflineStartNotice is an agent's last OfflineStart report as the
+// orchestrator shows it, with when the report arrived (the reconnect).
+type OfflineStartNotice struct {
+	OfflineStart
+	ReportedAt time.Time `json:"reported_at"`
+}
 
 // AgentSyncReport is the desired-state part of an agent's heartbeat: the
 // features it announced, the revision it last applied cleanly, and whether it

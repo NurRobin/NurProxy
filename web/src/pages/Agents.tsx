@@ -29,7 +29,7 @@ import { useToast, errMessage } from '../components/toast-context';
 import ExistingSetup from './ExistingSetup';
 import LogTailViewer, { LogLinks } from '../components/LogTailViewer';
 import RecoveryPanel from '../components/RecoveryPanel';
-import { AgentConnectionRow, StreamMissingCallout } from '../components/AgentConnection';
+import { AgentConnectionRow, OfflineStartCallout, StreamMissingCallout } from '../components/AgentConnection';
 import { AgentUpgradePanel, UpgradeRolloutPanel } from '../components/AgentUpgrade';
 import { AnchorFamiliesField, AnchorFamiliesValue, IPv6OnlyWarning } from '../components/AnchorFamilies';
 import { anchorFamilies, anchorIPv6Only, type AnchorFamilies } from '../lib/anchorFamilies';
@@ -628,6 +628,7 @@ export default function Agents() {
                   <ProxyProblemCallout agent={selected} down={selectedProxyDown} domainCount={agentDomains(selected).length} onRestarted={fetchData} />
                 )}
                 <StreamMissingCallout agent={selected} />
+                <OfflineStartCallout agent={selected} />
                 {anchorIPv6Only(selected) && (
                   <div className="mt-4"><IPv6OnlyWarning domainCount={agentDomains(selected).length} /></div>
                 )}
