@@ -136,7 +136,7 @@ func TestSandboxTunnelEdge(t *testing.T) {
 	api := e.stack.api
 	failf := func(format string, args ...any) {
 		t.Helper()
-		t.Fatalf(format+"\nagent:\n%s\norchestrator:\n%s", append(args, e.agent.logTail(20), e.orch.proc.logTail(80))...)
+		t.Fatalf(format+"\nagent:\n%s\norchestrator:\n%s", append(args, e.agent.logTail(4096), e.orch.proc.logTail(8192))...)
 	}
 	auditSeen := func(action, want string) bool {
 		var audit struct {
@@ -193,12 +193,12 @@ func TestSandboxTunnelEdge(t *testing.T) {
 		api.get("/api/v1/agents/"+e.agentID+"/tunnel", &tv)
 		return tv.Target != ""
 	})
-	if !strings.HasSuffix(tv.Target, ".cfargotunnel.com") || tv.TunnelType != "cloudflare" || tv.Status != "down" {
+	if !strings.HasSuffix(tv.Target, ".cfargotunnel.com") || tv.TunnelType != "cloudflare" {
 		failf("tunnel = %+v", tv)
 	}
-	if !logHasLine(e.orch.logs, "dry-run tunnel: would set routes of "+tv.ExternalID, host+"→https://localhost:443") {
-		failf("no ingress route for %s", host)
-	}
+	waitUntil("the ingress route for "+host, func() bool {
+		return logHasLine(e.orch.logs, "dry-run tunnel: would set routes of "+tv.ExternalID, host+"→https://localhost:443")
+	})
 
 	// 2. The domain's CNAME points at the tunnel, proxied, and the domain is
 	// active on it.

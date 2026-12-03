@@ -23,7 +23,7 @@ func TestSandboxTunnelFlow(t *testing.T) {
 	api := e.stack.api
 	failf := func(format string, args ...any) {
 		t.Helper()
-		t.Fatalf(format+"\nagent:\n%s\norchestrator:\n%s", append(args, e.agent.logTail(30), e.orch.proc.logTail(80))...)
+		t.Fatalf(format+"\nagent:\n%s\norchestrator:\n%s", append(args, e.agent.logTail(4096), e.orch.proc.logTail(8192))...)
 	}
 	waitUntil := func(what string, d time.Duration, cond func() bool) {
 		t.Helper()
