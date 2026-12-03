@@ -68,4 +68,8 @@ Attach the profile when you report the problem.
 
 A saved edit, restore, overwrite or reset stays "Applying…" until the agent confirms it. An offline agent applies it when it reconnects. A refused apply turns into "Apply failed" with the agent's error and a button to restore the version before it. The editor checks the syntax before saving (`PUT /api/v1/artifacts/{id}/content` answers 400 with line and column for broken JSON or unbalanced braces), so a typo never becomes the live version.
 
+## The dashboard updates only every minute behind a reverse proxy
+
+Open pages listen on `GET /api/v1/events` (Server-Sent Events) and reload as soon as something changes; while that stream is up they poll only once a minute. A reverse proxy in front of the orchestrator has to pass the stream through unbuffered and keep it open. The orchestrator sends `X-Accel-Buffering: no` (nginx honors it) and a keepalive comment every 20 seconds, so the proxy's read timeout must be longer than that (nginx `proxy_read_timeout`, default 60 s, is fine). If the stream cannot connect, pages fall back to their normal polling after 5 seconds, so nothing is wrong, just slower. Each session may hold 4 streams at once; a fifth tab gets 429 and polls instead.
+
 See also: [Agents](agents), [Managing existing proxies](existing-proxies), [Security](security), [Backup & restore](backup).

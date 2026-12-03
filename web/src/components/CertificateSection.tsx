@@ -175,7 +175,7 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
       .then((c) => { setCert(c); setLoadError(null); })
       .catch((err) => setLoadError(err));
   }, [domainId]);
-  usePolling(load, 15000);
+  usePolling(load, 15000, { topics: ['cert', 'domain'] });
 
   const changed = useCallback(() => {
     load();

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/agenthub"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/eventhub"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 	"github.com/NurRobin/NurProxy/internal/shared/recoverymodel"
@@ -52,7 +53,11 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 	// this stream in its heartbeat, and the hub must already know it.
 	streamID := newStreamID()
 	ch, unsubscribe := s.hub.SubscribeStreamFrom(id, streamID, streamOrigin(r))
-	defer unsubscribe()
+	defer func() {
+		unsubscribe()
+		// The dashboard shows the stream state; it is not stored.
+		s.publish(eventhub.TopicAgent, id)
+	}()
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -64,6 +69,7 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 	// Connecting is proof of life: refresh last_seen and, if the agent had been
 	// marked offline, bring it back.
 	s.markAgentOnline(r, id)
+	s.publish(eventhub.TopicAgent, id)
 
 	// Send the current desired routes immediately so a freshly (re)connected
 	// agent converges without waiting for the next reconcile tick, unless the

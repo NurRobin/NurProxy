@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/eventhub"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 	"github.com/NurRobin/NurProxy/internal/shared/recoverymodel"
@@ -249,6 +250,7 @@ func (s *Server) handleCreateRepair(w http.ResponseWriter, r *http.Request) {
 	if !s.hub.PublishRepairRequest(id, recoverymodel.RepairRequest{OperationID: operation.OperationID, DiagnosticID: operation.DiagnosticID, Action: operation.Action, StartedAt: operation.StartedAt, InitialStep: operation.Steps[0]}) {
 		s.audit(r, "recovery_operation", operation.OperationID, "delivery_pending", "typed repair remains queued for reconnect delivery")
 	}
+	s.publish(eventhub.TopicRecovery, id)
 	writeJSON(w, http.StatusAccepted, operation)
 }
 
@@ -463,6 +465,7 @@ func (s *Server) handleRepairAck(w http.ResponseWriter, r *http.Request) {
 		writeRecoveryError(w, http.StatusConflict, "operation_conflict", err.Error())
 		return
 	}
+	s.publish(eventhub.TopicRecovery, id)
 	w.WriteHeader(http.StatusNoContent)
 }
 

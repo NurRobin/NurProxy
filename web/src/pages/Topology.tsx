@@ -84,7 +84,7 @@ export default function Topology() {
     }
   }, []);
 
-  usePolling(fetchData, 30000);
+  usePolling(fetchData, 30000, { topics: ['domain', 'agent', 'server'] });
 
   const allServers = useMemo(() => Object.values(serversByAgent).flat(), [serversByAgent]);
   const zoneName = (id: string) => zones.find((z) => z.id === id)?.name ?? '';

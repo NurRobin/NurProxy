@@ -37,6 +37,8 @@ type DB struct {
 	// auditNotify, when set, is called after every successful audit insert (the
 	// notifier dispatcher's feed, #72). Must not block.
 	auditNotify func(models.AuditLogEntry)
+	// changeNotify, when set, hears of state the dashboard shows (changes.go).
+	changeNotify func(topic, id string)
 
 	flushStop chan struct{} // nil when no flush loop runs (in-memory databases)
 	flushDone chan struct{}
