@@ -72,6 +72,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Offline start: an agent keeps the last desired state it applied cleanly
+  in `<data-dir>/state/last-applied.bin` and, after a restart, serves it
+  before it reaches the orchestrator. Until now the built-in Caddy only
+  started after the orchestrator confirmed the adoption, so a reboot of the
+  edge without the orchestrator took every domain down. The file holds no
+  private keys (they stay in the cert store) and is encrypted and
+  authenticated with AES-256-GCM under a key derived from the agent's
+  `cert.key` (mode 0600, replaced atomically). A missing, damaged or foreign
+  file (other key, agent ID or orchestrator URL, other format version) means
+  the old start: wait for the orchestrator. On reconnect the agent names the
+  stored revision, so an unchanged state is not pushed again. If the
+  orchestrator answers that the agent is pending (it was deleted or rejected
+  and registered anew), the agent deletes the file and clears the built-in
+  Caddy's routes. An existing-mode agent changes nothing in the host proxy's
+  config before the orchestrator is reached; nginx or Apache keep serving
+  their files. The agent warns in its log every 24 hours without the
+  orchestrator. The first heartbeat after an offline start carries
+  `offline_start` (start time, seconds served alone); the orchestrator
+  audits `agent_served_offline` and the agent page shows the notice for
+  seven days (memory only, no migration). Agents announce `offline_start`;
+  `NP_AGENT_FEATURES_DISABLE=offline_start` turns it off. The agent's
+  startup sequence moved into named steps in `cmd/nurproxy-agent/startup.go`.
 - Reachability check of each edge from outside: the orchestrator tries
   every agent's reported address on 80 and 443, IPv4 and IPv6 separately,
   after adoption, after an address change, on request and every 6 hours.

@@ -41,6 +41,29 @@ to reach the agent — only the agent needs outbound access to the orchestrator,
 agents work behind NAT and firewalls. Liveness is judged by the agent's heartbeats,
 not by reaching it inbound.
 
+## Starting without the orchestrator
+
+After every clean apply the agent stores the applied state in
+`<data-dir>/state/last-applied.bin`. When the agent restarts and the
+orchestrator is not reachable (VPN not up yet, orchestrator host down), it
+starts its proxy with that state at once and connects in the background.
+Domains keep answering with the certificates already on the host.
+
+- The file holds routes, certificates without private keys, and the revision.
+  It is encrypted and authenticated with a key derived from `cert.key`. This
+  keeps other users and damaged files out; it does not protect against
+  someone with the agent user's rights, who can read `cert.key` too.
+- Deleting the file makes the next start wait for the orchestrator again, as
+  before. A file written for another orchestrator URL or agent ID is ignored.
+- Without the orchestrator the agent serves for as long as it takes. It logs
+  a warning every 24 hours. Changes made in the dashboard meanwhile reach the
+  agent when it reconnects; the agent page then says how long it served alone
+  (activity log: "Served without orchestrator").
+- An agent that was deleted or rejected meanwhile learns it from the
+  orchestrator's first answer, deletes the file and stops serving the routes.
+- In existing mode the agent changes nothing in the nginx or Apache config
+  before it reaches the orchestrator; the host proxy keeps serving its files.
+
 ## Reachability from outside
 
 Whether visitors can reach an edge on 80 and 443 is checked from outside, per
