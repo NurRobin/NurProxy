@@ -59,6 +59,13 @@ func NewProber(ctx context.Context, report RunReporter, dryRun bool) *Prober {
 	}
 }
 
+// WithDialer replaces the dialer (tests: a fake edge instead of the
+// network). The prober's own checks on the target still apply.
+func (p *Prober) WithDialer(dial reach.Dialer) *Prober {
+	p.dial = dial
+	return p
+}
+
 // Handle starts a run and returns at once. Malformed or excess runs are
 // dropped with a log line; the orchestrator then falls back to its own view.
 func (p *Prober) Handle(run models.ReachProbeRun) {

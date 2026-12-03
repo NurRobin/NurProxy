@@ -253,6 +253,10 @@ func (s *Server) askReachProbe(ctx context.Context, agentID string) (*models.Rea
 // nonce the orchestrator sent to this very agent is accepted.
 func (s *Server) handleAgentReachReady(w http.ResponseWriter, r *http.Request) {
 	id := pathParam(r, "id")
+	if callerID, _ := r.Context().Value(ctxAgentID).(string); callerID != id {
+		writeError(w, http.StatusForbidden, "agent token does not match")
+		return
+	}
 	var ready models.ReachProbeReady
 	if err := readJSON(r, &ready); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -416,7 +420,9 @@ func (s *Server) checkAgentReach(ctx context.Context, agent *models.Agent) []mod
 	for _, fr := range results {
 		rows = append(rows, fr.rows...)
 		for _, r := range fr.rows {
-			names[r.Vantage] = fr.peerName
+			if r.Vantage != models.ReachVantageOrchestrator {
+				names[r.Vantage] = fr.peerName
+			}
 		}
 	}
 	rows = reach.Finalize(rows)
@@ -434,24 +440,35 @@ func (s *Server) checkAgentReach(ctx context.Context, agent *models.Agent) []mod
 }
 
 // checkFamilyReach checks one family: a peer first, the orchestrator when
-// no peer qualifies or the peer did not report in time.
+// no peer qualifies or the peer did not report in time. A port the peer
+// left unknown is checked by the orchestrator too, so a peer cannot hide a
+// failure the orchestrator would see.
 func (s *Server) checkFamilyReach(ctx context.Context, agent *models.Agent, family, rawAddr string,
 	dry, hairpin bool, t reachTarget) familyReach {
 	addr, err := netip.ParseAddr(rawAddr)
-	if err == nil {
-		if rows, peer := s.peerReach(ctx, agent, family, addr, dry, t); peer != nil {
-			return familyReach{rows: rows, peerName: peer.Name}
-		}
-	}
 	dial := s.reach.dial
 	if dial == nil {
 		dial = (&net.Dialer{}).DialContext
 	}
+	own := func(port int) reach.Row {
+		return reach.Row{Family: family, Port: port, Hairpin: hairpin, Vantage: models.ReachVantageOrchestrator,
+			Result: s.reachOne(ctx, addr, err == nil, port, dry, t, dial, family)}
+	}
+	if err == nil {
+		if rows, peer := s.peerReach(ctx, agent, family, addr, dry, t); peer != nil {
+			for i, r := range rows {
+				if r.State == models.ReachUnknown {
+					if mine := own(r.Port); mine.State != models.ReachUnknown {
+						rows[i] = mine
+					}
+				}
+			}
+			return familyReach{rows: rows, peerName: peer.Name}
+		}
+	}
 	var rows []reach.Row
 	for _, port := range []int{80, 443} {
-		res := s.reachOne(ctx, addr, err == nil, port, dry, t, dial, family)
-		rows = append(rows, reach.Row{Family: family, Port: port, Hairpin: hairpin,
-			Vantage: models.ReachVantageOrchestrator, Result: res})
+		rows = append(rows, own(port))
 	}
 	return familyReach{rows: rows}
 }

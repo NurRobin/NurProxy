@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -61,12 +62,15 @@ func (a *reachAgent) run(ctx context.Context, events <-chan agenthub.Event) {
 type edge struct {
 	srv     *httptest.Server
 	current chan models.ReachProbeRequest
+	mu      sync.Mutex
 	req     models.ReachProbeRequest
 }
 
 func newEdge(t *testing.T) *edge {
 	e := &edge{current: make(chan models.ReachProbeRequest, 4)}
 	e.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
 		select {
 		case e.req = <-e.current:
 		default:
@@ -82,10 +86,13 @@ func newEdge(t *testing.T) *edge {
 }
 
 // dialer sends port 80 of any address to the edge and refuses the rest. It
-// records what was dialed.
+// records what was dialed; the families of one check dial side by side.
 func (e *edge) dialer(dialed *[]string) func(ctx context.Context, network, address string) (net.Conn, error) {
+	var mu sync.Mutex
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		mu.Lock()
 		*dialed = append(*dialed, address)
+		mu.Unlock()
 		if strings.HasSuffix(address, ":80") {
 			return (&net.Dialer{}).DialContext(ctx, network, strings.TrimPrefix(e.srv.URL, "http://"))
 		}

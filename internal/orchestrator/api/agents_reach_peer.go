@@ -160,10 +160,12 @@ func (s *Server) peerReach(ctx context.Context, agent *models.Agent, family stri
 }
 
 // judgePeerResult turns a peer's result for port into a verdict. A peer
-// cannot make a claim of success up: "probe answered" needs the answer the
-// orchestrator handed to the target, and a success without it needs the
-// certificate fingerprints the run carried. A dry-run simulation is taken as
-// it is (only a dry-run orchestrator sends one).
+// cannot make a success up when the target served a probe route: "probe
+// answered" needs the answer the orchestrator handed to the target, which
+// the peer only knows by its digest. Without a route (existing mode) a
+// success rests on the certificate fingerprint, which is public, so there
+// the peer is taken at its word, as it is for a failure. A dry-run
+// simulation is taken as it is (only a dry-run orchestrator sends one).
 func judgePeerResult(report models.ReachProbeReport, port int, run models.ReachProbeRun, answer string) reach.Result {
 	i := slices.IndexFunc(report.Results, func(r models.ReachRunResult) bool { return r.Port == port })
 	if i < 0 {
@@ -175,13 +177,11 @@ func judgePeerResult(report models.ReachProbeReport, port int, run models.ReachP
 		return res
 	}
 	switch {
-	case r.Body != "":
+	case run.Nonce != "":
 		if answer != "" && r.Body == answer {
 			return res
 		}
 	case len(run.Fingerprints) > 0:
-		// The certificate NurProxy issued for the host matched (reach.Run
-		// accepts that with or without a probe route).
 		return res
 	}
 	return reach.Result{State: models.ReachUnknown, Cause: models.ReachCauseIdentityUnknown,
@@ -226,6 +226,10 @@ func (s *Server) askPeerRun(ctx context.Context, proberID string, run models.Rea
 // very agent is accepted, once, with results for the ports it named.
 func (s *Server) handleAgentReachReport(w http.ResponseWriter, r *http.Request) {
 	id := pathParam(r, "id")
+	if callerID, _ := r.Context().Value(ctxAgentID).(string); callerID != id {
+		writeError(w, http.StatusForbidden, "agent token does not match")
+		return
+	}
 	var report models.ReachProbeReport
 	if err := readJSON(r, &report); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
