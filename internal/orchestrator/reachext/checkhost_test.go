@@ -27,8 +27,8 @@ func fakeService(t *testing.T, start string, startStatus int, results ...string)
 		if r.Header.Get("Accept") != "application/json" {
 			t.Errorf("Accept = %q", r.Header.Get("Accept"))
 		}
-		switch {
-		case r.URL.Path == "/check-tcp":
+		switch r.URL.Path {
+		case "/check-tcp":
 			if got := r.URL.Query().Get("host"); got != "203.0.113.7:443" {
 				t.Errorf("host = %q", got)
 			}
@@ -37,7 +37,7 @@ func fakeService(t *testing.T, start string, startStatus int, results ...string)
 			}
 			w.WriteHeader(startStatus)
 			_, _ = w.Write([]byte(start))
-		case r.URL.Path == "/check-result/abc123":
+		case "/check-result/abc123":
 			i := int(polls.Add(1)) - 1
 			if i >= len(results) {
 				i = len(results) - 1

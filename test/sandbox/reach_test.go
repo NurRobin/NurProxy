@@ -145,6 +145,20 @@ func TestSandboxReachability(t *testing.T) {
 	stack.api.post("/api/v1/agents/"+dsID+"/reachability/check", nil, nil)
 	rs.waitVerdicts(dsID, dsAgent, orchestrator, dsWant)
 	stack.waitDomainActive(t, dom.ID)
+	// The external check on request: a dry orchestrator simulates
+	// check-host.net (IPv4 only) and never calls it. Its rows sit next to
+	// the orchestrator's, and a regular check leaves them.
+	external := models.ReachVantageExternalPrefix + "check-host"
+	extWant := map[string]string{
+		"v4/80": "reachable/tcp_open", "v4/443": "reachable/tcp_open",
+		"v6/80": "unknown/external_unsupported", "v6/443": "unknown/external_unsupported",
+	}
+	stack.api.post("/api/v1/agents/"+dsID+"/reachability/external", nil, nil)
+	rs.waitVerdicts(dsID, dsAgent, external, extWant)
+	rs.waitVerdicts(dsID, dsAgent, orchestrator, dsWant)
+	stack.api.post("/api/v1/agents/"+dsID+"/reachability/check", nil, nil)
+	rs.waitVerdicts(dsID, dsAgent, orchestrator, dsWant)
+	rs.waitVerdicts(dsID, dsAgent, external, extWant)
 
 	// 2. Loopback stands in for a public address and is really dialed.
 	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
