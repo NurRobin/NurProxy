@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 
+	"github.com/NurRobin/NurProxy/internal/agent/proxy"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 )
 
@@ -81,6 +82,11 @@ func (c *Client) Revoke(ctx context.Context, clearProxy bool) {
 	}
 	if err := c.caddy.EnsureServerTLS(ctx, nil); err != nil {
 		log.Printf("WARNING: could not unload the certificates of the revoked state: %v", err)
+	}
+	if cfg, ok := c.caddy.(proxy.ServerClientIPConfigurer); ok {
+		if err := cfg.EnsureServerClientIP(ctx, nil); err != nil {
+			log.Printf("WARNING: could not remove the client address settings of the revoked state: %v", err)
+		}
 	}
 	c.setManaged(map[string]managedArtifact{})
 }

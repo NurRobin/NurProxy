@@ -94,6 +94,9 @@ type Backend struct {
 	// nginxgen.DefaultErrorLogPath is safe on this host (see
 	// errorLogPathMatches). Probed once at construction.
 	errorLogLevel bool
+	// realIP reports that nginx has ngx_http_realip_module, so the vhost can
+	// take the visitor address from a trusted proxy's header.
+	realIP bool
 }
 
 // New builds an nginx backend from the agent's per-backend Config (§9). It
@@ -125,7 +128,32 @@ func New(cfg proxy.Config) *Backend {
 		b.certs = certstore.New(cfg.CertDir, cfg.EncryptKey)
 	}
 	b.errorLogLevel = errorLogPathMatches(binary)
+	b.realIP = hasRealIPModule(binary)
 	return b
+}
+
+// hasRealIPModule reports whether `<binary> -V` lists ngx_http_realip_module.
+// It is not built by default from source, and set_real_ip_from is an unknown
+// directive without it, which would fail `nginx -t` for every vhost.
+func hasRealIPModule(binary string) bool {
+	if binary == "" {
+		return false
+	}
+	out, err := exec.Command(binary, "-V").CombinedOutput()
+	if err != nil {
+		return false
+	}
+	return realIPCompiled(string(out))
+}
+
+// realIPCompiled reports whether `nginx -V` output names the realip module.
+func realIPCompiled(versionOutput string) bool {
+	for _, field := range strings.Fields(versionOutput) {
+		if field == "--with-http_realip_module" {
+			return true
+		}
+	}
+	return false
 }
 
 // probeNginxVersion runs `<binary> -v` and parses the version (e.g. "1.18.0").
@@ -195,6 +223,9 @@ func (b *Backend) Capabilities() proxy.Capabilities {
 		ErrorLogLevel: b.errorLogLevel,
 		PathRoutes:    true,
 		ErrorPage:     true,
+		// Only with ngx_http_realip_module; without it the orchestrator does
+		// not send Route.ClientIP at all.
+		ClientIPHeader: b.realIP,
 	}
 }
 

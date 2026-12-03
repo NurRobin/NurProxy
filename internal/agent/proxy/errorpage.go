@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -34,6 +35,13 @@ const (
 // the page a route refers to and the backend can drop pages no push needs.
 type ErrorPageReceiver interface {
 	SetErrorPages(pages []proxymodel.ErrorPage, hosts []string)
+}
+
+// ServerClientIPConfigurer is implemented by backends that keep the trusted
+// proxies of Route.ClientIP on the server rather than in each route (the
+// built-in Caddy). The stream hands it every route of a full push.
+type ServerClientIPConfigurer interface {
+	EnsureServerClientIP(ctx context.Context, routes []proxymodel.Route) error
 }
 
 // ErrorPagePruner is implemented by backends that keep page files. The

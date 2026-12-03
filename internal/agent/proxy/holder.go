@@ -224,6 +224,16 @@ func (h *Holder) SetErrorPages(pages []proxymodel.ErrorPage, hosts []string) {
 	}
 }
 
+// EnsureServerClientIP forwards to the current backend when it keeps the
+// client address settings on the server (ServerClientIPConfigurer), and is a
+// no-op otherwise.
+func (h *Holder) EnsureServerClientIP(ctx context.Context, routes []proxymodel.Route) error {
+	if c, ok := h.Current().(ServerClientIPConfigurer); ok {
+		return c.EnsureServerClientIP(ctx, routes)
+	}
+	return nil
+}
+
 // PruneErrorPages forwards to the current backend when it keeps page files
 // (ErrorPagePruner), and is a no-op otherwise.
 func (h *Holder) PruneErrorPages() error {

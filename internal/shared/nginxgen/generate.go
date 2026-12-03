@@ -247,6 +247,19 @@ func Render(in Input) (Result, error) {
 		fmt.Fprintf(&b, "    ssl_certificate_key %s;\n", in.KeyPath)
 	}
 
+	// Visitor address from a trusted proxy's header (ngx_http_realip_module).
+	// realip rewrites $remote_addr before the access phase, so allow/deny,
+	// the limit_req key, the access log and X-Real-IP / X-Forwarded-For below
+	// all use the visitor's address; a request from any other peer keeps its
+	// own. The agent only gets ClientIP when its nginx has the module.
+	if route.ClientIP.Active() {
+		b.WriteString("\n")
+		for _, cidr := range route.ClientIP.TrustedProxies() {
+			fmt.Fprintf(&b, "    set_real_ip_from %s;\n", cidr)
+		}
+		fmt.Fprintf(&b, "    real_ip_header %s;\n", route.ClientIP.Header())
+	}
+
 	if route.AccessLog != proxymodel.AccessLogDefault || route.ErrorLogLevel != "" {
 		b.WriteString("\n")
 		writeLogDirectives(&b, route)

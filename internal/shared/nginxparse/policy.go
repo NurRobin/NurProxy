@@ -2,6 +2,7 @@ package nginxparse
 
 import (
 	"fmt"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -227,6 +228,10 @@ var proxiedServerOnly = map[string]argRule{
 	},
 	"allow": func(a []token, _ policyScope) bool { return plainMatch(a, addressRe) },
 	"deny":  func(a []token, _ policyScope) bool { return plainMatch(a, addressRe) },
+	// The visitor address from a trusted proxy's header. Both only change
+	// which address nginx attributes the request to.
+	"set_real_ip_from": func(a []token, _ policyScope) bool { return plainMatch(a, cidrRe) && ipOrCIDR(a[0].value) },
+	"real_ip_header":   func(a []token, _ policyScope) bool { return plainMatch(a, headerNameRe) },
 	"limit_req": func(a []token, p policyScope) bool {
 		return p.zone != "" && len(a) == 3 && plainOneOf(a[:1], "zone="+p.zone) && plainMatch(a[1:2], burstRe) && plainOneOf(a[2:], "nodelay")
 	},
@@ -304,6 +309,7 @@ var (
 	headerNameRe       = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	bodySizeRe         = regexp.MustCompile(`^[0-9]{1,9}[kKmMgG]?$`)
 	addressRe          = regexp.MustCompile(`^(all|[0-9A-Fa-f:.]+(/[0-9]{1,3})?)$`)
+	cidrRe             = regexp.MustCompile(`^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$`)
 	sizeRe             = regexp.MustCompile(`^([0-9]{1,9})([kKmM]?)$`)
 	countRe            = regexp.MustCompile(`^([2-9]|[1-5][0-9]|6[0-4])$`)
 	durationRe         = regexp.MustCompile(`^[0-9]{1,6}(ms|s|m|h)?$`)
@@ -639,7 +645,7 @@ func countDirectives(directives []directive, name string) int {
 var repeatableDirectives = map[string]bool{
 	"listen": true, "server_name": true, "ssl_certificate": true, "ssl_certificate_key": true,
 	"add_header": true, "proxy_set_header": true, "proxy_hide_header": true,
-	"allow": true, "deny": true, "access_log": true, "error_log": true, "rewrite": true,
+	"allow": true, "deny": true, "set_real_ip_from": true, "access_log": true, "error_log": true, "rewrite": true,
 	"gzip_types": true, "gzip_proxied": true,
 }
 
@@ -736,6 +742,15 @@ func plainOneOf(args []token, options ...string) bool {
 		}
 	}
 	return false
+}
+
+// ipOrCIDR reports whether v is an IP address or a CIDR range nginx parses.
+func ipOrCIDR(v string) bool {
+	if _, err := netip.ParseAddr(v); err == nil {
+		return true
+	}
+	_, err := netip.ParsePrefix(v)
+	return err == nil
 }
 
 func plainMatch(args []token, re *regexp.Regexp) bool {

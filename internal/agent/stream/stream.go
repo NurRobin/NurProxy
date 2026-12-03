@@ -1385,6 +1385,10 @@ func (c *Client) apply(ctx context.Context, set proxymodel.IntentSet, rev string
 		clean = false
 		failedSteps = append(failedSteps, "server TLS")
 	}
+	if !c.applyServerClientIP(ctx, intents) {
+		clean = false
+		failedSteps = append(failedSteps, "server client IP")
+	}
 
 	// caddyKept collects the targets of successfully-applied built-in-Caddy routes so
 	// the post-apply Prune retains their cert material. Without it a pure-Caddy agent's
@@ -1721,6 +1725,31 @@ func (c *Client) applyServerTLS(ctx context.Context, intents []proxymodel.RouteI
 		c.observeRecovery(ctx, err)
 		if c.health != nil {
 			c.health.SetError(fmt.Sprintf("failed to configure TLS strategy: %v", err))
+		}
+		return false
+	}
+	return true
+}
+
+// applyServerClientIP sets the server-level client address settings of a
+// backend that keeps them there (the built-in Caddy) from every structured
+// route of the push; other backends render them per route. A failure is
+// logged and surfaced like a TLS strategy failure: routes with ClientIP then
+// fall back to the TCP peer until the next push.
+func (c *Client) applyServerClientIP(ctx context.Context, intents []proxymodel.RouteIntent) bool {
+	cfg, ok := c.caddy.(proxy.ServerClientIPConfigurer)
+	if !ok {
+		return true
+	}
+	routes := make([]proxymodel.Route, 0, len(intents))
+	for _, in := range intents {
+		routes = append(routes, in.Route)
+	}
+	if err := cfg.EnsureServerClientIP(ctx, routes); err != nil {
+		log.Printf("Stream: failed to configure the client address settings: %v", err)
+		c.observeRecovery(ctx, err)
+		if c.health != nil {
+			c.health.SetError(fmt.Sprintf("failed to configure the client address settings: %v", err))
 		}
 		return false
 	}

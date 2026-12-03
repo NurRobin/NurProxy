@@ -230,6 +230,12 @@ type Route struct {
 	// intent digest of existing routes unchanged.
 	ErrorPage *ErrorPageRef `json:",omitempty"`
 
+	// ClientIP, when set, takes the visitor's address from a header the
+	// route's trusted proxies set (Cloudflare edges, a local tunnel
+	// connector) instead of the TCP peer. Nil renders exactly as before and
+	// keeps the helper intent digest of existing routes unchanged.
+	ClientIP *ClientIP `json:",omitempty"`
+
 	// Raw is the per-backend escape hatch. When non-zero, renderers for the
 	// matching backend use Raw.Content verbatim and ignore the structured
 	// fields above.
@@ -363,6 +369,9 @@ func (r Route) ValidateOptions() error {
 				return fmt.Errorf("path route %s is reserved for the custom error page", p.Path)
 			}
 		}
+	}
+	if err := r.ClientIP.Validate(); err != nil {
+		return err
 	}
 	if !ValidErrorLogLevel(r.ErrorLogLevel) {
 		return fmt.Errorf("error log level %q must be empty (host default) or one of %s", r.ErrorLogLevel, strings.Join(ErrorLogLevels, ", "))

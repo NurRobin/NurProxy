@@ -1,0 +1,16 @@
+----
+<VirtualHost *:80>
+    ServerName app.example.com
+
+    <IfModule remoteip_module>
+        RemoteIPHeader CF-Connecting-IP
+        RemoteIPTrustedProxy 127.0.0.1/32
+        RemoteIPTrustedProxy ::1/128
+    </IfModule>
+
+    RequestHeader set X-Forwarded-Proto http
+    ProxyPreserveHost On
+
+    ProxyPass / http://10.0.0.4:8080/
+    ProxyPassReverse / http://10.0.0.4:8080/
+</VirtualHost>

@@ -1058,6 +1058,9 @@ func (s *Server) renderDomainPreview(dom *models.Domain, srv *models.Server, fqd
 		return s.backendForDomain(srv), nil, err
 	}
 	route := caddygen.ConfigFromDomain(*dom, fqdn, srv.Address, routeAddrs)
+	if !s.serverRendersClientIP(srv) {
+		route.ClientIP = nil
+	}
 	backend = s.backendForDomain(srv)
 	certPath, keyPath := previewCertPaths(fqdn)
 
@@ -1081,6 +1084,17 @@ func (s *Server) renderDomainPreview(dom *models.Domain, srv *models.Server, fqd
 		}
 		return "caddy", caddyRoute, nil
 	}
+}
+
+// serverRendersClientIP reports whether the agent of srv renders
+// Route.ClientIP, mirroring the reconciler: the preview and the pushed route
+// leave it out for the same agents.
+func (s *Server) serverRendersClientIP(srv *models.Server) bool {
+	agent, err := s.db.GetAgent(srv.AgentID)
+	if err != nil {
+		return false
+	}
+	return agent.ProxyCapabilities != nil && agent.ProxyCapabilities.ClientIPHeader
 }
 
 // backendForDomain reports the proxy backend the domain's serving agent renders

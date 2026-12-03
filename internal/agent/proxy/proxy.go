@@ -210,6 +210,10 @@ type Capabilities struct {
 	// ErrorPage reports that the backend writes a pushed error page to a file
 	// and serves it for the upstream failures the proxy answers itself.
 	ErrorPage bool `json:"error_page"`
+	// ClientIPHeader reports that the backend renders Route.ClientIP: the
+	// visitor address from a trusted proxy's header (Caddy trusted_proxies,
+	// nginx realip, Apache mod_remoteip).
+	ClientIPHeader bool `json:"client_ip_header"`
 }
 
 // ToModel converts the agent-side Capabilities into the shared wire/storage
@@ -232,6 +236,7 @@ func (c Capabilities) ToModel() *models.ProxyCapabilities {
 		HeaderConfigVars: c.HeaderConfigVars,
 		PathRoutes:       c.PathRoutes,
 		ErrorPage:        c.ErrorPage,
+		ClientIPHeader:   c.ClientIPHeader,
 	}
 }
 
