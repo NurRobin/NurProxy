@@ -177,7 +177,10 @@ type Client struct {
 	// reachProbeRun is called for a "reach_probe_run" event: check another
 	// agent for the orchestrator. Nil ignores it.
 	reachProbeRun func(models.ReachProbeRun)
-	onConnect     []func()
+	// tunnel is called for a "tunnel" event: run, change or stop the
+	// tunnel connector. Nil ignores the event.
+	tunnel    func(models.TunnelAssignment)
+	onConnect []func()
 
 	// live is the current connection, for the heartbeat's stream report and
 	// for DropStream.
@@ -281,6 +284,13 @@ func (c *Client) WithReachProbe(fn func(models.ReachProbeRequest), afterRoutes f
 // must not block the stream.
 func (c *Client) WithReachProbeRun(fn func(models.ReachProbeRun)) *Client {
 	c.reachProbeRun = fn
+	return c
+}
+
+// WithTunnel wires the handler of the "tunnel" event (the tunnel this edge
+// runs; an empty type withdraws it). fn must not block the stream.
+func (c *Client) WithTunnel(fn func(models.TunnelAssignment)) *Client {
+	c.tunnel = fn
 	return c
 }
 
@@ -742,6 +752,18 @@ func (c *Client) handleEventID(ctx context.Context, eventType, data, id string) 
 			return
 		}
 		c.reachProbeRun(run)
+	case "tunnel":
+		if c.tunnel == nil {
+			log.Printf("Stream: ignoring tunnel assignment (no tunnel connector on this agent)")
+			return
+		}
+		var a models.TunnelAssignment
+		if err := json.Unmarshal([]byte(data), &a); err != nil {
+			// The payload carries the connector token: never log it.
+			log.Printf("Stream: bad tunnel payload")
+			return
+		}
+		c.tunnel(a)
 	case "upgrade":
 		if c.upgrades == nil {
 			log.Printf("Stream: ignoring upgrade request (self-update not wired)")

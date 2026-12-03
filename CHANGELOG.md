@@ -105,8 +105,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   carries agent tunnels cannot be deleted (409 `tunnel_provider_in_use`).
   `NP_TUNNEL_DRY_RUN` (on with `NP_DRY_RUN`) simulates every tunnel call,
   `NP_DRY_RUN_FAIL=tunnel_account` makes every zone look like it belongs to
-  another account; `/api/v1/health` reports `tunnel_dry_run`. Agents do not
-  run tunnels yet and the dashboard has no form for it yet.
+  another account; `/api/v1/health` reports `tunnel_dry_run`. The dashboard
+  has no form for it yet.
+- Tunnel edges, agent side (REQ-766): an agent runs the tunnel connector the
+  orchestrator assigns over its stream (event `tunnel`). For Cloudflare that
+  is `cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:<port> run`; the
+  connector token reaches cloudflared only through `TUNNEL_TOKEN` in its
+  environment, never as an argument, and is masked in its log output. A
+  connector that fails or exits is started again after 5 s, doubling up to
+  2 minutes. Every 15 s the agent asks cloudflared's `/ready` how many
+  connections are up and reports `tunnel` (`state` starting, connected,
+  degraded, down or stopped, `connections`, `version`, `error`) in its
+  heartbeat. The assignment is kept encrypted in
+  `<data-dir>/state/tunnel.bin`, so the connector also comes back after a
+  restart without the orchestrator; it is deleted when the tunnel is
+  withdrawn or the agent is no longer adopted. The agent announces
+  `tunnel_cloudflared` only when it finds cloudflared (`-cloudflared-binary`,
+  `NP_CLOUDFLARED_BINARY`, `cloudflared_binary` in `agent.yaml`, or `PATH`).
+  The agent Docker image now ships cloudflared 2026.11.2; on other installs
+  it has to be installed separately. Dry-run simulates the connector,
+  `NP_DRY_RUN_TUNNEL_FAIL=<n>|down` makes its first n starts fail or keeps
+  it from ever connecting.
 - Offline start: an agent keeps the last desired state it applied cleanly
   in `<data-dir>/state/last-applied.bin` and, after a restart, serves it
   before it reaches the orchestrator. Until now the built-in Caddy only

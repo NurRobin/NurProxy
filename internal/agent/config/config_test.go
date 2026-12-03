@@ -527,3 +527,32 @@ func TestLoadNoReachProber(t *testing.T) {
 		})
 	}
 }
+
+// TestLoadCloudflaredBinary: flag over env over config file; empty means
+// "look it up on PATH".
+func TestLoadCloudflaredBinary(t *testing.T) {
+	base := "orchestrator: http://o:8080\nfqdn: edge.example.com\n"
+	for _, tc := range []struct {
+		name, file, env, flag, want string
+	}{
+		{"default", base, "", "", ""},
+		{"file", base + "cloudflared_binary: /opt/file/cloudflared\n", "", "", "/opt/file/cloudflared"},
+		{"env over file", base + "cloudflared_binary: /opt/file/cloudflared\n", "/opt/env/cloudflared", "", "/opt/env/cloudflared"},
+		{"flag over env", base, "/opt/env/cloudflared", "/opt/flag/cloudflared", "/opt/flag/cloudflared"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "agent.yaml"), []byte(tc.file), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("NP_CLOUDFLARED_BINARY", tc.env)
+			cfg, err := Load(Flags{DataDir: dir, CloudflaredBinary: tc.flag})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.CloudflaredBinary != tc.want {
+				t.Errorf("CloudflaredBinary = %q, want %q", cfg.CloudflaredBinary, tc.want)
+			}
+		})
+	}
+}

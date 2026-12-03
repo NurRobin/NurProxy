@@ -1308,3 +1308,21 @@ func TestStreamReachProbeRunEvent(t *testing.T) {
 		t.Fatalf("handled %+v", got)
 	}
 }
+
+// tunnel reaches its handler with the decoded assignment, an empty type
+// included (a withdrawal); a payload that does not decode and an agent
+// without a connector ignore the event.
+func TestStreamTunnelEvent(t *testing.T) {
+	c := New("http://unused", "agent-1", "tok", caddybackend.New(caddy.NewMockClient()), health.New())
+	c.handleEvent(context.Background(), "tunnel", `{"type":"cloudflare","tunnel_id":"t1","token":"connector-secret"}`)
+
+	var got []models.TunnelAssignment
+	c.WithTunnel(func(a models.TunnelAssignment) { got = append(got, a) })
+	c.handleEvent(context.Background(), "tunnel", `{"type":"cloudflare","tunnel_id":"t1","token":"connector-secret"}`)
+	c.handleEvent(context.Background(), "tunnel", `{"type":""}`)
+	c.handleEvent(context.Background(), "tunnel", `not json`)
+	want := []models.TunnelAssignment{{Type: "cloudflare", TunnelID: "t1", Token: "connector-secret"}, {}}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("handled %+v, want %+v", got, want)
+	}
+}

@@ -51,6 +51,7 @@ type Heartbeat struct {
 	onSuccess            []func()
 	offlineStartFn       func() *models.OfflineStart
 	offlineDeliveredFn   func(*models.OfflineStart)
+	tunnelFn             func() *models.TunnelReport
 	kick                 chan struct{}
 	client               *http.Client
 	// lastSent is the address pair of the last logged successful heartbeat;
@@ -197,6 +198,9 @@ type heartbeatPayload struct {
 	// OfflineStart reports, until a beat carrying it is accepted, that the
 	// agent started from its stored state without reaching the orchestrator.
 	OfflineStart *models.OfflineStart `json:"offline_start,omitempty"`
+	// Tunnel is what the tunnel connector is doing; absent while the agent
+	// has no tunnel assigned.
+	Tunnel *models.TunnelReport `json:"tunnel,omitempty"`
 }
 
 // SyncReport is the agent's desired-state revision report for one beat.
@@ -406,6 +410,12 @@ func (h *Heartbeat) SetOfflineStartFn(fn func() *models.OfflineStart, delivered 
 	h.offlineDeliveredFn = delivered
 }
 
+// SetTunnelFn supplies the tunnel connector report for each beat (nil while
+// no tunnel is assigned).
+func (h *Heartbeat) SetTunnelFn(fn func() *models.TunnelReport) {
+	h.tunnelFn = fn
+}
+
 func (h *Heartbeat) Start(ctx context.Context) {
 	ctx, h.cancel = context.WithCancel(ctx)
 	h.wg.Add(1)
@@ -565,6 +575,9 @@ func (h *Heartbeat) sendHeartbeat(ctx context.Context) {
 	}
 	if h.offlineStartFn != nil {
 		payload.OfflineStart = h.offlineStartFn()
+	}
+	if h.tunnelFn != nil {
+		payload.Tunnel = h.tunnelFn()
 	}
 
 	data, err := json.Marshal(payload)

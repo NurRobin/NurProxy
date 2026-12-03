@@ -727,3 +727,36 @@ func TestHeartbeatOfflineStart(t *testing.T) {
 		t.Errorf("success callbacks ran %d, want both on each of 2 accepted beats (22)", successes)
 	}
 }
+
+// The tunnel field rides a beat while a tunnel is assigned and is absent
+// otherwise.
+func TestHeartbeatTunnelReport(t *testing.T) {
+	var bodies []map[string]json.RawMessage
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]json.RawMessage
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		bodies = append(bodies, body)
+	}))
+	defer server.Close()
+
+	report := &models.TunnelReport{Type: "cloudflare", TunnelID: "t1", State: models.TunnelConnectorConnected, Connections: 4, Version: "2026.11.2"}
+	h := New(server.URL, "agent-1", "token", "v1", time.Hour, nil)
+	h.lookupIP4 = func(context.Context) (string, error) { return "203.0.113.1", nil }
+	h.lookupIP6 = func(context.Context) (string, error) { return "", fmt.Errorf("no IPv6") }
+	h.SetTunnelFn(func() *models.TunnelReport { return report })
+
+	h.sendHeartbeat(context.Background())
+	report = nil
+	h.sendHeartbeat(context.Background())
+
+	if len(bodies) != 2 {
+		t.Fatalf("beats sent = %d", len(bodies))
+	}
+	var sent models.TunnelReport
+	if err := json.Unmarshal(bodies[0]["tunnel"], &sent); err != nil || sent != (models.TunnelReport{Type: "cloudflare", TunnelID: "t1", State: "connected", Connections: 4, Version: "2026.11.2"}) {
+		t.Errorf("tunnel sent = %s (%v)", bodies[0]["tunnel"], err)
+	}
+	if _, has := bodies[1]["tunnel"]; has {
+		t.Errorf("beat without a tunnel carries %s", bodies[1]["tunnel"])
+	}
+}
