@@ -2741,6 +2741,7 @@
     "loadingSettings": "Einstellungen werden geladen …",
     "typeUnavailable": "Der Anbietertyp {{type}} ist in diesem Orchestrator nicht verfügbar; nur der Name lässt sich ändern.",
     "apexRefused": "{{zone}} ist der Zonen-Apex, und der DNS-Anbieter dieser Zone kann dort keinen CNAME anlegen. Nimm eine Subdomain wie www oder eine reine Zertifikats-Domain.",
+    "minTTLNote": "Einträge haben hier eine TTL von mindestens {{ttl}} Sekunden. Anker im DDNS-Modus und Einträge von Domains mit Failover nutzen sonst 60 Sekunden; bei diesem Anbieter bekommen sie {{ttl}}, Resolver können nach einem Wechsel also bis zu so lange die alte Adresse ausliefern.",
     "types": {
       "cloudflare": {
         "fields": {
@@ -2753,6 +2754,19 @@
           "Zone → Zone → Read",
           "Zone → DNS → Edit",
           "Zone Resources: die Zonen, die NurProxy verwalten soll (oder alle Zonen)"
+        ]
+      },
+      "desec": {
+        "fields": {
+          "api_token": {
+            "label": "API-Token",
+            "help": "Unter Token Management in der deSEC-Weboberfläche anlegen. Wird verschlüsselt gespeichert."
+          }
+        },
+        "permissions": [
+          "Ein Token des deSEC-Kontos, in dem die Domains liegen; jedes Token kann alle Domains seines Kontos lesen",
+          "Schreibrecht auf die Einträge jeder Domain, die NurProxy verwaltet: entweder keine Scoping-Policy oder eine Standard-Policy ohne Schreibrecht plus je Domain eine Policy mit perm_write",
+          "Keine weiteren Rechte: perm_create_domain, perm_delete_domain und perm_manage_tokens bleiben aus"
         ]
       },
       "hetzner": {

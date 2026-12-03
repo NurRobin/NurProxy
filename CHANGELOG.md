@@ -106,6 +106,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has it); cert-only domains are still allowed there. Editing a provider keeps
   secret fields that are left empty. Cloudflare works as before. In DNS
   dry-run a "Fake DNS (sandbox)" provider with these limits is available.
+- **deSEC as DNS provider.** Connects with one API token, lists the account's
+  domains and writes A, AAAA, CNAME and TXT records (including DNS-01) into
+  deSEC's record sets. Records get at least the domain's minimum TTL (usually
+  3600 s), also DDNS anchors and failover records, which the provider form
+  explains. deSEC's rate limits are respected: writes on one domain are spaced,
+  a short `429 Retry-After` is waited out, a longer one is shown as an error.
+  Apex domains are refused. Guide: wiki page "deSEC API token".
 - **Hetzner DNS provider.** Zones in the Hetzner Console are managed through
   the Hetzner Cloud API (`api.hetzner.cloud`) with a Read & Write project
   token: zones are listed, A, AAAA, CNAME and TXT are written, and

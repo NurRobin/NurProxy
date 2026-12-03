@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildConfig, configChanged, initialValues, missingField, parseZoneNames, type ProviderType } from '../src/lib/provider-form.ts';
+import { buildConfig, configChanged, initialValues, missingField, parseZoneNames, raisedFastTTL, type ProviderType } from '../src/lib/provider-form.ts';
 
 const rfc: ProviderType = {
   id: 'fakedns',
@@ -48,6 +48,12 @@ test('zones typed by hand are normalised and checked', () => {
     { input: '  ', zones: [], invalid: [] },
   ];
   for (const tc of tests) assert.deepEqual(parseZoneNames(tc.input), { zones: tc.zones, invalid: tc.invalid }, tc.input);
+});
+
+test('a provider minimum TTL above 60 s is shown as the TTL fast records get', () => {
+  assert.equal(raisedFastTTL(rfc), null);
+  assert.equal(raisedFastTTL({ ...rfc, min_ttl: 60 }), null);
+  assert.equal(raisedFastTTL({ ...rfc, id: 'desec', min_ttl: 3600 }), 3600);
 });
 
 test('the Hetzner provider has its German permission hint and wiki page', async () => {
