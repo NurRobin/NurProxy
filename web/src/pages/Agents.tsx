@@ -295,7 +295,7 @@ export default function Agents() {
     setEditFamilies(anchorFamilies(agent));
     setEditRefusal(null); setEditTunnelAccess('');
     if (isTunnelEdge(agent)) {
-      api.getAgentTunnel(agent.id).then((tun) => setEditTunnelAccess(tun.tunnel_provider_id)).catch(() => { /* the select shows the first access */ });
+      api.getAgentTunnel(agent.id).then((tun) => setEditTunnelAccess(tun.tunnel_provider_id)).catch(() => { /* the current access stays unknown */ });
     }
   }
 
@@ -306,7 +306,7 @@ export default function Agents() {
     if (!editAgent || editFqdnTaken) return;
     const wasTunnel = isTunnelEdge(editAgent);
     const toTunnel = editDnsMode === 'tunnel';
-    if (toTunnel && !editTunnelAccess) { setEditError(t('tunnel.pickAccess')); return; }
+    if (toTunnel && !wasTunnel && !editTunnelAccess) { setEditError(t('tunnel.pickAccess')); return; }
     setEditLoading(true); setEditError(''); setEditRefusal(null);
     let warnings: TunnelWarning[] = [];
     let connectorMissing = false;

@@ -139,6 +139,7 @@ export function TunnelModeFields({ agent, accessId, onAccessChange }: {
     <div className="space-y-3">
       <Field label={t('tunnel.access')} htmlFor="edit-tunnel-access" hint={edge ? t('tunnel.accessFixed') : t('tunnel.accessHint')}>
         <Select id="edit-tunnel-access" value={accessId} onChange={(e) => onAccessChange(e.target.value)} disabled={edge}>
+          {edge && !accessId && <option value="">{t('tunnel.state.unknown')}</option>}
           {accesses.map((a) => <option key={a.id} value={a.id}>{a.name} ({a.type_name || a.type})</option>)}
         </Select>
       </Field>
