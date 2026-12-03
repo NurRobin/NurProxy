@@ -18,6 +18,8 @@ const (
 	ctxActor   contextKey = "actor"
 	ctxAgentID contextKey = "agent_id"
 	ctxSource  contextKey = "source"
+	// ctxCredential is the dashCredential key of a requireAuth caller.
+	ctxCredential contextKey = "credential"
 )
 
 // requireAuth wraps an operator-only (admin) handler. It accepts EXACTLY two
@@ -33,35 +35,50 @@ const (
 // plane — a privilege escalation to full admin (H1).
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// 1) Session cookie → dashboard (UI)
-		if cookie, err := r.Cookie("nurproxy_session"); err == nil {
-			if _, err := s.sessions.Verify(cookie.Value); err == nil {
-				if !cookieMutationOriginAllowed(r) {
-					writeError(w, http.StatusForbidden, "cross-site cookie-authenticated mutation rejected")
-					return
-				}
-				ctx := context.WithValue(r.Context(), ctxActor, "admin")
-				ctx = context.WithValue(ctx, ctxSource, models.AuditSourceUI)
-				next.ServeHTTP(w, r.WithContext(ctx))
-				return
-			}
+		cred, ok := s.authenticate(r)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
 		}
-
-		// 2) Bearer token — any active named admin API key → REST API. An agent
-		// token is NOT a substitute here (see the doc comment above); it is
-		// rejected so a leaked agent credential cannot reach admin routes.
-		if token := bearerToken(r); token != "" {
-			if key, err := s.db.MatchAPIKey(token); err == nil {
-				s.noteAPIKeyUse(key.ID)
-				ctx := context.WithValue(r.Context(), ctxActor, "api_key:"+key.Name)
-				ctx = context.WithValue(ctx, ctxSource, models.AuditSourceAPI)
-				next.ServeHTTP(w, r.WithContext(ctx))
-				return
-			}
+		if cred.session && !cookieMutationOriginAllowed(r) {
+			writeError(w, http.StatusForbidden, "cross-site cookie-authenticated mutation rejected")
+			return
 		}
-
-		writeError(w, http.StatusUnauthorized, "authentication required")
+		if cred.apiKeyID != 0 {
+			s.noteAPIKeyUse(cred.apiKeyID)
+		}
+		ctx := context.WithValue(r.Context(), ctxActor, cred.actor)
+		ctx = context.WithValue(ctx, ctxSource, cred.source)
+		ctx = context.WithValue(ctx, ctxCredential, cred.key)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	}
+}
+
+// dashCredential is an accepted operator credential.
+type dashCredential struct {
+	actor, source string
+	// key identifies the session or API key (sessionCredential,
+	// apiKeyCredential), for the event-stream limit and logout.
+	key      string
+	session  bool
+	apiKeyID int64
+}
+
+// authenticate checks the operator credentials requireAuth accepts: 1) a
+// valid admin session cookie (dashboard), 2) a named admin API key as a
+// Bearer token. An agent token is NOT a substitute (see requireAuth).
+func (s *Server) authenticate(r *http.Request) (dashCredential, bool) {
+	if cookie, err := r.Cookie("nurproxy_session"); err == nil {
+		if token, err := s.sessions.Verify(cookie.Value); err == nil {
+			return dashCredential{actor: "admin", source: models.AuditSourceUI, key: sessionCredential(token), session: true}, true
+		}
+	}
+	if token := bearerToken(r); token != "" {
+		if key, err := s.db.MatchAPIKey(token); err == nil {
+			return dashCredential{actor: "api_key:" + key.Name, source: models.AuditSourceAPI, key: apiKeyCredential(key.ID), apiKeyID: key.ID}, true
+		}
+	}
+	return dashCredential{}, false
 }
 
 func cookieMutationOriginAllowed(r *http.Request) bool {
