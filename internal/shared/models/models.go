@@ -380,7 +380,7 @@ type Agent struct {
 	// like ProxyRetry; the audit log keeps the event).
 	OfflineStart *OfflineStartNotice `json:"offline_start,omitempty"`
 	CreatedAt    time.Time           `json:"created_at"`
-	UpdatedAt  time.Time   `json:"updated_at"`
+	UpdatedAt    time.Time           `json:"updated_at"`
 }
 
 // Server represents a backend server managed by an agent.
