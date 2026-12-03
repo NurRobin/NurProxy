@@ -63,6 +63,7 @@ func (d *DB) CreateAgent(a *models.Agent) error {
 	if err != nil {
 		return fmt.Errorf("inserting agent: %w", err)
 	}
+	d.agentChanged(a.ID)
 	return nil
 }
 
@@ -530,6 +531,7 @@ func (d *DB) UpdateAgent(a *models.Agent) error {
 		return fmt.Errorf("committing agent update: %w", err)
 	}
 
+	d.agentChanged(a.ID)
 	// Reflect what is now stored, so a caller that keeps using the struct does
 	// not carry anchor ids the database no longer has.
 	if renamed {
@@ -577,6 +579,7 @@ func (d *DB) DeleteAgent(id string) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("committing agent deletion: %w", err)
 	}
+	d.agentChanged(id)
 	return nil
 }
 
@@ -595,6 +598,7 @@ func (d *DB) UpdateAgentStatus(id string, status models.AgentStatus) error {
 	if n == 0 {
 		return fmt.Errorf("agent not found: %s", id)
 	}
+	d.agentChanged(id)
 	return nil
 }
 
@@ -747,6 +751,7 @@ func (d *DB) SetAgentAutoReconcileConfig(id string, enabled bool) error {
 	if n == 0 {
 		return fmt.Errorf("agent not found: %s", id)
 	}
+	d.agentChanged(id)
 	return nil
 }
 

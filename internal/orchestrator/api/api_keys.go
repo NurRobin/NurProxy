@@ -112,6 +112,7 @@ func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to revoke API key")
 		return
 	}
+	s.events.CloseKey(apiKeyCredential(id))
 	s.audit(r, "system", "admin", "revoke_api_key", "name: "+deleted.Name)
 	writeJSON(w, http.StatusOK, map[string]string{"message": "API key revoked"})
 }

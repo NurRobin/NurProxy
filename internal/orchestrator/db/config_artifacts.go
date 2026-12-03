@@ -58,7 +58,11 @@ func (d *DB) CreateConfigArtifact(art *models.ConfigArtifact, actor, note string
 	if err := createConfigArtifact(tx, art, actor, note); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	d.artifactChanged(art.ID)
+	return nil
 }
 
 func createConfigArtifact(tx *sql.Tx, art *models.ConfigArtifact, actor, note string) error {
@@ -526,6 +530,7 @@ func (d *DB) MarkConfigArtifactDrifted(id string) error {
 	if n == 0 {
 		return fmt.Errorf("config artifact not found: %s", id)
 	}
+	d.artifactChanged(id)
 	return nil
 }
 
@@ -587,7 +592,7 @@ func (d *DB) ReconcileArtifactChecksum(id, agentID, onDiskChecksum, onDiskConten
 		); err != nil {
 			return false, false, fmt.Errorf("clearing drift: %w", err)
 		}
-		return false, true, tx.Commit()
+		return false, true, d.commitArtifactChange(tx, id)
 	case !matches && wasDrifted == 0:
 		// Newly diverged — flag for review and capture the operator's on-disk bytes
 		// so the dashboard can diff accepted vs on-disk and Accept can persist them
@@ -600,7 +605,7 @@ func (d *DB) ReconcileArtifactChecksum(id, agentID, onDiskChecksum, onDiskConten
 		); err != nil {
 			return false, false, fmt.Errorf("flagging drift: %w", err)
 		}
-		return true, true, tx.Commit()
+		return true, true, d.commitArtifactChange(tx, id)
 	case !matches && wasDrifted != 0 && onDiskContent != "":
 		// Still drifted but the operator edited again — refresh the captured bytes so
 		// the diff/Accept reflect the latest on-disk state. Not a flag transition.
@@ -684,7 +689,11 @@ func (d *DB) RollbackConfigArtifact(id string, toVersion int, actor, note string
 // artifact (e.g. apply_failed after a failed write/validate/reload). It also
 // keeps the drifted flag consistent with the drifted state.
 func (d *DB) SetConfigArtifactApplyState(id string, state models.ArtifactApplyState, lastError string) error {
-	return setConfigArtifactApplyState(d.sql, id, state, lastError)
+	if err := setConfigArtifactApplyState(d.sql, id, state, lastError); err != nil {
+		return err
+	}
+	d.artifactChanged(id)
+	return nil
 }
 
 func setConfigArtifactApplyState(x sqlExecer, id string, state models.ArtifactApplyState, lastError string) error {
@@ -736,5 +745,6 @@ func (d *DB) DeleteConfigArtifact(id string) error {
 	if n == 0 {
 		return fmt.Errorf("config artifact not found: %s", id)
 	}
+	d.artifactChanged(id)
 	return nil
 }

@@ -234,7 +234,7 @@ export default function Servers() {
 
   // Poll so the domain states on the rows stay current; faster while a cascade
   // delete runs in the reconciler, until the server is gone.
-  usePolling(fetchData, anyRemoving ? POLL_REMOVING_MS : POLL_MS);
+  usePolling(fetchData, anyRemoving ? POLL_REMOVING_MS : POLL_MS, { topics: ['server', 'domain', 'agent'] });
 
   // After a change, reload in quick succession until the rows show the
   // result: the server's domains applied, or the server gone.

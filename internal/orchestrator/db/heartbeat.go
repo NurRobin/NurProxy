@@ -55,6 +55,9 @@ func (d *DB) ApplyHeartbeat(prev *models.Agent, u HeartbeatUpdate) (*models.Agen
 		args = append(args, v)
 	}
 	set("last_seen", stamp)
+	// Stamps alone (last_seen, detected_at, updated_at) are no change the
+	// dashboard has to hear of.
+	stamps := 1
 	if u.PublicIP != "" && u.PublicIP != prev.PublicIP {
 		set("public_ip", u.PublicIP)
 		next.PublicIP = u.PublicIP
@@ -87,6 +90,7 @@ func (d *DB) ApplyHeartbeat(prev *models.Agent, u HeartbeatUpdate) (*models.Agen
 		// detected_at is stamped on every report: the dashboard shows how fresh
 		// the detection is.
 		set("detected_at", stamp)
+		stamps++
 		next.ProxyDetectedAt = &now
 		if c := encodeDetection(u.Detection); c != encodeDetection(prev.ProxyDetection) {
 			set("detected_proxy_kind", c.kind)
@@ -126,6 +130,7 @@ func (d *DB) ApplyHeartbeat(prev *models.Agent, u HeartbeatUpdate) (*models.Agen
 		set("status", string(models.AgentStatusAdopted))
 		next.Status = models.AgentStatusAdopted
 	}
+	changed := len(sets) > stamps
 	set("updated_at", stamp)
 	next.UpdatedAt, _ = time.Parse(time.RFC3339, stamp)
 
@@ -155,6 +160,9 @@ func (d *DB) ApplyHeartbeat(prev *models.Agent, u HeartbeatUpdate) (*models.Agen
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("committing heartbeat: %w", err)
+	}
+	if changed {
+		d.agentChanged(prev.ID)
 	}
 	return &next, nil
 }

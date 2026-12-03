@@ -230,7 +230,7 @@ export default function Config() {
 
   const anyApplying = artifacts.some((a) => a.apply_state === 'applying');
   // Poll so drift flagged on the next agent heartbeat surfaces without a reload.
-  usePolling(fetchData, anyApplying ? POLL_APPLYING_MS : POLL_MS);
+  usePolling(fetchData, anyApplying ? POLL_APPLYING_MS : POLL_MS, { topics: ['artifact', 'domain', 'agent'] });
 
   const agentName = useCallback(
     (id: string) => agents.find((a) => a.id === id)?.name ?? id,

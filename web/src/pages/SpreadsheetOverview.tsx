@@ -85,7 +85,7 @@ export default function SpreadsheetOverview() {
     } finally { setLoaded(true); }
   }, []);
 
-  usePolling(fetchData, 30000);
+  usePolling(fetchData, 30000, { topics: ['domain', 'agent', 'server', 'cert'] });
 
   const zoneName = (id: string) => zones.find((z) => z.id === id)?.name ?? '';
   const srvOf = (id: string) => allServers.find((s) => s.id === id);

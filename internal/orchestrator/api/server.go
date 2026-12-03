@@ -12,6 +12,7 @@ import (
 	"github.com/NurRobin/NurProxy/internal/orchestrator/agenthub"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/discoverysvc"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/eventhub"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/logbroker"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/tls"
 	"github.com/NurRobin/NurProxy/internal/shared/auth"
@@ -167,6 +168,10 @@ type Server struct {
 	reach reachRunner
 	// reachExt runs the external check on request (agents_reach_external.go).
 	reachExt reachExternal
+	// events feeds the dashboard's change stream (events.go).
+	events *eventhub.Hub
+	// eventsEvery overrides eventsKeepalive (tests).
+	eventsEvery time.Duration
 }
 
 // lifetimeContext is the server's lifetime context (set by StartUpgradeLoop).
@@ -233,6 +238,7 @@ func NewServer(database *db.DB, version string) *Server {
 		// 5 failed logins per IP within 15 min → locked out for 15 min.
 		loginLimiter: ratelimit.New(5, 15*time.Minute, 15*time.Minute),
 		discovery:    discoverysvc.New(database, false),
+		events:       eventhub.New(eventhub.Options{}),
 	}
 
 	// Wire the session TTL and the server-side revocation-version provider ONCE,
@@ -512,6 +518,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/api-keys/{id}", s.requireAuth(s.handleDeleteAPIKey))
 	s.mux.HandleFunc("GET /api/v1/system", s.requireAuth(s.handleSystemInfo))
 	s.mux.HandleFunc("GET /api/v1/dns/cleanups", s.requireAuth(s.handleListDNSCleanups))
+	// Dashboard change stream (hints only; the page reloads through the
+	// endpoints above).
+	s.mux.HandleFunc("GET /api/v1/events", s.requireAuth(s.handleEvents))
 }
 
 // audit inserts an audit log entry, deriving the actor and source channel from

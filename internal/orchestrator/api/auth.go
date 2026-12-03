@@ -58,6 +58,7 @@ func (s *Server) bumpSessionVersion() {
 	if err := s.db.SetSetting(sessionVersionSetting, strconv.Itoa(next)); err != nil {
 		log.Printf("failed to bump session version: %v", err)
 	}
+	s.closeSessionStreams()
 }
 
 // GET /api/v1/auth/status — returns authentication state.
@@ -284,6 +285,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if cookie, err := r.Cookie("nurproxy_session"); err == nil {
 		if token, err := s.sessions.Verify(cookie.Value); err == nil {
 			s.revocations.revoke(token, cookie.Value)
+			s.events.CloseKey(sessionCredential(token))
 		}
 	}
 	s.clearSessionCookie(w, r)

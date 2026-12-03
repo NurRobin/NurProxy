@@ -6,6 +6,8 @@ import { matchesCertFilter, type CertificateView } from './certificates.ts';
 import type { TFunction } from 'i18next';
 import { sourceProblem } from './discovery.ts';
 import { anchorIPv6Only } from './anchorFamilies.ts';
+import { dashboardEvents } from './events.ts';
+import { STREAM_DOWN_GRACE_MS } from './usePolling.ts';
 import type { Agent, CertificateInfo, ConfigArtifact, DiscoverySource, Domain, Server } from './types';
 
 /**
@@ -513,6 +515,11 @@ export interface AttentionSnapshot {
 }
 
 const VISIBLE_MS = 30_000;
+// While the change stream is up, events trigger the refresh; the poll is a safety net.
+const STREAM_UP_MS = 60_000;
+// Attention reads many endpoints: a burst of events becomes one refresh.
+const EVENT_DEBOUNCE_MS = 1000;
+const ATTENTION_TOPICS = new Set<string>(['domain', 'agent', 'server', 'artifact', 'cert', 'recovery', 'attention']);
 // A background tab keeps polling (slower) so its title can still say "(2) NurProxy".
 const HIDDEN_MS = 60_000;
 
@@ -623,7 +630,46 @@ function schedule() {
   if (timer) clearTimeout(timer);
   timer = null;
   if (listeners.size === 0) return;
-  timer = setTimeout(poll, document.visibilityState === 'visible' ? VISIBLE_MS : HIDDEN_MS);
+  const visibleMs = streamUp ? STREAM_UP_MS : VISIBLE_MS;
+  timer = setTimeout(poll, document.visibilityState === 'visible' ? visibleMs : HIDDEN_MS);
+}
+
+// ---- change stream: refresh on events, poll slower while it is up ----
+
+let streamUp = false;
+let streamDownTimer: ReturnType<typeof setTimeout> | null = null;
+let eventTimer: ReturnType<typeof setTimeout> | null = null;
+let unsubscribeStream: (() => void) | null = null;
+
+function onStreamEvent() {
+  if (eventTimer) return;
+  eventTimer = setTimeout(() => { eventTimer = null; void refreshAttention(); }, EVENT_DEBOUNCE_MS);
+}
+
+function onStreamState(connected: boolean) {
+  if (connected) {
+    if (streamDownTimer) { clearTimeout(streamDownTimer); streamDownTimer = null; }
+    if (!streamUp) { streamUp = true; if (!inflight) schedule(); }
+    return;
+  }
+  if (!streamUp || streamDownTimer) return;
+  // Down for longer than a blip: back to the normal pace, and catch up.
+  streamDownTimer = setTimeout(() => { streamDownTimer = null; streamUp = false; void refreshAttention(); }, STREAM_DOWN_GRACE_MS);
+}
+
+function startStream() {
+  unsubscribeStream = dashboardEvents()?.subscribe({
+    topics: ATTENTION_TOPICS, onChange: onStreamEvent, onResync: onStreamEvent, onState: onStreamState,
+  }) ?? null;
+}
+
+function stopStream() {
+  unsubscribeStream?.();
+  unsubscribeStream = null;
+  if (eventTimer) clearTimeout(eventTimer);
+  if (streamDownTimer) clearTimeout(streamDownTimer);
+  eventTimer = streamDownTimer = null;
+  streamUp = false;
 }
 
 function onVisibility() {
@@ -634,12 +680,14 @@ function subscribe(listener: () => void) {
   listeners.add(listener);
   if (listeners.size === 1) {
     document.addEventListener('visibilitychange', onVisibility);
+    startStream();
     void poll();
   }
   return () => {
     listeners.delete(listener);
     if (listeners.size === 0) {
       document.removeEventListener('visibilitychange', onVisibility);
+      stopStream();
       if (timer) clearTimeout(timer);
       timer = null;
     }
