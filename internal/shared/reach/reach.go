@@ -1,4 +1,4 @@
-// Package reach checks from the orchestrator whether an edge answers on 80
+// Package reach checks from outside (the orchestrator or a peer agent) whether an edge answers on 80
 // and 443, per address family, and names the likely cause when it does not.
 // The verdict is never blocking: domains stay active whatever it says.
 //

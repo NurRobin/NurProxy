@@ -17,7 +17,7 @@ import (
 
 	"github.com/NurRobin/NurProxy/internal/agent/caddy"
 	"github.com/NurRobin/NurProxy/internal/agent/reachprobe"
-	"github.com/NurRobin/NurProxy/internal/orchestrator/reach"
+	"github.com/NurRobin/NurProxy/internal/shared/reach"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 

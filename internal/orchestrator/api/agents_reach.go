@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/agenthub"
-	"github.com/NurRobin/NurProxy/internal/orchestrator/reach"
+	"github.com/NurRobin/NurProxy/internal/shared/reach"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
