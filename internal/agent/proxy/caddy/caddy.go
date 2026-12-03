@@ -317,6 +317,12 @@ func (b *Backend) AddRoute(ctx context.Context, route json.RawMessage) error {
 	return b.client.AddRoute(ctx, route)
 }
 
+// InsertRouteFirst puts a route in front of the domain routes. The
+// reachability probe uses it for its short-lived answer route.
+func (b *Backend) InsertRouteFirst(ctx context.Context, route json.RawMessage) error {
+	return b.client.InsertRouteFirst(ctx, route)
+}
+
 // GetConfig returns the full live Caddy config from the admin API. Exposed for
 // the agent's read-only config dump endpoint.
 func (b *Backend) GetConfig(ctx context.Context) (json.RawMessage, error) {

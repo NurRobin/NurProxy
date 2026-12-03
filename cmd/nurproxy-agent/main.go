@@ -31,6 +31,7 @@ import (
 	_ "github.com/NurRobin/NurProxy/internal/agent/proxy/nginx"   // registers the nginx backend in the proxy registry
 	"github.com/NurRobin/NurProxy/internal/agent/proxy/permcheck"
 	"github.com/NurRobin/NurProxy/internal/agent/proxywatch"
+	"github.com/NurRobin/NurProxy/internal/agent/reachprobe"
 	"github.com/NurRobin/NurProxy/internal/agent/recovery"
 	"github.com/NurRobin/NurProxy/internal/agent/recoverycontrol"
 	"github.com/NurRobin/NurProxy/internal/agent/runtimeenv"
@@ -623,6 +624,21 @@ func main() {
 	// "ip_refresh": the orchestrator saw this agent from another public
 	// address; look it up again and report it now.
 	streamClient.WithIPRefresh(hb.Refresh)
+	// "reach_probe": the orchestrator checks from outside whether this edge
+	// answers on 80/443; the built-in Caddy serves a one-time answer for it.
+	reach := reachprobe.New(ctx, holder, reachprobe.HTTPReporter(cfg.OrchestratorURL, mgr.AgentID(), mgr.Token()),
+		func() (int, int) { return caddyPorts(cfg) })
+	if cfg.DryRun {
+		sim, serr := reachprobe.ParseSimulation(os.Getenv("NP_DRY_RUN_REACH"))
+		if serr != nil {
+			log.Printf("WARNING: %v", serr)
+		} else if sim != nil {
+			log.Printf("Dry-run: simulating reachability %s", os.Getenv("NP_DRY_RUN_REACH"))
+		}
+		reach.WithSimulation(sim)
+	}
+	streamClient.WithReachProbe(reach.Handle, reach.Reinstall)
+	features = append(features, models.AgentFeatureReachProbe)
 	if ipFile != nil {
 		hb.SetIPLookup(ipFile.lookup4, ipFile.lookup6)
 		go ipFile.watch(ctx, 500*time.Millisecond, hb.Refresh)

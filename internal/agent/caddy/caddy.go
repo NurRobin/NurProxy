@@ -507,6 +507,23 @@ func (c *Client) AddRoute(ctx context.Context, route json.RawMessage) error {
 	return nil
 }
 
+// InsertRouteFirst puts a route in front of all others, so it is matched
+// before the domain routes (which end matching). The admin API inserts on a
+// PUT to an array index.
+func (c *Client) InsertRouteFirst(ctx context.Context, route json.RawMessage) error {
+	c.mu.Lock()
+	if c.mock {
+		c.mu.Unlock()
+		return c.AddRoute(ctx, route)
+	}
+	c.mu.Unlock()
+
+	if _, err := c.doRequest(ctx, http.MethodPut, "/config/apps/http/servers/srv0/routes/0", route); err != nil {
+		return fmt.Errorf("inserting route: %w", err)
+	}
+	return nil
+}
+
 // RemoveRoute removes a route from the Caddy configuration by its ID.
 func (c *Client) RemoveRoute(ctx context.Context, routeID string) error {
 	c.mu.Lock()
