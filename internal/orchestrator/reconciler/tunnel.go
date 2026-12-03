@@ -256,7 +256,7 @@ func (r *Reconciler) ensureAgentTunnel(ctx context.Context, agent *models.Agent,
 		}
 	}
 	r.clearTunnelError(agent.ID)
-	r.sendTunnelAssignmentLocked(agent.ID, false)
+	r.sendTunnelAssignmentLocked(agent.ID)
 }
 
 // connectorMissingPrefix starts the status detail of a tunnel whose agent
@@ -461,7 +461,7 @@ func (r *Reconciler) RemoveAgentTunnel(ctx context.Context, agentID string) erro
 	}
 	r.forgetTunnelRoutes(agentID)
 	r.clearTunnelError(agentID)
-	r.sendTunnelAssignmentLocked(agentID, false)
+	r.sendTunnelAssignmentLocked(agentID)
 	return nil
 }
 
@@ -674,7 +674,7 @@ func (r *Reconciler) sendTunnelAssignment(agentID string) {
 	lk := r.agentTunnelLock(agentID)
 	lk.Lock()
 	defer lk.Unlock()
-	r.sendTunnelAssignmentLocked(agentID, false)
+	r.sendTunnelAssignmentLocked(agentID)
 }
 
 // hasTunnelConnector reports whether features name the connector of any
@@ -722,12 +722,11 @@ func tunnelAssignmentKey(a models.TunnelAssignment) string {
 }
 
 // sendTunnelAssignmentLocked publishes the agent's assignment on its stream
-// when it differs from the one delivered there (or force is set). Only an
-// agent that announced a tunnel connector gets it. Callers hold the agent's
-// tunnel lock.
-func (r *Reconciler) sendTunnelAssignmentLocked(agentID string, force bool) {
+// when it differs from the one delivered there. Only an agent that announced
+// a tunnel connector gets it. Callers hold the agent's tunnel lock.
+func (r *Reconciler) sendTunnelAssignmentLocked(agentID string) {
 	pub, ok := r.hub.(eventPublisher)
-	if !ok || r.hub == nil {
+	if !ok {
 		return
 	}
 	a, ok := r.tunnelAssignmentFor(agentID)
@@ -740,7 +739,7 @@ func (r *Reconciler) sendTunnelAssignmentLocked(agentID string, force bool) {
 	t.init()
 	prev, delivered := t.sent[agentID]
 	t.mu.Unlock()
-	if delivered && prev == key && !force {
+	if delivered && prev == key {
 		return
 	}
 	data, err := json.Marshal(a)
