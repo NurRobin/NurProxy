@@ -91,6 +91,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `POST /api/v1/agents/{id}/reachability/check`; agents from this release
   announce `reach_probe`, older ones are checked by TCP and TLS only. The
   sandbox simulates outcomes with `NP_DRY_RUN_REACH=v4:down,v6:up`.
+- Dashboard: the agent page shows the outside check per family and port,
+  from which point it ran and when, with the likely cause in plain words
+  and the next step (CGNAT: IPv6 or a tunnel edge; DS-Lite: publish AAAA
+  only, with a link to the address families; refused: port forwarding or
+  the proxy not listening; timeout: firewall; another device answering:
+  the router's own web interface; hairpin: only partly meaningful), and a
+  "Check now" button. Domains on an agent the check did not reach get a
+  small chip ("Not reachable over IPv4"); their status stays as it is.
+  `GET .../reachability` reports `checking` only while a check runs or
+  starts within 30 seconds, no longer during the two minutes until the
+  confirmation check after a failure.
 - IPv6-only and DS-Lite edges: an agent without public IPv4 now gets an
   anchor with only AAAA instead of none. Per agent, the address families
   (`both`, `v4`, `v6`) are selectable in the dashboard, API

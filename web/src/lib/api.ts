@@ -1,5 +1,5 @@
 import type { ProviderType } from './provider-form';
-import type { Provider, Zone, Agent, Server, DiscoveryType, DiscoverySource, DiscoveryView, DiscoveryImportResult, Domain, DNSTakeoverPlan, DomainFailoverStatus, AuditLogEntry, Setting, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, LogTailPoll, AdminOpType, PreparedAdminOp, AdminOpView, RecoveryAction, RecoveryDiagnostic, RecoveryOperation, HardRecoveryPlan, RecoveryHelperInstance, RecoveryHelperStatus, AgentUpgrade, UpgradeRollout, CertCandidates } from './types';
+import type { Provider, Zone, Agent, Server, DiscoveryType, DiscoverySource, DiscoveryView, DiscoveryImportResult, Domain, DNSTakeoverPlan, DomainFailoverStatus, AuditLogEntry, Setting, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, LogTailPoll, AdminOpType, PreparedAdminOp, AdminOpView, RecoveryAction, RecoveryDiagnostic, RecoveryOperation, HardRecoveryPlan, RecoveryHelperInstance, RecoveryHelperStatus, AgentUpgrade, UpgradeRollout, CertCandidates, AgentReachabilityReport } from './types';
 import type { ProxyConfigUpdate } from './proxy-config';
 import type { CertificateView } from './certificates';
 import type { DomainErrorPageView, ErrorPageSetting, ErrorPageView } from './error-page';
@@ -246,6 +246,9 @@ export const api = {
     request<Agent>(`/agents/${id}/adopt`, { method: 'PUT', body: JSON.stringify(data) }),
   rejectAgent: (id: string) => request<{ message: string }>(`/agents/${id}/reject`, { method: 'PUT' }),
   deleteAgent: (id: string, cascade = false) => request<{ message: string }>(`/agents/${id}${cascade ? '?cascade=true' : ''}`, { method: 'DELETE' }),
+  // Reachability from outside (REQ-769): the latest verdicts, and a new check.
+  getAgentReachability: (id: string) => request<AgentReachabilityReport>(`/agents/${id}/reachability`),
+  checkAgentReachability: (id: string) => request<{ message: string }>(`/agents/${id}/reachability/check`, { method: 'POST' }),
   listRecoveryDiagnostics: (id: string, includeResolved = true, resolvedLimit = 100) =>
     request<RecoveryDiagnostic[]>(`/agents/${id}/diagnostics?include_resolved=${includeResolved}${includeResolved ? `&resolved_limit=${resolvedLimit}` : ''}`),
   listRecoveryOperations: (id: string, limit = 50) =>

@@ -36,6 +36,8 @@ import DomainErrorPagePanel from '../components/DomainErrorPagePanel';
 import { domainErrorPageDraft, domainErrorPageProblem, type DomainErrorPageView } from '../lib/error-page';
 import { IPv6OnlyWarning } from '../components/AnchorFamilies';
 import { anchorIPv6Only } from '../lib/anchorFamilies';
+import { ReachabilityChip } from '../components/Reachability';
+import { useAgentsReachability } from '../lib/useAgentsReachability';
 import { Field, Input, Select, Checkbox } from '../components/Field';
 import { useToast, errMessage } from '../components/toast-context';
 import { useUndoableDelete } from '../lib/undo';
@@ -439,6 +441,8 @@ export default function Domains() {
   // apply-ACKs, DNS reconciliation, TLS issuance) and the table should reflect
   // that without a reload. Pauses while the tab is hidden.
   usePolling(fetchData, 10000);
+  // The outside check of each agent that serves a domain: only a failure shows, as a quiet chip.
+  const reachByAgent = useAgentsReachability(agents.filter((a) => a.status !== 'pending').map((a) => a.id));
   // Test mode issues self-signed certificates, so the "no email" warning does not apply there.
   useEffect(() => {
     api.health().then((h) => setDryRun(!!(h.dry_run || h.acme_dry_run))).catch(() => { /* keep false */ });
@@ -581,6 +585,8 @@ export default function Domains() {
       backupCount,
       // The serving agent's anchor has only AAAA: visitors without IPv6 do not get here.
       ipv6Only: !d.cert_only && !!servingAgent && anchorIPv6Only(servingAgent),
+      // The serving agent's latest outside check; a failure is a hint, the status stays.
+      reach: !d.cert_only && servingAgent ? reachByAgent[servingAgent.id] : undefined,
     };
   };
   type RowInfo = ReturnType<typeof rowInfo>;
@@ -1397,6 +1403,7 @@ export default function Domains() {
       {info.ipv6Only && (
         <span title={t('anchorFamilies.warnBody')} className={cn(chip, 'bg-warning-soft text-warning-fg')}>{t('anchorFamilies.chip')}</span>
       )}
+      {info.servingAgent && <ReachabilityChip agent={info.servingAgent} rows={info.reach} className={chip} />}
     </>
   );
   // Status plus, for problems, the reason in one line, so an operator does not
@@ -1971,6 +1978,7 @@ export default function Domains() {
                 {!d.cert_only && (
                   <span title={dnsOwner(d)} className={cn(chip, ownsRecord ? 'bg-surface-2 text-fg-muted' : 'bg-warning-soft text-warning-fg')}>{dnsBadge}</span>
                 )}
+                {info.servingAgent && <ReachabilityChip agent={info.servingAgent} rows={info.reach} className={chip} />}
                 {canTakeover && !takeoverPlan && cause !== 'dns_conflict' && (
                   <button type="button" onClick={previewTakeover} disabled={takeoverLoading}
                     className="text-xs font-medium text-accent hover:underline disabled:opacity-60">{t('domains.takeoverPreview')}</button>
