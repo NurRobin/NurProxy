@@ -173,6 +173,8 @@ func TestSandboxEndToEnd(t *testing.T) {
 	}
 	// A domain on the Caddy agent that turns on most structured proxy options,
 	// so the real-caddy check below covers more of caddygen than a bare proxy.
+	// It is Cloudflare-proxied, so its IP allowlist matches client_ip and srv0
+	// trusts Cloudflare's networks for CF-Connecting-IP.
 	var caddyServer struct {
 		ID string `json:"id"`
 	}
@@ -184,7 +186,7 @@ func TestSandboxEndToEnd(t *testing.T) {
 	}
 	api.post("/api/v1/domains", map[string]any{
 		"subdomain": "api", "zone_id": zone.ID, "server_id": caddyServer.ID,
-		"port": 9000, "ssl_mode": "central",
+		"port": 9000, "ssl_mode": "central", "proxied": true,
 		"proxy_config": map[string]any{
 			"force_https":             true,
 			"websocket":               true,
@@ -290,6 +292,10 @@ func TestSandboxEndToEnd(t *testing.T) {
 	// The Caddy agent's domain converges in the same cycle; then its recorded
 	// config goes through a real caddy when one is available (#96).
 	stack.waitDomainActive(t, caddyDomain.ID)
+	caddyMock, _, _ := dryCaddyConfig(t, caddyAgentPort, caddyAgentDataDir, 1)
+	if !strings.Contains(string(caddyMock["client_ip_headers"]), "CF-Connecting-IP") || !strings.Contains(string(caddyMock["trusted_proxies"]), "173.245.48.0/20") {
+		t.Fatalf("proxied domain on the built-in agent: srv0 trusts no Cloudflare networks: trusted_proxies=%s client_ip_headers=%s", caddyMock["trusted_proxies"], caddyMock["client_ip_headers"])
+	}
 	validateDryCaddyAgent(t, caddyAgentPort, caddyAgentDataDir, 1)
 
 	// The DNS record must be a simulated one (dryrun-* ID from the in-memory store).
@@ -439,6 +445,18 @@ func TestSandboxEndToEnd(t *testing.T) {
 	})
 	if page := fileContent(appPage); !strings.Contains(page, "temporarily unavailable") {
 		t.Fatalf("error page file does not hold the built-in page: %q", page)
+	}
+
+	// The apex is Cloudflare-proxied and the fixture nginx has the realip
+	// module: its vhost takes the visitor from CF-Connecting-IP for
+	// Cloudflare's networks only, the other domains keep the TCP peer.
+	waitFor(t, 75*time.Second, func() bool {
+		content, err := os.ReadFile(apexVhostPath)
+		return err == nil && bytes.Contains(content, []byte("    real_ip_header CF-Connecting-IP;\n")) &&
+			bytes.Contains(content, []byte("    set_real_ip_from 173.245.48.0/20;\n"))
+	})
+	if content, err := os.ReadFile(appPath); err != nil || bytes.Contains(content, []byte("real_ip")) {
+		t.Fatalf("domain without proxied got realip directives: err=%v", err)
 	}
 
 	// The agent's nginx is a fixture that accepts anything; a real nginx must

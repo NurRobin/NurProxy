@@ -45,6 +45,10 @@ func TestGenerateRoute_golden(t *testing.T) {
 		r.ErrorPage = &proxymodel.ErrorPageRef{Digest: proxymodel.ErrorPageDigest("<p>down</p>")}
 		return r
 	}
+	withClientIP := func(r proxymodel.Route, source proxymodel.ClientIPSource) proxymodel.Route {
+		r.ClientIP = &proxymodel.ClientIP{Source: source}
+		return r
+	}
 	pageOpts := RouteOptions{ErrorPagePath: "/var/lib/nurproxy-agent/errorpages/errorpage-app.example.com.html"}
 	type goldenCase struct {
 		route proxymodel.Route
@@ -55,6 +59,8 @@ func TestGenerateRoute_golden(t *testing.T) {
 		"full_path_routes":            {route: withPaths},
 		"full_error_page":             {route: withErrorPage(goldenFullRoute()), opts: pageOpts},
 		"full_path_routes_error_page": {route: withErrorPage(withPaths), opts: pageOpts},
+		"full_client_ip_cloudflare":   {route: withClientIP(goldenFullRoute(), proxymodel.ClientIPSourceCloudflare)},
+		"full_client_ip_tunnel":       {route: withClientIP(goldenFullRoute(), proxymodel.ClientIPSourceTunnel)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			raw, err := GenerateRouteWith(tc.route, tc.opts)

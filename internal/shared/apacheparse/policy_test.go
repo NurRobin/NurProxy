@@ -63,6 +63,16 @@ func TestValidateManagedAdmitsGeneratorOutput(t *testing.T) {
 			return r
 		}},
 		{"wildcard host", func() proxymodel.Route { r := base(); r.Host = "*.example.com"; return r }},
+		{"client ip cloudflare", func() proxymodel.Route {
+			r := full()
+			r.ClientIP = &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceCloudflare}
+			return r
+		}},
+		{"client ip tunnel", func() proxymodel.Route {
+			r := base()
+			r.ClientIP = &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceTunnel}
+			return r
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -110,6 +120,7 @@ func boundedRawConfigs() []struct {
 		{"unset header", fmt.Sprintf(proxiedVHost, `    Header unset Server`)},
 		{"literal percent and backslash", fmt.Sprintf(proxiedVHost, `    Header always set X-A "100%% \\\\ done"`)},
 		{"websocket connection cond", fmt.Sprintf(proxiedVHost, "    RewriteEngine On\n    RewriteCond %{HTTP:Connection} upgrade [NC]\n    RewriteRule ^/?(.*)$ ws://10.0.0.4:8080/$1 [P,L]")},
+		{"remote ip", fmt.Sprintf(proxiedVHost, "    <IfModule remoteip_module>\n        RemoteIPHeader CF-Connecting-IP\n        RemoteIPTrustedProxy 173.245.48.0/20 2400:cb00::/32\n        RemoteIPTrustedProxy 127.0.0.1\n    </IfModule>")},
 		{"location with auth and ip", fmt.Sprintf(proxiedVHost, "    <Location />\n        AuthType Basic\n        AuthName \"Restricted: app.example.com\"\n        AuthUserFile "+testAuth+"\n        <RequireAll>\n            Require ip 10.0.0.0/8\n            Require valid-user\n        </RequireAll>\n    </Location>")},
 	}
 }
@@ -163,6 +174,14 @@ func TestValidateManagedRefusesUnboundedRawConfig(t *testing.T) {
 		{"location other path", inVHost("    <Location /admin>\n        Require all granted\n    </Location>"), "<Location>"},
 		{"require expression", inVHost("    <Location />\n        Require expr true\n    </Location>"), "Require"},
 		{"if module wrapper", inVHost("    <IfModule mod_cgi.c>\n    </IfModule>"), "<IfModule>"},
+		{"remote ip include", inVHost("    <IfModule remoteip_module>\n        RemoteIPHeader CF-Connecting-IP\n        Include /etc/shadow\n    </IfModule>"), "Include"},
+		{"remote ip internal proxy list", inVHost("    <IfModule remoteip_module>\n        RemoteIPHeader CF-Connecting-IP\n        RemoteIPInternalProxyList /etc/shadow\n    </IfModule>"), "RemoteIPInternalProxyList"},
+		{"remote ip bad proxy", inVHost("    <IfModule remoteip_module>\n        RemoteIPHeader CF-Connecting-IP\n        RemoteIPTrustedProxy 300.0.0.1/8\n    </IfModule>"), "RemoteIPTrustedProxy"},
+		{"remote ip host name proxy", inVHost("    <IfModule remoteip_module>\n        RemoteIPHeader CF-Connecting-IP\n        RemoteIPTrustedProxy proxy.example.com\n    </IfModule>"), "RemoteIPTrustedProxy"},
+		{"remote ip no proxy", inVHost("    <IfModule remoteip_module>\n        RemoteIPHeader CF-Connecting-IP\n    </IfModule>"), "RemoteIPTrustedProxy"},
+		{"remote ip two headers", inVHost("    <IfModule remoteip_module>\n        RemoteIPHeader CF-Connecting-IP\n        RemoteIPHeader X-Real-IP\n        RemoteIPTrustedProxy 127.0.0.1\n    </IfModule>"), "RemoteIPHeader"},
+		{"remote ip nested", inVHost("    <IfModule remoteip_module>\n        <Location />\n        </Location>\n    </IfModule>"), "<Location>"},
+		{"two remote ip sections", inVHost("    <IfModule remoteip_module>\n        RemoteIPHeader CF-Connecting-IP\n        RemoteIPTrustedProxy 127.0.0.1\n    </IfModule>\n    <IfModule remoteip_module>\n        RemoteIPHeader CF-Connecting-IP\n        RemoteIPTrustedProxy 127.0.0.1\n    </IfModule>"), "only one"},
 		{"line continuation", inVHost("    Header always set X-A \\\n        b"), "continuation"},
 		{"other port", strings.Replace(inVHost(""), "*:443", "*:8443", 1), "*:80 and *:443"},
 		{"three vhosts", inVHost("") + inVHost("") + inVHost(""), "more than two"},
