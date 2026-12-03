@@ -2769,5 +2769,76 @@
     "unsupported_one": "{{agents}} serves this domain and cannot serve error pages yet; update the agent to show the page there.",
     "unsupported_other": "{{count}} agents serve this domain and cannot serve error pages yet ({{agents}}); update them to show the page there.",
     "loadFailed": "Could not load this domain's error page."
+  },
+  "reach": {
+    "title": "Reachability from outside",
+    "checkNow": "Check now",
+    "checkingShort": "Checking…",
+    "checking": "Check running…",
+    "checkFailed": "Could not start the check.",
+    "loadFailed": "Could not load the result of the last check.",
+    "needsOnline": "Only a connected agent can be checked.",
+    "noAddress": "The agent reports no public address. It is checked once it reports one.",
+    "checkedAt": "checked {{time}}",
+    "verdict": {
+      "none": "Not checked yet.",
+      "reachable": "Reachable from outside.",
+      "partial": "Partly not reachable.",
+      "unreachable": "Not reachable from outside.",
+      "unknown": "Unclear whether visitors get through."
+    },
+    "state": {
+      "reachable": "Reachable",
+      "unreachable": "Not reachable",
+      "unknown": "Unclear"
+    },
+    "vantage": {
+      "orchestrator": "As seen from the orchestrator",
+      "agent": "As seen from agent {{name}}"
+    },
+    "tableCaption": "Result per address family and port, {{vantage}}",
+    "family": "Address",
+    "port": "Port {{port}}",
+    "notPublished": "not published",
+    "where_one": "{{families}}, port {{ports}}",
+    "where_other": "{{families}}, ports {{ports}}",
+    "nextStep": "Next step:",
+    "editFamilies": "Change address families",
+    "hairpinTitle": "Only partly meaningful",
+    "hairpinNote": "The orchestrator sits in the same network as this agent. Many routers do not send requests for their own public address back into the network; then the check fails although visitors from outside get through. A success does not prove it works from outside either.",
+    "hintOnly": "The check is a hint. It does not change the status of any domain.",
+    "chip": "Not reachable from outside",
+    "chipFamily": "Not reachable over {{family}}",
+    "chipTitle": "The last outside check did not reach agent {{agent}} over {{families}}. The domain stays active; the agent shows the cause and the next step.",
+    "cause": {
+      "hairpin": "The orchestrator got an answer, but it sits in the same network as the agent.",
+      "hairpin_inconclusive": "No answer, but the orchestrator sits in the same network as the agent. Many routers do not send requests for their own public address back into the network (no hairpin NAT).",
+      "cgnat": "The reported IPv4 is in the CGNAT range 100.64.0.0/10. It belongs to the provider and is shared with other customers; requests from outside never arrive at this connection.",
+      "ds_lite": "Nothing gets through over IPv4, IPv6 works. Typical for DS-Lite (or CGNAT): the IPv4 the agent sees belongs to the provider.",
+      "ds_lite_done": "Nothing gets through over IPv4, IPv6 works. Typical for DS-Lite (or CGNAT): the IPv4 the agent sees belongs to the provider.",
+      "refused": "The connection was refused: the address answers, but nothing accepts connections on the port.",
+      "timeout": "No answer. Usually a firewall drops the requests silently.",
+      "unroutable": "The network reports that the address cannot be reached.",
+      "foreign_answer": "Something answered, but not this agent. Often it is the router's web interface or another device the port forwarding points to.",
+      "identity_unknown": "The port is open, but nothing proves this agent answered. An existing proxy only proves itself on 443 with an active domain that has a central certificate; older agents do not answer the probe at all.",
+      "not_public": "The reported address is not public, so it is not checked.",
+      "not_dialed": "Dry-run: the orchestrator does not dial addresses outside loopback, and the agent sent no simulated result.",
+      "other": "The check reported a result this dashboard does not know yet."
+    },
+    "step": {
+      "hairpin": "Only a request from outside shows whether visitors get through, for example from a phone on mobile data.",
+      "hairpin_inconclusive": "Nothing certain follows from this. Check from outside, for example from a phone on mobile data.",
+      "cgnat": "Port forwarding does not help here. Publish over IPv6 (address family \"IPv6 only\"), ask the provider for a public IPv4, or serve the domains through a tunnel edge.",
+      "ds_lite": "Publish the AAAA record only: choose \"IPv6 only\" in the agent's address families. For visitors without IPv6, serve the domains through a tunnel edge or an agent with a public IPv4.",
+      "ds_lite_done": "The agent already publishes the AAAA record only. For visitors without IPv6 that leaves a tunnel edge or an agent with a public IPv4.",
+      "refused": "Set up port forwarding for 80 and 443 to this host in the router. If it exists: check that the proxy on the agent runs and listens on these ports.",
+      "timeout": "Check the firewall: on the host (ufw, firewalld, nftables), at the hosting provider (security group) and in the router. 80 and 443 must be open from outside.",
+      "unroutable": "Check that the reported address is still right and that the connection routes this address family to the outside at all.",
+      "foreign_answer": "Point the router's port forwarding at this host and turn off the router's remote access on 80 and 443.",
+      "identity_unknown": "Nothing to do as long as the domains get through. An active domain with central TLS on this agent, or an agent update, makes it certain.",
+      "not_public": "If the agent only serves the local network, that is fine. For visitors from outside it needs a public address or a tunnel edge.",
+      "not_dialed": "In the sandbox, set NP_DRY_RUN_REACH on the agent to simulate a result.",
+      "other": "What the probe saw is in its own message below."
+    }
   }
 }

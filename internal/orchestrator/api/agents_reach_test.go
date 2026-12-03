@@ -303,6 +303,23 @@ func TestReachAlertDebounced(t *testing.T) {
 	}
 }
 
+// TestReachCheckingOnlyWhenSoon: a check minutes away (the confirmation after
+// a failure) is not shown as running; one requested now is.
+func TestReachCheckingOnlyWhenSoon(t *testing.T) {
+	var srv Server
+	srv.requestReachCheck("agent-1", 2*time.Minute)
+	if !srv.reachRunning("agent-1") {
+		t.Fatal("check not scheduled")
+	}
+	if srv.reachChecking("agent-1") {
+		t.Fatal("check two minutes away reported as checking")
+	}
+	srv.requestReachCheck("agent-1", 0)
+	if !srv.reachChecking("agent-1") {
+		t.Fatal("check requested now not reported as checking")
+	}
+}
+
 // TestReachReadyOnlyForOwnNonce: a ready message for a nonce the
 // orchestrator did not send to this agent is refused.
 func TestReachReadyOnlyForOwnNonce(t *testing.T) {

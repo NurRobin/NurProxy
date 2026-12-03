@@ -888,3 +888,30 @@ export interface CertificateInfo {
   /** Issuance waits for a possible adoption from disk until this instant. */
   adoption_hold_until?: string;
 }
+
+/** Verdict of a reachability check on one family and port (REQ-769). */
+export type ReachState = 'reachable' | 'unreachable' | 'unknown';
+
+/** The latest verdict for one agent, family and port, seen from one vantage point. */
+export interface AgentReachability {
+  agent_id: string;
+  family: 'v4' | 'v6';
+  port: number;
+  state: ReachState;
+  /** Why: ok, hairpin, cgnat, ds_lite, refused, timeout, ... (models.ReachCause*). */
+  cause: string;
+  /** Where the probe ran from: "orchestrator" or another agent. */
+  vantage: string;
+  detail?: string;
+  checked_at: string;
+}
+
+/** GET /agents/{id}/reachability */
+export interface AgentReachabilityReport {
+  agent_id: string;
+  /** A check is due or running. */
+  checking: boolean;
+  /** The agent's heartbeat comes from a private address: the orchestrator sits in its network. */
+  hairpin: boolean;
+  results: AgentReachability[] | null;
+}
