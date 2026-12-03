@@ -355,7 +355,7 @@ func cmdAgent(args []string) {
 		c.emit(mustJSON(a), formatAgentStatus(a))
 
 	case "adopt":
-		var name, fqdn, zones, dnsMode string
+		var name, fqdn, zones, dnsMode, families string
 		var ddns int
 		c, _, id := parseClient("agent adopt", rest, "agent id", func(fs *flag.FlagSet) {
 			fs.StringVar(&name, "name", "", "Friendly name")
@@ -363,11 +363,13 @@ func cmdAgent(args []string) {
 			fs.StringVar(&zones, "zones", "", "Comma-separated zone IDs")
 			fs.StringVar(&dnsMode, "dns-mode", "", "DNS mode")
 			fs.IntVar(&ddns, "ddns-interval", 0, "DDNS interval (seconds)")
+			fs.StringVar(&families, "anchor-families", "", "Anchor records: both, v4 (A only) or v6 (AAAA only; visitors without IPv6 cannot reach the domains)")
 		})
 		body := map[string]interface{}{}
 		putStr(body, "name", name)
 		putStr(body, "fqdn", fqdn)
 		putStr(body, "dns_mode", dnsMode)
+		putStr(body, "anchor_families", families)
 		if ddns > 0 {
 			body["ddns_interval"] = ddns
 		}
@@ -381,7 +383,7 @@ func cmdAgent(args []string) {
 		c.emit(raw, "agent adopted: "+id)
 
 	case "update":
-		var name, fqdn, zones, dnsMode string
+		var name, fqdn, zones, dnsMode, families string
 		var ddns int
 		c, _, id := parseClient("agent update", rest, "agent id", func(fs *flag.FlagSet) {
 			fs.StringVar(&name, "name", "", "Friendly name")
@@ -389,11 +391,13 @@ func cmdAgent(args []string) {
 			fs.StringVar(&zones, "zones", "", "Comma-separated zone IDs")
 			fs.StringVar(&dnsMode, "dns-mode", "", "DNS mode")
 			fs.IntVar(&ddns, "ddns-interval", 0, "DDNS interval (seconds)")
+			fs.StringVar(&families, "anchor-families", "", "Anchor records: both, v4 (A only) or v6 (AAAA only; visitors without IPv6 cannot reach the domains)")
 		})
 		body := map[string]interface{}{}
 		putStr(body, "name", name)
 		putStr(body, "fqdn", fqdn)
 		putStr(body, "dns_mode", dnsMode)
+		putStr(body, "anchor_families", families)
 		if ddns > 0 {
 			body["ddns_interval"] = ddns
 		}

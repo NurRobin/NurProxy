@@ -1051,6 +1051,14 @@ var migrations = []string{
 	CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at, id);
 	CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity_type, entity_id, id);
 	`,
+
+	// Migration 49: anchor_families picks the address records of the agent's
+	// anchor: both (every reported family, the behavior so far), v4 (A only)
+	// or v6 (AAAA only, for IPv6-only and DS-Lite hosts).
+	`
+	ALTER TABLE agents ADD COLUMN anchor_families TEXT NOT NULL DEFAULT 'both'
+		CHECK (anchor_families IN ('both', 'v4', 'v6'));
+	`,
 }
 
 // migrationRestrictParentFKs is the placeholder text of the migration that

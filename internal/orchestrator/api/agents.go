@@ -244,6 +244,9 @@ func (s *Server) handleAdoptAgent(w http.ResponseWriter, r *http.Request) {
 		ZoneIDs      []string       `json:"zone_ids"`
 		DNSMode      models.DNSMode `json:"dns_mode"`
 		DDNSInterval int            `json:"ddns_interval"`
+		// AnchorFamilies is optional; an older client leaves it out and the
+		// agent keeps "both".
+		AnchorFamilies models.AnchorFamilies `json:"anchor_families"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -262,6 +265,13 @@ func (s *Server) handleAdoptAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.DDNSInterval > 0 {
 		agent.DDNSInterval = req.DDNSInterval
+	}
+	if req.AnchorFamilies != "" {
+		if !req.AnchorFamilies.Valid() {
+			writeError(w, http.StatusBadRequest, errAnchorFamilies)
+			return
+		}
+		agent.AnchorFamilies = req.AnchorFamilies
 	}
 	agent.Status = models.AgentStatusAdopted
 
@@ -320,11 +330,12 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Name         *string         `json:"name"`
-		FQDN         *string         `json:"fqdn"`
-		ZoneIDs      *[]string       `json:"zone_ids"`
-		DNSMode      *models.DNSMode `json:"dns_mode"`
-		DDNSInterval *int            `json:"ddns_interval"`
+		Name           *string                `json:"name"`
+		FQDN           *string                `json:"fqdn"`
+		ZoneIDs        *[]string              `json:"zone_ids"`
+		DNSMode        *models.DNSMode        `json:"dns_mode"`
+		DDNSInterval   *int                   `json:"ddns_interval"`
+		AnchorFamilies *models.AnchorFamilies `json:"anchor_families"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -346,10 +357,23 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	if req.DDNSInterval != nil {
 		agent.DDNSInterval = *req.DDNSInterval
 	}
+	familiesChanged := false
+	if req.AnchorFamilies != nil {
+		if !req.AnchorFamilies.Valid() {
+			writeError(w, http.StatusBadRequest, errAnchorFamilies)
+			return
+		}
+		familiesChanged = *req.AnchorFamilies != agent.AnchorFamilies
+		agent.AnchorFamilies = *req.AnchorFamilies
+	}
 
 	if err := s.db.UpdateAgent(agent); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update agent")
 		return
+	}
+	if familiesChanged {
+		s.audit(r, "agent", id, "anchor_families", "anchor_families="+string(agent.AnchorFamilies))
+		s.triggerAgentDNS(id)
 	}
 
 	if req.ZoneIDs != nil {
@@ -385,6 +409,7 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 
 	s.live.forget(id)
 	s.backends.forget(id)
+	s.ipGone.forget(id)
 	s.adoptionWaits.wake(id)
 	s.audit(r, "agent", id, "delete", "")
 
@@ -566,6 +591,9 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		// Stream is the agent's view of its event stream. An older agent
 		// sends none and its streams are left as they are.
 		Stream *models.AgentStreamReport `json:"stream"`
+		// IPState is the outcome of the agent's address lookups. An older
+		// agent sends none and its stored addresses are never forgotten.
+		IPState *models.PublicIPState `json:"ip_state"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -600,6 +628,7 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		Capabilities: req.ProxyCapabilities, Permissions: req.ProxyPermissions,
 		RecoveryCapability: req.RecoveryCapability, Version: req.Version, SelfUpdate: req.SelfUpdate,
 	}
+	update.ClearPublicIP, update.ClearPublicIP6 = s.ipGone.observe(id, req.IPState)
 	if req.ProxyDetection != nil && detectionTooLarge(req.ProxyDetection) {
 		log.Printf("agent %s reported a detection with too many entries; ignoring it", id)
 	} else {

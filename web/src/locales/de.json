@@ -239,6 +239,9 @@
       "status_change": "Status geändert",
       "caddy_state": "Proxy-Status gemeldet",
       "proxy_mode": "Proxy-Modus geändert",
+      "anchor_families": "Adressfamilien geändert",
+      "a_record_released": "A-Record wird nicht mehr veröffentlicht",
+      "aaaa_record_released": "AAAA-Record wird nicht mehr veröffentlicht",
       "a_record_created": "A-Record angelegt",
       "aaaa_record_created": "AAAA-Record angelegt",
       "dns_created": "DNS-Records angelegt",
@@ -2581,6 +2584,7 @@
       "proxy_stopped": "{{name}}: Proxy gestoppt",
       "proxy_running": "{{name}}: Proxy läuft",
       "proxy_mode": "{{name}}: Proxy-Modus geändert",
+      "anchor_families": "{{name}}: Adressfamilien geändert",
       "proxy_restart": "{{name}}: Proxy-Neustart angefordert",
       "a_record_created": "{{name}}: DNS-Eintrag angelegt",
       "aaaa_record_created": "{{name}}: DNS-Eintrag angelegt",
@@ -2690,6 +2694,29 @@
     "streamMissingBody": "Der Agent meldet sich, hält aber seit {{time}} keinen Stream offen. Änderungen erreichen ihn erst, wenn er sich wieder verbindet. Häufige Ursache: ein Proxy vor dem Orchestrator, der lange Verbindungen kappt oder puffert.",
     "attention_one": "{{count}} Agent ohne Stream",
     "attention_other": "{{count}} Agents ohne Stream"
+  },
+  "anchorFamilies": {
+    "label": "Adressfamilien",
+    "option": {
+      "both": "IPv4 und IPv6",
+      "v4": "Nur IPv4",
+      "v6": "Nur IPv6"
+    },
+    "hint": {
+      "both": "A und AAAA für jede Adresse, die der Agent meldet.",
+      "v4": "Nur ein A-Record, auch wenn der Agent IPv6 hat.",
+      "v6": "Nur ein AAAA-Record. Für reine IPv6-Hosts und DS-Lite-Anschlüsse, bei denen die IPv4, die der Agent sieht, dem Provider gehört und nie bei ihm ankommt."
+    },
+    "hintOnlyV6Reported": "Der Agent meldet keine IPv4, sein Anker bekommt deshalb nur einen AAAA-Record. Bei DS-Lite „Nur IPv6“ wählen, damit später kein A-Record auf der Provider-Adresse landet.",
+    "warnTitle": "Nur über IPv6 erreichbar",
+    "warnBody": "Besucher ohne IPv6 erreichen die Domains dieses Agents nicht.",
+    "warnBodyCount_one": "Besucher ohne IPv6 erreichen die {{count}} Domain auf diesem Agent nicht.",
+    "warnBodyCount_other": "Besucher ohne IPv6 erreichen die {{count}} Domains auf diesem Agent nicht.",
+    "warnTunnel": "Damit auch IPv4-Besucher ankommen, die Domains über einen Agent mit öffentlicher IPv4 ausliefern oder, sobald verfügbar, über eine Tunnel-Edge.",
+    "chip": "Nur IPv6",
+    "notPublished": "Kein {{type}}-Record: die Adressfamilien schließen ihn aus",
+    "attention_one": "{{count}} Agent nur über IPv6 erreichbar",
+    "attention_other": "{{count}} Agents nur über IPv6 erreichbar"
   },
   "providerForm": {
     "type": "Anbieter",

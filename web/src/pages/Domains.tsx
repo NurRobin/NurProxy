@@ -32,6 +32,8 @@ import HelpTip from '../components/HelpTip';
 import CertificateChip from '../components/CertificateChip';
 import CertificateSection from '../components/CertificateSection';
 import DomainFailoverPanel, { MAX_BACKUPS } from '../components/DomainFailoverPanel';
+import { IPv6OnlyWarning } from '../components/AnchorFamilies';
+import { anchorIPv6Only } from '../lib/anchorFamilies';
 import { Field, Input, Select, Checkbox } from '../components/Field';
 import { useToast, errMessage } from '../components/toast-context';
 import { useUndoableDelete } from '../lib/undo';
@@ -570,6 +572,8 @@ export default function Domains() {
       drifted: !!art && (art.drifted || art.apply_state === 'drifted'),
       onBackup,
       backupCount,
+      // The serving agent's anchor has only AAAA: visitors without IPv6 do not get here.
+      ipv6Only: !d.cert_only && !!servingAgent && anchorIPv6Only(servingAgent),
     };
   };
   type RowInfo = ReturnType<typeof rowInfo>;
@@ -1360,6 +1364,9 @@ export default function Domains() {
       {!info.onBackup && info.backupCount > 0 && (
         <span className="text-xs text-fg-faint">{t('failover.backupCount', { count: info.backupCount })}</span>
       )}
+      {info.ipv6Only && (
+        <span title={t('anchorFamilies.warnBody')} className={cn(chip, 'bg-warning-soft text-warning-fg')}>{t('anchorFamilies.chip')}</span>
+      )}
     </>
   );
   // Status plus, for problems, the reason in one line, so an operator does not
@@ -1952,6 +1959,7 @@ export default function Domains() {
                 </span>
               </div>
 
+              {info.ipv6Only && <IPv6OnlyWarning />}
               {problem && (
                 <Callout tone={info.status === 'degraded' ? 'warning' : 'danger'}>
                   <p className="break-words">

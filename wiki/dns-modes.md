@@ -23,3 +23,29 @@ NurProxy updates the records whenever it changes. Use this when the address
 - Self-hosting at home / dynamic IP → **DDNS**.
 
 You can change the mode later from the **Agents** page.
+
+## Address families (A, AAAA)
+
+Each agent's anchor name gets an A record for its public IPv4 and an AAAA
+record for its public IPv6. **Address families** on the agent pick which of
+them NurProxy publishes:
+
+- **IPv4 and IPv6** (default): every address the agent reports. A host without
+  public IPv4 gets an anchor with only AAAA.
+- **IPv4 only**: only the A record.
+- **IPv6 only**: only the AAAA record. Pick this for IPv6-only hosts and for
+  **DS-Lite** connections (common on German cable and fibre lines). There the
+  IPv4 the agent sees is the provider's shared gateway, which never forwards
+  visitors to your host; an A record on it only makes IPv4 visitors wait for a
+  timeout.
+
+With only AAAA, **visitors without IPv6 cannot reach the agent's domains**.
+The dashboard says so on the agent and on each of its domains. To serve them
+too, put the domains on an agent with public IPv4 or, once available, on a
+tunnel edge.
+
+When you deselect a family, NurProxy deletes the record it created for it.
+A record it adopted (one that existed before) stays and is only noted in the
+activity log. In DDNS mode, an agent that reports three times in a row that it
+has no address of a family any more has that record removed the same way;
+a failed lookup never removes anything.
