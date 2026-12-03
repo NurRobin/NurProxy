@@ -2733,7 +2733,7 @@
     "warnBody": "Besucher ohne IPv6 erreichen die Domains dieses Agents nicht.",
     "warnBodyCount_one": "Besucher ohne IPv6 erreichen die {{count}} Domain auf diesem Agent nicht.",
     "warnBodyCount_other": "Besucher ohne IPv6 erreichen die {{count}} Domains auf diesem Agent nicht.",
-    "warnTunnel": "Damit auch IPv4-Besucher ankommen, die Domains über einen Agent mit öffentlicher IPv4 ausliefern oder, sobald verfügbar, über eine Tunnel-Edge.",
+    "warnTunnel": "Damit auch IPv4-Besucher ankommen, die Domains über einen Agent mit öffentlicher IPv4 oder über eine Tunnel-Edge ausliefern.",
     "chip": "Nur IPv6",
     "notPublished": "Kein {{type}}-Record: die Adressfamilien schließen ihn aus",
     "attention_one": "{{count}} Agent nur über IPv6 erreichbar",
@@ -2868,6 +2868,10 @@
     "loadFailed": "Die Fehlerseite dieser Domain konnte nicht geladen werden."
   },
   "reach": {
+    "tunnelEdge": "Tunnel-Edge: Sie braucht keine offenen Ports, von außen gibt es nichts zu prüfen. Besucher kommen über den Tunnel.",
+    "tunnelHint": "Hier hilft kein offener Port, aber eine Tunnel-Edge kommt ohne aus.",
+    "useTunnel": "Auf Tunnel umstellen",
+    "tunnelGuide": "Mehr zu Tunnel-Edges",
     "title": "Erreichbarkeit von außen",
     "checkNow": "Jetzt prüfen",
     "checkingShort": "Prüft …",
@@ -2955,6 +2959,205 @@
       "external_unsupported": "Diese Adressfamilie prüfen der Orchestrator und andere Agents.",
       "external_failed": "Später noch einmal versuchen. Was der Dienst gemeldet hat, steht darunter.",
       "other": "Was die Probe gesehen hat, steht in ihrer eigenen Meldung darunter."
+    }
+  },
+  "tunnelAccess": {
+    "title": "Tunnel-Zugänge",
+    "description": "Zugangsdaten, mit denen NurProxy Tunnel für Agents ohne offene Ports anlegt (hinter CGNAT, DS-Lite oder einer Firewall). Sie sind getrennt von den DNS-Providern und brauchen einen eigenen Token.",
+    "add": "Tunnel-Zugang hinzufügen",
+    "none": "Noch kein Tunnel-Zugang. Erst damit kann ein Agent Tunnel-Edge werden.",
+    "tunnelCount_one": "{{count}} Tunnel",
+    "tunnelCount_other": "{{count}} Tunnel",
+    "edit": "Bearbeiten",
+    "addTitle": "Tunnel-Zugang hinzufügen",
+    "editTitle": "Tunnel-Zugang bearbeiten",
+    "dialogNote": "Einen eigenen Token nehmen, nicht den des DNS-Providers: Dieser darf Tunnel anlegen und löschen.",
+    "nameHint": "Wird angezeigt, wenn du den Zugang für einen Agent auswählst.",
+    "nameRequired": "Ein Name fehlt.",
+    "test": "Testen",
+    "testOk": "Der Token funktioniert und hat die nötigen Berechtigungen.",
+    "testFailed": "Der Test ist fehlgeschlagen.",
+    "missingPermission": "Dem Token fehlt eine Berechtigung: {{permission}}",
+    "addButton": "Hinzufügen",
+    "added": "Tunnel-Zugang {{name}} hinzugefügt",
+    "saved": "Tunnel-Zugang {{name}} gespeichert",
+    "saveFailed": "Der Tunnel-Zugang konnte nicht gespeichert werden.",
+    "tlsNote": "Bei {{name}} endet die TLS-Verbindung der Besucher bei Cloudflare. Cloudflare sieht den Verkehr unverschlüsselt, bevor er durch den Tunnel zum Agent geht.",
+    "deleteTitle": "Tunnel-Zugang löschen?",
+    "deleteMessage": "{{name}} wird mit dem gespeicherten Token entfernt. Kein Agent nutzt ihn.",
+    "deleted": "Tunnel-Zugang {{name}} gelöscht",
+    "deleteFailed": "Der Tunnel-Zugang konnte nicht gelöscht werden.",
+    "inUseTitle": "Tunnel-Zugang wird noch benutzt",
+    "inUseBody_one": "Über {{name}} läuft noch {{count}} Tunnel eines Agents. Solange er besteht, kann der Zugang nicht weg, sonst würde sein Connector-Token weiter funktionieren.",
+    "inUseBody_other": "Über {{name}} laufen noch {{count}} Tunnel von Agents. Solange sie bestehen, kann der Zugang nicht weg, sonst würden ihre Connector-Tokens weiter funktionieren.",
+    "inUseNext": "Diese Agents zuerst auf Statisch oder DDNS stellen. Ihre Tunnel werden gelöscht, sobald die Domains wieder auf den Anker zeigen; danach lässt sich der Zugang löschen.",
+    "types": {
+      "cloudflare": {
+        "name": "Cloudflare Tunnel",
+        "fields": {
+          "account_id": {
+            "label": "Konto-ID",
+            "help": "Steht in der Übersicht des Kontos im Cloudflare-Dashboard. Die Zonen der Tunnel-Domains müssen in diesem Konto liegen."
+          },
+          "api_token": {
+            "label": "API-Token",
+            "help": "Ein eigener Token, nicht der DNS-Token: Er darf Tunnel anlegen und löschen. Wird verschlüsselt gespeichert."
+          }
+        },
+        "permissions": [
+          "Account → Cloudflare Tunnel → Edit",
+          "Zone → Zone → Read",
+          "Account Resources: das Konto oben",
+          "Zone Resources: die Zonen, deren Domains durch den Tunnel laufen"
+        ]
+      }
+    }
+  },
+  "tunnel": {
+    "mode": "Tunnel",
+    "access": "Tunnel-Zugang",
+    "accessHint": "Mit diesem Zugang wird der Tunnel angelegt. Die Domains dieses Agents müssen in seinem Cloudflare-Konto liegen.",
+    "accessFixed": "Um den Zugang zu wechseln, den Agent erst auf Statisch oder DDNS stellen; sein Tunnel wird dann gelöscht.",
+    "accessesFailed": "Die Tunnel-Zugänge konnten nicht geladen werden.",
+    "pickAccess": "Bitte einen Tunnel-Zugang wählen.",
+    "noAccessTitle": "Noch kein Tunnel-Zugang",
+    "noAccessBody": "Eine Tunnel-Edge braucht einen Tunnel-Zugang mit eigenem Token.",
+    "noAccessLink": "In den Einstellungen anlegen",
+    "assigned": "{{name}} wird zur Tunnel-Edge",
+    "unassigned": "{{name}} bekommt seinen Anker zurück; der Tunnel wird gelöscht, sobald die Domains darauf zeigen",
+    "leaveNote": "Der Agent verlässt den Tunnel-Modus: Er bekommt wieder Anker-Einträge, seine Domains ziehen dorthin zurück, danach wird sein Tunnel gelöscht. Besucher brauchen dann wieder offene Ports 80 und 443.",
+    "leaving": "Der Tunnel-Modus wird gerade ausgeschaltet; der Tunnel wird gelöscht, sobald die Domains auf den Anker zeigen.",
+    "loadFailed": "Der Tunnel konnte nicht geladen werden.",
+    "panelTitle": "Tunnel",
+    "connections": "Verbindungen",
+    "version": "Connector",
+    "target": "CNAME-Ziel",
+    "nextStep": "Nächster Schritt:",
+    "guide": "Anleitung zu Cloudflare Tunnel",
+    "state": {
+      "connected": "Verbunden",
+      "degraded": "Teilweise verbunden",
+      "down": "Ausgefallen",
+      "starting": "Startet",
+      "pending": "Wird eingerichtet",
+      "error": "Fehler",
+      "connectorMissing": "cloudflared fehlt",
+      "unknown": "Unbekannt"
+    },
+    "problem": {
+      "down": "Der Tunnel ist ausgefallen",
+      "degraded": "Der Tunnel läuft mit weniger Verbindungen",
+      "error": "Der Tunnel ließ sich nicht einrichten"
+    },
+    "problemNext": {
+      "down": "Prüfen, ob der Agent Cloudflare ausgehend auf Port 7844 (UDP oder TCP) erreicht; das Connector-Log steht im Log des Agents.",
+      "degraded": "Meist nur kurz. Bleibt es so, die ausgehende Verbindung des Agents auf Port 7844 prüfen.",
+      "error": "Den Tunnel-Zugang in den Einstellungen testen. NurProxy versucht es bei jedem Abgleich erneut."
+    },
+    "trafficTitle": "Der Verkehr läuft über Cloudflare",
+    "trafficBody": "Besucher verbinden sich mit Cloudflare. Dort endet TLS, und Cloudflare reicht die Anfragen durch den Tunnel an diesen Agent weiter. Auf dem Agent muss kein Port offen sein.",
+    "errorPageBody": "Fällt der Tunnel selbst aus, antwortet Cloudflare mit einer eigenen Fehlerseite (1016 oder 1033). Die eigene Fehlerseite von NurProxy erscheint nur, solange der Tunnel steht.",
+    "clientIPOk": "Die Adresse der Besucher kommt aus {{header}} und wird nur vom lokalen Connector angenommen.",
+    "connectorMissing": {
+      "title": "cloudflared ist auf diesem Agent nicht installiert",
+      "body": "{{agent}} meldet den Cloudflare-Connector nicht. Niemand verbindet den Tunnel, seine Domains sind nicht erreichbar.",
+      "next": "cloudflared auf dem Host des Agents installieren (im Docker-Image des Agents ist es dabei) und den Agent neu starten. Den Tunnel übernimmt er dann von selbst.",
+      "guide": "So wird cloudflared installiert",
+      "toast": "Auf {{agent}} fehlt noch cloudflared: Der Tunnel ist angelegt, verbunden wird er erst, wenn cloudflared installiert ist."
+    },
+    "warning": {
+      "learnMore": "Advanced Certificates bei Cloudflare",
+      "tunnel_multilevel_subdomain": {
+        "title": "{{hostname}} braucht ein Advanced Certificate",
+        "body": "Der Name liegt mehr als eine Ebene unter der Zone. Das kostenlose Zertifikat von Cloudflare deckt nur eine Ebene ab; ohne Advanced Certificate für diesen Namen bekommen Besucher einen Zertifikatsfehler.",
+        "toast": "{{hostname}} liegt mehr als eine Ebene tief: Das kostenlose Cloudflare-Zertifikat deckt das nicht ab, es braucht ein Advanced Certificate."
+      }
+    },
+    "createOnEdgeTitle": "{{agent}} ist eine Tunnel-Edge",
+    "createOnEdge": "Die Domain läuft über Cloudflare Tunnel. Ihre Zone muss bei Cloudflare im Konto des Tunnels liegen; der Eintrag läuft immer über den Cloudflare-Proxy.",
+    "createMultiLevel": "Der Name liegt mehr als eine Ebene unter der Zone: Das kostenlose Cloudflare-Zertifikat deckt das nicht ab, es braucht ein Advanced Certificate.",
+    "refusal": {
+      "tunnel_zone_not_in_account": {
+        "title": "{{zone}} liegt in einem anderen Cloudflare-Konto",
+        "body": "Cloudflare Tunnel leitet nur Namen aus Zonen im eigenen Cloudflare-Konto des Tunnels weiter. Die Zone {{zone}} gehört nicht zum Konto dieses Tunnel-Zugangs, deshalb kann {{hostname}} nicht darüber laufen.",
+        "next": "Einen Tunnel-Zugang für das Konto mit {{zone}} nehmen oder {{hostname}} über einen Agent mit offenen Ports ausliefern."
+      },
+      "tunnel_zone_provider_unsupported": {
+        "title": "{{zone}} ist keine Cloudflare-Zone",
+        "body": "Für Cloudflare Tunnel muss die Zone der Domain bei Cloudflare liegen, nur dort funktioniert der CNAME auf den Tunnel. {{zone}} wird von einem anderen DNS-Provider verwaltet.",
+        "next": "{{zone}} zu Cloudflare umziehen (gleiches Konto wie der Tunnel) oder {{hostname}} über einen Agent mit offenen Ports ausliefern."
+      },
+      "tunnel_proxied_required": {
+        "title": "{{hostname}} muss über Cloudflare laufen",
+        "body": "Über Cloudflare Tunnel funktioniert ein Name nur als Eintrag mit Cloudflare-Proxy (orange Wolke). Die Domain steht auf „nur DNS“.",
+        "next": "Cloudflare-Proxy einschalten oder die Einstellung offen lassen; NurProxy schaltet ihn für den Tunnel dann selbst ein."
+      },
+      "tunnel_force_https_without_tls": {
+        "title": "HTTPS erzwingen braucht TLS",
+        "body": "Hinter dem Tunnel würde der lokale Proxy auf HTTPS umleiten, ohne ein Zertifikat für {{hostname}} zu haben. Besucher würden im Kreis geschickt.",
+        "next": "TLS für die Domain einschalten oder „HTTPS erzwingen“ ausschalten."
+      },
+      "tunnel_wildcard_unsupported": {
+        "title": "Wildcard-Domains gehen noch nicht über einen Tunnel",
+        "body": "Eine Tunnel-Route gilt immer für einen einzelnen Namen, deshalb kann {{hostname}} nicht über den Tunnel laufen.",
+        "next": "Die benötigten Namen einzeln anlegen oder die Wildcard über einen Agent mit offenen Ports ausliefern."
+      },
+      "tunnel_failover_unsupported": {
+        "title": "Kein Failover mit Tunnel-Edges",
+        "body": "Failover zieht eine Domain per DNS-Eintrag auf einen anderen Agent um. Zwischen Tunnel und Anker geht das noch nicht, deshalb kann eine Domain mit Ersatz-Servern nicht auf einer Tunnel-Edge laufen.",
+        "next": "Zuerst die Ersatz-Server der Domain entfernen (Reiter Failover), dann noch einmal versuchen."
+      },
+      "tunnel_permission": {
+        "title": "Dem Tunnel-Token fehlt eine Berechtigung",
+        "body": "Cloudflare hat die Prüfung mit dem Token des Tunnel-Zugangs abgelehnt.",
+        "next": "Die fehlende Berechtigung im Token ergänzen (siehe Tunnel-Zugang in den Einstellungen) und noch einmal versuchen."
+      },
+      "tunnel_check_failed": {
+        "title": "Die Tunnel-Prüfung ist nicht durchgelaufen",
+        "body": "NurProxy konnte beim Tunnel-Anbieter nicht prüfen, ob {{hostname}} passt. Geändert wurde nichts.",
+        "next": "Gleich noch einmal versuchen. Klappt es dauerhaft nicht, den Tunnel-Zugang in den Einstellungen testen."
+      },
+      "tunnel_assigned_elsewhere": {
+        "title": "Der Agent hat schon einen Tunnel",
+        "body": "Sein Tunnel gehört zu einem anderen Tunnel-Zugang. Ein Agent hat immer nur einen Tunnel.",
+        "next": "Den Agent erst auf Statisch oder DDNS stellen, damit der alte Tunnel gelöscht wird, dann den neuen Zugang wählen."
+      },
+      "tunnel_agent_not_adopted": {
+        "title": "Nur ein freigegebener Agent kann Tunnel-Edge sein",
+        "body": "Der Agent ist noch nicht freigegeben.",
+        "next": "Den Agent zuerst freigeben."
+      },
+      "tunnel_mode_endpoint": {
+        "title": "Der Tunnel-Modus wird getrennt umgestellt",
+        "body": "Diese Änderung würde den Tunnel-Modus an der falschen Stelle ein- oder ausschalten.",
+        "next": "Den Anker-Modus in den Einstellungen des Agents wählen."
+      },
+      "tunnel_delete_failed": {
+        "title": "Der Tunnel ließ sich nicht löschen",
+        "body": "Der Anbieter hat das Löschen des Tunnels abgelehnt. Der Agent bleibt deshalb bestehen, sonst würde sein Connector-Token weiter funktionieren.",
+        "next": "Den Tunnel-Zugang in den Einstellungen prüfen und noch einmal versuchen."
+      },
+      "tunnel_provider_in_use": {
+        "title": "Der Tunnel-Zugang wird noch benutzt",
+        "body": "Über diesen Zugang laufen noch Tunnel von Agents.",
+        "next": "Diese Agents zuerst auf Statisch oder DDNS stellen; ihre Tunnel werden dann gelöscht."
+      },
+      "other": {
+        "title": "Der Tunnel lehnt das ab"
+      },
+      "thisDomain": "diese Domain",
+      "more_one": "Ebenfalls abgelehnt: {{names}}",
+      "more_other": "Ebenfalls abgelehnt ({{count}}): {{names}}"
+    }
+  },
+  "clientIP": {
+    "title": "Das Backend sieht die Adresse von Cloudflare",
+    "bodyAgent": "Anfragen an {{agent}} kommen über Cloudflare, aber sein Proxy kann die Adresse der Besucher nicht aus CF-Connecting-IP übernehmen. IP-Listen, Rate-Limit, Zugriffslog und Backend sehen eine Cloudflare-Adresse statt der Besucher.",
+    "bodyDomain": "Diese Domain kommt über Cloudflare, aber der Proxy auf {{agent}} kann die Adresse der Besucher nicht aus CF-Connecting-IP übernehmen. IP-Listen, Rate-Limit, Zugriffslog und Backend sehen eine Cloudflare-Adresse statt der Besucher.",
+    "next": {
+      "caddy": "Den Agent aktualisieren; das eingebaute Caddy braucht Version 2.7 oder neuer.",
+      "nginx": "Ein nginx mit realip-Modul verwenden (nginx -V zeigt --with-http_realip_module) oder den Agent aktualisieren.",
+      "apache": "Den Agent aktualisieren und mod_remoteip in Apache einschalten."
     }
   }
 }

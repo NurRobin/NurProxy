@@ -107,6 +107,13 @@ test('CGNAT offers the address families too, unless IPv4 is not published anyway
   assert.equal(reachFindings([row('v4', 443, 'unreachable', 'refused')])[0].editFamilies, false);
 });
 
+test('CGNAT and DS-Lite point to tunnel edges, a closed port does not', () => {
+  assert.equal(reachFindings([row('v4', 443, 'unreachable', 'cgnat')])[0].tunnel, true);
+  assert.equal(reachFindings([row('v4', 443, 'unreachable', 'ds_lite')])[0].tunnel, true);
+  assert.equal(reachFindings([row('v4', 443, 'unreachable', 'ds_lite')], 'v6')[0].tunnel, false);
+  assert.equal(reachFindings([row('v4', 443, 'unreachable', 'refused')])[0].tunnel, false);
+});
+
 test('grid per vantage: other agents first, newest check time, families in order', () => {
   const rows = [
     row('v6', 443, 'reachable', 'ok'),

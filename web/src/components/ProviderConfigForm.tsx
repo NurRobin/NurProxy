@@ -10,21 +10,25 @@ import Callout from './Callout';
 import { HelpContext } from './help-context';
 
 // Texts come from the provider description in English; a translation under
-// providerForm.types.<id> replaces them where one exists.
-function useProviderText() {
+// <textPrefix>.<id> replaces them where one exists. DNS providers use
+// providerForm.types; tunnel accesses have their own namespace, because a
+// tunnel type may share its id with a DNS provider ("cloudflare").
+const DEFAULT_TEXT_PREFIX = 'providerForm.types';
+
+function useProviderText(prefix = DEFAULT_TEXT_PREFIX) {
   const { t } = useTranslation();
   return {
     t,
-    name: (p: ProviderType) => t(`providerForm.types.${p.id}.name`, { defaultValue: p.name }),
-    label: (p: ProviderType, f: ProviderConfigField) => t(`providerForm.types.${p.id}.fields.${f.key}.label`, { defaultValue: f.label }),
-    help: (p: ProviderType, f: ProviderConfigField) => (f.help ? t(`providerForm.types.${p.id}.fields.${f.key}.help`, { defaultValue: f.help }) : undefined),
-    permission: (p: ProviderType, i: number) => t(`providerForm.types.${p.id}.permissions.${i}`, { defaultValue: p.permissions[i] }),
+    name: (p: ProviderType) => t(`${prefix}.${p.id}.name`, { defaultValue: p.name }),
+    label: (p: ProviderType, f: ProviderConfigField) => t(`${prefix}.${p.id}.fields.${f.key}.label`, { defaultValue: f.label }),
+    help: (p: ProviderType, f: ProviderConfigField) => (f.help ? t(`${prefix}.${p.id}.fields.${f.key}.help`, { defaultValue: f.help }) : undefined),
+    permission: (p: ProviderType, i: number) => t(`${prefix}.${p.id}.permissions.${i}`, { defaultValue: p.permissions[i] }),
   };
 }
 
 /** The provider types as selectable chips; a single type is shown as plain text. */
-export function ProviderTypePicker({ types, value, onChange }: { types: ProviderType[]; value: string; onChange: (id: string) => void }) {
-  const { t, name } = useProviderText();
+export function ProviderTypePicker({ types, value, onChange, textPrefix }: { types: ProviderType[]; value: string; onChange: (id: string) => void; textPrefix?: string }) {
+  const { t, name } = useProviderText(textPrefix);
   if (types.length <= 1) {
     return (
       <p className="text-sm">
@@ -71,11 +75,13 @@ interface FormProps {
   fieldError?: { key: string; message: string } | null;
   onSubmit?: () => void;
   idPrefix: string;
+  /** Translation namespace of the type's texts (default providerForm.types). */
+  textPrefix?: string;
 }
 
 /** The config fields of one provider type, built from its description. */
-export function ProviderConfigFields({ type, values, onChange, editing, fieldError, onSubmit, idPrefix }: FormProps) {
-  const { t, label, help } = useProviderText();
+export function ProviderConfigFields({ type, values, onChange, editing, fieldError, onSubmit, idPrefix, textPrefix }: FormProps) {
+  const { t, label, help } = useProviderText(textPrefix);
   return (
     <div className="space-y-4">
       {type.config_fields.map((f) => {
@@ -106,8 +112,8 @@ export function ProviderConfigFields({ type, values, onChange, editing, fieldErr
 }
 
 /** What the credentials must be allowed to do, with where to create them. */
-export function ProviderPermissions({ type }: { type: ProviderType }) {
-  const { t, permission } = useProviderText();
+export function ProviderPermissions({ type, textPrefix }: { type: ProviderType; textPrefix?: string }) {
+  const { t, permission } = useProviderText(textPrefix);
   const help = useContext(HelpContext);
   if (type.permissions.length === 0 && !type.setup_url && !type.help_page) return null;
   const linkClass = 'inline-flex items-center gap-1 font-medium';

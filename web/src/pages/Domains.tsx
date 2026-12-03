@@ -6,7 +6,7 @@ import { useFollowUp, useLatest } from '../lib/useFollowUp';
 import { useUnsavedGuard } from '../lib/useUnsavedGuard';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Check, ExternalLink, FileText, HelpCircle, History, Lock, Pencil, Plus, RotateCw, Search, Trash2, X } from 'lucide-react';
-import { api } from '../lib/api';
+import { api, ApiError } from '../lib/api';
 import { proxyConfigChanges, wildcardEligible, pathRouteEdit, splitTypedName, type PathRouteEdit, type ProxyConfigUpdate } from '../lib/proxy-config';
 import { accessDraftFromConfig, accessPatch, accessErrors, accessDirtyTabs, accessErrorFromApi, accessErrorTab, accessPasswordFrom, copyAccessFrom, hasAccessSettings, isProtected, type AccessDraft } from '../lib/access';
 import LoadError from '../components/LoadError';
@@ -35,6 +35,8 @@ import DomainFailoverPanel, { MAX_BACKUPS } from '../components/DomainFailoverPa
 import DomainErrorPagePanel from '../components/DomainErrorPagePanel';
 import { domainErrorPageDraft, domainErrorPageProblem, type DomainErrorPageView } from '../lib/error-page';
 import { IPv6OnlyWarning } from '../components/AnchorFamilies';
+import { ClientIPNote, TunnelRefusalCallout, TunnelWarnings } from '../components/AgentTunnel';
+import { domainClientIPMissing, isTunnelEdge, subdomainLevels, tunnelRefusal, tunnelWarnings, type TunnelRefusal, type TunnelWarning } from '../lib/tunnel';
 import { anchorIPv6Only } from '../lib/anchorFamilies';
 import { ReachabilityChip } from '../components/Reachability';
 import { useAgentsReachability } from '../lib/useAgentsReachability';
@@ -321,6 +323,10 @@ export default function Domains() {
   const [createWildcard, setCreateWildcard] = useState(false);
   const [createLoading, setCreateLoading] = useState(false);
   const [createError, setCreateError] = useState('');
+  // Why the orchestrator refused the domain on a tunnel edge (REQ-766).
+  const [createRefusal, setCreateRefusal] = useState<TunnelRefusal | null>(null);
+  const [editRefusal, setEditRefusal] = useState<TunnelRefusal | null>(null);
+  const [editWarnings, setEditWarnings] = useState<TunnelWarning[]>([]);
   const [createDiscard, setCreateDiscard] = useState(false);
   // Set when the typed subdomain ended in ".<zone>" and that suffix was dropped.
   const [createStripped, setCreateStripped] = useState('');
@@ -503,6 +509,9 @@ export default function Domains() {
     const srv = getServerInfo(serverId);
     return srv ? agents.find((a) => a.id === srv.agent_id) : undefined;
   };
+  // The new domain's server sits on a tunnel edge: its record is always proxied.
+  const createTunnelAgent = createServer ? agentOfServer(createServer) : undefined;
+  const createOnTunnel = !createCertOnly && isTunnelEdge(createTunnelAgent);
   const agentServesZone = (agentId: string, zoneId: string) => {
     const zs = agents.find((a) => a.id === agentId)?.zones;
     return !zs || zs.some((z) => z.id === zoneId);
@@ -694,6 +703,7 @@ export default function Domains() {
     setSort((s) => (s.key === key ? { key, dir: s.dir === 'asc' ? 'desc' : 'asc' } : { key, dir: 'asc' }));
 
   function resetCreate() {
+    setCreateRefusal(null);
     setCreateSub(''); setCreateZone(''); setCreateServer(''); setCreatePort('80');
     setCreateWebsocket(false); setCreateForceHttps(acmeConfigured || dryRun); setCreateCertOnly(false); setCreateProxied('off');
     setCreateWildcard(false); setCreateStripped('');
@@ -767,23 +777,28 @@ export default function Domains() {
     if (!createZone) { setCreateError(t('domains.selectDnsZone')); return; }
     setCreateLoading(true);
     setCreateError('');
+    setCreateRefusal(null);
     try {
       const created = await api.createDomain({
         subdomain: createSub, zone_id: createZone, server_id: createServer,
         port: createCertOnly ? 0 : parseInt(createPort, 10),
         websocket: createWebsocket, force_https: createForceHttps, cert_only: createCertOnly,
-        ...(!createCertOnly && zoneSupportsProxy(createZone)
+        // A tunnel edge needs proxied records; the orchestrator sets that itself.
+        ...(!createCertOnly && zoneSupportsProxy(createZone) && !createOnTunnel
           ? { proxied: proxiedValue(createProxied) }
           : {}),
         ...(createWildcard && wildcardEligible(createSub) ? { proxy_config: { tls_wildcard: true } } : {}),
       });
       toast.success(t('domains.created', { fqdn: domainFqdn(createSub, getZoneName(createZone)) }));
+      for (const w of tunnelWarnings(created)) toast.push(t(`tunnel.warning.${w.code}.toast`, { hostname: w.hostname, defaultValue: w.message }), 'info');
       closeCreate();
       fetchData();
       followDomain(created.id, (status) => status !== undefined && notPending(status));
       void refreshAttention();
     } catch (err) {
-      setCreateError(errMessage(err, t('domains.createFailed')));
+      const refusal = err instanceof ApiError ? tunnelRefusal(err.data) : null;
+      if (refusal) setCreateRefusal(refusal);
+      else setCreateError(errMessage(err, t('domains.createFailed')));
     } finally {
       setCreateLoading(false);
     }
@@ -833,6 +848,8 @@ export default function Domains() {
   }
 
   function openDetail(d: Domain, tab?: EditTab) {
+    setEditRefusal(null);
+    setEditWarnings([]);
     const startTab = tab && tabsOf(d).includes(tab) ? tab : defaultTab(d);
     setDetailDomain(d);
     setEditTab(startTab);
@@ -1136,7 +1153,9 @@ export default function Domains() {
     const serverChanged = !!editServer && editServer !== detailDomain.server_id;
     const movedTo = serverChanged && moveTarget ? moveTarget.agentName : '';
     let formSaved = false;
+    let savedWarnings: TunnelWarning[] = [];
     setEditLoading(true);
+    setEditRefusal(null);
     try {
       if (formChanged) {
         const proxiedChanged = !certOnly && zoneSupportsProxy(detailDomain.zone_id) &&
@@ -1166,7 +1185,8 @@ export default function Domains() {
           proxy_config: Object.keys(proxyConfig).length > 0 ? proxyConfig : undefined,
           ...(copyPasswordFrom !== undefined ? { basic_auth_from: copyPasswordFrom } : {}),
         };
-        await api.updateDomain(id, body);
+        const saved = await api.updateDomain(id, body);
+        savedWarnings = tunnelWarnings(saved);
         formSaved = true;
       }
       if (backupsDirty) await api.setDomainBackups(id, editBackups);
@@ -1183,13 +1203,17 @@ export default function Domains() {
         initForm(fresh);
       }
       setFailoverReload((n) => n + 1);
+      setEditWarnings(savedWarnings);
       setSavedNote({ text: movedTo ? t('domains.savedMoving', { agent: movedTo }) : t('domains.savedInline'), at: Date.now() });
       if (configManual && formChanged) toast.push(t('domains.updatedManual'), 'info');
       fetchData();
       followDomain(id, notPending);
       void refreshAttention();
     } catch (err) {
-      // A refused access field is shown at the field, on its tab.
+      // A refused access field is shown at the field, on its tab; a domain
+      // the agent's tunnel cannot carry gets its reason above the form.
+      const refusal = !formSaved && err instanceof ApiError ? tunnelRefusal(err.data) : null;
+      if (refusal) setEditRefusal(refusal);
       const accessErr = formSaved ? undefined : accessErrorFromApi(err);
       if (accessErr) {
         setAccessApiErrors(accessErr);
@@ -1740,6 +1764,7 @@ export default function Domains() {
       >
         <div className="space-y-4">
           {createError && <Callout tone="danger">{createError}</Callout>}
+          {createRefusal && <TunnelRefusalCallout refusal={createRefusal} />}
           {/* The mode decides which of the fields below exist, so it comes first. */}
           <div role="radiogroup" aria-label={t('domains.modeLabel')} className="grid grid-cols-2 gap-2">
             {([false, true] as const).map((certOnly) => {
@@ -1827,7 +1852,13 @@ export default function Domains() {
               </div>
             </>
           )}
-          {!createCertOnly && zoneSupportsProxy(createZone) && (
+          {createOnTunnel && createTunnelAgent && (
+            <Callout tone="info" title={t('tunnel.createOnEdgeTitle', { agent: createTunnelAgent.name })}>
+              <p>{t('tunnel.createOnEdge')}</p>
+              {subdomainLevels(createSub) > 1 && <p className="mt-1">{t('tunnel.createMultiLevel')}</p>}
+            </Callout>
+          )}
+          {!createCertOnly && zoneSupportsProxy(createZone) && !createOnTunnel && (
             <Field label={t('domains.proxied')} htmlFor="create-proxied">
               <Select id="create-proxied" value={createProxied} onChange={(e) => setCreateProxied(e.target.value as ProxiedChoice)}>
                 <option value="off">{t('domains.proxiedOff')}</option>
@@ -1835,7 +1866,7 @@ export default function Domains() {
               </Select>
             </Field>
           )}
-          {!createCertOnly && zoneSupportsProxy(createZone) && createProxied === 'on' && (
+          {!createCertOnly && zoneSupportsProxy(createZone) && createProxied === 'on' && !createOnTunnel && (
             <Callout tone="info">{t('domains.proxiedHelp')}</Callout>
           )}
           {wildcardEligible(createSub) && createZone && (
@@ -1998,6 +2029,9 @@ export default function Domains() {
               </div>
 
               {info.ipv6Only && <IPv6OnlyWarning />}
+              {editRefusal && <TunnelRefusalCallout refusal={editRefusal} />}
+              <TunnelWarnings warnings={editWarnings} />
+              {!d.cert_only && info.servingAgent && domainClientIPMissing(d, info.servingAgent) && <ClientIPNote agent={info.servingAgent} where="domain" />}
               {problem && (
                 <Callout tone={info.status === 'degraded' ? 'warning' : 'danger'}>
                   <p className="break-words">

@@ -1,4 +1,5 @@
 import type { ProviderType } from './provider-form';
+import type { AgentTunnel, TunnelAccess, TunnelAssignResult, TunnelType } from './tunnel';
 import type { Provider, Zone, Agent, Server, DiscoveryType, DiscoverySource, DiscoveryView, DiscoveryImportResult, Domain, DNSTakeoverPlan, DomainFailoverStatus, AuditLogEntry, Setting, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, LogTailPoll, AdminOpType, PreparedAdminOp, AdminOpView, RecoveryAction, RecoveryDiagnostic, RecoveryOperation, HardRecoveryPlan, RecoveryHelperInstance, RecoveryHelperStatus, AgentUpgrade, UpgradeRollout, CertCandidates, AgentReachabilityReport } from './types';
 import type { ProxyConfigUpdate } from './proxy-config';
 import type { CertificateView } from './certificates';
@@ -165,6 +166,15 @@ export interface HealthResponse {
   since?: Record<string, string>;
 }
 
+/** Result of a tunnel access test: valid, or the message with the missing field or permission. */
+export interface TunnelTestResult {
+  valid: boolean;
+  message: string;
+  code?: string;
+  permission?: string;
+  config_field?: string;
+}
+
 export interface TestProviderZone {
   id: string;
   name: string;
@@ -229,6 +239,28 @@ export const api = {
     request<{ valid: boolean; message: string; zones?: TestProviderZone[]; lists_zones?: boolean }>('/providers/test', { method: 'POST', body: JSON.stringify(data) }),
   /** The provider types this orchestrator offers, with their form fields and capabilities. */
   listProviderTypes: () => request<ProviderType[]>('/providers/types'),
+
+  // Tunnel accesses (REQ-766), separate from the DNS providers.
+  listTunnelTypes: () => request<TunnelType[]>('/tunnel-providers/types'),
+  listTunnelAccesses: () => request<TunnelAccess[]>('/tunnel-providers'),
+  getTunnelAccess: (id: string) => request<TunnelAccess & { public_config?: Record<string, unknown> }>(`/tunnel-providers/${id}`),
+  createTunnelAccess: (data: { type: string; name: string; config: unknown }) =>
+    request<TunnelAccess>('/tunnel-providers', { method: 'POST', body: JSON.stringify(data) }),
+  updateTunnelAccess: (id: string, data: { name?: string; config?: unknown }) =>
+    request<{ message: string }>(`/tunnel-providers/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+  deleteTunnelAccess: (id: string) => request<{ message: string }>(`/tunnel-providers/${id}`, { method: 'DELETE' }),
+  /** Test a config that is not stored; the answer carries the missing permission, if any. */
+  testTunnelAccess: (data: { type: string; config: unknown }) =>
+    request<TunnelTestResult>('/tunnel-providers/test', { method: 'POST', body: JSON.stringify(data) }),
+  /** Test the stored config, or a changed one (empty secrets keep the stored value). */
+  testExistingTunnelAccess: (id: string, config?: unknown) =>
+    request<TunnelTestResult>(`/tunnel-providers/${id}/test`, { method: 'POST', body: config === undefined ? undefined : JSON.stringify({ config }) }),
+  getAgentTunnel: (id: string) => request<AgentTunnel>(`/agents/${id}/tunnel`),
+  setAgentTunnel: (id: string, tunnelProviderId: string) =>
+    request<TunnelAssignResult>(`/agents/${id}/tunnel`, { method: 'PUT', body: JSON.stringify({ tunnel_provider_id: tunnelProviderId }) }),
+  /** The agent becomes an anchored edge again; its tunnel is deleted once its domains point at the anchor. */
+  removeAgentTunnel: (id: string, dnsMode: 'static' | 'ddns' = 'static') =>
+    request<{ message: string; dns_mode: string }>(`/agents/${id}/tunnel?dns_mode=${dnsMode}`, { method: 'DELETE' }),
   /** One provider; public_config holds its non-secret settings, never a secret. */
   getProvider: (id: string) => request<Provider & { public_config?: Record<string, unknown> }>(`/providers/${id}`),
 

@@ -15,6 +15,7 @@ import LoadError from '../components/LoadError';
 import { Checkbox, Field, Input, PasswordInput, Select } from '../components/Field';
 import MultiSelect from '../components/MultiSelect';
 import DiscoverySources from '../components/DiscoverySources';
+import TunnelAccesses from '../components/TunnelAccesses';
 import SettingsSection, { FieldError, SaveFooter } from '../components/SettingsSection';
 import NotificationSettings from '../components/NotificationSettings';
 import ApiKeys from '../components/ApiKeys';
@@ -46,7 +47,7 @@ const EMAIL_RE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
 // are the deep-link anchors (/settings#api-key).
 const NAV_GROUPS: { id: string; label: string; sections: { id: string; title: string }[] }[] = [
   { id: 'look', label: 'settings.groupAppearance', sections: [{ id: 'appearance', title: 'settings.appearance' }] },
-  { id: 'connections', label: 'settings.groupConnections', sections: [{ id: 'providers', title: 'settings.dnsProviders' }, { id: 'discovery', title: 'discovery.sectionTitle' }] },
+  { id: 'connections', label: 'settings.groupConnections', sections: [{ id: 'providers', title: 'settings.dnsProviders' }, { id: 'tunnels', title: 'tunnelAccess.title' }, { id: 'discovery', title: 'discovery.sectionTitle' }] },
   { id: 'certs', label: 'settings.groupCertsAlerts', sections: [{ id: 'tls', title: 'settings.tls' }, { id: 'notifications', title: 'settings.notifTitle' }] },
   { id: 'security', label: 'settings.groupSecurity', sections: [{ id: 'password', title: 'settings.passwordTitle' }, { id: 'sessions', title: 'settings.sessions' }, { id: 'api-key', title: 'settings.adminApiKey' }] },
   { id: 'sys', label: 'settings.groupSystem', sections: [{ id: 'error-page', title: 'settings.errorPage.title' }, { id: 'sync', title: 'settings.reconciler' }, { id: 'audit-retention', title: 'settings.auditRetention.title' }, { id: 'repair', title: 'settings.safeAutoRepair' }, { id: 'system', title: 'settings.system' }] },
@@ -834,6 +835,8 @@ export default function Settings() {
               </ul>
             )}
           </SettingsSection>
+
+          <TunnelAccesses id="tunnels" />
 
           <DiscoverySources id="discovery" />
 

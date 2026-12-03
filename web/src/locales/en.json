@@ -2733,7 +2733,7 @@
     "warnBody": "Visitors without IPv6 cannot reach this agent's domains.",
     "warnBodyCount_one": "Visitors without IPv6 cannot reach the {{count}} domain on this agent.",
     "warnBodyCount_other": "Visitors without IPv6 cannot reach the {{count}} domains on this agent.",
-    "warnTunnel": "To reach IPv4 visitors too, serve the domains from an agent with public IPv4 or, once available, through a tunnel edge.",
+    "warnTunnel": "To reach IPv4 visitors too, serve the domains from an agent with a public IPv4 or from a tunnel edge.",
     "chip": "IPv6 only",
     "notPublished": "No {{type}} record: the address families exclude it",
     "attention_one": "{{count}} agent reachable over IPv6 only",
@@ -2786,6 +2786,10 @@
     "loadFailed": "Could not load this domain's error page."
   },
   "reach": {
+    "tunnelEdge": "Tunnel edge: it needs no open ports, so there is nothing to check from outside. Visitors come in through the tunnel.",
+    "tunnelHint": "No open port helps here, but a tunnel edge works without one.",
+    "useTunnel": "Switch to tunnel",
+    "tunnelGuide": "About tunnel edges",
     "title": "Reachability from outside",
     "checkNow": "Check now",
     "checkingShort": "Checking…",
@@ -2873,6 +2877,205 @@
       "external_unsupported": "The orchestrator and other agents check this address family.",
       "external_failed": "Try again later. What the service reported is shown below.",
       "other": "What the probe saw is in its own message below."
+    }
+  },
+  "tunnelAccess": {
+    "title": "Tunnel accesses",
+    "description": "Credentials NurProxy uses to create tunnels for agents without open ports (behind CGNAT, DS-Lite or a firewall). They are kept apart from the DNS providers and need a token of their own.",
+    "add": "Add tunnel access",
+    "none": "No tunnel access yet. An agent can only become a tunnel edge once there is one.",
+    "tunnelCount_one": "{{count}} tunnel",
+    "tunnelCount_other": "{{count}} tunnels",
+    "edit": "Edit",
+    "addTitle": "Add tunnel access",
+    "editTitle": "Edit tunnel access",
+    "dialogNote": "Use a token of its own, not the DNS provider's token: this one can create and delete tunnels.",
+    "nameHint": "Shown when you pick the access for an agent.",
+    "nameRequired": "A name is required.",
+    "test": "Test",
+    "testOk": "The token works and has the permissions it needs.",
+    "testFailed": "The test failed.",
+    "missingPermission": "The token is missing a permission: {{permission}}",
+    "addButton": "Add",
+    "added": "Tunnel access {{name}} added",
+    "saved": "Tunnel access {{name}} saved",
+    "saveFailed": "The tunnel access could not be saved.",
+    "tlsNote": "With {{name}}, Cloudflare ends the visitors' TLS connection and sees the traffic unencrypted before it goes through the tunnel to the agent.",
+    "deleteTitle": "Delete tunnel access?",
+    "deleteMessage": "{{name}} is removed with its stored token. No agent uses it.",
+    "deleted": "Tunnel access {{name}} deleted",
+    "deleteFailed": "The tunnel access could not be deleted.",
+    "inUseTitle": "Tunnel access still in use",
+    "inUseBody_one": "{{name}} still carries {{count}} agent tunnel. As long as it exists, the access cannot go: its connector token would keep working.",
+    "inUseBody_other": "{{name}} still carries {{count}} agent tunnels. As long as they exist, the access cannot go: their connector tokens would keep working.",
+    "inUseNext": "Switch these agents to Static or DDNS first. Their tunnels are deleted once their domains point at the anchor again; then the access can be deleted.",
+    "types": {
+      "cloudflare": {
+        "name": "Cloudflare Tunnel",
+        "fields": {
+          "account_id": {
+            "label": "Account ID",
+            "help": "Shown on the account's overview page in the Cloudflare dashboard. The zones of the tunnel's domains must be in this account."
+          },
+          "api_token": {
+            "label": "API token",
+            "help": "A token of its own, not the DNS token: it can create and delete tunnels. Stored encrypted."
+          }
+        },
+        "permissions": [
+          "Account → Cloudflare Tunnel → Edit",
+          "Zone → Zone → Read",
+          "Account resources: the account above",
+          "Zone resources: the zones whose domains run through the tunnel"
+        ]
+      }
+    }
+  },
+  "tunnel": {
+    "mode": "Tunnel",
+    "access": "Tunnel access",
+    "accessHint": "The tunnel is created with this access. Domains of this agent must be in its Cloudflare account.",
+    "accessFixed": "To change the access, switch the agent to Static or DDNS first; its tunnel is then deleted.",
+    "accessesFailed": "The tunnel accesses could not be loaded.",
+    "pickAccess": "Pick a tunnel access.",
+    "noAccessTitle": "No tunnel access yet",
+    "noAccessBody": "A tunnel edge needs a tunnel access with its own token.",
+    "noAccessLink": "Add one in Settings",
+    "assigned": "{{name}} becomes a tunnel edge",
+    "unassigned": "{{name}} gets its anchor back; its tunnel is deleted once the domains point at it",
+    "leaveNote": "The agent leaves tunnel mode: it gets its anchor records again, its domains move back to them, and then its tunnel is deleted. Visitors need open ports 80 and 443 again.",
+    "leaving": "Tunnel mode is being switched off; the tunnel is deleted once the domains point at the anchor.",
+    "loadFailed": "The tunnel could not be loaded.",
+    "panelTitle": "Tunnel",
+    "connections": "Connections",
+    "version": "Connector",
+    "target": "CNAME target",
+    "nextStep": "Next step:",
+    "guide": "Cloudflare Tunnel guide",
+    "state": {
+      "connected": "Connected",
+      "degraded": "Partly connected",
+      "down": "Down",
+      "starting": "Starting",
+      "pending": "Being set up",
+      "error": "Error",
+      "connectorMissing": "cloudflared missing",
+      "unknown": "Unknown"
+    },
+    "problem": {
+      "down": "The tunnel is down",
+      "degraded": "The tunnel runs with fewer connections",
+      "error": "The tunnel could not be set up"
+    },
+    "problemNext": {
+      "down": "Check that the agent can reach Cloudflare on outbound port 7844 (UDP or TCP); the connector log is in the agent's log.",
+      "degraded": "Usually temporary. If it stays, check the agent's outbound connection on port 7844.",
+      "error": "Test the tunnel access in Settings. NurProxy retries on every sync."
+    },
+    "trafficTitle": "Traffic runs through Cloudflare",
+    "trafficBody": "Visitors connect to Cloudflare; TLS ends there, and Cloudflare passes the requests through the tunnel to this agent. No port needs to be open on the agent.",
+    "errorPageBody": "When the tunnel itself is down, Cloudflare answers with its own error page (1016 or 1033); NurProxy's custom error page only shows while the tunnel is up.",
+    "clientIPOk": "The visitor's address comes from {{header}} and is trusted only from the local connector.",
+    "connectorMissing": {
+      "title": "cloudflared is not installed on this agent",
+      "body": "{{agent}} does not report the Cloudflare connector, so nothing connects the tunnel and its domains cannot be reached.",
+      "next": "Install cloudflared on the agent's host (the agent's Docker image has it), then restart the agent. It picks the tunnel up by itself.",
+      "guide": "How to install cloudflared",
+      "toast": "{{agent}} has no cloudflared yet: the tunnel exists, but nothing connects it until cloudflared is installed."
+    },
+    "warning": {
+      "learnMore": "Advanced Certificates at Cloudflare",
+      "tunnel_multilevel_subdomain": {
+        "title": "{{hostname}} needs an Advanced Certificate",
+        "body": "The name is more than one level below the zone. Cloudflare's free certificate only covers one level, so visitors get a certificate error unless the zone has an Advanced Certificate for it.",
+        "toast": "{{hostname}} is more than one level deep: Cloudflare's free certificate does not cover it, an Advanced Certificate is needed."
+      }
+    },
+    "createOnEdgeTitle": "{{agent}} is a tunnel edge",
+    "createOnEdge": "The domain runs through Cloudflare Tunnel. Its zone must be at Cloudflare in the tunnel's account; the record is always proxied.",
+    "createMultiLevel": "The name is more than one level below the zone: Cloudflare's free certificate does not cover that, an Advanced Certificate is needed.",
+    "refusal": {
+      "tunnel_zone_not_in_account": {
+        "title": "{{zone}} is in another Cloudflare account",
+        "body": "Cloudflare Tunnel only carries names from zones in the tunnel's own Cloudflare account. The zone {{zone}} is not in the account of this tunnel access, so {{hostname}} cannot run through it.",
+        "next": "Use a tunnel access for the account that holds {{zone}}, or serve {{hostname}} from an agent with open ports."
+      },
+      "tunnel_zone_provider_unsupported": {
+        "title": "{{zone}} is not a Cloudflare zone",
+        "body": "Cloudflare Tunnel needs the domain's zone at Cloudflare: the CNAME on the tunnel only works there. {{zone}} is managed by another DNS provider.",
+        "next": "Move {{zone}} to Cloudflare (same account as the tunnel), or serve {{hostname}} from an agent with open ports."
+      },
+      "tunnel_proxied_required": {
+        "title": "{{hostname}} must be proxied",
+        "body": "Through Cloudflare Tunnel a name only works as a proxied record (orange cloud). The domain is set to DNS only.",
+        "next": "Set Cloudflare proxy to on, or leave it unset; NurProxy then switches it on for the tunnel."
+      },
+      "tunnel_force_https_without_tls": {
+        "title": "Force HTTPS needs TLS",
+        "body": "Behind the tunnel the local proxy would redirect to HTTPS while it has no certificate for {{hostname}}; visitors would loop between the two.",
+        "next": "Switch TLS on for the domain, or switch Force HTTPS off."
+      },
+      "tunnel_wildcard_unsupported": {
+        "title": "Wildcard domains cannot use a tunnel yet",
+        "body": "A tunnel route is set per name, so {{hostname}} cannot run through the tunnel.",
+        "next": "Create the names you need one by one, or serve the wildcard from an agent with open ports."
+      },
+      "tunnel_failover_unsupported": {
+        "title": "No failover with tunnel edges",
+        "body": "Failover moves a domain between agents by changing its DNS record. That does not work between a tunnel and an anchor yet, so a domain with backup servers cannot run on a tunnel edge.",
+        "next": "Remove the domain's backup servers (Failover tab) first, then try again."
+      },
+      "tunnel_permission": {
+        "title": "The tunnel token lacks a permission",
+        "body": "Cloudflare refused the check with the tunnel access's token.",
+        "next": "Add the missing permission to the token (see the tunnel access in Settings), then try again."
+      },
+      "tunnel_check_failed": {
+        "title": "The tunnel check did not finish",
+        "body": "NurProxy could not ask the tunnel provider whether {{hostname}} fits. Nothing was changed.",
+        "next": "Try again in a moment. If it keeps failing, test the tunnel access in Settings."
+      },
+      "tunnel_assigned_elsewhere": {
+        "title": "The agent already has a tunnel",
+        "body": "Its tunnel belongs to another tunnel access. An agent has one tunnel at a time.",
+        "next": "Switch the agent to Static or DDNS first, so that tunnel is deleted, then pick the new access."
+      },
+      "tunnel_agent_not_adopted": {
+        "title": "Only an approved agent can be a tunnel edge",
+        "body": "The agent is not approved yet.",
+        "next": "Approve the agent first."
+      },
+      "tunnel_mode_endpoint": {
+        "title": "Tunnel mode is switched separately",
+        "body": "This change would enter or leave tunnel mode in the wrong place.",
+        "next": "Choose the anchor mode in the agent's settings."
+      },
+      "tunnel_delete_failed": {
+        "title": "The tunnel could not be deleted",
+        "body": "The provider refused to delete the agent's tunnel, so the agent was kept: its connector token would otherwise keep working.",
+        "next": "Check the tunnel access in Settings and try again."
+      },
+      "tunnel_provider_in_use": {
+        "title": "The tunnel access is still in use",
+        "body": "Agents still run their tunnel through this access.",
+        "next": "Switch those agents to Static or DDNS first; their tunnels are then deleted."
+      },
+      "other": {
+        "title": "The tunnel refused this"
+      },
+      "thisDomain": "this domain",
+      "more_one": "Also refused: {{names}}",
+      "more_other": "Also refused ({{count}}): {{names}}"
+    }
+  },
+  "clientIP": {
+    "title": "The backend sees Cloudflare's address",
+    "bodyAgent": "Requests to {{agent}} come in through Cloudflare, but its proxy cannot take the visitor's address from CF-Connecting-IP. IP lists, the rate limit, the access log and the backend see a Cloudflare address instead of the visitor.",
+    "bodyDomain": "This domain comes in through Cloudflare, but the proxy on {{agent}} cannot take the visitor's address from CF-Connecting-IP. IP lists, the rate limit, the access log and the backend see a Cloudflare address instead of the visitor.",
+    "next": {
+      "caddy": "Upgrade the agent; the built-in Caddy needs version 2.7 or newer.",
+      "nginx": "Use an nginx built with the realip module (nginx -V shows --with-http_realip_module), or upgrade the agent.",
+      "apache": "Upgrade the agent and enable mod_remoteip in Apache."
     }
   }
 }
