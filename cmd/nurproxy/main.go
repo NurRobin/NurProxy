@@ -26,6 +26,7 @@ import (
 	"github.com/NurRobin/NurProxy/internal/orchestrator/discoverysvc"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/mcp"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/metrics"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/reachext"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/reconciler"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/recoveryauth"
 	orchtls "github.com/NurRobin/NurProxy/internal/orchestrator/tls"
@@ -284,6 +285,14 @@ func main() {
 	// Agent self-update (#73): fail stalled upgrades, run opt-in auto-upgrades.
 	srv.StartUpgradeLoop(rootCtx)
 	srv.StartReachLoop(rootCtx)
+	// The external reachability check (check-host.net) runs only when an
+	// operator presses its button; NP_REACH_EXTERNAL=false removes the button.
+	// A dry-run orchestrator simulates it and never calls the service.
+	if envBoolDefault("NP_REACH_EXTERNAL", true) {
+		srv.SetExternalReach(reachext.NewCheckHost())
+	} else {
+		log.Printf("external reachability check switched off (NP_REACH_EXTERNAL)")
+	}
 	// Wire the DNS-takeover override so an operator can migrate an existing domain
 	// whose public DNS predates NurProxy (overwrite a conflicting foreign record
 	// with the desired CNAME, using the provider's own stored credentials).
