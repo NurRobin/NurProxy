@@ -132,6 +132,8 @@ export interface ReachFinding {
   detail?: string;
   /** The next step can be the agent's address-family setting (publish AAAA only). */
   editFamilies: boolean;
+  /** No port forwarding can help (CGNAT, DS-Lite): a tunnel edge needs no open ports. */
+  tunnel: boolean;
   tone: ReachTone;
 }
 
@@ -155,6 +157,7 @@ export function reachFindings(rows: AgentReachability[] | null | undefined, fami
         key, state: r.state, vantage: r.vantage, families: [], ports: [],
         // Publishing AAAA only is the way out of DS-Lite, and of CGNAT when the agent has IPv6.
         editFamilies: key === 'ds_lite' || (key === 'cgnat' && families !== 'v6'),
+        tunnel: key === 'cgnat' || key === 'ds_lite',
         tone: r.state === 'unreachable' ? 'warning' : 'info',
       };
       groups.set(id, g);

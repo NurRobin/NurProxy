@@ -12,10 +12,10 @@ export function anchorFamilies(agent: Pick<Agent, 'anchor_families'>): AnchorFam
  * The anchor is (or, once an address is reported, will be) reachable over
  * IPv6 only: the families are v6, or they allow both and the agent reports an
  * IPv6 but no IPv4. Visitors without IPv6 then cannot reach its domains.
- * Pending agents have no anchor yet.
+ * Pending agents have no anchor yet, and a tunnel edge has none at all.
  */
-export function anchorIPv6Only(agent: Pick<Agent, 'status' | 'anchor_families' | 'public_ip' | 'public_ip6'>): boolean {
-  if (agent.status === 'pending') return false;
+export function anchorIPv6Only(agent: Pick<Agent, 'status' | 'anchor_families' | 'public_ip' | 'public_ip6'> & { dns_mode?: string }): boolean {
+  if (agent.status === 'pending' || agent.dns_mode === 'tunnel') return false;
   const families = anchorFamilies(agent);
   if (families === 'v6') return true;
   return families === 'both' && !agent.public_ip && !!agent.public_ip6;

@@ -12,6 +12,8 @@ import {
 import type { Agent, AgentReachability, AgentReachabilityReport, ReachState } from '../lib/types';
 import { usePolling } from '../lib/usePolling';
 import { formatDateTime, formatRelativeTime } from '../lib/utils';
+import { isTunnelEdge } from '../lib/tunnel';
+import { TunnelHelpLink } from './AgentTunnel';
 import Button from './Button';
 import Callout from './Callout';
 import ConfirmDialog from './ConfirmDialog';
@@ -58,10 +60,11 @@ function CellState({ row }: { row?: AgentReachability }) {
   );
 }
 
-function FindingCallout({ finding, vantageLabel, onEditFamilies }: {
+function FindingCallout({ finding, vantageLabel, onEditFamilies, onUseTunnel }: {
   finding: ReachFinding;
   vantageLabel: (v: string) => string;
   onEditFamilies?: () => void;
+  onUseTunnel?: () => void;
 }) {
   const { t } = useTranslation();
   const where = t('reach.where', { families: familyList(finding.families), ports: finding.ports.join(', '), count: finding.ports.length });
@@ -74,6 +77,14 @@ function FindingCallout({ finding, vantageLabel, onEditFamilies }: {
           <button type="button" onClick={onEditFamilies} className="font-semibold underline decoration-current/60 underline-offset-2 hover:decoration-2">
             {t('reach.editFamilies')}
           </button>
+        </p>
+      )}
+      {finding.tunnel && (
+        <p className="mt-1.5">
+          {t('reach.tunnelHint')}{' '}
+          {onUseTunnel
+            ? <button type="button" onClick={onUseTunnel} className="font-semibold underline decoration-current/60 underline-offset-2 hover:decoration-2">{t('reach.useTunnel')}</button>
+            : <TunnelHelpLink>{t('reach.tunnelGuide')}</TunnelHelpLink>}
         </p>
       )}
       <p className="mt-1.5 text-xs opacity-90">
@@ -89,12 +100,36 @@ function FindingCallout({ finding, vantageLabel, onEditFamilies }: {
  * and 443, per address family, with the likely cause and the next step, and
  * starts a new check. It is a hint: the agent's domains keep their status.
  */
-export function ReachabilityPanel({ agent, agents, onEditFamilies }: {
+export function ReachabilityPanel({ agent, agents, onEditFamilies, onUseTunnel }: {
   agent: Agent;
   /** All agents, to name another agent that probed this one. */
   agents: Pick<Agent, 'id' | 'name' | 'fqdn'>[];
   /** Opens the agent's settings, where the address families are. */
   onEditFamilies?: () => void;
+  /** Opens the agent's settings, where it can become a tunnel edge. */
+  onUseTunnel?: () => void;
+}) {
+  // A tunnel edge has no open ports by design, so there is nothing to check.
+  if (isTunnelEdge(agent)) return <TunnelEdgeReachNote />;
+  return <ReachabilityChecks agent={agent} agents={agents} onEditFamilies={onEditFamilies} onUseTunnel={onUseTunnel} />;
+}
+
+/** In place of the checks on a tunnel edge. */
+function TunnelEdgeReachNote() {
+  const { t } = useTranslation();
+  return (
+    <section id="agent-reachability" className="mt-6 border-t border-border pt-6">
+      <h3 className="text-base font-semibold text-fg">{t('reach.title')}</h3>
+      <p className="mt-0.5 text-sm text-fg-muted">{t('reach.tunnelEdge')}</p>
+    </section>
+  );
+}
+
+function ReachabilityChecks({ agent, agents, onEditFamilies, onUseTunnel }: {
+  agent: Agent;
+  agents: Pick<Agent, 'id' | 'name' | 'fqdn'>[];
+  onEditFamilies?: () => void;
+  onUseTunnel?: () => void;
 }) {
   const { t } = useTranslation();
   const toast = useToast();
@@ -248,7 +283,7 @@ export function ReachabilityPanel({ agent, agents, onEditFamilies }: {
       {findings.length > 0 && (
         <div className="mt-4 space-y-3">
           {findings.map((f) => (
-            <FindingCallout key={`${f.vantage}-${f.key}-${f.state}`} finding={f} vantageLabel={vantageLabel} onEditFamilies={onEditFamilies} />
+            <FindingCallout key={`${f.vantage}-${f.key}-${f.state}`} finding={f} vantageLabel={vantageLabel} onEditFamilies={onEditFamilies} onUseTunnel={onUseTunnel} />
           ))}
         </div>
       )}
@@ -279,11 +314,12 @@ export function ReachabilityPanel({ agent, agents, onEditFamilies }: {
  * the result is only unknown; the domain's own status is left as it is.
  */
 export function ReachabilityChip({ agent, rows, className }: {
-  agent: Pick<Agent, 'name' | 'anchor_families'>;
+  agent: Pick<Agent, 'name' | 'anchor_families'> & { dns_mode?: string };
   rows: AgentReachability[] | null | undefined;
   className?: string;
 }) {
   const { t } = useTranslation();
+  if (isTunnelEdge(agent)) return null;
   const failed = unreachableFamilies(rows, anchorFamilies(agent));
   if (failed.length === 0) return null;
   const label = failed.length === 1 ? t('reach.chipFamily', { family: familyList(failed) }) : t('reach.chip');

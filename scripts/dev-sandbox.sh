@@ -35,6 +35,8 @@
 #   PROFILE   dry (proxy simulated in memory) | live (real Caddy)   (default dry)
 #   WIZARD    1 = leave first-run setup open so the dashboard shows the setup wizard (default 0)
 #   PPROF     1 = start each process with NP_PPROF_ADDR on loopback (default 0)
+#   TUNNEL    1 = also seed a tunnel access and one extra dry agent as a
+#             Cloudflare tunnel edge with a domain (default 1; dry profile only)
 #   PPROF_PORT  pprof port of the orchestrator; agent n uses PPROF_PORT+n (default 6060)
 # Live profile only (agent n adds 10*(n-1) to each Caddy port):
 #   CADDY_BIN      caddy binary                 (default: caddy on PATH)
@@ -57,6 +59,10 @@ PROFILE="${PROFILE:-dry}"
 WIZARD="${WIZARD:-0}"
 PPROF="${PPROF:-0}"
 PPROF_PORT="${PPROF_PORT:-6060}"
+TUNNEL="${TUNNEL:-1}"
+# The tunnel forwards to the agent's proxy on :443, which the live profile's
+# Caddy does not listen on; the tunnel edge is a dry-profile thing.
+[[ "$PROFILE" == "live" ]] && TUNNEL=0
 
 ORCH_BIN="${ORCH_BIN:-}"
 AGENT_BIN="${AGENT_BIN:-./nurproxy-agent}"
@@ -278,6 +284,35 @@ for n in $(seq 1 "$AGENTS"); do
   echo "    domain ${sub}.${ZONE} → server ${server_id} (central TLS)"
 done
 
+# --- tunnel edge (REQ-766) --------------------------------------------------
+# A tunnel access with a dummy token and one more dry agent switched to tunnel
+# mode: the orchestrator creates the tunnel in the dry provider, the agent runs
+# its simulated connector and the dashboard shows the tunnel as connected.
+expected=$AGENTS
+if [[ "$TUNNEL" == "1" ]]; then
+  echo "--> seeding tunnel access (dummy token) + tunnel edge tunnel1.${ZONE}"
+  ACCESS_ID=$(api POST /api/v1/tunnel-providers '{"type":"cloudflare","name":"CF-Tunnel-dry","config":{"account_id":"0123456789abcdef0123456789abcdef","api_token":"dummy-dry-tunnel-token"}}' | jget "d['id']")
+  fqdn="tunnel1.${ZONE}"
+  ddir="$WORKDIR/agent-tunnel1"
+  mkdir -p "$ddir"
+  "$AGENT_BIN" -dry-run -orchestrator "$BASE" -fqdn "$fqdn" -api-port 8799 -data-dir "$ddir" \
+    >"$WORKDIR/agent-tunnel1.log" 2>&1 &
+  PIDS+=($!)
+  agent_id=""
+  for _ in $(seq 1 50); do
+    agent_id=$(api GET /api/v1/agents | jget "next((a['id'] for a in d if a['fqdn']=='$fqdn'), '')" 2>/dev/null || echo "")
+    [[ -n "$agent_id" ]] && break; sleep 0.2
+  done
+  [[ -n "$agent_id" ]] || { echo "error: agent ${fqdn} never registered" >&2; cat "$WORKDIR/agent-tunnel1.log" >&2; exit 1; }
+  api PUT "/api/v1/agents/${agent_id}/adopt" "{\"name\":\"tunnel1\",\"zone_ids\":[\"$ZONE_ID\"]}" >/dev/null
+  api PUT "/api/v1/agents/${agent_id}/tunnel" "{\"tunnel_provider_id\":\"$ACCESS_ID\"}" >/dev/null
+  server_id=$(api POST "/api/v1/agents/${agent_id}/servers" "$server_body" | jget "d['id']")
+  api POST /api/v1/domains \
+    "{\"subdomain\":\"tunapp\",\"zone_id\":\"$ZONE_ID\",\"server_id\":\"$server_id\",\"port\":${domain_port},\"ssl_mode\":\"central\"}" >/dev/null
+  echo "    tunnel edge ${agent_id}, domain tunapp.${ZONE} (proxied through the tunnel)"
+  expected=$((AGENTS + 1))
+fi
+
 # The seed covers everything the setup wizard would configure, so mark setup
 # complete; otherwise every dashboard route renders the wizard.
 if [[ "$WIZARD" != "1" ]]; then
@@ -289,7 +324,7 @@ fi
 echo "--> waiting for domains to converge..."
 for _ in $(seq 1 50); do
   active=$(api GET /api/v1/domains | jget "sum(1 for x in d if x['status']=='active')" 2>/dev/null || echo 0)
-  [[ "$active" -ge "$AGENTS" ]] && break; sleep 0.4
+  [[ "$active" -ge "$expected" ]] && break; sleep 0.4
 done
 
 served=0
@@ -328,7 +363,8 @@ if [[ "$PROFILE" == "live" ]]; then
 else
   echo "   Agents          : ${AGENTS} (dry-run, in-memory proxy)"
 fi
-echo "   Domains active  : ${active:-0}/${AGENTS}"
+[[ "$TUNNEL" == "1" ]] && echo "   Tunnel edge     : tunnel1.${ZONE} (dry Cloudflare Tunnel, domain tunapp.${ZONE})"
+echo "   Domains active  : ${active:-0}/${expected}"
 if [[ "$PROFILE" == "live" ]]; then
   echo "   Serving traffic : ${served}/${AGENTS}"
   echo "   Try             : curl -k --resolve app1.${ZONE}:${HTTPS_PORT}:${LISTEN_HOST} https://app1.${ZONE}:${HTTPS_PORT}/"

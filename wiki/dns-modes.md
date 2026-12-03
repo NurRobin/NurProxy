@@ -21,6 +21,8 @@ NurProxy updates the records whenever it changes. Use this when the address
 
 - Server in a data center or cloud → **Static**.
 - Self-hosting at home / dynamic IP → **DDNS**.
+- No open ports possible (CGNAT, DS-Lite, a firewall you don't control) →
+  **Tunnel**, see [Cloudflare Tunnel](cloudflare-tunnel).
 
 You can change the mode later from the **Agents** page.
 
@@ -41,8 +43,8 @@ them NurProxy publishes:
 
 With only AAAA, **visitors without IPv6 cannot reach the agent's domains**.
 The dashboard says so on the agent and on each of its domains. To serve them
-too, put the domains on an agent with public IPv4 or, once available, on a
-tunnel edge.
+too, put the domains on an agent with public IPv4 or on a
+[tunnel edge](cloudflare-tunnel).
 
 When you deselect a family, NurProxy deletes the record it created for it.
 A record it adopted (one that existed before) stays and is only noted in the

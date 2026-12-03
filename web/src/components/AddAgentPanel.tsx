@@ -373,11 +373,18 @@ export function ZonePicker({ zones, selected, onChange }: { zones: Zone[]; selec
 
 // DnsModeToggle is a two-way segmented control built on native radios, so the
 // arrow keys and screen readers treat it as one radio group.
-export function DnsModeToggle({ name, value, onChange }: { name: string; value: 'static' | 'ddns'; onChange: (v: 'static' | 'ddns') => void }) {
+export function DnsModeToggle<M extends 'static' | 'ddns' | 'tunnel' = 'static' | 'ddns'>({ name, value, onChange, withTunnel }: {
+  name: string;
+  value: M;
+  onChange: (v: M) => void;
+  /** Offer "Tunnel" as a third anchor mode (edit dialog of an adopted agent). */
+  withTunnel?: boolean;
+}) {
   const { t } = useTranslation();
-  const options: ['static' | 'ddns', string][] = [['static', t('setup.static')], ['ddns', t('setup.ddns')]];
+  const options = [['static', t('setup.static')], ['ddns', t('setup.ddns')]] as [M, string][];
+  if (withTunnel) options.push(['tunnel' as M, t('tunnel.mode')]);
   return (
-    <div className="inline-flex rounded-lg border border-border-input bg-bg p-0.5">
+    <div className="inline-flex flex-wrap rounded-lg border border-border-input bg-bg p-0.5">
       {options.map(([v, label]) => (
         <label
           key={v}

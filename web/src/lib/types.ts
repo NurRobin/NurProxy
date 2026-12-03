@@ -176,6 +176,12 @@ export interface ProxyCapabilities {
   header_config_vars?: boolean;
   /** Absent on agents that predate custom error pages. */
   error_page?: boolean;
+  /**
+   * The proxy takes the visitor's address from CF-Connecting-IP behind
+   * Cloudflare or a tunnel. False or absent: older agent, Caddy before 2.7,
+   * nginx without the realip module.
+   */
+  client_ip_header?: boolean;
 }
 
 /** The agent's live stream to the orchestrator; every time is the orchestrator's clock. */
@@ -198,7 +204,8 @@ export interface Agent {
   name: string;
   fqdn: string;
   zones?: Zone[];
-  dns_mode: 'static' | 'ddns';
+  /** 'tunnel': the agent is a tunnel edge (GET/PUT/DELETE /agents/{id}/tunnel); it has no anchor records. */
+  dns_mode: 'static' | 'ddns' | 'tunnel';
   ddns_interval: number;
   /** Which records the anchor gets: A and AAAA, A only, AAAA only. Absent on older orchestrators (both). */
   anchor_families?: 'both' | 'v4' | 'v6';

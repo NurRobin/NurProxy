@@ -27,7 +27,7 @@ export const glossary: Record<string, GlossaryEntry> = {
   },
   'dns-mode': {
     term: 'DNS Mode',
-    short: 'Static keeps a fixed IP in DNS. DDNS lets the agent update its record automatically when its IP changes.',
+    short: 'Static keeps a fixed IP in DNS. DDNS lets the agent update its record automatically when its IP changes. Tunnel runs its domains through Cloudflare Tunnel, with no open ports.',
     doc: 'dns-modes',
   },
   'anchor-families': {

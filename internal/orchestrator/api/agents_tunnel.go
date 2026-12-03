@@ -520,6 +520,17 @@ type tunnelTrack struct {
 type tunnelWatchState struct {
 	mu     sync.Mutex
 	agents map[string]*tunnelTrack
+	// delay replaces tunnelEventDelay when set (dry-run sandbox only).
+	delay time.Duration
+}
+
+// SetTunnelEventDelay shortens how long a tunnel must keep its state before
+// tunnel_down or tunnel_recovered is written. Only the dry-run sandbox sets
+// it, so end-to-end tests need not wait a minute per event.
+func (s *Server) SetTunnelEventDelay(d time.Duration) {
+	s.tunnelWatch.mu.Lock()
+	defer s.tunnelWatch.mu.Unlock()
+	s.tunnelWatch.delay = d
 }
 
 func (tw *tunnelWatchState) forget(agentID string) {
@@ -566,7 +577,11 @@ func (tw *tunnelWatchState) observe(agentID, agentName string, now time.Time, up
 	} else {
 		t.report = nil
 	}
-	if now.Sub(t.first) < tunnelEventDelay {
+	delay := tunnelEventDelay
+	if tw.delay > 0 {
+		delay = tw.delay
+	}
+	if now.Sub(t.first) < delay {
 		return "", ""
 	}
 	switch {

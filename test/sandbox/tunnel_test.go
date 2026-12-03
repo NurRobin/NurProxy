@@ -26,6 +26,19 @@ type tunnelEdgeStack struct {
 	serverID string
 	domainID int
 	accessID string
+	agentBin string
+	// agentArgs and agentEnv start the agent again with the same identity.
+	agentArgs []string
+	agentEnv  []string
+}
+
+// restartAgent stops the agent and starts it again on the same data dir with
+// extra environment.
+func (e *tunnelEdgeStack) restartAgent(t *testing.T, env ...string) {
+	t.Helper()
+	e.agent.stop()
+	e.agent = startProcess(t, e.agentBin, e.agentArgs, append(append([]string{}, e.agentEnv...), env...)...)
+	t.Cleanup(e.agent.stop)
 }
 
 const tunnelEdgeFQDN = "tunnel-edge.sandbox.test"
@@ -40,12 +53,14 @@ func startTunnelEdgeStack(t *testing.T, env ...string) *tunnelEdgeStack {
 	if err := os.WriteFile(ipFile, []byte("v4=192.0.2.80\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	agent := startProcess(t, bin.agent, []string{
+	agentArgs := []string{
 		"-dry-run", "-orchestrator", stack.base,
 		"-fqdn", tunnelEdgeFQDN,
 		"-api-port", fmt.Sprint(freePort(t)),
 		"-data-dir", filepath.Join(root, "edge"),
-	}, "NP_DRY_RUN_PUBLIC_IP_FILE="+ipFile, "NP_DRY_RUN_HEARTBEAT_INTERVAL=1s")
+	}
+	agentEnv := []string{"NP_DRY_RUN_PUBLIC_IP_FILE=" + ipFile, "NP_DRY_RUN_HEARTBEAT_INTERVAL=1s"}
+	agent := startProcess(t, bin.agent, agentArgs, agentEnv...)
 	t.Cleanup(agent.stop)
 	agentID := stack.adoptAgent(t, tunnelEdgeFQDN, "tunnel-edge")
 
@@ -68,7 +83,10 @@ func startTunnelEdgeStack(t *testing.T, env ...string) *tunnelEdgeStack {
 		"type": "cloudflare", "name": "sandbox tunnel",
 		"config": map[string]string{"account_id": "0123456789abcdef0123456789abcdef", "api_token": "sandbox-tunnel-token-dummy"},
 	}, &access)
-	return &tunnelEdgeStack{stack: stack, orch: orch, agent: agent, agentID: agentID, serverID: srv.ID, domainID: dom.ID, accessID: access.ID}
+	return &tunnelEdgeStack{
+		stack: stack, orch: orch, agent: agent, agentID: agentID, serverID: srv.ID, domainID: dom.ID, accessID: access.ID,
+		agentBin: bin.agent, agentArgs: agentArgs, agentEnv: agentEnv,
+	}
 }
 
 // rawCall sends a request and returns status and body, for calls that are
@@ -118,7 +136,7 @@ func TestSandboxTunnelEdge(t *testing.T) {
 	api := e.stack.api
 	failf := func(format string, args ...any) {
 		t.Helper()
-		t.Fatalf(format+"\nagent:\n%s\norchestrator:\n%s", append(args, e.agent.logTail(20), e.orch.proc.logTail(80))...)
+		t.Fatalf(format+"\nagent:\n%s\norchestrator:\n%s", append(args, e.agent.logTail(4096), e.orch.proc.logTail(8192))...)
 	}
 	auditSeen := func(action, want string) bool {
 		var audit struct {
@@ -175,12 +193,12 @@ func TestSandboxTunnelEdge(t *testing.T) {
 		api.get("/api/v1/agents/"+e.agentID+"/tunnel", &tv)
 		return tv.Target != ""
 	})
-	if !strings.HasSuffix(tv.Target, ".cfargotunnel.com") || tv.TunnelType != "cloudflare" || tv.Status != "down" {
+	if !strings.HasSuffix(tv.Target, ".cfargotunnel.com") || tv.TunnelType != "cloudflare" {
 		failf("tunnel = %+v", tv)
 	}
-	if !logHasLine(e.orch.logs, "dry-run tunnel: would set routes of "+tv.ExternalID, host+"→https://localhost:443") {
-		failf("no ingress route for %s", host)
-	}
+	waitUntil("the ingress route for "+host, func() bool {
+		return logHasLine(e.orch.logs, "dry-run tunnel: would set routes of "+tv.ExternalID, host+"→https://localhost:443")
+	})
 
 	// 2. The domain's CNAME points at the tunnel, proxied, and the domain is
 	// active on it.

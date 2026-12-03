@@ -105,8 +105,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   carries agent tunnels cannot be deleted (409 `tunnel_provider_in_use`).
   `NP_TUNNEL_DRY_RUN` (on with `NP_DRY_RUN`) simulates every tunnel call,
   `NP_DRY_RUN_FAIL=tunnel_account` makes every zone look like it belongs to
-  another account; `/api/v1/health` reports `tunnel_dry_run`. The dashboard
-  has no form for it yet.
+  another account; `/api/v1/health` reports `tunnel_dry_run`.
+- Dashboard: manage tunnel accesses under Settings, choose tunnel mode in
+  the agent dialog and see the connector state on the agent page. If a
+  domain cannot use the tunnel, the dialog explains why and how to fix it.
+  The dashboard also warns when the agent cannot use the real visitor IP
+  for a proxied domain. See the wiki page "Cloudflare Tunnel" for setup.
+  The dry development sandbox seeds a tunnel edge by default (`TUNNEL=0`
+  disables it).
 - Tunnel edges in the orchestrator (REQ-766): `PUT /api/v1/agents/{id}/tunnel`
   with `{"tunnel_provider_id": ...}` makes an adopted agent a tunnel edge
   (`dns_mode` `tunnel`), `GET` shows the tunnel and its state, `DELETE`

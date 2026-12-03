@@ -34,6 +34,8 @@ import { AgentUpgradePanel, UpgradeRolloutPanel } from '../components/AgentUpgra
 import { AnchorFamiliesField, AnchorFamiliesValue, IPv6OnlyWarning } from '../components/AnchorFamilies';
 import { anchorFamilies, anchorIPv6Only, type AnchorFamilies } from '../lib/anchorFamilies';
 import { ReachabilityPanel } from '../components/Reachability';
+import { AgentTunnelPanel, ClientIPNote, TunnelModeFields, TunnelRefusalCallout } from '../components/AgentTunnel';
+import { clientIPHeaderMissing, isTunnelEdge, tunnelRefusal, tunnelWarnings, type TunnelRefusal, type TunnelWarning } from '../lib/tunnel';
 import AddAgentPanel, { ApproveAgentDialog, DdnsIntervalField, DnsModeToggle, ZonePicker } from '../components/AddAgentPanel';
 import { isPrerelease, outdatedAgents, rolloutRunning, updateOnHost } from '../lib/upgrade';
 import { AGENT_UNINSTALL_COMMAND, fqdnInZone, fqdnTaken, normalizeFqdn } from '../lib/install';
@@ -98,7 +100,11 @@ export default function Agents() {
   const [editName, setEditName] = useState('');
   const [editFqdn, setEditFqdn] = useState('');
   const [editZoneIds, setEditZoneIds] = useState<Set<string>>(new Set());
-  const [editDnsMode, setEditDnsMode] = useState<'static' | 'ddns'>('static');
+  const [editDnsMode, setEditDnsMode] = useState<'static' | 'ddns' | 'tunnel'>('static');
+  // Tunnel mode: the access that carries (or will carry) the agent's tunnel,
+  // and why the orchestrator refused the switch.
+  const [editTunnelAccess, setEditTunnelAccess] = useState('');
+  const [editRefusal, setEditRefusal] = useState<TunnelRefusal | null>(null);
   const [editDdnsInterval, setEditDdnsInterval] = useState(60);
   const [editFamilies, setEditFamilies] = useState<AnchorFamilies>('both');
   const [editLoading, setEditLoading] = useState(false);
@@ -287,6 +293,10 @@ export default function Agents() {
     setEditZoneIds(new Set((agent.zones ?? []).map((z) => z.id)));
     setEditDnsMode(agent.dns_mode || 'static'); setEditDdnsInterval(agent.ddns_interval || 60); setEditError('');
     setEditFamilies(anchorFamilies(agent));
+    setEditRefusal(null); setEditTunnelAccess('');
+    if (isTunnelEdge(agent)) {
+      api.getAgentTunnel(agent.id).then((tun) => setEditTunnelAccess(tun.tunnel_provider_id)).catch(() => { /* the current access stays unknown */ });
+    }
   }
 
   const editFqdnTaken = !!editAgent && fqdnTaken(editFqdn, agents, editAgent.id);
@@ -294,22 +304,48 @@ export default function Agents() {
 
   async function handleEdit() {
     if (!editAgent || editFqdnTaken) return;
-    setEditLoading(true); setEditError('');
+    const wasTunnel = isTunnelEdge(editAgent);
+    const toTunnel = editDnsMode === 'tunnel';
+    if (toTunnel && !wasTunnel && !editTunnelAccess) { setEditError(t('tunnel.pickAccess')); return; }
+    setEditLoading(true); setEditError(''); setEditRefusal(null);
+    let warnings: TunnelWarning[] = [];
+    let connectorMissing = false;
     try {
+      // Tunnel mode has its own endpoints: entering checks every domain of
+      // the agent first, so it goes before anything else changes; leaving
+      // brings the anchor back before the other settings are saved.
+      if (toTunnel && !wasTunnel) {
+        const res = await api.setAgentTunnel(editAgent.id, editTunnelAccess);
+        warnings = tunnelWarnings(res);
+        connectorMissing = res.connector_missing;
+      } else if (!toTunnel && wasTunnel) {
+        await api.removeAgentTunnel(editAgent.id, editDnsMode === 'ddns' ? 'ddns' : 'static');
+      }
       await api.updateAgent(editAgent.id, {
         name: editName || undefined,
         fqdn: editFqdn || undefined,
         zone_ids: [...editZoneIds],
-        dns_mode: editDnsMode,
-        ddns_interval: editDdnsInterval,
-        // Only sent when changed: an orchestrator that predates the field ignores it anyway.
-        anchor_families: editFamilies !== anchorFamilies(editAgent) ? editFamilies : undefined,
+        // A tunnel edge has no anchor records: mode, interval and families stay as stored.
+        ...(toTunnel ? {} : {
+          dns_mode: editDnsMode,
+          ddns_interval: editDdnsInterval,
+          // Only sent when changed: an orchestrator that predates the field ignores it anyway.
+          anchor_families: editFamilies !== anchorFamilies(editAgent) ? editFamilies : undefined,
+        }),
       });
-      toast.success(t('agents.updated', { name: editName || editAgent.name }));
+      toast.success(toTunnel && !wasTunnel
+        ? t('tunnel.assigned', { name: editName || editAgent.name })
+        : !toTunnel && wasTunnel
+          ? t('tunnel.unassigned', { name: editName || editAgent.name })
+          : t('agents.updated', { name: editName || editAgent.name }));
+      for (const w of warnings) toast.push(t(`tunnel.warning.${w.code}.toast`, { hostname: w.hostname, defaultValue: w.message }), 'info');
+      if (connectorMissing) toast.push(t('tunnel.connectorMissing.toast', { agent: editAgent.name }), 'info');
       setEditAgent(null);
       fetchData();
     } catch (err) {
-      setEditError(errMessage(err, t('agents.updateFailed')));
+      const refusal = err instanceof ApiError ? tunnelRefusal(err.data) : null;
+      if (refusal) setEditRefusal(refusal);
+      else setEditError(errMessage(err, t('agents.updateFailed')));
     } finally {
       setEditLoading(false);
     }
@@ -632,6 +668,9 @@ export default function Agents() {
                 {anchorIPv6Only(selected) && (
                   <div className="mt-4"><IPv6OnlyWarning domainCount={agentDomains(selected).length} /></div>
                 )}
+                {clientIPHeaderMissing(selected) && (isTunnelEdge(selected) || agentDomains(selected).some((d) => d.proxied === true && !d.cert_only)) && (
+                  <div className="mt-4"><ClientIPNote agent={selected} where="agent" /></div>
+                )}
                 {selected.status !== 'pending' && selected.dns_error && (
                   <div className="mt-4"><Callout tone="warning" title={t('agents.dnsProblem')}>{selected.dns_error}</Callout></div>
                 )}
@@ -659,7 +698,7 @@ export default function Agents() {
                         )}
                       </h3>
                       <dl className="mt-3 space-y-2 text-sm">
-                        <Row label={<span className="flex items-center gap-1">{t('agents.dnsMode')} <HelpTip term="dns-mode" /></span>} value={selected.dns_mode === 'ddns' ? t('setup.ddns') : t('setup.static')} />
+                        <Row label={<span className="flex items-center gap-1">{t('agents.dnsMode')} <HelpTip term="dns-mode" /></span>} value={selected.dns_mode === 'ddns' ? t('setup.ddns') : selected.dns_mode === 'tunnel' ? t('tunnel.mode') : t('setup.static')} />
                         {selected.dns_mode === 'ddns' && <Row label={t('agents.ddnsInterval')} value={`${selected.ddns_interval}s`} />}
                         {selected.zones && selected.zones.length > 0 && <Row label={t('agents.zones')} value={selected.zones.map((z) => z.name).join(', ')} />}
                         {(selected.public_ip || selected.public_ip6) && <Row label={t('agents.ip')} value={<AgentIps agent={selected} />} />}
@@ -792,7 +831,8 @@ export default function Agents() {
                     makes React keep stale copies around on every re-render. */}
                 {selected.status !== 'pending' && (
                   <Fragment key={selected.id}>
-                    <ReachabilityPanel agent={selected} agents={agents} onEditFamilies={() => startEdit(selected)} />
+                    {isTunnelEdge(selected) && <AgentTunnelPanel agent={selected} />}
+                    <ReachabilityPanel agent={selected} agents={agents} onEditFamilies={() => startEdit(selected)} onUseTunnel={() => startEdit(selected)} />
                     <DetectedProxy agent={selected} />
                     <AgentUpgradePanel agent={selected} orchestratorVersion={orchestratorVersion} onAgentChanged={fetchData} />
                     <RecoveryPanel agent={selected} onAgentChanged={fetchData} />
@@ -839,6 +879,7 @@ export default function Agents() {
         {editAgent && (
           <div className="space-y-4">
             {editError && <Callout tone="danger">{editError}</Callout>}
+            {editRefusal && <TunnelRefusalCallout refusal={editRefusal} />}
             <Field label={t('setup.displayName')} htmlFor="edit-name">
               <Input id="edit-name" value={editName} onChange={(e) => setEditName(e.target.value)} placeholder={t('setup.displayNamePh')} />
             </Field>
@@ -869,12 +910,19 @@ export default function Agents() {
               <Callout tone="warning">{t('agents.anchorFqdnWarn')}</Callout>
             )}
             <Field label={t('setup.dnsMode')} help="dns-mode">
-              <DnsModeToggle name="edit-dns-mode" value={editDnsMode} onChange={setEditDnsMode} />
+              <DnsModeToggle name="edit-dns-mode" value={editDnsMode} onChange={(m) => { setEditDnsMode(m); setEditRefusal(null); }} withTunnel />
             </Field>
             {editDnsMode === 'ddns' && (
               <DdnsIntervalField value={editDdnsInterval} onChange={setEditDdnsInterval} />
             )}
-            <AnchorFamiliesField name="edit-anchor-families" value={editFamilies} onChange={setEditFamilies} agent={editAgent} />
+            {editDnsMode === 'tunnel' ? (
+              <TunnelModeFields agent={editAgent} accessId={editTunnelAccess} onAccessChange={(id) => { setEditTunnelAccess(id); setEditRefusal(null); }} />
+            ) : (
+              <>
+                {isTunnelEdge(editAgent) && <Callout tone="info">{t('tunnel.leaveNote')}</Callout>}
+                <AnchorFamiliesField name="edit-anchor-families" value={editFamilies} onChange={setEditFamilies} agent={editAgent} />
+              </>
+            )}
           </div>
         )}
       </Modal>
