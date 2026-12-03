@@ -238,6 +238,12 @@ func (a *agentRun) openCertStore() {
 	if cfg.DataDir == "" {
 		return
 	}
+	if len(a.certKey) == 0 {
+		// Without the at-rest key the stored state could be neither
+		// protected nor read back: no offline start.
+		log.Printf("Offline start unavailable: no at-rest key to protect the stored state")
+		return
+	}
 	state, err := offline.NewStore(cfg.DataDir, a.certKey, a.mgr.AgentID(), cfg.OrchestratorURL)
 	if err != nil {
 		log.Printf("WARNING: offline start unavailable: %v", err)
@@ -259,8 +265,6 @@ func (a *agentRun) loadStoredState() {
 		log.Printf("Offline start: serving the last applied state (revision %q, %d route(s), saved %s) before the orchestrator is reached",
 			st.Revision, len(st.Set.Intents), st.SavedAt.Format(time.RFC3339))
 	case errors.Is(err, offline.ErrNoState):
-	case errors.Is(err, offline.ErrNoKey):
-		log.Printf("Offline start unavailable: no at-rest key to protect the stored state")
 	default:
 		log.Printf("WARNING: ignoring the stored state %s: %v; waiting for the orchestrator", a.state.Path(), err)
 	}
