@@ -105,7 +105,7 @@ export interface ReachFinding {
   ports: number[];
   /** The probe's own words, for the curious (first non-empty of the group). */
   detail?: string;
-  /** The next step is the agent's address-family setting (publish AAAA only). */
+  /** The next step can be the agent's address-family setting (publish AAAA only). */
   editFamilies: boolean;
   tone: ReachTone;
 }
@@ -128,7 +128,8 @@ export function reachFindings(rows: AgentReachability[] | null | undefined, fami
     if (!g) {
       g = {
         key, state: r.state, vantage: r.vantage, families: [], ports: [],
-        editFamilies: key === 'ds_lite',
+        // Publishing AAAA only is the way out of DS-Lite, and of CGNAT when the agent has IPv6.
+        editFamilies: key === 'ds_lite' || (key === 'cgnat' && families !== 'v6'),
         tone: r.state === 'unreachable' ? 'warning' : 'info',
       };
       groups.set(id, g);

@@ -2851,5 +2851,76 @@
     "unsupported_one": "{{agents}} bedient diese Domain und kann noch keine Fehlerseiten ausliefern; nach einem Update des Agents erscheint die Seite auch dort.",
     "unsupported_other": "{{count}} Agents bedienen diese Domain und können noch keine Fehlerseiten ausliefern ({{agents}}); nach einem Update erscheint die Seite auch dort.",
     "loadFailed": "Die Fehlerseite dieser Domain konnte nicht geladen werden."
+  },
+  "reach": {
+    "title": "Erreichbarkeit von außen",
+    "checkNow": "Jetzt prüfen",
+    "checkingShort": "Prüft …",
+    "checking": "Prüfung läuft …",
+    "checkFailed": "Die Prüfung konnte nicht gestartet werden.",
+    "loadFailed": "Das Ergebnis der letzten Prüfung konnte nicht geladen werden.",
+    "needsOnline": "Nur ein verbundener Agent kann geprüft werden.",
+    "noAddress": "Der Agent meldet keine öffentliche Adresse. Geprüft wird, sobald er eine meldet.",
+    "checkedAt": "geprüft {{time}}",
+    "verdict": {
+      "none": "Noch nicht geprüft.",
+      "reachable": "Von außen erreichbar.",
+      "partial": "Teilweise nicht erreichbar.",
+      "unreachable": "Von außen nicht erreichbar.",
+      "unknown": "Ob Besucher ankommen, ist unklar."
+    },
+    "state": {
+      "reachable": "Erreichbar",
+      "unreachable": "Nicht erreichbar",
+      "unknown": "Unklar"
+    },
+    "vantage": {
+      "orchestrator": "Aus Sicht des Orchestrators",
+      "agent": "Aus Sicht von Agent {{name}}"
+    },
+    "tableCaption": "Ergebnis je Adressfamilie und Port, {{vantage}}",
+    "family": "Adresse",
+    "port": "Port {{port}}",
+    "notPublished": "nicht veröffentlicht",
+    "where_one": "{{families}}, Port {{ports}}",
+    "where_other": "{{families}}, Ports {{ports}}",
+    "nextStep": "Nächster Schritt:",
+    "editFamilies": "Adressfamilien ändern",
+    "hairpinTitle": "Nur bedingt aussagekräftig",
+    "hairpinNote": "Der Orchestrator steht im selben Netz wie dieser Agent. Viele Router leiten Anfragen an die eigene öffentliche Adresse nicht zurück ins Netz; dann scheitert die Prüfung, obwohl Besucher von außen ankommen. Umgekehrt beweist ein Erfolg nicht, dass es von außen klappt.",
+    "hintOnly": "Die Prüfung ist ein Hinweis. Am Status der Domains ändert sie nichts.",
+    "chip": "Von außen nicht erreichbar",
+    "chipFamily": "Über {{family}} nicht erreichbar",
+    "chipTitle": "Die letzte Prüfung von außen hat den Agent {{agent}} über {{families}} nicht erreicht. Die Domain bleibt aktiv; Ursache und nächster Schritt stehen beim Agent.",
+    "cause": {
+      "hairpin": "Der Orchestrator hat eine Antwort bekommen, steht aber im selben Netz wie der Agent.",
+      "hairpin_inconclusive": "Keine Antwort, aber der Orchestrator steht im selben Netz wie der Agent. Viele Router leiten Anfragen an die eigene öffentliche Adresse nicht zurück ins Netz (kein Hairpin-NAT).",
+      "cgnat": "Die gemeldete IPv4 liegt im CGNAT-Bereich 100.64.0.0/10. Sie gehört dem Provider und wird mit anderen Kunden geteilt; Anfragen von außen kommen nie bei diesem Anschluss an.",
+      "ds_lite": "Über IPv4 kommt nichts an, über IPv6 schon. Typisch für DS-Lite (oder CGNAT): Die IPv4, die der Agent sieht, gehört dem Provider.",
+      "ds_lite_done": "Über IPv4 kommt nichts an, über IPv6 schon. Typisch für DS-Lite (oder CGNAT): Die IPv4, die der Agent sieht, gehört dem Provider.",
+      "refused": "Die Verbindung wurde abgelehnt: Die Adresse antwortet, aber auf dem Port nimmt niemand an.",
+      "timeout": "Keine Antwort. Meist verwirft eine Firewall die Anfragen still.",
+      "unroutable": "Das Netz meldet, dass die Adresse nicht erreichbar ist.",
+      "foreign_answer": "Es hat etwas geantwortet, aber nicht dieser Agent. Oft ist das die Weboberfläche des Routers oder ein anderes Gerät, auf das die Portfreigabe zeigt.",
+      "identity_unknown": "Der Port ist offen, aber nichts belegt, dass dieser Agent antwortet. Ein vorhandener Proxy weist sich nur auf 443 mit einer aktiven Domain mit zentralem Zertifikat aus; ältere Agents beantworten die Probe gar nicht.",
+      "not_public": "Die gemeldete Adresse ist nicht öffentlich, deshalb wird sie nicht geprüft.",
+      "not_dialed": "Dry-run: Der Orchestrator wählt keine Adressen außerhalb von Loopback an, und der Agent hat kein simuliertes Ergebnis geschickt.",
+      "other": "Die Prüfung hat ein Ergebnis gemeldet, das dieses Dashboard noch nicht kennt."
+    },
+    "step": {
+      "hairpin": "Ob Besucher von außen ankommen, zeigt erst ein Aufruf von außerhalb, etwa mit dem Handy im Mobilnetz.",
+      "hairpin_inconclusive": "Daraus folgt nichts Sicheres. Von außerhalb prüfen, etwa mit dem Handy im Mobilnetz.",
+      "cgnat": "Eine Portfreigabe hilft hier nicht. Über IPv6 veröffentlichen (Adressfamilie „Nur IPv6“), beim Provider eine öffentliche IPv4 anfragen oder die Domains über eine Tunnel-Edge ausliefern.",
+      "ds_lite": "Nur den AAAA-Record veröffentlichen: In den Adressfamilien des Agents „Nur IPv6“ wählen. Damit auch Besucher ohne IPv6 ankommen, die Domains über eine Tunnel-Edge oder einen Agent mit öffentlicher IPv4 ausliefern.",
+      "ds_lite_done": "Der Agent veröffentlicht schon nur den AAAA-Record. Für Besucher ohne IPv6 bleibt eine Tunnel-Edge oder ein Agent mit öffentlicher IPv4.",
+      "refused": "Im Router eine Portfreigabe für 80 und 443 auf diesen Host einrichten. Gibt es die schon: prüfen, ob der Proxy auf dem Agent läuft und auf diesen Ports lauscht.",
+      "timeout": "Die Firewall prüfen: auf dem Host (ufw, firewalld, nftables), beim Hoster (Sicherheitsgruppe) und im Router. 80 und 443 müssen von außen offen sein.",
+      "unroutable": "Prüfen, ob die gemeldete Adresse noch stimmt und ob der Anschluss diese Adressfamilie überhaupt nach außen routet.",
+      "foreign_answer": "Die Portfreigabe im Router auf diesen Host richten und die Fernwartung des Routers auf 80 und 443 abschalten.",
+      "identity_unknown": "Nichts zu tun, solange die Domains ankommen. Gewissheit gibt eine aktive Domain mit zentralem TLS auf diesem Agent oder ein Update des Agents.",
+      "not_public": "Soll der Agent nur im lokalen Netz dienen, passt das. Sollen Besucher von außen ankommen, braucht er eine öffentliche Adresse oder eine Tunnel-Edge.",
+      "not_dialed": "In der Sandbox NP_DRY_RUN_REACH am Agent setzen, um ein Ergebnis zu simulieren.",
+      "other": "Was die Probe gesehen hat, steht in ihrer eigenen Meldung darunter."
+    }
   }
 }

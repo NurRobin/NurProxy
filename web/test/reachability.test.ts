@@ -90,6 +90,13 @@ test('DS-Lite points to the address families unless AAAA only is already set', (
   assert.equal(done[0].editFamilies, false);
 });
 
+test('CGNAT offers the address families too, unless IPv4 is not published anyway', () => {
+  const rows = [row('v4', 443, 'unreachable', 'cgnat')];
+  assert.equal(reachFindings(rows, 'both')[0].editFamilies, true);
+  assert.equal(reachFindings(rows, 'v6')[0].editFamilies, false);
+  assert.equal(reachFindings([row('v4', 443, 'unreachable', 'refused')])[0].editFamilies, false);
+});
+
 test('grid per vantage: other agents first, newest check time, families in order', () => {
   const rows = [
     row('v6', 443, 'reachable', 'ok'),

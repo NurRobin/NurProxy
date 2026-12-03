@@ -33,6 +33,7 @@ import { AgentConnectionRow, StreamMissingCallout } from '../components/AgentCon
 import { AgentUpgradePanel, UpgradeRolloutPanel } from '../components/AgentUpgrade';
 import { AnchorFamiliesField, AnchorFamiliesValue, IPv6OnlyWarning } from '../components/AnchorFamilies';
 import { anchorFamilies, anchorIPv6Only, type AnchorFamilies } from '../lib/anchorFamilies';
+import { ReachabilityPanel } from '../components/Reachability';
 import AddAgentPanel, { ApproveAgentDialog, DdnsIntervalField, DnsModeToggle, ZonePicker } from '../components/AddAgentPanel';
 import { isPrerelease, outdatedAgents, rolloutRunning, updateOnHost } from '../lib/upgrade';
 import { AGENT_UNINSTALL_COMMAND, fqdnInZone, fqdnTaken, normalizeFqdn } from '../lib/install';
@@ -790,6 +791,7 @@ export default function Agents() {
                     makes React keep stale copies around on every re-render. */}
                 {selected.status !== 'pending' && (
                   <Fragment key={selected.id}>
+                    <ReachabilityPanel agent={selected} agents={agents} onEditFamilies={() => startEdit(selected)} />
                     <DetectedProxy agent={selected} />
                     <AgentUpgradePanel agent={selected} orchestratorVersion={orchestratorVersion} onAgentChanged={fetchData} />
                     <RecoveryPanel agent={selected} onAgentChanged={fetchData} />
