@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createEventStream, IDLE_CLOSE_MS, RECONNECT_DELAYS_MS, type EventSourceLike, type EventStream } from '../src/lib/events.ts';
+import { createEventStream, createSharedEventStream, IDLE_CLOSE_MS, RECONNECT_DELAYS_MS, type ChannelLike, type EventSourceLike, type EventStream, type StreamListener } from '../src/lib/events.ts';
 import { createPoller, EVENT_DEBOUNCE_MS, STREAM_DOWN_GRACE_MS, STREAM_POLL_MS, type PollerTimers } from '../src/lib/usePolling.ts';
 
 // A clock whose timers run only when the test advances it.
@@ -214,4 +214,91 @@ test('malformed change data is ignored', () => {
   clock.advance(1000);
   assert.deepEqual(loads, []);
   p.dispose();
+});
+
+// A BroadcastChannel bus: a message reaches every other tab, not the sender.
+function fakeBus() {
+  const members: ChannelLike[] = [];
+  return () => {
+    const ch: ChannelLike = {
+      onmessage: null,
+      postMessage: (msg) => members.forEach((m) => { if (m !== ch) m.onmessage?.({ data: structuredClone(msg) }); }),
+    };
+    members.push(ch);
+    return ch;
+  };
+}
+
+// A lock granted to one tab at a time, the next waiter when the holder goes.
+function fakeLock() {
+  const waiting: (() => void)[] = [];
+  let held = false;
+  const grant = () => { const fn = waiting.shift(); if (fn) { held = true; fn(); } };
+  return {
+    acquire: (fn: () => void) => { waiting.push(fn); if (!held) grant(); },
+    release: () => { held = false; grant(); },
+  };
+}
+
+function recorder() {
+  const log: string[] = [];
+  const l: StreamListener = {
+    topics: null,
+    onChange: (ev) => log.push(`change:${ev.topic}`),
+    onResync: () => log.push('resync'),
+    onState: (up) => log.push(up ? 'up' : 'down'),
+  };
+  return { log, l };
+}
+
+test('tabs share one stream: only the lock holder opens it, the others get its events', () => {
+  FakeEventSource.all = [];
+  const clock = fakeClock();
+  const bus = fakeBus();
+  const lock = fakeLock();
+  const perTab = () => createEventStream({ create: (u) => new FakeEventSource(u), setTimeout: clock.api.setTimeout, clearTimeout: clock.api.clearTimeout });
+  const a = createSharedEventStream(perTab, bus(), lock.acquire);
+  const b = createSharedEventStream(perTab, bus(), lock.acquire);
+  const ra = recorder();
+  const rb = recorder();
+  a.subscribe(ra.l);
+  b.subscribe(rb.l);
+  assert.equal(FakeEventSource.all.length, 1, 'one connection for both tabs');
+  FakeEventSource.last().emit('ready');
+  assert.equal(b.connected(), true);
+  FakeEventSource.last().emit('change', JSON.stringify({ topic: 'domain', id: '1' }));
+  assert.ok(ra.log.includes('change:domain'));
+  assert.ok(rb.log.includes('change:domain'));
+});
+
+test('when the holding tab goes, the next one opens the stream and every tab resyncs', () => {
+  FakeEventSource.all = [];
+  const clock = fakeClock();
+  const bus = fakeBus();
+  const lock = fakeLock();
+  const perTab = () => createEventStream({ create: (u) => new FakeEventSource(u), setTimeout: clock.api.setTimeout, clearTimeout: clock.api.clearTimeout });
+  createSharedEventStream(perTab, bus(), lock.acquire);
+  const b = createSharedEventStream(perTab, bus(), lock.acquire);
+  const rb = recorder();
+  b.subscribe(rb.l);
+  FakeEventSource.last().emit('ready');
+  rb.log.length = 0;
+  lock.release();
+  assert.equal(FakeEventSource.all.length, 2, 'the second tab opened its own stream');
+  FakeEventSource.last().emit('ready');
+  assert.ok(rb.log.includes('resync'), 'the gap is reloaded');
+  assert.equal(b.connected(), true);
+});
+
+test('a tab that joins late learns the stream is up', () => {
+  FakeEventSource.all = [];
+  const clock = fakeClock();
+  const bus = fakeBus();
+  const lock = fakeLock();
+  const perTab = () => createEventStream({ create: (u) => new FakeEventSource(u), setTimeout: clock.api.setTimeout, clearTimeout: clock.api.clearTimeout });
+  createSharedEventStream(perTab, bus(), lock.acquire);
+  FakeEventSource.last().emit('ready');
+  const late = createSharedEventStream(perTab, bus(), lock.acquire);
+  assert.equal(late.connected(), true);
+  assert.equal(FakeEventSource.all.length, 1);
 });
