@@ -367,3 +367,49 @@ func TestSimulated(t *testing.T) {
 		})
 	}
 }
+
+// With the production poll interval (15 s) a failed start is still tried
+// again once its pause is over, not on the next readiness tick.
+func TestManagerRetryWakesAtBackoff(t *testing.T) {
+	r := &fakeRunner{failNext: 1, conns: 4}
+	m := NewManager(r, nil)
+	m.FirstBackoff = 30 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	go m.Run(ctx)
+	defer func() { cancel(); m.Shutdown(time.Second) }()
+	m.Assign(assignment)
+	waitFor(t, "the second start", func() bool { return len(r.starts()) == 2 })
+}
+
+// failingStore fails its first save.
+type failingStore struct {
+	fakeStore
+	failFirst bool
+}
+
+func (s *failingStore) SaveTunnel(a models.TunnelAssignment) error {
+	s.mu.Lock()
+	fail := s.failFirst
+	s.failFirst = false
+	s.mu.Unlock()
+	if fail {
+		return errors.New("disk full")
+	}
+	return s.fakeStore.SaveTunnel(a)
+}
+
+// A failed save is tried again when the orchestrator sends the same
+// assignment again; a successful one is not repeated.
+func TestManagerRetriesFailedSave(t *testing.T) {
+	s := &failingStore{failFirst: true}
+	m := fastManager(t, &fakeRunner{conns: 4}, s)
+	m.Assign(assignment)
+	if saved, _, _ := s.get(); saved != nil {
+		t.Fatal("first save should have failed")
+	}
+	m.Assign(assignment)
+	m.Assign(assignment)
+	if saved, saves, _ := s.get(); saved == nil || saves != 1 {
+		t.Fatalf("after resend: %+v, %d saves", saved, saves)
+	}
+}

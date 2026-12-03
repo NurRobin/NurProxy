@@ -9,6 +9,10 @@ import (
 	"github.com/NurRobin/NurProxy/internal/agent/tunnel"
 )
 
+// tunnelStopWait is how long shutdown waits for the connector: longer than
+// the connector's own SIGTERM grace before it is killed (tunnel.stopGrace).
+const tunnelStopWait = 12 * time.Second
+
 // The dry-run connector is checked and retried quickly, so sandbox tests see
 // a failure and the recovery within seconds.
 const (

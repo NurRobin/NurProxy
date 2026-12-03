@@ -105,6 +105,9 @@ type Manager struct {
 	state     string
 	conns     int
 	lastErr   string
+	// saveFailed: storing the current assignment failed; the next Assign of
+	// the same assignment tries again.
+	saveFailed bool
 }
 
 // NewManager returns a Manager that starts connectors with runner and keeps
@@ -134,6 +137,7 @@ func (m *Manager) Assign(a models.TunnelAssignment) {
 	}
 	m.mu.Lock()
 	same := m.want != nil && *m.want == a
+	retrySave := same && m.saveFailed
 	if !same {
 		cp := a
 		m.want = &cp
@@ -142,16 +146,29 @@ func (m *Manager) Assign(a models.TunnelAssignment) {
 	}
 	m.mu.Unlock()
 	if same {
+		if retrySave {
+			m.save(a)
+		}
 		return
 	}
 	log.Printf("Tunnel: assignment received (type %s, tunnel %s)", a.Type, a.TunnelID)
-	if m.store != nil {
-		if err := m.store.SaveTunnel(a); err != nil {
-			log.Printf("WARNING: tunnel: could not store the assignment for an offline start: %v", err)
-		}
-	}
+	m.save(a)
 	m.changed()
 	m.wake()
+}
+
+// save stores a and remembers whether that worked.
+func (m *Manager) save(a models.TunnelAssignment) {
+	if m.store == nil {
+		return
+	}
+	err := m.store.SaveTunnel(a)
+	if err != nil {
+		log.Printf("WARNING: tunnel: could not store the assignment for an offline start: %v", err)
+	}
+	m.mu.Lock()
+	m.saveFailed = err != nil
+	m.mu.Unlock()
 }
 
 // Restore runs an assignment from the store at startup, before the
@@ -225,14 +242,29 @@ func (m *Manager) Run(ctx context.Context) {
 		if m.inst != nil {
 			done = m.inst.Done()
 		}
+		// Wake for the next start as soon as its pause is over, not only on
+		// the next readiness tick.
+		var retry *time.Timer
+		var retryC <-chan time.Time
+		if m.inst == nil && m.want != nil && !m.nextAt.IsZero() {
+			retry = time.NewTimer(max(m.nextAt.Sub(m.now()), 0))
+			retryC = retry.C
+		}
 		m.mu.Unlock()
 		select {
 		case <-ctx.Done():
+			if retry != nil {
+				retry.Stop()
+			}
 			m.stopRunning()
 			return
 		case <-ticker.C:
 		case <-m.kick:
 		case <-done:
+		case <-retryC:
+		}
+		if retry != nil {
+			retry.Stop()
 		}
 	}
 }

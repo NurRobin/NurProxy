@@ -744,6 +744,11 @@ func (a *agentRun) wire(ctx context.Context) {
 		var store tunnel.Store
 		if offlineStart && a.tunnelStore != nil {
 			store = a.tunnelStore
+		} else {
+			// Without the offline start nothing is stored, and an assignment
+			// stored earlier must not come back once it is switched on again:
+			// it may have been withdrawn meanwhile.
+			a.dropStoredTunnel()
 		}
 		runner, ok := tunnelRunner(cfg)
 		a.tunnel = tunnel.NewManager(runner, store)
@@ -926,8 +931,8 @@ func (a *agentRun) revoke(ctx context.Context) {
 	})
 }
 
-// dropStoredTunnel deletes a stored tunnel assignment, once the orchestrator
-// answered that this agent is not adopted.
+// dropStoredTunnel deletes a stored tunnel assignment: the orchestrator
+// answered that this agent is not adopted, or the offline start is off.
 func (a *agentRun) dropStoredTunnel() {
 	if a.tunnelStore == nil {
 		return
@@ -939,7 +944,7 @@ func (a *agentRun) dropStoredTunnel() {
 		log.Printf("WARNING: could not delete the stored tunnel assignment: %v", err)
 		return
 	}
-	log.Printf("Orchestrator reports this agent as not adopted: deleted the stored tunnel assignment")
+	log.Printf("Deleted the stored tunnel assignment %s", a.tunnelStore.Path())
 }
 
 // shutdown stops what run started, with a bounded wait.
@@ -965,7 +970,7 @@ func (a *agentRun) shutdown() {
 		}
 	}
 	if a.tunnel != nil {
-		a.tunnel.Shutdown(5 * time.Second)
+		a.tunnel.Shutdown(tunnelStopWait)
 	}
 	if a.caddyProc != nil {
 		if err := a.caddyProc.Stop(); err != nil {
