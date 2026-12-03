@@ -1,5 +1,10 @@
+# cloudflared for tunnel edges (REQ-766): the static binary from Cloudflare's
+# multi-arch image, pinned by version and index digest. Bump both together.
+FROM cloudflare/cloudflared:2026.11.2@sha256:55c7e3e8d89d5e8d20b75a82f3602cbf98e06db406e73e282073cfdc5a9a3af6 AS cloudflared
+
 FROM alpine:3.20
 RUN apk add --no-cache ca-certificates caddy
+COPY --from=cloudflared /usr/local/bin/cloudflared /usr/local/bin/cloudflared
 COPY nurproxy-agent /usr/local/bin/nurproxy-agent
 EXPOSE 80 443 8780
 VOLUME /data

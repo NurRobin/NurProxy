@@ -64,6 +64,46 @@ Domains keep answering with the certificates already on the host.
 - In existing mode the agent changes nothing in the nginx or Apache config
   before it reaches the orchestrator; the host proxy keeps serving its files.
 
+## Tunnel edge (Cloudflare Tunnel)
+
+An agent behind CGNAT or without open ports can serve as a tunnel edge: it
+runs `cloudflared`, which connects out to Cloudflare (port 7844), and
+Cloudflare sends the visitors through that connection. Nothing has to be
+opened on the host.
+
+- The agent needs `cloudflared`. The agent Docker image ships it. On other
+  installs, install it from Cloudflare
+  (<https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/>);
+  the agent looks it up on `PATH`, or takes the path from
+  `-cloudflared-binary`, `NP_CLOUDFLARED_BINARY` or `cloudflared_binary:` in
+  `agent.yaml`. It checks once at start: restart the agent after installing
+  it. Only an agent that found cloudflared can become a tunnel edge.
+- The orchestrator sends the tunnel to the agent over its stream. The agent
+  starts `cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:<port> run`
+  as its own user. The connector token goes to cloudflared only in the
+  environment variable `TUNNEL_TOKEN`, never on the command line, and is
+  masked in cloudflared's log lines, which appear in the agent log with the
+  prefix `cloudflared:`. Other `TUNNEL_*` variables of the agent's
+  environment are not passed on.
+- A connector that cannot start or exits is started again after 5 s, then
+  with a growing pause up to 2 minutes. Every 15 s the agent asks
+  cloudflared how many connections to Cloudflare are up: 4 is
+  **connected**, fewer **degraded**, none **down** (a fresh start counts as
+  **starting** for 30 s). The heartbeat carries this state, the connection
+  count, the cloudflared version and the last error.
+- The agent keeps the tunnel in `<data-dir>/state/tunnel.bin`, encrypted
+  like the stored state, so after a restart cloudflared comes back without
+  the orchestrator. The same limit applies: someone with the agent user's
+  rights can read the token. When the orchestrator withdraws the tunnel, or
+  answers that the agent is no longer adopted, the agent stops cloudflared
+  and deletes the file.
+- `NP_AGENT_FEATURES_DISABLE=tunnel_cloudflared` keeps an agent from
+  announcing or running a tunnel.
+
+In dry-run the connector is simulated: no process, no network. With
+`NP_DRY_RUN_TUNNEL_FAIL=3` its first three starts fail before it connects,
+with `NP_DRY_RUN_TUNNEL_FAIL=down` it starts but never connects.
+
 ## Reachability from outside
 
 Whether visitors can reach an edge on 80 and 443 is checked from outside, per
