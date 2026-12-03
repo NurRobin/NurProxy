@@ -88,7 +88,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
-	every := s.eventsKeepalive
+	every := s.eventsEvery
 	if every <= 0 {
 		every = eventsKeepalive
 	}

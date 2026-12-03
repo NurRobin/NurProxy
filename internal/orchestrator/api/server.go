@@ -168,8 +168,8 @@ type Server struct {
 	reachExt reachExternal
 	// events feeds the dashboard's change stream (events.go).
 	events *eventhub.Hub
-	// eventsKeepalive overrides eventsKeepalive (tests).
-	eventsKeepalive time.Duration
+	// eventsEvery overrides eventsKeepalive (tests).
+	eventsEvery time.Duration
 }
 
 // lifetimeContext is the server's lifetime context (set by StartUpgradeLoop).
