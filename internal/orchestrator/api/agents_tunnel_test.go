@@ -415,3 +415,26 @@ func TestTunnelStatusFromReport(t *testing.T) {
 		})
 	}
 }
+
+// TestTunnelWatchShortDelay: the sandbox's shorter debounce replaces the
+// minute, and nothing else changes.
+func TestTunnelWatchShortDelay(t *testing.T) {
+	t0 := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	never := func() (bool, time.Time) { return false, time.Time{} }
+	tw := tunnelWatchState{delay: 2 * time.Second}
+	for _, c := range []struct {
+		at   time.Duration
+		up   bool
+		want string
+	}{
+		{0, false, ""},
+		{time.Second, false, ""},
+		{2 * time.Second, false, "tunnel_down"},
+		{3 * time.Second, true, ""},
+		{5 * time.Second, true, "tunnel_recovered"},
+	} {
+		if got, _ := tw.observe("a", "edge", t0.Add(c.at), c.up, "x", nil, never); got != c.want {
+			t.Fatalf("at %s up=%v: %q, want %q", c.at, c.up, got, c.want)
+		}
+	}
+}

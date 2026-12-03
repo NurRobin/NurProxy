@@ -320,6 +320,18 @@ func main() {
 	// Surface sandbox state so the dashboard can show a "dry-run" banner (#93).
 	srv.SetDryRun(dnsDryRun, acmeDryRun)
 	srv.SetTunnelDryRun(tunnelDryRun)
+	// NP_DRY_RUN_TUNNEL_EVENT_DELAY (a duration such as "3s") shortens the
+	// 60 s debounce of tunnel_down / tunnel_recovered for sandbox tests.
+	if tunnelDryRun {
+		if raw := strings.TrimSpace(os.Getenv("NP_DRY_RUN_TUNNEL_EVENT_DELAY")); raw != "" {
+			if d, err := time.ParseDuration(raw); err == nil && d >= time.Second {
+				srv.SetTunnelEventDelay(d)
+				log.Printf("dry-run: tunnel events after %s instead of 60s (NP_DRY_RUN_TUNNEL_EVENT_DELAY)", d)
+			} else {
+				log.Printf("dry-run: ignoring NP_DRY_RUN_TUNNEL_EVENT_DELAY=%q (want a duration of at least 1s)", raw)
+			}
+		}
+	}
 	srv.SetTunnelReconciler(rec)
 	// Server discovery (#25): on-demand runs through the API plus a periodic
 	// re-sync for sources with a sync interval.
