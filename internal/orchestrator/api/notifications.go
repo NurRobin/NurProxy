@@ -97,6 +97,11 @@ func resolveEntity(database *db.DB, entityType, entityID, action string) (name, 
 			name = p.Name
 		}
 		return name, "/settings#providers"
+	case "tunnel_provider":
+		if p, err := database.GetTunnelProvider(entityID); err == nil && p != nil {
+			name = p.Name
+		}
+		return name, "/settings#tunnels"
 	}
 	if strings.HasPrefix(action, "cert_") {
 		return "", "/certificates"

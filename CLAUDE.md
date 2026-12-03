@@ -53,6 +53,9 @@ NP_DNS_DRY_RUN=true ./nurproxy             # mock DNS, real ACME (see caveat bel
 NP_ACME_DRY_RUN=true ./nurproxy            # real DNS, mock ACME
 NP_ACME_DRY_RUN=true NP_DRY_RUN_FAIL=ratelimit ./nurproxy   # inject ACME failure:
                                            #   ratelimit | challenge | propagation
+NP_TUNNEL_DRY_RUN=true ./nurproxy          # mock tunnel providers (on with NP_DRY_RUN);
+                                           #   NP_DRY_RUN_FAIL=tunnel_account: every zone
+                                           #   looks like it is in another account
 
 # Agent — proxy simulated in-memory (no Caddy process, no :80/:443, unprivileged):
 NP_DRY_RUN=true ./nurproxy-agent -orchestrator http://localhost:8080 -fqdn edge1.example.com

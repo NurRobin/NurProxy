@@ -79,6 +79,11 @@ const (
 	// .../reach/report. Only sent to an agent that announced
 	// models.AgentFeatureReachProber.
 	EventReachProbeRun = "reach_probe_run"
+	// EventTunnel tells a tunnel edge which tunnel connector to run (payload
+	// models.TunnelAssignment). Deliberately not part of the IntentSet, so
+	// the root helper never sees it. Only sent to an agent that announced the
+	// tunnel type's connector feature (models.AgentFeatureTunnelCloudflared).
+	EventTunnel = "tunnel"
 )
 
 // maxStreamsPerAgent caps how many concurrent SSE streams a single agent may

@@ -36,6 +36,8 @@ import (
 	"github.com/NurRobin/NurProxy/internal/shared/logging"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/pprofserver"
+	_ "github.com/NurRobin/NurProxy/internal/tunnel/all"
+	tunneldry "github.com/NurRobin/NurProxy/internal/tunnel/dryrun"
 	"github.com/NurRobin/NurProxy/web"
 )
 
@@ -113,8 +115,14 @@ func main() {
 	// Server discovery sources (#25) return a fixed sandbox set instead of
 	// contacting Proxmox.
 	discoveryDryRun := envBoolDefault("NP_DISCOVERY_DRY_RUN", dryRunAll)
-	if dnsDryRun || acmeDryRun || discoveryDryRun {
-		log.Printf("DRY-RUN MODE: dns=%v acme=%v discovery=%v fail=%q — no external DNS/ACME/discovery calls will be made", dnsDryRun, acmeDryRun, discoveryDryRun, acmeFailMode)
+	// Tunnel providers (REQ-766) answer from memory; NP_DRY_RUN_FAIL=tunnel_account
+	// makes every zone look like it belongs to another account.
+	tunnelDryRun := envBoolDefault("NP_TUNNEL_DRY_RUN", dryRunAll)
+	if tunnelDryRun {
+		tunneldry.SetFailMode(acmeFailMode)
+	}
+	if dnsDryRun || acmeDryRun || discoveryDryRun || tunnelDryRun {
+		log.Printf("DRY-RUN MODE: dns=%v acme=%v discovery=%v tunnel=%v fail=%q — no external DNS/ACME/discovery/tunnel calls will be made", dnsDryRun, acmeDryRun, discoveryDryRun, tunnelDryRun, acmeFailMode)
 	}
 	// The fake DNS provider (no zone listing, no apex CNAME, no proxy mode)
 	// exists only in the DNS sandbox, so a provider other than Cloudflare can be
@@ -299,6 +307,7 @@ func main() {
 	srv.SetDNSTakeover(rec)
 	// Surface sandbox state so the dashboard can show a "dry-run" banner (#93).
 	srv.SetDryRun(dnsDryRun, acmeDryRun)
+	srv.SetTunnelDryRun(tunnelDryRun)
 	// Server discovery (#25): on-demand runs through the API plus a periodic
 	// re-sync for sources with a sync interval.
 	discoverySvc := discoverysvc.New(database, discoveryDryRun)

@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrade notes
 
 - **Take a backup before upgrading** (`nurproxy backup`). The orchestrator
-  runs migrations 42 to 51 on its first start. They cannot be undone: going
+  runs migrations 42 to 52 on its first start. They cannot be undone: going
   back to 0.6.0 needs the backup from before the upgrade. A 0.6.0 started on
   the migrated database finds no API key any more (they moved to a new
   table), and this release refuses to start on a database migrated by a newer
@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 49: agents get `anchor_families` (default `both`).
   - 50: `domain_error_pages` holds a domain's own error page.
   - 51: new table `agent_reachability` (results of the reachability check).
+  - 52: new tables `tunnel_providers` (tunnel accesses) and `agent_tunnels`
+    (the tunnel of a tunnel edge); nothing is written to them yet.
 - **First-run setup always needs the setup token**, in the dashboard, for
   `POST /api/v1/auth/setup` and for `nurproxy auth setup`, also on
   `localhost`. The orchestrator prints the token in its log and writes it to
@@ -72,6 +74,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Tunnel accesses (groundwork for tunnel edges, REQ-766): a new tunnel
+  provider registry (`internal/tunnel`) with Cloudflare Tunnel as the first
+  type and an interface that does not assume the tunnel and the zone's DNS
+  are at the same company. A tunnel access is kept apart from the DNS
+  providers, with its own token stored AES-256-GCM encrypted and its own
+  permission check (Account · Cloudflare Tunnel · Edit and Zone · Zone ·
+  Read; a missing one is named in the answer as `code: tunnel_permission`).
+  REST: `/api/v1/tunnel-providers` (list, create, get, update, delete,
+  `/test`, `/types`); no answer carries the token, and an access that still
+  carries agent tunnels cannot be deleted (409 `tunnel_provider_in_use`).
+  `NP_TUNNEL_DRY_RUN` (on with `NP_DRY_RUN`) simulates every tunnel call,
+  `NP_DRY_RUN_FAIL=tunnel_account` makes every zone look like it belongs to
+  another account; `/api/v1/health` reports `tunnel_dry_run`. Agents do not
+  run tunnels yet and the dashboard has no form for it yet.
 - Offline start: an agent keeps the last desired state it applied cleanly
   in `<data-dir>/state/last-applied.bin` and, after a restart, serves it
   before it reaches the orchestrator. Until now the built-in Caddy only
