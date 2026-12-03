@@ -2,6 +2,7 @@ package models
 
 import (
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -121,12 +122,31 @@ const (
 	// ReachCauseNotDialed: a dry-run orchestrator does not dial addresses
 	// outside loopback and the agent sent no simulation.
 	ReachCauseNotDialed = "not_dialed"
+	// ReachCauseTCPOpen: an external check service connected to the port.
+	// It proves the port is open from outside, not that this agent answers.
+	ReachCauseTCPOpen = "tcp_open"
+	// ReachCauseExternalUnsupported: the external check service cannot check
+	// this address family.
+	ReachCauseExternalUnsupported = "external_unsupported"
+	// ReachCauseExternalFailed: the external check service gave no usable
+	// result (error, broken reply, its own rate limit, no result in time).
+	ReachCauseExternalFailed = "external_failed"
 )
 
 // ReachVantageOrchestrator names the orchestrator as the point the probe ran
 // from ("aus Sicht des Orchestrators"). A row checked by a peer agent has
 // that agent's ID as its vantage.
 const ReachVantageOrchestrator = "orchestrator"
+
+// ReachVantageExternalPrefix starts the vantage of a row checked by an
+// external check service ("external:check-host"). Those rows are only written
+// on request and survive the regular checks, which replace every other row.
+const ReachVantageExternalPrefix = "external:"
+
+// IsExternalVantage reports whether a row's vantage is an external service.
+func IsExternalVantage(vantage string) bool {
+	return strings.HasPrefix(vantage, ReachVantageExternalPrefix)
+}
 
 // AgentReachability is the latest verdict for one agent, family and port as
 // seen from one vantage point.
@@ -137,8 +157,9 @@ type AgentReachability struct {
 	State   ReachState `json:"state"`
 	Cause   string     `json:"cause"`
 	Vantage string     `json:"vantage"`
-	// VantageName is the name of the peer agent the row was checked from;
-	// empty for the orchestrator. Filled when the API lists the rows.
+	// VantageName is the name of the peer agent or external service the row
+	// was checked from; empty for the orchestrator. Filled when the API lists
+	// the rows.
 	VantageName string    `json:"vantage_name,omitempty"`
 	Detail      string    `json:"detail,omitempty"`
 	CheckedAt   time.Time `json:"checked_at"`
