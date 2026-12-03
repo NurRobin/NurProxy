@@ -27,7 +27,7 @@ const PLACEHOLDERS: Record<Format, string> = {
 // One checkbox may stand for several actions that only make sense together (a
 // backend going down and coming back); its label key is the first action.
 const EVENT_GROUPS: { id: string; events: (string | string[])[] }[] = [
-  { id: 'agents', events: ['status_change', 'caddy_state', 'upgrade_failed'] },
+  { id: 'agents', events: ['status_change', 'caddy_state', ['tunnel_down', 'tunnel_recovered'], 'upgrade_failed'] },
   { id: 'servers', events: [['backend_down', 'backend_recovered']] },
   { id: 'failover', events: ['failover', 'failover_all_down'] },
   { id: 'certs', events: ['issue_failed', 'renew_failed', 'cert_rate_limited', 'cert_ca_unreachable', 'cert_issued', 'renewed'] },

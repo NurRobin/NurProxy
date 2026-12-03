@@ -40,6 +40,7 @@ KEEP=0 make dev-sandbox          # seed then tear down (smoke check)
 WIZARD=1 make dev-sandbox        # leave first-run setup open (dashboard shows the setup wizard)
 PPROF=1 make dev-sandbox         # pprof on 127.0.0.1:6060 (orch) and 6060+n (agent n); PPROF_PORT moves it
 PROFILE=live make dev-sandbox    # agents run a REAL Caddy on 127.0.0.1:18080/18443 (needs caddy)
+TUNNEL=0 make dev-sandbox        # skip the extra tunnel edge (tunnel1, dry Cloudflare Tunnel) the dry profile seeds
 ```
 This builds both binaries, starts a dry orchestrator + N dry agents, and seeds a
 provider (dummy token), zone, adopted agents, servers and central-TLS domains —
@@ -53,6 +54,9 @@ NP_DNS_DRY_RUN=true ./nurproxy             # mock DNS, real ACME (see caveat bel
 NP_ACME_DRY_RUN=true ./nurproxy            # real DNS, mock ACME
 NP_ACME_DRY_RUN=true NP_DRY_RUN_FAIL=ratelimit ./nurproxy   # inject ACME failure:
                                            #   ratelimit | challenge | propagation
+NP_DRY_RUN=true NP_DRY_RUN_TUNNEL_EVENT_DELAY=3s ./nurproxy
+                                           # tunnel_down / tunnel_recovered after 3 s
+                                           # instead of 60 s (tunnel sandbox only)
 NP_TUNNEL_DRY_RUN=true ./nurproxy          # mock tunnel providers (on with NP_DRY_RUN);
                                            #   NP_DRY_RUN_FAIL=tunnel_account: every zone
                                            #   looks like it is in another account

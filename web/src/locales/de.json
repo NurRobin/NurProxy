@@ -1490,6 +1490,7 @@
       "status_change": "Agent offline oder wieder online",
       "caddy_state": "Proxy gestoppt oder läuft wieder",
       "backend_down": "Backend nicht erreichbar oder wieder da",
+      "tunnel_down": "Tunnel ausgefallen oder wieder verbunden",
       "upgrade_failed": "Agent-Update fehlgeschlagen",
       "failover": "Domain auf Backup-Server umgeschaltet",
       "failover_all_down": "Alle Server einer Domain ausgefallen",
