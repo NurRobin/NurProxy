@@ -249,6 +249,8 @@ export const api = {
   // Reachability from outside (REQ-769): the latest verdicts, and a new check.
   getAgentReachability: (id: string) => request<AgentReachabilityReport>(`/agents/${id}/reachability`),
   checkAgentReachability: (id: string) => request<{ message: string }>(`/agents/${id}/reachability/check`, { method: 'POST' }),
+  // Only on the operator's request: the external service sees the agent's public address and ports.
+  checkAgentReachabilityExternal: (id: string) => request<{ message: string; service: string }>(`/agents/${id}/reachability/external`, { method: 'POST' }),
   listRecoveryDiagnostics: (id: string, includeResolved = true, resolvedLimit = 100) =>
     request<RecoveryDiagnostic[]>(`/agents/${id}/diagnostics?include_resolved=${includeResolved}${includeResolved ? `&resolved_limit=${resolvedLimit}` : ''}`),
   listRecoveryOperations: (id: string, limit = 50) =>

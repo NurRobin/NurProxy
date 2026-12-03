@@ -900,8 +900,10 @@ export interface AgentReachability {
   state: ReachState;
   /** Why: ok, hairpin, cgnat, ds_lite, refused, timeout, ... (models.ReachCause*). */
   cause: string;
-  /** Where the probe ran from: "orchestrator" or another agent. */
+  /** Where the probe ran from: "orchestrator", another agent, or "external:<service>". */
   vantage: string;
+  /** Name of the agent or external service of the vantage point. */
+  vantage_name?: string;
   detail?: string;
   checked_at: string;
 }
@@ -914,4 +916,8 @@ export interface AgentReachabilityReport {
   /** The agent's heartbeat comes from a private address: the orchestrator sits in its network. */
   hairpin: boolean;
   results: AgentReachability[] | null;
+  /** The external check service behind the "check from outside" button; absent when switched off. */
+  external?: { name: string; vantage: string; families: ('v4' | 'v6')[] } | null;
+  /** An external check of this agent is running. */
+  external_checking?: boolean;
 }

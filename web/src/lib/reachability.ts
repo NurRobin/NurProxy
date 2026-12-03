@@ -15,6 +15,13 @@ export const REACH_PORTS = [80, 443];
 /** The vantage point of the orchestrator's own probe. */
 export const REACH_VANTAGE_ORCHESTRATOR = 'orchestrator';
 
+/** Vantage points of an external check service start with this ("external:check-host"). */
+export const REACH_VANTAGE_EXTERNAL_PREFIX = 'external:';
+
+export function isExternalVantage(vantage: string): boolean {
+  return vantage.startsWith(REACH_VANTAGE_EXTERNAL_PREFIX);
+}
+
 /**
  * Causes the dashboard has a text and a next step for (models.ReachCause*).
  * A cause outside this list (a newer orchestrator) is shown as "other" with
@@ -23,7 +30,15 @@ export const REACH_VANTAGE_ORCHESTRATOR = 'orchestrator';
 const KNOWN_CAUSES = new Set([
   'ok', 'hairpin', 'hairpin_inconclusive', 'cgnat', 'ds_lite', 'refused', 'timeout',
   'unroutable', 'foreign_answer', 'identity_unknown', 'not_public', 'not_dialed',
+  'tcp_open', 'external_unsupported', 'external_failed',
 ]);
+
+/**
+ * Causes that need no explanation of their own: the probe was answered, an
+ * external service connected (its table says it checks TCP only), or the
+ * service does not check that family (its table says so too).
+ */
+const SILENT_CAUSES = new Set(['ok', 'tcp_open', 'external_unsupported']);
 
 /** The key under reach.cause and reach.step for a row. */
 export function reachCauseKey(row: Pick<AgentReachability, 'state' | 'cause'>): string {
@@ -43,7 +58,8 @@ export function familyPublished(family: string, families: AnchorFamilies = 'both
  * an answer from anywhere outside proves the edge is reachable, a failure
  * only counts when nobody got an answer. A hairpin answer (from inside the
  * edge's own network) proves nothing about outside, so it only counts when no
- * other vantage point saw a failure.
+ * other vantage point saw a failure. An external check service stands outside
+ * by definition: its "connected" counts in full.
  */
 export function mergeReachStates(states: ReachState[], hairpinAnswered = false): ReachState | undefined {
   if (states.length === 0 && !hairpinAnswered) return undefined;
@@ -130,7 +146,7 @@ export function reachFindings(rows: AgentReachability[] | null | undefined, fami
   const groups = new Map<string, ReachFinding>();
   for (const r of rows ?? []) {
     let key = reachCauseKey(r);
-    if (key === 'ok') continue;
+    if (SILENT_CAUSES.has(key)) continue;
     if (key === 'ds_lite' && families === 'v6') key = 'ds_lite_done';
     const id = `${r.vantage}\u0000${key}\u0000${r.state}`;
     let g = groups.get(id);
@@ -156,9 +172,10 @@ export function reachFindings(rows: AgentReachability[] | null | undefined, fami
     || vantageRank(a.vantage) - vantageRank(b.vantage) || a.vantage.localeCompare(b.vantage));
 }
 
-/** Other agents first (they stand outside the network), the orchestrator last. */
+/** Other agents first (they stand outside the network), then an external service, the orchestrator last. */
 function vantageRank(vantage: string): number {
-  return vantage === REACH_VANTAGE_ORCHESTRATOR ? 1 : 0;
+  if (vantage === REACH_VANTAGE_ORCHESTRATOR) return 2;
+  return isExternalVantage(vantage) ? 1 : 0;
 }
 
 /** The rows of one vantage point, laid out as a family × port grid. */
@@ -195,14 +212,19 @@ export function lastReachCheck(rows: AgentReachability[] | null | undefined): st
   return best;
 }
 
-export type ReachVantage = { kind: 'orchestrator' } | { kind: 'agent'; name: string };
+export type ReachVantage = { kind: 'orchestrator' } | { kind: 'agent'; name: string } | { kind: 'external'; name: string };
 
 /**
  * Who ran the probe. Another agent's vantage is its id (or "agent:<id>");
- * it is shown by name when that agent is known, otherwise as given.
+ * it is shown by name when that agent is known, otherwise as given. An
+ * external service is named by the name the orchestrator sent with the row
+ * (vantage_name), else by what follows "external:".
  */
-export function reachVantage(vantage: string, agents: Pick<Agent, 'id' | 'name' | 'fqdn'>[] = []): ReachVantage {
+export function reachVantage(vantage: string, agents: Pick<Agent, 'id' | 'name' | 'fqdn'>[] = [], vantageName?: string): ReachVantage {
   if (vantage === REACH_VANTAGE_ORCHESTRATOR || vantage === '') return { kind: 'orchestrator' };
+  if (isExternalVantage(vantage)) {
+    return { kind: 'external', name: vantageName || vantage.slice(REACH_VANTAGE_EXTERNAL_PREFIX.length) };
+  }
   const id = vantage.startsWith('agent:') ? vantage.slice('agent:'.length) : vantage;
   const agent = agents.find((a) => a.id === id) ?? agents.find((a) => a.name === id || a.fqdn === id);
   return { kind: 'agent', name: agent?.name || id };
