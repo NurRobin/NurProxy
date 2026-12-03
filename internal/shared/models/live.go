@@ -43,6 +43,13 @@ type OfflineStart struct {
 	ServedSeconds int64     `json:"served_seconds"`
 }
 
+// OfflineStartNotice is an agent's last OfflineStart report as the
+// orchestrator shows it, with when the report arrived (the reconnect).
+type OfflineStartNotice struct {
+	OfflineStart
+	ReportedAt time.Time `json:"reported_at"`
+}
+
 // AgentSyncReport is the desired-state part of an agent's heartbeat: the
 // features it announced, the revision it last applied cleanly, and whether it
 // asks for a full push because it saw local divergence.

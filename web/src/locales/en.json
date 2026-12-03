@@ -238,6 +238,7 @@
       "deleted": "Deleted",
       "status_change": "Status changed",
       "caddy_state": "Proxy state reported",
+      "agent_served_offline": "Served without orchestrator",
       "proxy_mode": "Proxy mode changed",
       "anchor_families": "Address families changed",
       "a_record_released": "A record no longer published",
@@ -2679,6 +2680,9 @@
     "ipPending": "Determining IP …"
   },
   "agentConnection": {
+    "offlineStartTitle": "Served without the orchestrator after a restart",
+    "offlineStartBody": "Restarted at {{time}} and served its last applied state for {{duration}} until it reached the orchestrator again ({{reconnected}}). Changes made in the meantime reached it only then.",
+    "offlineStartLong": "That was more than a day: check the connection between this host and the orchestrator.",
     "label": "Connection",
     "connected": "Connected since {{time}}",
     "disconnected": "Disconnected since {{time}}",
