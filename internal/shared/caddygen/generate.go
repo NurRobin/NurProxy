@@ -215,7 +215,7 @@ func reverseProxy(route proxymodel.Route, upstream proxymodel.Upstream, scheme p
 	// Default forwarding headers.
 	requestHeaders := map[string][]string{
 		"X-Forwarded-Proto": {"{http.request.scheme}"},
-		"X-Real-IP":         {"{http.request.remote.host}"},
+		"X-Real-IP":         {clientAddrPlaceholder(route)},
 	}
 
 	// Merge custom request headers.
@@ -263,6 +263,27 @@ func reverseProxy(route proxymodel.Route, upstream proxymodel.Upstream, scheme p
 		rp.Transport = t
 	}
 	return rp
+}
+
+// clientAddrPlaceholder is the placeholder for the visitor's address. A route
+// with ClientIP uses Caddy's client_ip, which the server's trusted_proxies
+// and client_ip_headers (GenerateServerClientIP) resolve from the header for
+// a trusted peer and from the TCP peer otherwise. Every other route keeps the
+// TCP peer.
+func clientAddrPlaceholder(route proxymodel.Route) string {
+	if route.ClientIP.Active() {
+		return "{http.vars.client_ip}"
+	}
+	return "{http.request.remote.host}"
+}
+
+// clientMatcher is the IP list matcher module: client_ip for a route with
+// ClientIP, remote_ip (the TCP peer) otherwise.
+func clientMatcher(route proxymodel.Route) string {
+	if route.ClientIP.Active() {
+		return "client_ip"
+	}
+	return "remote_ip"
 }
 
 // RouteOptions carries facts about the Caddy instance a route is rendered for
@@ -352,7 +373,7 @@ func GenerateRouteWith(route proxymodel.Route, opts RouteOptions) (json.RawMessa
 			"handler": "rate_limit",
 			"rate_limits": map[string]interface{}{
 				"default": map[string]interface{}{
-					"key":        "{http.request.remote.host}",
+					"key":        clientAddrPlaceholder(route),
 					"window":     "1s",
 					"max_events": int(route.RateLimit.RequestsPerSecond),
 				},
@@ -404,7 +425,7 @@ func GenerateRouteWith(route proxymodel.Route, opts RouteOptions) (json.RawMessa
 	var innerRoutes []Route
 	if len(route.IPBlocklist) > 0 {
 		innerRoutes = append(innerRoutes, Route{
-			Match:    []map[string]interface{}{{"remote_ip": map[string]interface{}{"ranges": route.IPBlocklist}}},
+			Match:    []map[string]interface{}{{clientMatcher(route): map[string]interface{}{"ranges": route.IPBlocklist}}},
 			Handle:   []interface{}{forbiddenResponse()},
 			Terminal: true,
 		})
@@ -414,7 +435,7 @@ func GenerateRouteWith(route proxymodel.Route, opts RouteOptions) (json.RawMessa
 		innerRoutes = append(innerRoutes, Route{
 			Match: []map[string]interface{}{{
 				"not": []map[string]interface{}{
-					{"remote_ip": map[string]interface{}{"ranges": route.IPAllowlist}},
+					{clientMatcher(route): map[string]interface{}{"ranges": route.IPAllowlist}},
 				},
 			}},
 			Handle:   []interface{}{forbiddenResponse()},

@@ -52,6 +52,12 @@ type Input struct {
 	// ErrorPage. When the route has an ErrorPage but ErrorPagePath is empty,
 	// the custom error page is dropped with a warning.
 	ErrorPagePath string
+	// RemoteIPMissing reports that the host's httpd does not load
+	// mod_remoteip. A route with ClientIP still renders its directives
+	// (inside <IfModule remoteip_module>, so httpd accepts the config), and
+	// the renderer warns that the visitor address stays the proxy's until the
+	// module is enabled.
+	RemoteIPMissing bool
 }
 
 // Warning records a single Route option this renderer could not express in the
@@ -188,6 +194,13 @@ func Render(in Input) (Result, error) {
 		fmt.Fprintf(&b, "    SSLCertificateKeyFile %s\n", in.KeyPath)
 	}
 
+	if route.ClientIP.Active() {
+		writeRemoteIP(&b, route.ClientIP)
+		if in.RemoteIPMissing {
+			warn("client_ip", "mod_remoteip is not loaded; IP rules, X-Forwarded-For and the access log see the proxy's address until it is enabled (a2enmod remoteip) and httpd reloaded")
+		}
+	}
+
 	if route.AccessLog != proxymodel.AccessLogDefault || route.ErrorLogLevel != "" {
 		b.WriteString("\n")
 		writeLogDirectives(&b, route)
@@ -316,6 +329,22 @@ func Render(in Input) (Result, error) {
 		VHost:    b.String(),
 		Warnings: warnings,
 	}, nil
+}
+
+// writeRemoteIP renders the visitor address from a trusted proxy's header
+// (mod_remoteip). The module replaces the request's client address before
+// access checks, so Require ip, mod_proxy's X-Forwarded-For and the %a log
+// field use the visitor's address; a request from any other peer keeps its
+// own. RemoteIPTrustedProxy (not InternalProxy) also refuses a private
+// address in the header. <IfModule> keeps the vhost valid on an httpd without
+// the module.
+func writeRemoteIP(b *strings.Builder, c *proxymodel.ClientIP) {
+	b.WriteString("\n    <IfModule remoteip_module>\n")
+	fmt.Fprintf(b, "        RemoteIPHeader %s\n", c.Header())
+	for _, cidr := range c.TrustedProxies() {
+		fmt.Fprintf(b, "        RemoteIPTrustedProxy %s\n", cidr)
+	}
+	b.WriteString("    </IfModule>\n")
 }
 
 // timeoutParams renders the upstream timeouts as ProxyPass worker parameters

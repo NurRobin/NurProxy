@@ -1,0 +1,72 @@
+package caddygen
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
+)
+
+func TestGenerateServerClientIP(t *testing.T) {
+	plain := proxymodel.Route{Host: "a.example.com"}
+	cf := proxymodel.Route{Host: "b.example.com", ClientIP: &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceCloudflare}}
+	cf2 := proxymodel.Route{Host: "c.example.com", ClientIP: &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceCloudflare}}
+	tunnel := proxymodel.Route{Host: "d.example.com", ClientIP: &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceTunnel}}
+	raw := proxymodel.Route{Host: "e.example.com", ClientIP: &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceTunnel}, Raw: proxymodel.RawConfig{Backend: "caddy", Content: "{}"}}
+
+	if got := GenerateServerClientIP(nil); !got.IsZero() {
+		t.Fatalf("no routes: %+v", got)
+	}
+	if got := GenerateServerClientIP([]proxymodel.Route{plain, raw}); !got.IsZero() {
+		t.Fatalf("routes without ClientIP set server keys: %+v", got)
+	}
+	got := GenerateServerClientIP([]proxymodel.Route{plain, cf, cf2})
+	if got.TrustedProxies == nil || got.TrustedProxies.Source != "static" || len(got.TrustedProxies.Ranges) != len(proxymodel.CloudflareNetworks()) {
+		t.Fatalf("cloudflare: %+v", got.TrustedProxies)
+	}
+	if strings.Join(got.ClientIPHeaders, ",") != "CF-Connecting-IP" {
+		t.Fatalf("headers = %v", got.ClientIPHeaders)
+	}
+	got = GenerateServerClientIP([]proxymodel.Route{tunnel, cf})
+	ranges := strings.Join(got.TrustedProxies.Ranges, ",")
+	if !strings.Contains(ranges, "127.0.0.1/32") || !strings.Contains(ranges, "173.245.48.0/20") {
+		t.Fatalf("mixed ranges = %s", ranges)
+	}
+	again := GenerateServerClientIP([]proxymodel.Route{cf, tunnel})
+	a, _ := json.Marshal(got)
+	b, _ := json.Marshal(again)
+	if string(a) != string(b) {
+		t.Fatalf("route order changes the server config:\n%s\n%s", a, b)
+	}
+	zero, _ := json.Marshal(ServerClientIP{})
+	if string(zero) != "{}" {
+		t.Fatalf("zero value encodes as %s", zero)
+	}
+}
+
+func TestGenerateRouteClientIP(t *testing.T) {
+	r := goldenFullRoute()
+	without, err := GenerateRoute(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{`"remote_ip"`, `{http.request.remote.host}`} {
+		if !strings.Contains(string(without), s) {
+			t.Fatalf("route without ClientIP lacks %s", s)
+		}
+	}
+	if strings.Contains(string(without), "client_ip") {
+		t.Fatal("route without ClientIP uses client_ip")
+	}
+	r.ClientIP = &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceCloudflare}
+	with, err := GenerateRoute(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{`"remote_ip"`, `{http.request.remote.host}`} {
+		if strings.Contains(string(with), s) {
+			t.Fatalf("route with ClientIP still uses %s", s)
+		}
+	}
+}

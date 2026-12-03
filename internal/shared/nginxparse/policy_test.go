@@ -129,6 +129,7 @@ var policyTestServerOnly = []string{
 	"allow 10.0.0.0/8;",
 	"allow 10.0.0.0/8; deny all;",
 	"error_log /var/log/nginx/error.log warn; error_log /var/log/nginx/error.log crit;",
+	"set_real_ip_from 173.245.48.0/20; set_real_ip_from 2400:cb00::/32; set_real_ip_from ::1; real_ip_header CF-Connecting-IP;",
 }
 
 func TestValidateManagedAdmitsTuningDirectives(t *testing.T) {
@@ -397,6 +398,12 @@ var policyTestRefused = []struct {
 	{"two server_names", policyTestInServer("server_name app.example.test;")},
 	{"auth_basic_user_file raw", policyTestInServer("auth_basic_user_file " + policyTestAuth + ";")},
 
+	{"set_real_ip_from all", policyTestInServer("set_real_ip_from all;")},
+	{"set_real_ip_from unix", policyTestInServer("set_real_ip_from unix:;")},
+	{"set_real_ip_from bad address", policyTestInServer("set_real_ip_from 300.1.1.1/8;")},
+	{"set_real_ip_from in location", policyTestInLocation("set_real_ip_from 10.0.0.1;")},
+	{"real_ip_header two names", policyTestInServer("real_ip_header CF-Connecting-IP X-Real-IP;")},
+	{"duplicate real_ip_header", policyTestInServer("real_ip_header CF-Connecting-IP;\n    real_ip_header X-Real-IP;")},
 	{"long line", strings.Replace(policyTestValid, "DENY always", "\""+strings.Repeat("a", 4096)+"\" always", 1)},
 	{"long comment", "#" + strings.Repeat("a", 4096) + "\n" + policyTestValid},
 }
@@ -450,6 +457,7 @@ var policyTestNginxRejects = map[string]bool{
 	"proxy_buffer_size alone": true, "proxy_busy_buffers_size alone": true, "proxy_buffers one buffer": true,
 	"busy above buffers minus one": true, "busy below buffer size": true, "busy below one buffer": true,
 	"location overrides into bad set": true,
+	"set_real_ip_from bad address": true, "real_ip_header two names": true, "duplicate real_ip_header": true,
 }
 
 func TestPolicyTestNginxRejectsNamesRefusedCases(t *testing.T) {
@@ -540,6 +548,14 @@ func policyTestGeneratedConfigs(t *testing.T) map[string]policyTestGenerated {
 			r.ErrorPage = policyTestErrorPage
 			r.PathRoutes = policyTestPathRoutes()
 			r.ResponseHeaders = map[string]string{"X-Frame-Options": "DENY", "Cache-Control": "max-age=60", "X-Q": `say "hi"`}
+		},
+		"client ip cloudflare": func(r *proxymodel.Route) {
+			r.ClientIP = &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceCloudflare}
+			r.IPBlocklist = []string{"203.0.113.7"}
+			r.RateLimit.RequestsPerSecond = 5
+		},
+		"client ip tunnel": func(r *proxymodel.Route) {
+			r.ClientIP = &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceTunnel}
 		},
 		"rate limit":    func(r *proxymodel.Route) { r.RateLimit.RequestsPerSecond = 10 },
 		"slow rate":     func(r *proxymodel.Route) { r.RateLimit.RequestsPerSecond = 0.5 },
