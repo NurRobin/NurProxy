@@ -1073,6 +1073,23 @@ var migrations = []string{
 		updated_at TEXT NOT NULL
 	);
 	`,
+
+	// Migration 51: agent_reachability is the latest outside check of each
+	// agent per address family and port, one row per vantage point (the
+	// orchestrator, later other agents). It never gates a domain.
+	`
+	CREATE TABLE IF NOT EXISTS agent_reachability (
+		agent_id   TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+		family     TEXT NOT NULL CHECK (family IN ('v4', 'v6')),
+		port       INTEGER NOT NULL CHECK (port IN (80, 443)),
+		state      TEXT NOT NULL CHECK (state IN ('reachable', 'unreachable', 'unknown')),
+		cause      TEXT NOT NULL DEFAULT '',
+		vantage    TEXT NOT NULL,
+		detail     TEXT NOT NULL DEFAULT '',
+		checked_at TEXT NOT NULL,
+		PRIMARY KEY (agent_id, vantage, family, port)
+	);
+	`,
 }
 
 // migrationRestrictParentFKs is the placeholder text of the migration that

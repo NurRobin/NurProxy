@@ -90,9 +90,15 @@ func TestRunRefusedForReal(t *testing.T) {
 func TestRunRejectsOtherPorts(t *testing.T) {
 	called := false
 	dial := func(context.Context, string, string) (net.Conn, error) { called = true; return nil, fmt.Errorf("no") }
-	res := Run(context.Background(), Check{Addr: netip.MustParseAddr("203.0.113.1"), Port: 22}, dial)
-	if called || res.State != models.ReachUnknown {
-		t.Fatalf("port 22 was dialed or not refused: %+v", res)
+	for _, c := range []Check{
+		{Addr: netip.MustParseAddr("203.0.113.1"), Port: 22},
+		{Addr: netip.MustParseAddr("203.0.113.1"), Port: 80, DialPort: 22},
+		{Addr: netip.MustParseAddr("127.0.0.1"), Port: 80, DialPort: 70000},
+	} {
+		res := Run(context.Background(), c, dial)
+		if called || res.State != models.ReachUnknown {
+			t.Fatalf("%+v was dialed or not refused: %+v", c, res)
+		}
 	}
 }
 

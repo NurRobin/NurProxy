@@ -98,8 +98,12 @@ func Run(ctx context.Context, c Check, dial Dialer) Result {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	port := c.DialPort
-	if port == 0 {
+	switch {
+	case port == 0:
 		port = c.Port
+	case port != c.Port && (!c.Addr.Unmap().IsLoopback() || port < 1 || port > 65535):
+		// Another port only for a loopback address (dry-run sandbox).
+		return Result{models.ReachUnknown, models.ReachCauseNotDialed, fmt.Sprintf("port %d is not probed", port)}
 	}
 	target := netip.AddrPortFrom(c.Addr.Unmap(), uint16(port)).String()
 	raw, err := dial(ctx, "tcp", target)
