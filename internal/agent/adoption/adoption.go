@@ -166,8 +166,9 @@ func New(orchestratorURL, fqdn, dataDir string, apiPort int) (*Manager, error) {
 	return m, nil
 }
 
-// OnPending sets fn to run each time WaitForAdoption hears from the
-// orchestrator that this agent is pending, i.e. not adopted. An agent that
+// OnPending sets fn to run each time the orchestrator answers that this agent
+// is pending, i.e. not adopted: a "pending" status (RegisterIfUnknown,
+// WaitForAdoption) or a registration it accepted as new. An agent that
 // started from its stored state takes that as the end of its adoption.
 func (m *Manager) OnPending(fn func()) {
 	m.onPending = fn
@@ -214,6 +215,9 @@ func (m *Manager) RegisterIfUnknown(ctx context.Context) error {
 	status, err := m.checkStatus(ctx, m.statusURL())
 	if err == nil {
 		log.Printf("Agent already known to the orchestrator (status: %s)", status)
+		if status == string(models.AgentStatusPending) && m.onPending != nil {
+			m.onPending()
+		}
 		return nil
 	}
 	return m.Register(ctx)
@@ -300,6 +304,10 @@ collect:
 
 	registered = true
 	log.Printf("Registered agent %s with orchestrator", m.agentID)
+	// A new registration is a pending agent.
+	if m.onPending != nil {
+		m.onPending()
+	}
 	return nil
 }
 
