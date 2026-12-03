@@ -1,12 +1,12 @@
 import { useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { RotateCw } from 'lucide-react';
+import { Globe, RotateCw } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { anchorFamilies } from '../lib/anchorFamilies';
 import { cn } from '../lib/cn';
 import {
-  familyPublished, lastReachCheck, REACH_PORTS, reachByVantage, reachFindings, reachPollMs, reachVantage,
+  familyPublished, isExternalVantage, lastReachCheck, REACH_PORTS, reachByVantage, reachFindings, reachPollMs, reachVantage,
   reachVerdict, unreachableFamilies, type ReachFamily, type ReachFinding, type ReachVerdict,
 } from '../lib/reachability';
 import type { Agent, AgentReachability, AgentReachabilityReport, ReachState } from '../lib/types';
@@ -14,6 +14,7 @@ import { usePolling } from '../lib/usePolling';
 import { formatDateTime, formatRelativeTime } from '../lib/utils';
 import Button from './Button';
 import Callout from './Callout';
+import ConfirmDialog from './ConfirmDialog';
 import { errMessage, useToast } from './toast-context';
 
 const STATE_DOT: Record<ReachState, string> = {
@@ -30,12 +31,13 @@ const VERDICT_TEXT: Record<ReachVerdict, string> = {
   unknown: 'text-fg-muted',
 };
 
-/** "aus Sicht des Orchestrators" / "aus Sicht von Agent edge2". */
-function useVantageLabel(agents: Pick<Agent, 'id' | 'name' | 'fqdn'>[]) {
+/** "aus Sicht des Orchestrators" / "aus Sicht von Agent edge2" / "aus Sicht von check-host.net". */
+function useVantageLabel(agents: Pick<Agent, 'id' | 'name' | 'fqdn'>[], rows: AgentReachability[]) {
   const { t } = useTranslation();
   return (vantage: string) => {
-    const v = reachVantage(vantage, agents);
-    return v.kind === 'orchestrator' ? t('reach.vantage.orchestrator') : t('reach.vantage.agent', { name: v.name });
+    const v = reachVantage(vantage, agents, rows.find((r) => r.vantage === vantage)?.vantage_name);
+    if (v.kind === 'orchestrator') return t('reach.vantage.orchestrator');
+    return v.kind === 'external' ? t('reach.vantage.external', { name: v.name }) : t('reach.vantage.agent', { name: v.name });
   };
 }
 
@@ -96,13 +98,18 @@ export function ReachabilityPanel({ agent, agents, onEditFamilies }: {
 }) {
   const { t } = useTranslation();
   const toast = useToast();
-  const vantageLabel = useVantageLabel(agents);
   const [report, setReport] = useState<AgentReachabilityReport | null>(null);
+  const vantageLabel = useVantageLabel(agents, report?.results ?? []);
   // An orchestrator without the endpoint: the panel stays away.
   const [unsupported, setUnsupported] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [starting, setStarting] = useState(false);
   const checking = starting || !!report?.checking;
+  // The external check runs only when the operator confirms it.
+  const [confirmExternal, setConfirmExternal] = useState(false);
+  const [startingExternal, setStartingExternal] = useState(false);
+  const external = report?.external ?? null;
+  const checkingExternal = startingExternal || !!report?.external_checking;
 
   const load = useCallback(async () => {
     if (unsupported) return;
@@ -115,7 +122,7 @@ export function ReachabilityPanel({ agent, agents, onEditFamilies }: {
       else setLoadFailed(true);
     }
   }, [agent.id, unsupported]);
-  usePolling(load, reachPollMs(checking));
+  usePolling(load, reachPollMs(checking || checkingExternal));
 
   async function checkNow() {
     setStarting(true);
@@ -129,6 +136,23 @@ export function ReachabilityPanel({ agent, agents, onEditFamilies }: {
     }
   }
 
+  async function checkExternal() {
+    if (!external) return;
+    setStartingExternal(true);
+    try {
+      await api.checkAgentReachabilityExternal(agent.id);
+      setConfirmExternal(false);
+      await load();
+    } catch (err) {
+      setConfirmExternal(false);
+      if (err instanceof ApiError && err.status === 429) toast.error(t('reach.external.rateLimited'));
+      else if (err instanceof ApiError && err.status === 409 && report?.external_checking) toast.error(t('reach.external.running', { name: external.name }));
+      else toast.error(errMessage(err, t('reach.external.failed', { name: external.name })));
+    } finally {
+      setStartingExternal(false);
+    }
+  }
+
   if (unsupported) return null;
 
   const rows = report?.results ?? [];
@@ -138,6 +162,10 @@ export function ReachabilityPanel({ agent, agents, onEditFamilies }: {
   const views = reachByVantage(rows);
   const findings = reachFindings(rows, families);
   const noAddress = !agent.public_ip && !agent.public_ip6;
+  const vantageLabelName = (vantage: string) => {
+    const v = reachVantage(vantage, agents, rows.find((r) => r.vantage === vantage)?.vantage_name);
+    return v.kind === 'orchestrator' ? '' : v.name;
+  };
 
   return (
     <section id="agent-reachability" className="mt-6 border-t border-border pt-6" aria-live={checking ? 'polite' : undefined}>
@@ -159,6 +187,18 @@ export function ReachabilityPanel({ agent, agents, onEditFamilies }: {
           {checking ? t('reach.checkingShort') : t('reach.checkNow')}
         </Button>
       </div>
+
+      {external && (
+        <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1">
+          <Button variant="ghost" size="sm" loading={checkingExternal}
+            disabled={noAddress || agent.status !== 'adopted' || checkingExternal}
+            title={agent.status !== 'adopted' ? t('reach.needsOnline') : undefined}
+            onClick={() => setConfirmExternal(true)}>
+            {!checkingExternal && <Globe className="h-4 w-4" aria-hidden="true" />}
+            {checkingExternal ? t('reach.external.checking', { name: external.name }) : t('reach.external.button', { name: external.name })}
+          </Button>
+        </div>
+      )}
 
       {loadFailed && !report && <p className="mt-3 text-sm text-fg-muted">{t('reach.loadFailed')}</p>}
 
@@ -191,6 +231,11 @@ export function ReachabilityPanel({ agent, agents, onEditFamilies }: {
                   </tbody>
                 </table>
               </div>
+              {isExternalVantage(v.vantage) && (
+                <p className="mt-1.5 text-xs text-fg-muted">
+                  {t('reach.external.tcpOnly', { name: vantageLabelName(v.vantage) })}
+                </p>
+              )}
             </div>
           ))}
         </div>
@@ -209,6 +254,21 @@ export function ReachabilityPanel({ agent, agents, onEditFamilies }: {
       )}
 
       {verdict !== 'none' && <p className="mt-3 text-xs text-fg-muted">{t('reach.hintOnly')}</p>}
+
+      {external && (
+        <ConfirmDialog
+          open={confirmExternal}
+          onClose={() => setConfirmExternal(false)}
+          onConfirm={checkExternal}
+          loading={startingExternal}
+          title={t('reach.external.confirmTitle', { name: external.name })}
+          message={[
+            t('reach.external.confirmMessage', { name: external.name }),
+            agent.public_ip6 && !external.families.includes('v6') ? t('reach.external.v4Only', { name: external.name }) : '',
+          ].filter(Boolean).join('\n\n')}
+          confirmLabel={t('reach.external.confirm')}
+        />
+      )}
     </section>
   );
 }

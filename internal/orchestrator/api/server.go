@@ -161,6 +161,8 @@ type Server struct {
 	adoptionWaits adoptionWaker
 	// reach schedules the reachability checks (agents_reach.go).
 	reach reachRunner
+	// reachExt runs the external check on request (agents_reach_external.go).
+	reachExt reachExternal
 }
 
 // lifetimeContext is the server's lifetime context (set by StartUpgradeLoop).
@@ -394,6 +396,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/detect", s.requireAuth(s.handleAgentDetectNow))
 	s.mux.HandleFunc("GET /api/v1/agents/{id}/reachability", s.requireAuth(s.handleGetAgentReachability))
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/reachability/check", s.requireAuth(s.handleCheckAgentReachability))
+	s.mux.HandleFunc("POST /api/v1/agents/{id}/reachability/external", s.requireAuth(s.handleCheckAgentReachabilityExternal))
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/reach/ready", s.requireAgentAuth(s.handleAgentReachReady))
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/reach/report", s.requireAgentAuth(s.handleAgentReachReport))
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/upgrade", s.requireAuth(s.handleUpgradeAgent))

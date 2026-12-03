@@ -654,6 +654,10 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	s.noteReachPeer(id, r)
 	if agent.PublicIP != prev.PublicIP || agent.PublicIP6 != prev.PublicIP6 {
 		s.triggerAgentDNS(id)
+		// An external check was about the old address.
+		if err := s.db.DeleteExternalReachability(id); err != nil {
+			log.Printf("heartbeat: agent %s: %v", id, err)
+		}
 		// A few seconds' delay: the beat that carries the new address is
 		// followed by the agent's stream (re)connect.
 		s.requestReachCheck(id, 5*time.Second)

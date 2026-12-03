@@ -135,3 +135,44 @@ test('poll fast only while a check runs', () => {
   assert.equal(reachPollMs(true), 2000);
   assert.equal(reachPollMs(false), 60000);
 });
+
+const ext = (family: 'v4' | 'v6', port: number, state: AgentReachability['state'], cause: string): AgentReachability =>
+  row(family, port, state, cause, { vantage: 'external:check-host', vantage_name: 'check-host.net' });
+
+test('external service: a TCP connection from outside counts in full, also over a hairpin answer', () => {
+  // The orchestrator sits in the edge's network and saw nothing; the service connected.
+  const rows = [
+    row('v4', 80, 'unknown', 'hairpin_inconclusive'), row('v4', 443, 'unknown', 'hairpin_inconclusive'),
+    ext('v4', 80, 'reachable', 'tcp_open'), ext('v4', 443, 'reachable', 'tcp_open'),
+  ];
+  assert.equal(reachVerdict(rows), 'reachable');
+  // A failure the orchestrator saw is outweighed by the service's success.
+  assert.equal(reachVerdict([row('v4', 443, 'unreachable', 'refused'), ext('v4', 443, 'reachable', 'tcp_open')]), 'reachable');
+  assert.deepEqual(unreachableFamilies([row('v4', 443, 'unreachable', 'timeout'), ext('v4', 443, 'reachable', 'tcp_open')]), []);
+  // The service's own failure counts like any other outside failure.
+  assert.equal(reachVerdict([ext('v4', 443, 'unreachable', 'refused')]), 'unreachable');
+});
+
+test('external service: unsupported family and failures stay unknown and never mask a verdict', () => {
+  const rows = [
+    row('v6', 443, 'unreachable', 'timeout'),
+    ext('v6', 443, 'unknown', 'external_unsupported'),
+    ext('v4', 443, 'unknown', 'external_failed'),
+  ];
+  assert.deepEqual(unreachableFamilies(rows), ['v6']);
+  assert.equal(reachCauseKey({ state: 'reachable', cause: 'tcp_open' }), 'tcp_open');
+  assert.equal(reachCauseKey({ state: 'unknown', cause: 'external_unsupported' }), 'external_unsupported');
+  // Connected and "does not check IPv6" need no callout; a failed service does.
+  const keys = reachFindings([...rows, ext('v4', 80, 'reachable', 'tcp_open')]).map((f) => f.key);
+  assert.ok(!keys.includes('tcp_open'));
+  assert.ok(!keys.includes('external_unsupported'));
+  assert.ok(keys.includes('external_failed'));
+});
+
+test('external service: named by the orchestrator, listed between agents and the orchestrator', () => {
+  assert.deepEqual(reachVantage('external:check-host', [], 'check-host.net'), { kind: 'external', name: 'check-host.net' });
+  assert.deepEqual(reachVantage('external:check-host'), { kind: 'external', name: 'check-host' });
+  const views = reachByVantage([row('v4', 80, 'reachable', 'ok'), ext('v4', 80, 'reachable', 'tcp_open'),
+    row('v4', 80, 'reachable', 'ok', { vantage: 'id-2' })]);
+  assert.deepEqual(views.map((v) => v.vantage), ['id-2', 'external:check-host', 'orchestrator']);
+});

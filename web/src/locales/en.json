@@ -354,6 +354,7 @@
       "backend_recovered": "Backend reachable again",
       "edge_unreachable": "Not reachable from outside",
       "reachability_check": "Reachability check requested",
+      "reachability_external_check": "External reachability check requested",
       "webhook_delivery_failed": "Notification not delivered",
       "webhook_delivered": "Notifications delivered again",
       "discovery_found": "Reported again by discovery",
@@ -2794,7 +2795,20 @@
     },
     "vantage": {
       "orchestrator": "As seen from the orchestrator",
-      "agent": "As seen from agent {{name}}"
+      "agent": "As seen from agent {{name}}",
+      "external": "As seen from {{name}}"
+    },
+    "external": {
+      "button": "Check from outside via {{name}}",
+      "checking": "Check via {{name}} running…",
+      "confirmTitle": "Check from outside via {{name}}?",
+      "confirmMessage": "The service {{name}} sees the public IP and ports 80/443 of this edge. It tries a TCP connection from several locations. It gets nothing else from NurProxy, no names and no domains.",
+      "v4Only": "{{name}} checks IPv4 only. The IPv6 address is not sent.",
+      "confirm": "Run check",
+      "failed": "Could not start the check via {{name}}.",
+      "rateLimited": "A check just ran. Try again in about a minute.",
+      "running": "A check via {{name}} is already running for this agent.",
+      "tcpOnly": "{{name}} only checks whether a TCP connection succeeds, not whether NurProxy answers. This result is only renewed when you press the button."
     },
     "tableCaption": "Result per address family and port, {{vantage}}",
     "family": "Address",
@@ -2823,6 +2837,9 @@
       "identity_unknown": "The port is open, but nothing proves this agent answered. An existing proxy only proves itself on 443 with an active domain that has a central certificate; older agents do not answer the probe at all.",
       "not_public": "The reported address is not public, so it is not checked.",
       "not_dialed": "Dry-run: the orchestrator does not dial addresses outside loopback, and the agent sent no simulated result.",
+      "tcp_open": "An external check service opened a TCP connection from outside. So the port is open; the service does not check whether this agent answers.",
+      "external_unsupported": "The external check service does not check this address family.",
+      "external_failed": "The external check service gave no usable result: an error, its own limit, or no answer in time.",
       "other": "The check reported a result this dashboard does not know yet."
     },
     "step": {
@@ -2838,6 +2855,9 @@
       "identity_unknown": "Nothing to do as long as the domains get through. An active domain with central TLS on this agent, or an agent update, makes it certain.",
       "not_public": "If the agent only serves the local network, that is fine. For visitors from outside it needs a public address or a tunnel edge.",
       "not_dialed": "In the sandbox, set NP_DRY_RUN_REACH on the agent to simulate a result.",
+      "tcp_open": "Nothing to do.",
+      "external_unsupported": "The orchestrator and other agents check this address family.",
+      "external_failed": "Try again later. What the service reported is shown below.",
       "other": "What the probe saw is in its own message below."
     }
   }

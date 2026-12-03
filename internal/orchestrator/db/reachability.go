@@ -11,9 +11,40 @@ import (
 // agent. Each row carries its own vantage (the orchestrator or the peer agent
 // that checked that family); every earlier row of the agent is replaced, so a
 // family the agent no longer reports, or a peer that no longer checks it,
-// disappears with the next check. Rows of a deleted agent are dropped by the
+// disappears with the next check. Rows of an external check service
+// (models.IsExternalVantage) are kept: they are only written on request, by
+// ReplaceExternalReachability. Rows of a deleted agent are dropped by the
 // foreign key; a check that finishes after the delete stores nothing.
 func (d *DB) ReplaceAgentReachability(agentID string, rows []models.AgentReachability) error {
+	return d.replaceReachability(agentID, `DELETE FROM agent_reachability WHERE agent_id = ? AND vantage NOT LIKE ?`,
+		models.ReachVantageExternalPrefix+"%", rows)
+}
+
+// ReplaceExternalReachability stores the result of one external check of an
+// agent: the rows of that vantage are replaced, all others stay.
+func (d *DB) ReplaceExternalReachability(agentID, vantage string, rows []models.AgentReachability) error {
+	if !models.IsExternalVantage(vantage) {
+		return fmt.Errorf("storing reachability: %q is not an external vantage", vantage)
+	}
+	for _, r := range rows {
+		if r.Vantage != vantage {
+			return fmt.Errorf("storing reachability: row vantage %q, want %q", r.Vantage, vantage)
+		}
+	}
+	return d.replaceReachability(agentID, `DELETE FROM agent_reachability WHERE agent_id = ? AND vantage = ?`, vantage, rows)
+}
+
+// DeleteExternalReachability drops an agent's rows of external check
+// services, for example when the address they were about changed.
+func (d *DB) DeleteExternalReachability(agentID string) error {
+	if _, err := d.sql.Exec(`DELETE FROM agent_reachability WHERE agent_id = ? AND vantage LIKE ?`,
+		agentID, models.ReachVantageExternalPrefix+"%"); err != nil {
+		return fmt.Errorf("deleting external reachability: %w", err)
+	}
+	return nil
+}
+
+func (d *DB) replaceReachability(agentID, deleteQuery, arg string, rows []models.AgentReachability) error {
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return fmt.Errorf("storing reachability: %w", err)
@@ -26,7 +57,7 @@ func (d *DB) ReplaceAgentReachability(agentID string, rows []models.AgentReachab
 	if exists == 0 {
 		return nil
 	}
-	if _, err := tx.Exec(`DELETE FROM agent_reachability WHERE agent_id = ?`, agentID); err != nil {
+	if _, err := tx.Exec(deleteQuery, agentID, arg); err != nil {
 		return fmt.Errorf("storing reachability: %w", err)
 	}
 	for _, r := range rows {
@@ -66,12 +97,14 @@ func (d *DB) ListAgentReachability(agentID string) ([]models.AgentReachability, 
 	return out, rows.Err()
 }
 
-// LastReachabilityChecks returns, per agent, when it was last checked from
-// any vantage. Agents never checked are missing.
+// LastReachabilityChecks returns, per agent, when it was last checked by
+// the regular checks (any vantage but an external service, which only runs on
+// request). Agents never checked are missing.
 func (d *DB) LastReachabilityChecks() (map[string]time.Time, error) {
 	rows, err := d.read.Query(`
 		SELECT agent_id, MAX(checked_at) FROM agent_reachability
-		GROUP BY agent_id`)
+		WHERE vantage NOT LIKE ?
+		GROUP BY agent_id`, models.ReachVantageExternalPrefix+"%")
 	if err != nil {
 		return nil, fmt.Errorf("listing reachability checks: %w", err)
 	}

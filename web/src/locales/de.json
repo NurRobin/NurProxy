@@ -354,6 +354,7 @@
       "backend_recovered": "Backend wieder erreichbar",
       "edge_unreachable": "Von außen nicht erreichbar",
       "reachability_check": "Erreichbarkeitsprüfung angefordert",
+      "reachability_external_check": "Externe Erreichbarkeitsprüfung angefordert",
       "webhook_delivery_failed": "Benachrichtigung nicht zugestellt",
       "webhook_delivered": "Benachrichtigungen wieder zugestellt",
       "discovery_found": "Wieder von der Erkennung gemeldet",
@@ -2876,7 +2877,20 @@
     },
     "vantage": {
       "orchestrator": "Aus Sicht des Orchestrators",
-      "agent": "Aus Sicht von Agent {{name}}"
+      "agent": "Aus Sicht von Agent {{name}}",
+      "external": "Aus Sicht von {{name}}"
+    },
+    "external": {
+      "button": "Von außen über {{name}} prüfen",
+      "checking": "Prüfung über {{name}} läuft …",
+      "confirmTitle": "Von außen über {{name}} prüfen?",
+      "confirmMessage": "Der Dienst {{name}} sieht die öffentliche IP und die Ports 80/443 dieser Edge. Er versucht von mehreren Standorten aus eine TCP-Verbindung. Sonst bekommt er nichts von NurProxy, weder Namen noch Domains.",
+      "v4Only": "{{name}} prüft nur IPv4. Die IPv6-Adresse wird nicht übermittelt.",
+      "confirm": "Prüfen lassen",
+      "failed": "Die Prüfung über {{name}} konnte nicht gestartet werden.",
+      "rateLimited": "Gerade wurde schon geprüft. In etwa einer Minute geht es wieder.",
+      "running": "Für diesen Agent läuft schon eine Prüfung über {{name}}.",
+      "tcpOnly": "{{name}} prüft nur, ob eine TCP-Verbindung zustande kommt, nicht, ob NurProxy antwortet. Dieses Ergebnis wird nur auf Knopfdruck erneuert."
     },
     "tableCaption": "Ergebnis je Adressfamilie und Port, {{vantage}}",
     "family": "Adresse",
@@ -2905,6 +2919,9 @@
       "identity_unknown": "Der Port ist offen, aber nichts belegt, dass dieser Agent antwortet. Ein vorhandener Proxy weist sich nur auf 443 mit einer aktiven Domain mit zentralem Zertifikat aus; ältere Agents beantworten die Probe gar nicht.",
       "not_public": "Die gemeldete Adresse ist nicht öffentlich, deshalb wird sie nicht geprüft.",
       "not_dialed": "Dry-run: Der Orchestrator wählt keine Adressen außerhalb von Loopback an, und der Agent hat kein simuliertes Ergebnis geschickt.",
+      "tcp_open": "Ein fremder Prüfdienst hat von außen eine TCP-Verbindung aufgebaut. Der Port ist also offen; ob dieser Agent antwortet, prüft der Dienst nicht.",
+      "external_unsupported": "Der fremde Prüfdienst prüft diese Adressfamilie nicht.",
+      "external_failed": "Der fremde Prüfdienst hat kein verwertbares Ergebnis geliefert: ein Fehler, sein eigenes Limit oder keine Antwort in der Zeit.",
       "other": "Die Prüfung hat ein Ergebnis gemeldet, das dieses Dashboard noch nicht kennt."
     },
     "step": {
@@ -2920,6 +2937,9 @@
       "identity_unknown": "Nichts zu tun, solange die Domains ankommen. Gewissheit gibt eine aktive Domain mit zentralem TLS auf diesem Agent oder ein Update des Agents.",
       "not_public": "Soll der Agent nur im lokalen Netz dienen, passt das. Sollen Besucher von außen ankommen, braucht er eine öffentliche Adresse oder eine Tunnel-Edge.",
       "not_dialed": "In der Sandbox NP_DRY_RUN_REACH am Agent setzen, um ein Ergebnis zu simulieren.",
+      "tcp_open": "Nichts zu tun.",
+      "external_unsupported": "Diese Adressfamilie prüfen der Orchestrator und andere Agents.",
+      "external_failed": "Später noch einmal versuchen. Was der Dienst gemeldet hat, steht darunter.",
       "other": "Was die Probe gesehen hat, steht in ihrer eigenen Meldung darunter."
     }
   }

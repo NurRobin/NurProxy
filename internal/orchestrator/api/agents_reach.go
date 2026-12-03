@@ -562,8 +562,12 @@ type reachabilityResponse struct {
 	Results  []models.AgentReachability `json:"results"`
 	// Hairpin is set when the agent's heartbeat comes from a private
 	// address, so the orchestrator's view is from inside its network. Rows
-	// checked by a peer agent are never hairpin.
+	// checked by a peer agent or an external service are never hairpin.
 	Hairpin bool `json:"hairpin"`
+	// External names the service of the external check; absent when that
+	// check is switched off. ExternalChecking is set while one runs.
+	External         *reachExternalInfo `json:"external,omitempty"`
+	ExternalChecking bool               `json:"external_checking"`
 }
 
 // GET /api/v1/agents/{id}/reachability
@@ -578,10 +582,15 @@ func (s *Server) handleGetAgentReachability(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusInternalServerError, "failed to load reachability")
 		return
 	}
+	svc := s.externalReachService()
 	names := map[string]string{}
 	for i := range rows {
 		v := rows[i].Vantage
 		if v == models.ReachVantageOrchestrator {
+			continue
+		}
+		if models.IsExternalVantage(v) {
+			rows[i].VantageName = externalVantageName(v, svc)
 			continue
 		}
 		if _, ok := names[v]; !ok {
@@ -596,7 +605,10 @@ func (s *Server) handleGetAgentReachability(w http.ResponseWriter, r *http.Reque
 	s.reach.mu.Lock()
 	hairpin := !s.reachDryRun() && s.reach.privatePeer[id]
 	s.reach.mu.Unlock()
-	writeJSON(w, http.StatusOK, reachabilityResponse{AgentID: id, Checking: s.reachChecking(id), Results: rows, Hairpin: hairpin})
+	writeJSON(w, http.StatusOK, reachabilityResponse{
+		AgentID: id, Checking: s.reachChecking(id), Results: rows, Hairpin: hairpin,
+		External: externalInfo(svc), ExternalChecking: s.reachExt.isRunning(id),
+	})
 }
 
 // POST /api/v1/agents/{id}/reachability/check

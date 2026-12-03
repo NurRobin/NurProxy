@@ -105,6 +105,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   release announce `reach_prober`; `no_reach_prober: true` in `agent.yaml`
   (or `NP_NO_REACH_PROBER=true`) turns it off. New agent endpoint
   `POST /api/v1/agents/{id}/reach/report`.
+- Reachability check through an external service, only on request: the
+  agent page has a "Check from outside via check-host.net" button that asks
+  for confirmation first ("the service sees the public IP and ports 80/443
+  of this edge"). The orchestrator asks check-host.net for a TCP connection
+  to the agent's public IPv4 address on 80 and 443 and stores the result as
+  its own vantage point (`external:check-host`). check-host.net does not
+  check IPv6; those rows say so and the address is not sent. A private or
+  CGNAT address is never sent. Limits: one check per agent per minute, ten
+  per ten minutes overall, 45 seconds per check, 64 KiB per answer. The
+  regular checks keep this result; an address change drops it.
+  `NP_REACH_EXTERNAL=false` switches it off; a dry-run orchestrator only
+  simulates it. New endpoint `POST /api/v1/agents/{id}/reachability/external`;
+  `GET .../reachability` adds `external` and `external_checking`.
 - Dashboard: the agent page shows the outside check per family and port,
   from which point it ran and when, with the likely cause in plain words
   and the next step (CGNAT: IPv6 or a tunnel edge; DS-Lite: publish AAAA
