@@ -105,44 +105,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   carries agent tunnels cannot be deleted (409 `tunnel_provider_in_use`).
   `NP_TUNNEL_DRY_RUN` (on with `NP_DRY_RUN`) simulates every tunnel call,
   `NP_DRY_RUN_FAIL=tunnel_account` makes every zone look like it belongs to
-  another account; `/api/v1/health` reports `tunnel_dry_run`. The dashboard
-  has no form for it yet.
-- Tunnel edges in the orchestrator (REQ-766): `PUT /api/v1/agents/{id}/tunnel`
-  with `{"tunnel_provider_id": ...}` makes an adopted agent a tunnel edge
-  (`dns_mode` `tunnel`), `GET` shows the tunnel and its state, `DELETE`
-  (`?dns_mode=static|ddns`) makes it an anchored edge again. The reconciler
-  creates the tunnel at the provider, sets its ingress from the agent's
-  domains (`https://localhost:443` with the domain as TLS server name, so the
-  local proxy serves the domain's own certificate; a domain with TLS off goes
-  to `http://localhost:80`), and sends the connector token to the agent on
-  its stream (event `tunnel`, only to an agent that announces the connector,
-  e.g. `tunnel_cloudflared`; an empty one tells it to stop). The domains'
-  CNAMEs point at the tunnel target (`<id>.cfargotunnel.com`) instead of the
-  agent's anchor, written by the zone's own DNS provider and always proxied.
-  A tunnel edge has no anchor: its A/AAAA records go into the anchor cleanup
-  queue and are deleted after the rename grace period, once no domain record
-  points at them; switching back takes them back if they are still there.
-  Assigning a tunnel, creating a domain on a tunnel edge or moving one onto
-  it is refused with 409 and a reason code when the tunnel cannot route it:
-  `tunnel_zone_not_in_account` (Cloudflare only routes zones of the tunnel's
-  own account), `tunnel_zone_provider_unsupported`, `tunnel_proxied_required`
-  (domain set to DNS only), `tunnel_force_https_without_tls`,
-  `tunnel_wildcard_unsupported`, `tunnel_failover_unsupported` (no failover
-  between tunnel edges and other edges). A name more than one level below
-  the zone is allowed with the warning `tunnel_multilevel_subdomain`
-  (Cloudflare's Universal SSL does not cover it). Every route of a tunnel
-  edge takes the visitor address from `CF-Connecting-IP`, trusted from
-  loopback only. The agent's connector report in the heartbeat (field
-  `tunnel`) becomes the stored state; `tunnel_down` and `tunnel_recovered`
-  are written to the activity log after the state held for a minute and are
-  notified by default. Deleting an agent deletes its tunnel at the provider
-  first; if the provider refuses, the agent is kept (502
-  `tunnel_delete_failed`) because its connector token would keep working.
-  Tunnel edges are skipped by the reachability check. In the sandbox the
-  whole flow runs against the dry tunnel provider. Limits: the ingress uses
-  ports 443/80 on the agent's host, a non-default Caddy port is not known to
-  the orchestrator; `dns_mode` can no longer be switched to or from `tunnel`
-  through `PUT /api/v1/agents/{id}` (409 `tunnel_mode_endpoint`).
 - Offline start: an agent keeps the last desired state it applied cleanly
   in `<data-dir>/state/last-applied.bin` and, after a restart, serves it
   before it reaches the orchestrator. Until now the built-in Caddy only

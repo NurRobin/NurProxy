@@ -107,6 +107,11 @@ type Config struct {
 	// part: on request it sends at most a few bounded HTTP(S) requests to the
 	// public address of another edge, on 80/443 only.
 	NoReachProber bool `yaml:"no_reach_prober"`
+
+	// CloudflaredBinary is the cloudflared executable for a Cloudflare tunnel
+	// connector. Empty looks it up on PATH. Without one the agent does not
+	// announce the tunnel_cloudflared feature and cannot be a tunnel edge.
+	CloudflaredBinary string `yaml:"cloudflared_binary"`
 }
 
 // Flags carries the command-line flag values into Load. Each field mirrors a
@@ -132,6 +137,8 @@ type Flags struct {
 	ProxyTestCmd   string
 	ProxyLogPaths  string // comma-separated
 	ProxyService   string
+
+	CloudflaredBinary string
 
 	// DryRun mirrors the -dry-run flag (sandbox mode). Only ever set to true; a
 	// false value means "flag not set" so env/file can still enable it.
@@ -304,6 +311,9 @@ func mergeFile(dst *Config, src *Config) {
 	if src.ProxyService != "" {
 		dst.ProxyService = src.ProxyService
 	}
+	if src.CloudflaredBinary != "" {
+		dst.CloudflaredBinary = src.CloudflaredBinary
+	}
 	if src.ProxyTemplate != "" {
 		dst.ProxyTemplate = src.ProxyTemplate
 	}
@@ -402,6 +412,9 @@ func mergeEnv(cfg *Config) {
 	}
 	if envBool("NP_DRY_RUN") {
 		cfg.DryRun = true
+	}
+	if v := os.Getenv("NP_CLOUDFLARED_BINARY"); v != "" {
+		cfg.CloudflaredBinary = v
 	}
 	if v := os.Getenv("NP_UPDATE_MIRROR"); v != "" {
 		cfg.UpdateMirror = v
@@ -535,6 +548,9 @@ func mergeFlags(cfg *Config, f Flags) {
 	}
 	if f.ProxyService != "" {
 		cfg.ProxyService = f.ProxyService
+	}
+	if f.CloudflaredBinary != "" {
+		cfg.CloudflaredBinary = f.CloudflaredBinary
 	}
 	if f.DryRun {
 		cfg.DryRun = true
