@@ -107,6 +107,13 @@ func ConfigFromDomain(d models.Domain, fqdn, upstreamAddr string, routeAddrs map
 			PasswordHash: d.ProxyConfig.BasicAuth.Password,
 		}
 	}
+	// An explicitly proxied record sends every request through a Cloudflare
+	// edge, so the visitor is in CF-Connecting-IP. "Not set" may be either
+	// and keeps the TCP peer. The reconciler drops ClientIP again for an
+	// agent without the client_ip_header capability.
+	if d.Proxied != nil && *d.Proxied && d.ProxyConfig.RawConfig.IsZero() {
+		route.ClientIP = &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceCloudflare}
+	}
 	if !d.ProxyConfig.RawConfig.IsZero() {
 		backend := d.ProxyConfig.RawConfig.Backend
 		if backend == "" {

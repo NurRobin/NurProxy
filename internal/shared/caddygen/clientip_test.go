@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 )
 
@@ -68,5 +69,35 @@ func TestGenerateRouteClientIP(t *testing.T) {
 		if strings.Contains(string(with), s) {
 			t.Fatalf("route with ClientIP still uses %s", s)
 		}
+	}
+}
+
+func TestConfigFromDomainClientIP(t *testing.T) {
+	on, off := true, false
+	tests := []struct {
+		name    string
+		proxied *bool
+		raw     bool
+		want    bool
+	}{
+		{"proxied", &on, false, true},
+		{"dns only", &off, false, false},
+		{"not set", nil, false, false},
+		{"proxied raw", &on, true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := models.Domain{Subdomain: "app", Port: 80, Proxied: tt.proxied}
+			if tt.raw {
+				d.ProxyConfig.RawConfig = models.RawConfig{Backend: "nginx", Content: "server {}"}
+			}
+			r := ConfigFromDomain(d, "app.example.com", "10.0.0.4", nil)
+			if got := r.ClientIP.Active(); got != tt.want {
+				t.Fatalf("ClientIP = %+v, want active %v", r.ClientIP, tt.want)
+			}
+			if tt.want && r.ClientIP.Source != proxymodel.ClientIPSourceCloudflare {
+				t.Fatalf("source = %q", r.ClientIP.Source)
+			}
+		})
 	}
 }
