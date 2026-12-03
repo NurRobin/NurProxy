@@ -82,6 +82,12 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 	// Queued manual repairs go out on connect; new ones are sent when they are
 	// created (handleCreateRepair).
 	s.publishPendingManualRepairs(id)
+	// Every new stream of a tunnel-capable agent gets its tunnel assignment
+	// (an empty one when it has none), so a connector started from stored
+	// state stops when its tunnel was taken away meanwhile.
+	if s.tunnels != nil {
+		s.tunnels.TunnelStreamConnected(id)
+	}
 
 	ctx := r.Context()
 	ka := time.NewTicker(streamKeepalive)

@@ -42,7 +42,8 @@ func (d *DB) AuditRetentionDays() int {
 
 // auditKeepSQL selects the entries that outlive the retention because code
 // still reads them: the newest backend_down/backend_recovered per server and
-// backend (LastBackendEvent), and the newest name-carrying entry per object,
+// backend (LastBackendEvent), the newest tunnel_down/tunnel_recovered per
+// agent (LastAgentTunnelEvent), and the newest name-carrying entry per object,
 // from which ResolveAuditEntities names deleted objects. Security events are
 // never pruned: everything recorded about the admin account (setup,
 // change_password, reset_password, logout_all, generate_api_key,
@@ -56,6 +57,10 @@ const auditKeepSQL = `
 	SELECT MAX(id) FROM audit_log
 		WHERE entity_type = 'server' AND action IN ('backend_down', 'backend_recovered')
 		GROUP BY entity_id, action, substr(details, 1, instr(details, ' '))
+	UNION
+	SELECT MAX(id) FROM audit_log
+		WHERE entity_type = 'agent' AND action IN ('tunnel_down', 'tunnel_recovered')
+		GROUP BY entity_id, action
 	UNION
 	SELECT MAX(id) FROM audit_log
 		WHERE (entity_type, action) IN (VALUES

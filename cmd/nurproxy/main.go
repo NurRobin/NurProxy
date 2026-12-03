@@ -254,6 +254,7 @@ func main() {
 	rec.SetApplyAuthority(recoveryAuthority)
 	rec.SetHub(hub)
 	rec.SetDryRunDNS(dnsDryRun)
+	rec.SetDryRunTunnel(tunnelDryRun)
 	rec.Start(rootCtx)
 	defer rec.Stop()
 
@@ -308,6 +309,7 @@ func main() {
 	// Surface sandbox state so the dashboard can show a "dry-run" banner (#93).
 	srv.SetDryRun(dnsDryRun, acmeDryRun)
 	srv.SetTunnelDryRun(tunnelDryRun)
+	srv.SetTunnelReconciler(rec)
 	// Server discovery (#25): on-demand runs through the API plus a periodic
 	// re-sync for sources with a sync interval.
 	discoverySvc := discoverysvc.New(database, discoveryDryRun)

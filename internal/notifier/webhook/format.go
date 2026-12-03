@@ -133,6 +133,8 @@ var headlines = map[string]string{
 	"backend_down":        "%s: backend not reachable",
 	"backend_recovered":   "%s: backend reachable again",
 	"edge_unreachable":    "%s: not reachable from outside",
+	"tunnel_down":         "%s: tunnel down",
+	"tunnel_recovered":    "%s: tunnel connected again",
 }
 
 // backendNoLongerChecked marks the details of a backend_recovered event that
@@ -213,7 +215,7 @@ func IsFailure(ev notifier.Event) bool {
 	switch action {
 	case "caddy_state":
 		return ev.Details == proxyStopped
-	case "failover", "failover_all_down", "drifted", "drift_detected", "cert_ca_unreachable", "cert_rate_limited", "backend_down", "edge_unreachable":
+	case "failover", "failover_all_down", "drifted", "drift_detected", "cert_ca_unreachable", "cert_rate_limited", "backend_down", "edge_unreachable", "tunnel_down":
 		return true
 	}
 	return strings.HasSuffix(action, "_failed")

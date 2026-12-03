@@ -59,9 +59,11 @@ type Sink interface {
 // operator who is not looking at the dashboard needs to hear about. So are
 // the built-in proxy stopping (caddy_state, only written for built-in
 // agents) and a backend that stays unreachable (backend_down, written after
-// a minute, not on every blip).
+// a minute, not on every blip), and the tunnel of a tunnel edge going down
+// and coming back (tunnel_down/tunnel_recovered, also after a minute).
 var DefaultEvents = []string{
 	"status_change", "caddy_state", "backend_down", "backend_recovered", "edge_unreachable",
+	"tunnel_down", "tunnel_recovered",
 	"failover", "failover_all_down", "upgrade_failed",
 	"cert_issued", "renewed", "renew_failed", "issue_failed",
 	"cert_rate_limited", "cert_ca_unreachable",

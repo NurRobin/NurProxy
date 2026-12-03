@@ -37,12 +37,19 @@ const (
 	DomainStatusDegraded DomainStatus = "degraded"
 )
 
-// DNSMode indicates whether DNS records are static or use dynamic DNS.
+// DNSMode is how an agent is anchored in DNS: an A/AAAA record that stays as
+// created (static) or follows the agent's address (ddns), or no anchor at all
+// because the agent's domains point at its tunnel (tunnel, REQ-766).
 type DNSMode string
 
 const (
 	DNSModeStatic DNSMode = "static"
 	DNSModeDDNS   DNSMode = "ddns"
+	// DNSModeTunnel: the agent is a tunnel edge. It has no anchor records;
+	// its domains are CNAMEs on the tunnel's target (models.AgentTunnel).
+	// Only set through the agent tunnel endpoints, which create the
+	// agent_tunnels row in the same step.
+	DNSModeTunnel DNSMode = "tunnel"
 )
 
 // SSLMode controls how TLS certificates are managed.
