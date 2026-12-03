@@ -135,7 +135,9 @@ func TestRunHTTP(t *testing.T) {
 	}{
 		{"answered", probeHandler(answer), nonce, models.ReachReachable, models.ReachCauseOK},
 		{"router page", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "<html>login</html>") }), nonce, models.ReachUnreachable, models.ReachCauseForeign},
-		{"echoes the nonce", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, strings.TrimPrefix(r.URL.Path, models.ReachProbePath)) }), nonce, models.ReachUnreachable, models.ReachCauseForeign},
+		{"echoes the nonce", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, strings.TrimPrefix(r.URL.Path, models.ReachProbePath))
+		}), nonce, models.ReachUnreachable, models.ReachCauseForeign},
 		{"redirect is not followed", http.RedirectHandler("http://198.51.100.7/", http.StatusFound), nonce, models.ReachUnreachable, models.ReachCauseForeign},
 		{"no probe route", probeHandler(answer), "", models.ReachUnknown, models.ReachCauseIdentityUnknown},
 	}
