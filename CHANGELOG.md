@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrade notes
 
 - **Take a backup before upgrading** (`nurproxy backup`). The orchestrator
-  runs migrations 42 to 48 on its first start. They cannot be undone: going
+  runs migrations 42 to 49 on its first start. They cannot be undone: going
   back to 0.6.0 needs the backup from before the upgrade. A 0.6.0 started on
   the migrated database finds no API key any more (they moved to a new
   table), and this release refuses to start on a database migrated by a newer
@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 46: the unused `notifiers` table is dropped.
   - 47: discovery sources get `last_result_at`.
   - 48: one-time activity log cleanup (see below).
+  - 49: `domain_error_pages` holds a domain's own error page.
 - **First-run setup always needs the setup token**, in the dashboard, for
   `POST /api/v1/auth/setup` and for `nurproxy auth setup`, also on
   `localhost`. The orchestrator prints the token in its log and writes it to
@@ -87,6 +88,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `mod_rewrite`. Only agents from this release get the page; older ones are
   listed in the settings card. New endpoints
   `GET`/`PUT /api/v1/settings/error-page`.
+- Own error page per domain (domain dialog → Advanced): it replaces the
+  global page for that domain, also when the global page is off. Same
+  limits (static HTML, 64 KiB, UTF-8); domains with the same page share one
+  file. One agent holds at most 1 MiB of distinct pages: a page that would
+  cross it is refused (409), and a domain whose page no longer fits (e.g.
+  after a move) shows the global page. Domain responses carry only size and
+  digest (`error_page`), the audit too. New endpoints
+  `GET`/`PUT`/`DELETE /api/v1/domains/{id}/error-page` (`{"html": null}`
+  removes the page).
 - **DNS provider framework.** Each provider describes its settings, the
   permissions its credentials need and what it can do (`GET
   /api/v1/providers/types`). The dashboard builds the provider form, the

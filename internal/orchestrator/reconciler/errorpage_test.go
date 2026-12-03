@@ -18,6 +18,13 @@ import (
 // returns the primary's push.
 func pushWithErrorPage(t *testing.T, setting errorpage.Setting, capable bool) goldenPublish {
 	t.Helper()
+	return pushWithErrorPageSetup(t, setting, capable, nil)
+}
+
+// pushWithErrorPageSetup is pushWithErrorPage with a setup step (e.g. domain
+// pages) that runs on the seeded database before the push.
+func pushWithErrorPageSetup(t *testing.T, setting errorpage.Setting, capable bool, setup func(*db.DB)) goldenPublish {
+	t.Helper()
 	d, err := db.Open(":memory:", goldenKey("db"))
 	if err != nil {
 		t.Fatal(err)
@@ -37,6 +44,9 @@ func pushWithErrorPage(t *testing.T, setting errorpage.Setting, capable bool) go
 	}
 	if err := d.SetSetting(errorpage.SettingKey, encoded); err != nil {
 		t.Fatal(err)
+	}
+	if setup != nil {
+		setup(d)
 	}
 	authority, err := recoveryauth.New(goldenKey("authority")[:32])
 	if err != nil {

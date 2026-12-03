@@ -36,6 +36,22 @@ type AgentPushSnapshot struct {
 	Certs map[string]models.Certificate
 	// ErrorPage is the global custom error page, nil while it is off.
 	ErrorPage *proxymodel.ErrorPage
+	// DomainErrorPages holds the own error pages of Domains and Standby, by
+	// domain id. A domain's own page replaces the global one.
+	DomainErrorPages map[int64]proxymodel.ErrorPage
+}
+
+// ErrorPageByDigest returns the global or domain page with digest.
+func (s *AgentPushSnapshot) ErrorPageByDigest(digest string) (proxymodel.ErrorPage, bool) {
+	if s.ErrorPage != nil && s.ErrorPage.Digest == digest {
+		return *s.ErrorPage, true
+	}
+	for _, p := range s.DomainErrorPages {
+		if p.Digest == digest {
+			return p, true
+		}
+	}
+	return proxymodel.ErrorPage{}, false
 }
 
 // Cert returns the stored certificate head for host, or nil.
@@ -129,6 +145,16 @@ func (d *DB) LoadAgentPushSnapshot(agentID string) (*AgentPushSnapshot, error) {
 		return nil, err
 	}
 	if snap.Certs, err = d.certHeads(keysOf(hosts)); err != nil {
+		return nil, err
+	}
+	domainIDs := make([]int64, 0, len(snap.Domains)+len(snap.Standby))
+	for i := range snap.Domains {
+		domainIDs = append(domainIDs, snap.Domains[i].ID)
+	}
+	for i := range snap.Standby {
+		domainIDs = append(domainIDs, snap.Standby[i].Domain.ID)
+	}
+	if snap.DomainErrorPages, err = d.domainErrorPagesByID(domainIDs); err != nil {
 		return nil, err
 	}
 	if snap.ErrorPage, err = d.GlobalErrorPage(); err != nil {
