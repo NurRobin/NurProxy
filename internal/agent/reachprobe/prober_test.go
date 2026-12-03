@@ -123,7 +123,7 @@ func TestProberSimulated(t *testing.T) {
 }
 
 // TestProberLoopbackDryRun: in dry-run a loopback target is really dialed on
-// the run's dial port; the answer is recognised by its digest and handed back
+// the run's dial port; the answer is recognized by its digest and handed back
 // for the orchestrator to verify.
 func TestProberLoopbackDryRun(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

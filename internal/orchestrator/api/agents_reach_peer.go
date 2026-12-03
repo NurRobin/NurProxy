@@ -44,7 +44,8 @@ func reachPeerOutside(family string, target, peer netip.Addr, dry bool) bool {
 	default:
 		return false
 	}
-	if !(dry && peer.IsLoopback()) && (!peer.IsGlobalUnicast() || peer.IsPrivate()) {
+	public := peer.IsGlobalUnicast() && !peer.IsPrivate()
+	if !public && (!dry || !peer.IsLoopback()) {
 		return false
 	}
 	if family == "v4" {

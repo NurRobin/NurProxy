@@ -156,7 +156,8 @@ func (p *Prober) checkPort(ctx context.Context, run models.ReachProbeRun, port m
 	if p.dryRun && !loopback {
 		return notDialed("dry-run: address not dialed")
 	}
-	if port.DialPort != 0 && port.DialPort != port.Port && !(p.dryRun && loopback) {
+	dryLoopback := p.dryRun && loopback
+	if port.DialPort != 0 && port.DialPort != port.Port && !dryLoopback {
 		return notDialed("another port than 80/443 only for a loopback target in dry-run")
 	}
 	check := reach.Check{

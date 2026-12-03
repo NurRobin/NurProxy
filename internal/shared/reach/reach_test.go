@@ -217,7 +217,7 @@ func TestRunTLSHandshakeFails(t *testing.T) {
 }
 
 // TestRunAnswerDigest: a peer prober knows only the answer's digest; it
-// still recognises the answer and hands the body back for the orchestrator
+// still recognizes the answer and hands the body back for the orchestrator
 // to verify, and a wrong body does not pass.
 func TestRunAnswerDigest(t *testing.T) {
 	srv := httptest.NewServer(probeHandler(answer))
