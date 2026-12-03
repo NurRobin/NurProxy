@@ -73,7 +73,7 @@ opened on the host.
 
 - The agent needs `cloudflared`. The agent Docker image ships it. On other
   installs, install it from Cloudflare
-  (<https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/>);
+  (<https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/>);
   the agent looks it up on `PATH`, or takes the path from
   `-cloudflared-binary`, `NP_CLOUDFLARED_BINARY` or `cloudflared_binary:` in
   `agent.yaml`. It checks once at start: restart the agent after installing
