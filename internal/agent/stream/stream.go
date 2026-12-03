@@ -162,7 +162,11 @@ type Client struct {
 	// ipRefresh is called for an "ip_refresh" event: the orchestrator saw
 	// this agent from another address. Nil ignores it.
 	ipRefresh func()
-	onConnect []func()
+	// reachProbe is called for a "reach_probe" event; afterRoutes after the
+	// built-in Caddy's routes were cleared and added again. Nil ignores them.
+	reachProbe  func(models.ReachProbeRequest)
+	afterRoutes func(context.Context)
+	onConnect   []func()
 
 	// live is the current connection, for the heartbeat's stream report and
 	// for DropStream.
@@ -250,6 +254,15 @@ func (c *Client) WithDetectNow(fn func()) *Client {
 // block the stream.
 func (c *Client) WithIPRefresh(fn func()) *Client {
 	c.ipRefresh = fn
+	return c
+}
+
+// WithReachProbe wires the handler of the "reach_probe" event and the hook
+// that runs after each route apply on the built-in Caddy (which clears every
+// route, the probe route included). fn must not block the stream.
+func (c *Client) WithReachProbe(fn func(models.ReachProbeRequest), afterRoutes func(context.Context)) *Client {
+	c.reachProbe = fn
+	c.afterRoutes = afterRoutes
 	return c
 }
 
@@ -691,6 +704,16 @@ func (c *Client) handleEventID(ctx context.Context, eventType, data, id string) 
 		if c.ipRefresh != nil {
 			c.ipRefresh()
 		}
+	case "reach_probe":
+		if c.reachProbe == nil {
+			return
+		}
+		var req models.ReachProbeRequest
+		if err := json.Unmarshal([]byte(data), &req); err != nil {
+			log.Printf("Stream: bad reach_probe payload")
+			return
+		}
+		c.reachProbe(req)
 	case "upgrade":
 		if c.upgrades == nil {
 			log.Printf("Stream: ignoring upgrade request (self-update not wired)")
@@ -1346,6 +1369,9 @@ func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, 
 				checksum:   rep.Checksum,
 			}
 		}
+	}
+	if c.afterRoutes != nil {
+		c.afterRoutes(ctx)
 	}
 
 	// Prune file-backed orphans before validating the desired batch. A deleted

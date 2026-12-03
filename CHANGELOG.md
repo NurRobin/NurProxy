@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrade notes
 
 - **Take a backup before upgrading** (`nurproxy backup`). The orchestrator
-  runs migrations 42 to 50 on its first start. They cannot be undone: going
+  runs migrations 42 to 51 on its first start. They cannot be undone: going
   back to 0.6.0 needs the backup from before the upgrade. A 0.6.0 started on
   the migrated database finds no API key any more (they moved to a new
   table), and this release refuses to start on a database migrated by a newer
@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 48: one-time activity log cleanup (see below).
   - 49: agents get `anchor_families` (default `both`).
   - 50: `domain_error_pages` holds a domain's own error page.
+  - 51: new table `agent_reachability` (results of the reachability check).
 - **First-run setup always needs the setup token**, in the dashboard, for
   `POST /api/v1/auth/setup` and for `nurproxy auth setup`, also on
   `localhost`. The orchestrator prints the token in its log and writes it to
@@ -71,6 +72,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Reachability check of each edge from outside: the orchestrator tries
+  every agent's reported address on 80 and 443, IPv4 and IPv6 separately,
+  after adoption, after an address change, on request and every 6 hours.
+  Each family and port is `reachable`, `unreachable` or `unknown`, with a
+  cause (carrier-grade NAT, DS-Lite, connection refused, timeout, another
+  device answering) and the point it was checked from ("orchestrator").
+  The built-in Caddy answers a one-time value under
+  `/.well-known/nurproxy-probe/` for 30 seconds; an existing nginx or
+  Apache is not touched, there the certificate of an active central-TLS
+  domain proves who answered. When the agent's heartbeat comes from a
+  private address the orchestrator sits in the same network, so a failure
+  counts as unknown and a success only as probable. The check only dials
+  the agent's own public address on 80/443 and follows no redirects; it
+  never changes a domain's status. A confirmed failure writes
+  `edge_unreachable` (in the default webhook events, at most every 6 hours
+  per agent). New endpoints `GET /api/v1/agents/{id}/reachability` and
+  `POST /api/v1/agents/{id}/reachability/check`; agents from this release
+  announce `reach_probe`, older ones are checked by TCP and TLS only. The
+  sandbox simulates outcomes with `NP_DRY_RUN_REACH=v4:down,v6:up`.
 - IPv6-only and DS-Lite edges: an agent without public IPv4 now gets an
   anchor with only AAAA instead of none. Per agent, the address families
   (`both`, `v4`, `v6`) are selectable in the dashboard, API

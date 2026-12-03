@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"reflect"
@@ -274,6 +275,25 @@ func (h *Holder) RemoveRoute(ctx context.Context, routeID string) error {
 		return c.RemoveRoute(ctx, routeID)
 	}
 	return nil
+}
+
+// ErrNoAdminAPI is returned by InsertRouteFirst when the current backend is
+// not the admin-API driven built-in Caddy.
+var ErrNoAdminAPI = errors.New("the current proxy backend has no admin API")
+
+// InsertRouteFirst puts a route in front of all others on the built-in
+// Caddy. Unlike AddRoute it fails with ErrNoAdminAPI on any other backend,
+// so a caller can tell that no route went live.
+func (h *Holder) InsertRouteFirst(ctx context.Context, route json.RawMessage) error {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	c, ok := h.current.(interface {
+		InsertRouteFirst(ctx context.Context, route json.RawMessage) error
+	})
+	if !ok || h.mode == "existing" {
+		return ErrNoAdminAPI
+	}
+	return c.InsertRouteFirst(ctx, route)
 }
 
 // GetConfig forwards to the current backend's admin-API primitive. A backend

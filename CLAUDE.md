@@ -82,6 +82,12 @@ NP_DRY_RUN=true NP_DRY_RUN_PUBLIC_IP_FILE=/tmp/ip ./nurproxy-agent ...
 NP_AGENT_FEATURES_DISABLE=desired_revision ./nurproxy-agent ...
                                            # act as an agent that predates a feature
                                            # (here: gets a push every cycle)
+NP_DRY_RUN=true NP_DRY_RUN_REACH=v4:down,v6:up ./nurproxy-agent ...
+                                           # reachability check (REQ-769): the dry orchestrator
+                                           # dials no address outside loopback and takes this
+                                           # simulated outcome per family (up, down, refused,
+                                           # timeout, foreign); a reported 127.0.0.1 is really
+                                           # dialed on the agent's -caddy-http/https-port
 ```
 Provider setup (validate + list-zones) is mocked too, so a Cloudflare provider
 created with a dummy token works end-to-end.

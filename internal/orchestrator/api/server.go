@@ -159,6 +159,8 @@ type Server struct {
 	// adoptionWaits wakes an agent's status long-poll when it is adopted,
 	// rejected or deleted.
 	adoptionWaits adoptionWaker
+	// reach schedules the reachability checks (agents_reach.go).
+	reach reachRunner
 }
 
 // lifetimeContext is the server's lifetime context (set by StartUpgradeLoop).
@@ -390,6 +392,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}/safe-auto-repair", s.requireAuth(s.handleSetSafeAutoRepair))
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/proxy/restart", s.requireAuth(s.handleRestartAgentProxy))
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/detect", s.requireAuth(s.handleAgentDetectNow))
+	s.mux.HandleFunc("GET /api/v1/agents/{id}/reachability", s.requireAuth(s.handleGetAgentReachability))
+	s.mux.HandleFunc("POST /api/v1/agents/{id}/reachability/check", s.requireAuth(s.handleCheckAgentReachability))
+	s.mux.HandleFunc("POST /api/v1/agents/{id}/reach/ready", s.requireAgentAuth(s.handleAgentReachReady))
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/upgrade", s.requireAuth(s.handleUpgradeAgent))
 	s.mux.HandleFunc("GET /api/v1/agents/{id}/upgrades", s.requireAuth(s.handleListAgentUpgrades))
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}/auto-upgrade", s.requireAuth(s.handleSetAutoUpgrade))

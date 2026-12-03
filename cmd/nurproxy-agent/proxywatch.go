@@ -11,6 +11,7 @@ import (
 
 	"github.com/NurRobin/NurProxy/internal/agent/backendprobe"
 	"github.com/NurRobin/NurProxy/internal/agent/caddy"
+	agentconfig "github.com/NurRobin/NurProxy/internal/agent/config"
 )
 
 // supervisedCaddy is the bundled Caddy as the proxy supervisor sees it: a
@@ -122,4 +123,17 @@ func beatInterval(dryRun bool) time.Duration {
 		}
 	}
 	return heartbeatInterval
+}
+
+// caddyPorts returns the ports the built-in Caddy listens on (80/443 unless
+// configured otherwise), for the reachability probe's ready message.
+func caddyPorts(cfg *agentconfig.Config) (int, int) {
+	httpPort, httpsPort := cfg.CaddyHTTPPort, cfg.CaddyHTTPSPort
+	if httpPort == 0 {
+		httpPort = caddy.DefaultHTTPPort
+	}
+	if httpsPort == 0 {
+		httpsPort = caddy.DefaultHTTPSPort
+	}
+	return httpPort, httpsPort
 }

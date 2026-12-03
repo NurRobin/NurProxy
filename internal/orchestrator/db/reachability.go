@@ -1,0 +1,87 @@
+package db
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/NurRobin/NurProxy/internal/shared/models"
+)
+
+// ReplaceAgentReachability stores the result of one complete check of an
+// agent from one vantage point: the rows of that vantage are replaced, so a
+// family the agent no longer reports disappears with the next check. Rows of
+// a deleted agent are dropped by the foreign key; a check that finishes after
+// the delete stores nothing.
+func (d *DB) ReplaceAgentReachability(agentID, vantage string, rows []models.AgentReachability) error {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return fmt.Errorf("storing reachability: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var exists int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM agents WHERE id = ?`, agentID).Scan(&exists); err != nil {
+		return fmt.Errorf("storing reachability: %w", err)
+	}
+	if exists == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(`DELETE FROM agent_reachability WHERE agent_id = ? AND vantage = ?`, agentID, vantage); err != nil {
+		return fmt.Errorf("storing reachability: %w", err)
+	}
+	for _, r := range rows {
+		if _, err := tx.Exec(`
+			INSERT INTO agent_reachability (agent_id, family, port, state, cause, vantage, detail, checked_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			agentID, r.Family, r.Port, string(r.State), r.Cause, vantage, r.Detail,
+			r.CheckedAt.UTC().Format(time.DateTime)); err != nil {
+			return fmt.Errorf("storing reachability %s/%d: %w", r.Family, r.Port, err)
+		}
+	}
+	return tx.Commit()
+}
+
+// ListAgentReachability returns the stored checks of an agent, ordered by
+// vantage, family and port.
+func (d *DB) ListAgentReachability(agentID string) ([]models.AgentReachability, error) {
+	rows, err := d.read.Query(`
+		SELECT agent_id, family, port, state, cause, vantage, detail, checked_at
+		FROM agent_reachability WHERE agent_id = ?
+		ORDER BY vantage, family, port`, agentID)
+	if err != nil {
+		return nil, fmt.Errorf("listing reachability: %w", err)
+	}
+	defer rows.Close()
+	out := []models.AgentReachability{}
+	for rows.Next() {
+		var r models.AgentReachability
+		var state, checkedAt string
+		if err := rows.Scan(&r.AgentID, &r.Family, &r.Port, &state, &r.Cause, &r.Vantage, &r.Detail, &checkedAt); err != nil {
+			return nil, fmt.Errorf("scanning reachability: %w", err)
+		}
+		r.State = models.ReachState(state)
+		r.CheckedAt, _ = time.Parse(time.DateTime, checkedAt)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// LastReachabilityChecks returns, per agent, when it was last checked from
+// vantage. Agents never checked are missing.
+func (d *DB) LastReachabilityChecks(vantage string) (map[string]time.Time, error) {
+	rows, err := d.read.Query(`
+		SELECT agent_id, MAX(checked_at) FROM agent_reachability
+		WHERE vantage = ? GROUP BY agent_id`, vantage)
+	if err != nil {
+		return nil, fmt.Errorf("listing reachability checks: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var id, at string
+		if err := rows.Scan(&id, &at); err != nil {
+			return nil, fmt.Errorf("scanning reachability check: %w", err)
+		}
+		out[id], _ = time.Parse(time.DateTime, at)
+	}
+	return out, rows.Err()
+}
