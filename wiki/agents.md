@@ -56,6 +56,30 @@ short request per port and no redirects, at most two checks at once and six per
 minute. To keep an agent out of this, set `no_reach_prober: true` in
 `agent.yaml` (or `NP_NO_REACH_PROBER=true`) and restart it.
 
+### Check through an external service
+
+**Check from outside via check-host.net** in the same section asks a public
+check service to open a TCP connection to the agent's public address on 80
+and 443. It only runs when you press the button and confirm; nothing runs it
+on a schedule. The service sees the edge's public IP and the two ports, and
+nothing else: no names, no domains. The orchestrator sends the request, not
+your browser, and only for an address that is public (no private or CGNAT
+address).
+
+- check-host.net checks **IPv4 only**. The IPv6 address is not sent; its rows
+  say "does not check IPv6".
+- It is a plain TCP check: "open" means something accepted the connection,
+  not that NurProxy answered. A success from outside still counts in full, so
+  it outweighs a hairpin result from the orchestrator.
+- An unreachable verdict needs at least two of the service's nodes to fail
+  with none connecting; otherwise the row stays unknown.
+- One check per agent per minute and ten per ten minutes overall. The result
+  stays until the next external check; it is dropped when the agent's
+  address changes, and the regular checks leave it alone.
+- `NP_REACH_EXTERNAL=false` on the orchestrator removes the button and the
+  endpoint (`POST /api/v1/agents/{id}/reachability/external`). A dry-run
+  orchestrator simulates the result and never calls the service.
+
 ## Health and errors
 
 An agent reports its own health on every heartbeat. If something is wrong but the
