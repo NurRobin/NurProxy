@@ -66,6 +66,8 @@ var (
 	proxyTestCmd   = flag.String("proxy-test-cmd", "", "Override proxy config-test command")
 	proxyLogPaths  = flag.String("proxy-log-paths", "", "Comma-separated proxy log paths to surface")
 	proxyService   = flag.String("proxy-service", "", "Service unit (systemd/openrc/launchd) for reloads")
+
+	cloudflaredBinary = flag.String("cloudflared-binary", "", "cloudflared executable for a Cloudflare tunnel edge (default: cloudflared on PATH)")
 )
 
 func main() {
@@ -119,24 +121,25 @@ func main() {
 
 	// Load config with priority: flags > env > config file > defaults.
 	cfg, err := agentconfig.Load(agentconfig.Flags{
-		Orchestrator:    *orchestratorURL,
-		FQDN:            *fqdn,
-		DataDir:         *dataDir,
-		APIPort:         *apiPort,
-		APIBind:         *apiBind,
-		CaddyPort:       *caddyAdminPort,
-		CaddyHTTPPort:   *caddyHTTPPort,
-		CaddyHTTPSPort:  *caddyHTTPSPort,
-		CaddyListenHost: *caddyListenHost,
-		ProxyMode:       *proxyMode,
-		ProxyType:       *proxyType,
-		ProxyBinary:     *proxyBinary,
-		ProxyConfigDir:  *proxyConfigDir,
-		ProxyReloadCmd:  *proxyReloadCmd,
-		ProxyTestCmd:    *proxyTestCmd,
-		ProxyLogPaths:   *proxyLogPaths,
-		ProxyService:    *proxyService,
-		DryRun:          *dryRun,
+		Orchestrator:      *orchestratorURL,
+		FQDN:              *fqdn,
+		DataDir:           *dataDir,
+		APIPort:           *apiPort,
+		APIBind:           *apiBind,
+		CaddyPort:         *caddyAdminPort,
+		CaddyHTTPPort:     *caddyHTTPPort,
+		CaddyHTTPSPort:    *caddyHTTPSPort,
+		CaddyListenHost:   *caddyListenHost,
+		ProxyMode:         *proxyMode,
+		ProxyType:         *proxyType,
+		ProxyBinary:       *proxyBinary,
+		ProxyConfigDir:    *proxyConfigDir,
+		ProxyReloadCmd:    *proxyReloadCmd,
+		ProxyTestCmd:      *proxyTestCmd,
+		ProxyLogPaths:     *proxyLogPaths,
+		ProxyService:      *proxyService,
+		CloudflaredBinary: *cloudflaredBinary,
+		DryRun:            *dryRun,
 	})
 	if err != nil {
 		log.Fatalf("Configuration error: %v", err)

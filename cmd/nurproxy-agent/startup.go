@@ -30,6 +30,7 @@ import (
 	"github.com/NurRobin/NurProxy/internal/agent/runtimeenv"
 	"github.com/NurRobin/NurProxy/internal/agent/selfupdate"
 	"github.com/NurRobin/NurProxy/internal/agent/stream"
+	"github.com/NurRobin/NurProxy/internal/agent/tunnel"
 	"github.com/NurRobin/NurProxy/internal/shared/auth"
 	"github.com/NurRobin/NurProxy/internal/shared/crypto"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
@@ -58,6 +59,9 @@ type agentRun struct {
 	state     *offline.Store
 	stored    *offline.State
 	tracker   *offline.Tracker
+	// tunnelStore keeps the tunnel assignment for an offline start; nil
+	// without an at-rest key.
+	tunnelStore *offline.TunnelStore
 
 	hs              *health.State
 	existingMode    bool
@@ -80,6 +84,7 @@ type agentRun struct {
 	hb                  *ddns.Heartbeat
 	prober              *backendprobe.Prober
 	supervisor          *proxywatch.Supervisor
+	tunnel              *tunnel.Manager
 
 	revokeOnce sync.Once
 	// onlineMu orders startOnline (from the background adoption after an
@@ -250,6 +255,12 @@ func (a *agentRun) openCertStore() {
 		return
 	}
 	a.state = state
+	tunnelStore, err := offline.NewTunnelStore(cfg.DataDir, a.certKey, a.mgr.AgentID(), cfg.OrchestratorURL)
+	if err != nil {
+		log.Printf("WARNING: the tunnel assignment cannot be kept for an offline start: %v", err)
+		return
+	}
+	a.tunnelStore = tunnelStore
 }
 
 // loadStoredState reads the last applied state for an offline start. Any
@@ -722,6 +733,27 @@ func (a *agentRun) wire(ctx context.Context) {
 	}
 	hb.SetProxyRetryFn(a.supervisor.Status)
 	streamClient.WithProxyRestart(a.supervisor.RestartNow)
+
+	// Tunnel edge: run the connector the orchestrator assigns over the stream
+	// and report it each beat. The feature is announced only when this agent
+	// can run cloudflared (or simulates it in dry-run).
+	if !disabled[models.AgentFeatureTunnelCloudflared] {
+		var store tunnel.Store
+		if offlineStart && a.tunnelStore != nil {
+			store = a.tunnelStore
+		}
+		runner, ok := tunnelRunner(cfg)
+		a.tunnel = tunnel.NewManager(runner, store)
+		if cfg.DryRun {
+			a.tunnel.PollInterval, a.tunnel.FirstBackoff, a.tunnel.MaxBackoff, a.tunnel.StartGrace = dryRunTunnelPoll, dryRunTunnelBackoff, dryRunTunnelMaxBackoff, dryRunTunnelGrace
+		}
+		a.tunnel.OnChange = hb.Kick
+		streamClient.WithTunnel(a.tunnel.Assign)
+		hb.SetTunnelFn(a.tunnel.Report)
+		if ok {
+			features = append(features, models.AgentFeatureTunnelCloudflared)
+		}
+	}
 	hb.SetFeatures(withoutFeatures(features, disabled)...)
 
 	// After a reconnect the orchestrator learns the agent's state and current
@@ -778,6 +810,27 @@ func (a *agentRun) startLocal(ctx context.Context) {
 	go a.prober.Run(ctx, probeInterval(a.cfg.DryRun))
 	go a.supervisor.Run(ctx)
 	go a.tracker.Run(ctx, offlineWarnCheck)
+	if a.tunnel != nil {
+		a.restoreTunnel()
+		go a.tunnel.Run(ctx)
+	}
+}
+
+// restoreTunnel starts the stored tunnel connector, so a tunnel edge serves
+// again after a restart before the orchestrator is reached. The
+// orchestrator's assignment on the next stream replaces or withdraws it.
+func (a *agentRun) restoreTunnel() {
+	if a.tunnelStore == nil || disabledFeatures(os.Getenv("NP_AGENT_FEATURES_DISABLE"))[models.AgentFeatureOfflineStart] {
+		return
+	}
+	st, err := a.tunnelStore.LoadTunnel()
+	switch {
+	case err == nil:
+		a.tunnel.Restore(st.Assignment)
+	case errors.Is(err, offline.ErrNoState):
+	default:
+		log.Printf("WARNING: ignoring the stored tunnel assignment %s: %v; waiting for the orchestrator", a.tunnelStore.Path(), err)
+	}
 }
 
 // startOnline starts everything that talks to the orchestrator: the
@@ -862,6 +915,11 @@ func (a *agentRun) revoke(ctx context.Context) {
 			log.Printf("Orchestrator reports this agent as not adopted: deleting the stored state (the host proxy's files stay as they are)")
 		}
 		a.streamClient.Revoke(ctx, builtin)
+		if a.tunnel != nil {
+			a.tunnel.Revoke()
+		} else if a.tunnelStore != nil {
+			_ = a.tunnelStore.RemoveTunnel()
+		}
 	})
 }
 
@@ -886,6 +944,9 @@ func (a *agentRun) shutdown() {
 		if err := a.apiServer.Stop(shutdownCtx); err != nil {
 			log.Printf("API server shutdown error: %v", err)
 		}
+	}
+	if a.tunnel != nil {
+		a.tunnel.Shutdown(5 * time.Second)
 	}
 	if a.caddyProc != nil {
 		if err := a.caddyProc.Stop(); err != nil {
