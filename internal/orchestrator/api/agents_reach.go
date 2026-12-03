@@ -194,6 +194,19 @@ func (s *Server) reachRunning(agentID string) bool {
 	return s.reach.running[agentID] || !s.reach.due[agentID].IsZero()
 }
 
+// reachSoon is how close a due check must be to count as "checking" for the
+// dashboard. The confirmation check after a failure is minutes away; until
+// then the result stands and nothing is shown as running.
+const reachSoon = 30 * time.Second
+
+// reachChecking reports whether a check of the agent runs or starts soon.
+func (s *Server) reachChecking(agentID string) bool {
+	s.reach.mu.Lock()
+	defer s.reach.mu.Unlock()
+	due := s.reach.due[agentID]
+	return s.reach.running[agentID] || (!due.IsZero() && time.Until(due) <= reachSoon)
+}
+
 // randomHex returns n random bytes as hex.
 func randomHex(n int) string {
 	b := make([]byte, n)
@@ -468,7 +481,7 @@ func (s *Server) alertReach(agent *models.Agent, rows []models.AgentReachability
 // reachabilityResponse is the answer of GET /api/v1/agents/{id}/reachability.
 type reachabilityResponse struct {
 	AgentID string `json:"agent_id"`
-	// Checking is set while a check is due or running.
+	// Checking is set while a check runs or starts within reachSoon.
 	Checking bool                       `json:"checking"`
 	Results  []models.AgentReachability `json:"results"`
 	// Hairpin is set when the agent's heartbeat comes from a private
@@ -491,7 +504,7 @@ func (s *Server) handleGetAgentReachability(w http.ResponseWriter, r *http.Reque
 	s.reach.mu.Lock()
 	hairpin := !s.reachDryRun() && s.reach.privatePeer[id]
 	s.reach.mu.Unlock()
-	writeJSON(w, http.StatusOK, reachabilityResponse{AgentID: id, Checking: s.reachRunning(id), Results: rows, Hairpin: hairpin})
+	writeJSON(w, http.StatusOK, reachabilityResponse{AgentID: id, Checking: s.reachChecking(id), Results: rows, Hairpin: hairpin})
 }
 
 // POST /api/v1/agents/{id}/reachability/check
