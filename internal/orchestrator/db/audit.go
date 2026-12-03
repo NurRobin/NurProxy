@@ -337,6 +337,11 @@ func (d *DB) resolveAuditEntity(k auditEntityKey) auditEntityName {
 		// Update details list the changed fields, so only create and delete
 		// carry the bare name.
 		return auditEntityName{name: d.lastAuditDetail(k, "create", "delete"), gone: true}
+	case "tunnel_provider":
+		if v, ok := one("SELECT name FROM tunnel_providers WHERE id = ?", k.id); ok {
+			return auditEntityName{name: v}
+		}
+		return auditEntityName{name: d.lastAuditDetail(k, "create", "delete"), gone: true}
 	case "zone":
 		if v, ok := one("SELECT name FROM zones WHERE id = ?", k.id); ok {
 			return auditEntityName{name: v}
