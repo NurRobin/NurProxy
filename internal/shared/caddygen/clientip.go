@@ -16,6 +16,10 @@ import (
 // and sends the TCP peer as X-Real-IP and rate-limit key. Only Caddy's own
 // access log (client_ip) and its X-Forwarded-For passthrough follow the server
 // setting for every host, and both only for a peer in the trusted ranges.
+// Routes of different sources on one server share the union of their trusted
+// proxies: next to a tunnel route, a Cloudflare route also believes the
+// header from loopback. An agent serves one source in practice (a tunnel edge
+// or an edge with proxied domains), and nginx and Apache trust per vhost.
 type ServerClientIP struct {
 	TrustedProxies  *TrustedProxies `json:"trusted_proxies,omitempty"`
 	ClientIPHeaders []string        `json:"client_ip_headers,omitempty"`
