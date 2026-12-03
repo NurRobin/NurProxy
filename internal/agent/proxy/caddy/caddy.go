@@ -39,6 +39,11 @@ const backendName = "caddy"
 // build, rather than assuming it (§8 module probing).
 const rateLimitModule = "http.handlers.rate_limit"
 
+// clientIPMatcherModule is the client_ip request matcher. It came with Caddy
+// 2.7 together with the server's client_ip_headers; an older Caddy rejects
+// routes that match on client_ip.
+const clientIPMatcherModule = "http.matchers.client_ip"
+
 func init() {
 	proxy.Register(backendName, func(cfg proxy.Config) (proxy.Proxy, error) {
 		b := New(agentcaddy.NewClient(cfg.AdminPort))
@@ -136,6 +141,7 @@ func (b *Backend) Detect(ctx context.Context) (bool, error) {
 // true — the dashboard greys it out and the renderer drops it with an audited
 // warning rather than emitting config the binary can't load.
 func (b *Backend) Capabilities() proxy.Capabilities {
+	mods := b.probeModules()
 	return proxy.Capabilities{
 		ReverseProxy:  true,
 		WebSocket:     true,
@@ -144,7 +150,7 @@ func (b *Backend) Capabilities() proxy.Capabilities {
 		PathRewrite:   true,
 		BasicAuth:     true,
 		IPFilter:      true,
-		RateLimit:     b.hasRateLimitModule(),
+		RateLimit:     moduleListHas(mods, rateLimitModule),
 		CentralTLS:    true,
 		// The built-in Caddy has no access log configured at all, so "off" is
 		// what every route already gets. Its error log is process-wide and has
@@ -153,21 +159,23 @@ func (b *Backend) Capabilities() proxy.Capabilities {
 		ErrorLogLevel: false,
 		PathRoutes:    true,
 		ErrorPage:     b.errorPageDir != "",
+		// The in-memory Caddy of a dry-run agent stands for a current Caddy.
+		ClientIPHeader: b.client.IsMock() || moduleListHas(mods, clientIPMatcherModule),
 	}
 }
 
-// hasRateLimitModule probes whether the caddy-ratelimit module is compiled into
-// the live binary. It tolerates the absence of a prober or any probe error by
-// reporting false (no rate-limit support advertised).
-func (b *Backend) hasRateLimitModule() bool {
+// probeModules returns the module IDs compiled into the live binary. It
+// tolerates the absence of a prober or any probe error by returning nil, so no
+// optional module is advertised.
+func (b *Backend) probeModules() []string {
 	if b.listModules == nil {
-		return false
+		return nil
 	}
 	mods, err := b.listModules(context.Background())
 	if err != nil {
-		return false
+		return nil
 	}
-	return moduleListHas(mods, rateLimitModule)
+	return mods
 }
 
 // moduleListHas reports whether want is present in the module ID list. It is a
@@ -606,6 +614,32 @@ func (b *Backend) EnsureServerTLS(ctx context.Context, intents []proxy.TLSIntent
 		slog.Int("provided_certs", len(strategy.LoadFiles)),
 		slog.Bool("automatic_https_disabled", strategy.AutomaticHTTPS.Disable),
 		slog.Int("automatic_https_skip", len(strategy.AutomaticHTTPS.Skip)))
+	return nil
+}
+
+// EnsureServerClientIP sets srv0's client address settings from the pushed
+// routes (caddygen.GenerateServerClientIP): Caddy reads trusted_proxies and
+// client_ip_headers per server, so the routes with ClientIP decide them for
+// the whole server. Without such routes both keys are removed. It implements
+// proxy.ServerClientIPConfigurer.
+func (b *Backend) EnsureServerClientIP(ctx context.Context, routes []proxymodel.Route) error {
+	if err := b.client.EnsureServer(ctx); err != nil {
+		return fmt.Errorf("ensuring server before client ip settings: %w", err)
+	}
+	cfg := caddygen.GenerateServerClientIP(routes)
+	var trusted, headers json.RawMessage
+	if !cfg.IsZero() {
+		var err error
+		if trusted, err = json.Marshal(cfg.TrustedProxies); err != nil {
+			return fmt.Errorf("marshaling trusted_proxies: %w", err)
+		}
+		if headers, err = json.Marshal(cfg.ClientIPHeaders); err != nil {
+			return fmt.Errorf("marshaling client_ip_headers: %w", err)
+		}
+	}
+	if err := b.client.ApplyClientIP(ctx, trusted, headers); err != nil {
+		return fmt.Errorf("applying caddy client ip settings: %w", err)
+	}
 	return nil
 }
 

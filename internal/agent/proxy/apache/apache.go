@@ -184,6 +184,9 @@ func (b *Backend) Capabilities() proxy.Capabilities {
 		// such header values and the orchestrator checks them on save.
 		HeaderConfigVars: true,
 		ErrorPage:        true,
+		// Rendered inside <IfModule remoteip_module>, so httpd accepts it
+		// with or without the module; Render warns when it is not loaded.
+		ClientIPHeader: true,
 	}
 }
 
@@ -226,6 +229,12 @@ func (b *Backend) Render(ctx context.Context, route proxymodel.Route) (proxy.Art
 				slog.String("host", route.Host), slog.Any("err", err))
 		}
 		in.ErrorPagePath = pagePath
+	}
+
+	// The route's directives sit in <IfModule remoteip_module>, so httpd
+	// accepts them either way; without the module the renderer warns.
+	if route.ClientIP.Active() {
+		in.RemoteIPMissing = remoteIPMissing(filepath.Dir(b.layout.Available))
 	}
 
 	res, err := apachegen.Render(in)

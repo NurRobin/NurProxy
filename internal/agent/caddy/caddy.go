@@ -283,6 +283,14 @@ func (c *Client) UseAdmin(adminPort int) {
 	c.mock = false
 }
 
+// IsMock reports whether the client records config in memory instead of
+// driving a Caddy admin API.
+func (c *Client) IsMock() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.mock
+}
+
 // SetMock enables or disables mock mode.
 func (c *Client) SetMock(mock bool) {
 	c.mu.Lock()
@@ -482,6 +490,55 @@ func (c *Client) ApplyTLS(ctx context.Context, loadFiles json.RawMessage, automa
 		return fmt.Errorf("creating apps with tls: %w", err)
 	}
 	return nil
+}
+
+// ApplyClientIP sets srv0's trusted_proxies and client_ip_headers, which
+// resolve the client_ip routes with ClientIP match and forward. An empty value
+// removes the key, so a server without such routes looks as it did before.
+// srv0 must exist (EnsureServer runs first).
+func (c *Client) ApplyClientIP(ctx context.Context, trustedProxies, clientIPHeaders json.RawMessage) error {
+	keys := []struct {
+		name  string
+		value json.RawMessage
+	}{{"trusted_proxies", trustedProxies}, {"client_ip_headers", clientIPHeaders}}
+	c.mu.Lock()
+	if c.mock {
+		for _, k := range keys {
+			if isEmptyJSON(k.value) {
+				delete(c.mockConfig, k.name)
+			} else {
+				c.mockConfig[k.name] = k.value
+			}
+		}
+		c.mu.Unlock()
+		return nil
+	}
+	c.mu.Unlock()
+
+	for _, k := range keys {
+		path := "/config/apps/http/servers/srv0/" + k.name
+		if !isEmptyJSON(k.value) {
+			if err := c.setKey(ctx, path, k.value); err != nil {
+				return fmt.Errorf("setting %s: %w", k.name, err)
+			}
+			continue
+		}
+		// GET answers null for a key that is not set; DELETE would fail.
+		body, err := c.doRequest(ctx, http.MethodGet, path, nil)
+		if err != nil || isEmptyJSON(body) {
+			continue
+		}
+		if _, err := c.doRequest(ctx, http.MethodDelete, path, nil); err != nil {
+			return fmt.Errorf("removing %s: %w", k.name, err)
+		}
+	}
+	return nil
+}
+
+// isEmptyJSON reports whether raw is absent or JSON null.
+func isEmptyJSON(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s == "" || s == "null"
 }
 
 // AddRoute adds a route to the Caddy configuration.
