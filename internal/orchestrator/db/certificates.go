@@ -26,7 +26,11 @@ var ErrDomainDeleting = errors.New("domain is missing or being deleted")
 // (UNIQUE(host)); re-issuance overwrites in place and bumps updated_at.
 func (d *DB) UpsertCertificate(c *models.Certificate) error {
 	defer d.flushCritical("certificate")
-	return d.upsertCertificate(d.sql, c)
+	if err := d.upsertCertificate(d.sql, c); err != nil {
+		return err
+	}
+	d.certChanged(c.Host)
+	return nil
 }
 
 // ReplaceCertificateIfUnchanged writes c only while the host's stored cert_pem
@@ -56,6 +60,7 @@ func (d *DB) ReplaceCertificateIfUnchanged(c *models.Certificate, prior string) 
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("committing certificate replace: %w", err)
 	}
+	d.certChanged(c.Host)
 	return true, nil
 }
 
@@ -86,6 +91,7 @@ func (d *DB) ImportCertificateForDomain(domainID int64, c *models.Certificate) e
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("committing certificate import: %w", err)
 	}
+	d.certChanged(c.Host)
 	return nil
 }
 
@@ -237,6 +243,7 @@ func (d *DB) DeleteCertificate(host string) error {
 	if n == 0 {
 		return fmt.Errorf("certificate not found: %s", host)
 	}
+	d.certChanged(host)
 	return nil
 }
 
@@ -264,6 +271,9 @@ func (d *DB) DeleteWildcardCertIfUnused(host, zoneID string) (bool, error) {
 	n, err := res.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("deleting unused wildcard certificate %s: %w", host, err)
+	}
+	if n > 0 {
+		d.certChanged(host)
 	}
 	return n > 0, nil
 }
@@ -338,14 +348,17 @@ func (d *DB) RecordCertFailure(host, msg string, at time.Time) error {
 	if err != nil {
 		return fmt.Errorf("recording cert failure for %q: %w", host, err)
 	}
+	d.certChanged(host)
 	return nil
 }
 
 // ClearCertStatus forgets the host's last failure and adoption origin after a
 // certificate was issued for it. Missing rows are a no-op.
 func (d *DB) ClearCertStatus(host string) error {
-	if _, err := d.sql.Exec("DELETE FROM cert_status WHERE host = ?", host); err != nil {
+	if res, err := d.sql.Exec("DELETE FROM cert_status WHERE host = ?", host); err != nil {
 		return fmt.Errorf("clearing cert status for %q: %w", host, err)
+	} else if rowsChanged(res) {
+		d.certChanged(host)
 	}
 	return nil
 }
@@ -367,6 +380,7 @@ func (d *DB) SetCertOrigin(host, adoptedFrom string) error {
 	if err != nil {
 		return fmt.Errorf("recording cert origin for %q: %w", host, err)
 	}
+	d.certChanged(host)
 	return nil
 }
 
@@ -445,6 +459,7 @@ func (d *DB) SetCertKeepImported(host string, keep bool) error {
 		return fmt.Errorf("updating keep flag for %q: %w", host, err)
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
+		d.certChanged(host)
 		return nil
 	}
 	var source string
