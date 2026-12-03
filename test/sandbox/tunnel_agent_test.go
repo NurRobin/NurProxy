@@ -318,6 +318,40 @@ func TestSandboxTunnelAgent(t *testing.T) {
 	if strings.Contains(edge.logTail(1<<22), sandboxConnectorToken) {
 		t.Fatal("connector token in the agent log")
 	}
+
+	// Deleted while the agent was down: after its restart it runs the stored
+	// connector only until the orchestrator answers that it is not adopted,
+	// then stops it and deletes the stored assignment.
+	reassigned := time.Now()
+	gate.send(&models.TunnelAssignment{Type: "cloudflare", TunnelID: "tun-sandbox", Token: sandboxConnectorToken})
+	gate.waitTunnel(t, "reassigned", reassigned, func(r *models.TunnelReport) bool {
+		return r != nil && r.State == models.TunnelConnectorConnected
+	})
+	waitFor(t, 10*time.Second, func() bool { _, err := os.Stat(tunnelFile(dataDir)); return err == nil })
+	edge.terminate(10 * time.Second)
+	gate.send(nil)
+	stack.api.del("/api/v1/agents/" + edgeID + "?cascade=true")
+	waitFor(t, 60*time.Second, func() bool {
+		var list []struct {
+			ID string `json:"id"`
+		}
+		stack.api.get("/api/v1/agents", &list)
+		for _, a := range list {
+			if a.ID == edgeID {
+				return false
+			}
+		}
+		return true
+	})
+	edge = startProcess(t, bin.agent, args, "NP_DRY_RUN_HEARTBEAT_INTERVAL=1s")
+	t.Cleanup(edge.stop)
+	waitFor(t, 30*time.Second, func() bool {
+		_, err := os.Stat(tunnelFile(dataDir))
+		return os.IsNotExist(err)
+	})
+	waitFor(t, 10*time.Second, func() bool {
+		return strings.Contains(edge.logTail(1<<20), "Tunnel: assignment withdrawn")
+	})
 }
 
 // TestSandboxTunnelAgentDown: NP_DRY_RUN_TUNNEL_FAIL=down runs a connector

@@ -104,6 +104,9 @@ func runAgent(ctx context.Context, cfg *agentconfig.Config, own ownLogs) {
 	a.loadStoredState()
 
 	if a.stored == nil {
+		// A stored tunnel without a stored state: an agent the orchestrator
+		// answers as pending (deleted or rejected) must not keep it either.
+		a.mgr.OnPending(a.dropStoredTunnel)
 		a.register(ctx)
 		if err := a.mgr.WaitForAdoption(ctx); err != nil {
 			if ctx.Err() != nil {
@@ -917,10 +920,26 @@ func (a *agentRun) revoke(ctx context.Context) {
 		a.streamClient.Revoke(ctx, builtin)
 		if a.tunnel != nil {
 			a.tunnel.Revoke()
-		} else if a.tunnelStore != nil {
-			_ = a.tunnelStore.RemoveTunnel()
+		} else {
+			a.dropStoredTunnel()
 		}
 	})
+}
+
+// dropStoredTunnel deletes a stored tunnel assignment, once the orchestrator
+// answered that this agent is not adopted.
+func (a *agentRun) dropStoredTunnel() {
+	if a.tunnelStore == nil {
+		return
+	}
+	if _, err := os.Stat(a.tunnelStore.Path()); err != nil {
+		return
+	}
+	if err := a.tunnelStore.RemoveTunnel(); err != nil {
+		log.Printf("WARNING: could not delete the stored tunnel assignment: %v", err)
+		return
+	}
+	log.Printf("Orchestrator reports this agent as not adopted: deleted the stored tunnel assignment")
 }
 
 // shutdown stops what run started, with a bounded wait.
