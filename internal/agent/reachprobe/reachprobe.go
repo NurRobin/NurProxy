@@ -1,9 +1,14 @@
-// Package reachprobe answers the orchestrator's reachability probe on the
-// agent side: for a "reach_probe" stream event the built-in Caddy serves the
-// event's answer under models.ReachProbePath+nonce for the event's TTL, and
-// the agent confirms over POST /api/v1/agents/{id}/reach/ready so the
-// orchestrator knows when to dial. In existing mode no route is added; the
-// orchestrator then checks the TLS certificate of an active domain instead.
+// Package reachprobe is the agent's side of the reachability check.
+//
+// As the checked agent (Responder): for a "reach_probe" stream event the
+// built-in Caddy serves the event's answer under models.ReachProbePath+nonce
+// for the event's TTL, and the agent confirms over POST
+// /api/v1/agents/{id}/reach/ready so the orchestrator knows when to dial. In
+// existing mode no route is added; the orchestrator then checks the TLS
+// certificate of an active domain instead.
+//
+// As a peer prober (Prober): for a "reach_probe_run" event the agent checks
+// another agent from its own network and reports over POST .../reach/report.
 package reachprobe
 
 import (
@@ -249,14 +254,25 @@ func ParseSimulation(spec string) (map[string]string, error) {
 
 // HTTPReporter posts the ready message to the orchestrator.
 func HTTPReporter(orchestratorURL, agentID, token string) Reporter {
-	base := strings.TrimRight(orchestratorURL, "/")
+	post := poster(orchestratorURL, agentID, token, "/reach/ready")
+	return func(ctx context.Context, ready models.ReachProbeReady) error { return post(ctx, ready) }
+}
+
+// HTTPRunReporter posts a prober's report to the orchestrator.
+func HTTPRunReporter(orchestratorURL, agentID, token string) RunReporter {
+	post := poster(orchestratorURL, agentID, token, "/reach/report")
+	return func(ctx context.Context, report models.ReachProbeReport) error { return post(ctx, report) }
+}
+
+func poster(orchestratorURL, agentID, token, path string) func(context.Context, any) error {
+	url := strings.TrimRight(orchestratorURL, "/") + "/api/v1/agents/" + agentID + path
 	cli := &http.Client{Timeout: 10 * time.Second}
-	return func(ctx context.Context, ready models.ReachProbeReady) error {
-		body, err := json.Marshal(ready)
+	return func(ctx context.Context, v any) error {
+		body, err := json.Marshal(v)
 		if err != nil {
 			return err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/agents/"+agentID+"/reach/ready", bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
 			return err
 		}

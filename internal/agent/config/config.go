@@ -101,6 +101,12 @@ type Config struct {
 	// the release workflow's signature regardless of where they come from, so a
 	// mirror needs no trust. Must be https.
 	UpdateMirror string `yaml:"update_mirror"`
+
+	// NoReachProber keeps this agent from checking other agents' reachability
+	// for the orchestrator (feature reach_prober). By default an agent takes
+	// part: on request it sends at most a few bounded HTTP(S) requests to the
+	// public address of another edge, on 80/443 only.
+	NoReachProber bool `yaml:"no_reach_prober"`
 }
 
 // Flags carries the command-line flag values into Load. Each field mirrors a
@@ -319,6 +325,9 @@ func mergeFile(dst *Config, src *Config) {
 	if src.UpdateMirror != "" {
 		dst.UpdateMirror = src.UpdateMirror
 	}
+	if src.NoReachProber {
+		dst.NoReachProber = true
+	}
 }
 
 func mergeEnv(cfg *Config) {
@@ -396,6 +405,9 @@ func mergeEnv(cfg *Config) {
 	}
 	if v := os.Getenv("NP_UPDATE_MIRROR"); v != "" {
 		cfg.UpdateMirror = v
+	}
+	if envBool("NP_NO_REACH_PROBER") {
+		cfg.NoReachProber = true
 	}
 }
 
