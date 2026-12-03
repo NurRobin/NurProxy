@@ -446,3 +446,24 @@ func TestTunnelRemoveFailureKeepsRow(t *testing.T) {
 		t.Fatalf("status = %q, want error", row.Status)
 	}
 }
+
+// TestTunnelCascadeAgentDelete: a cascade delete of a tunnel edge deletes the
+// tunnel at the provider before the agent row, instead of failing on the
+// agent_tunnels foreign key.
+func TestTunnelCascadeAgentDelete(t *testing.T) {
+	f := newTunnelFixture(t)
+	row := f.enter(t)
+	if err := f.d.DeleteDomain(f.dom.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.AddPendingParentDeletion(db.PendingParentDeletion{EntityType: "agent", EntityID: f.agent.ID, Actor: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	f.r.finalizePendingParentDeletions()
+	if _, err := f.d.GetAgent(f.agent.ID); err == nil {
+		t.Fatal("agent kept")
+	}
+	if tunneldry.Default().Routes(row.ExternalID) != nil {
+		t.Fatal("tunnel kept at the provider")
+	}
+}

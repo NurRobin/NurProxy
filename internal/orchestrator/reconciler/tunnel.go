@@ -389,7 +389,7 @@ func TunnelRouteRefusal(dom *models.Domain) (code, reason string) {
 func tunnelRoutesDigest(routes []tunnel.Route) string {
 	h := sha256.New()
 	for _, rt := range routes {
-		fmt.Fprintf(h, "%s\x00%s\x00%s\n", rt.Hostname, rt.Service, rt.OriginServerName)
+		_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\n", rt.Hostname, rt.Service, rt.OriginServerName)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

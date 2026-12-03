@@ -159,12 +159,12 @@ func (d *DB) RestoreTunnelAnchors(agentID string) (int, error) {
 	for rows.Next() {
 		var q queued
 		if err := rows.Scan(&q.id, &q.recordType, &q.recordID, &q.owned, &q.zone); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return 0, fmt.Errorf("scanning tunnel anchor cleanup: %w", err)
 		}
 		found = append(found, q)
 	}
-	rows.Close()
+	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}

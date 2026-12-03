@@ -2114,7 +2114,19 @@ func (r *Reconciler) finalizePendingParentDeletions() {
 		case "server":
 			delErr = r.db.DeleteServer(p.EntityID)
 		case "agent":
+			// Its tunnel goes first: the row restricts the delete, and a
+			// tunnel left at the provider keeps its connector token working.
+			ctx, cancel := context.WithTimeout(context.Background(), tunnelOpTimeout)
+			tErr := r.RemoveAgentTunnel(ctx, p.EntityID)
+			cancel()
+			if tErr != nil {
+				log.Printf("reconciler: cascade delete of agent %s waits for its tunnel: %v", p.EntityID, tErr)
+				continue
+			}
 			delErr = r.db.DeleteAgent(p.EntityID)
+			if delErr == nil {
+				r.ForgetTunnelAgent(p.EntityID)
+			}
 		case "zone":
 			delErr = r.db.DeleteZone(p.EntityID)
 		}
