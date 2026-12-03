@@ -352,6 +352,8 @@
       "webhook_test": "Testbenachrichtigung gesendet",
       "backend_down": "Backend nicht erreichbar",
       "backend_recovered": "Backend wieder erreichbar",
+      "edge_unreachable": "Von außen nicht erreichbar",
+      "reachability_check": "Erreichbarkeitsprüfung angefordert",
       "webhook_delivery_failed": "Benachrichtigung nicht zugestellt",
       "webhook_delivered": "Benachrichtigungen wieder zugestellt",
       "discovery_found": "Wieder von der Erkennung gemeldet",

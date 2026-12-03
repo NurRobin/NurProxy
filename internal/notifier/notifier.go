@@ -61,7 +61,7 @@ type Sink interface {
 // agents) and a backend that stays unreachable (backend_down, written after
 // a minute, not on every blip).
 var DefaultEvents = []string{
-	"status_change", "caddy_state", "backend_down", "backend_recovered",
+	"status_change", "caddy_state", "backend_down", "backend_recovered", "edge_unreachable",
 	"failover", "failover_all_down", "upgrade_failed",
 	"cert_issued", "renewed", "renew_failed", "issue_failed",
 	"cert_rate_limited", "cert_ca_unreachable",

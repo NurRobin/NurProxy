@@ -352,6 +352,8 @@
       "webhook_test": "Test notification sent",
       "backend_down": "Backend not reachable",
       "backend_recovered": "Backend reachable again",
+      "edge_unreachable": "Not reachable from outside",
+      "reachability_check": "Reachability check requested",
       "webhook_delivery_failed": "Notification not delivered",
       "webhook_delivered": "Notifications delivered again",
       "discovery_found": "Reported again by discovery",

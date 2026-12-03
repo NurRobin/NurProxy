@@ -70,6 +70,10 @@ const (
 	// No payload. Only sent to agents that announced
 	// models.AgentFeatureIPRefresh.
 	EventIPRefresh = "ip_refresh"
+	// EventReachProbe asks an agent to serve a one-time answer for a
+	// reachability check (payload models.ReachProbeRequest). Only sent to an
+	// agent that announced models.AgentFeatureReachProbe.
+	EventReachProbe = "reach_probe"
 )
 
 // maxStreamsPerAgent caps how many concurrent SSE streams a single agent may

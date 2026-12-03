@@ -283,6 +283,7 @@ func main() {
 	srv.SetAgentHub(hub, rec)
 	// Agent self-update (#73): fail stalled upgrades, run opt-in auto-upgrades.
 	srv.StartUpgradeLoop(rootCtx)
+	srv.StartReachLoop(rootCtx)
 	// Wire the DNS-takeover override so an operator can migrate an existing domain
 	// whose public DNS predates NurProxy (overwrite a conflicting foreign record
 	// with the desired CNAME, using the provider's own stored credentials).

@@ -289,6 +289,7 @@ func (s *Server) handleAdoptAgent(w http.ResponseWriter, r *http.Request) {
 
 	s.adoptionWaits.wake(id)
 	s.audit(r, "agent", id, "adopt", agent.Name)
+	s.requestReachCheck(id, 10*time.Second)
 
 	writeJSON(w, http.StatusOK, agent)
 }
@@ -650,8 +651,12 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if prev.Status == models.AgentStatusOffline {
 		s.audit(r, "agent", id, "status_change", "agent came back online (heartbeat)")
 	}
+	s.noteReachPeer(id, r)
 	if agent.PublicIP != prev.PublicIP || agent.PublicIP6 != prev.PublicIP6 {
 		s.triggerAgentDNS(id)
+		// A few seconds' delay: the beat that carries the new address is
+		// followed by the agent's stream (re)connect.
+		s.requestReachCheck(id, 5*time.Second)
 	}
 
 	// Audit the built-in proxy stopping and starting. An agent that runs an
