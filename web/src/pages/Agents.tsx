@@ -31,6 +31,8 @@ import LogTailViewer, { LogLinks } from '../components/LogTailViewer';
 import RecoveryPanel from '../components/RecoveryPanel';
 import { AgentConnectionRow, StreamMissingCallout } from '../components/AgentConnection';
 import { AgentUpgradePanel, UpgradeRolloutPanel } from '../components/AgentUpgrade';
+import { AnchorFamiliesField, AnchorFamiliesValue, IPv6OnlyWarning } from '../components/AnchorFamilies';
+import { anchorFamilies, anchorIPv6Only, type AnchorFamilies } from '../lib/anchorFamilies';
 import AddAgentPanel, { ApproveAgentDialog, DdnsIntervalField, DnsModeToggle, ZonePicker } from '../components/AddAgentPanel';
 import { isPrerelease, outdatedAgents, rolloutRunning, updateOnHost } from '../lib/upgrade';
 import { AGENT_UNINSTALL_COMMAND, fqdnInZone, fqdnTaken, normalizeFqdn } from '../lib/install';
@@ -97,6 +99,7 @@ export default function Agents() {
   const [editZoneIds, setEditZoneIds] = useState<Set<string>>(new Set());
   const [editDnsMode, setEditDnsMode] = useState<'static' | 'ddns'>('static');
   const [editDdnsInterval, setEditDdnsInterval] = useState(60);
+  const [editFamilies, setEditFamilies] = useState<AnchorFamilies>('both');
   const [editLoading, setEditLoading] = useState(false);
   const [editError, setEditError] = useState('');
 
@@ -282,6 +285,7 @@ export default function Agents() {
     setEditAgent(agent); setEditName(agent.name); setEditFqdn(agent.fqdn);
     setEditZoneIds(new Set((agent.zones ?? []).map((z) => z.id)));
     setEditDnsMode(agent.dns_mode || 'static'); setEditDdnsInterval(agent.ddns_interval || 60); setEditError('');
+    setEditFamilies(anchorFamilies(agent));
   }
 
   const editFqdnTaken = !!editAgent && fqdnTaken(editFqdn, agents, editAgent.id);
@@ -297,6 +301,8 @@ export default function Agents() {
         zone_ids: [...editZoneIds],
         dns_mode: editDnsMode,
         ddns_interval: editDdnsInterval,
+        // Only sent when changed: an orchestrator that predates the field ignores it anyway.
+        anchor_families: editFamilies !== anchorFamilies(editAgent) ? editFamilies : undefined,
       });
       toast.success(t('agents.updated', { name: editName || editAgent.name }));
       setEditAgent(null);
@@ -621,6 +627,9 @@ export default function Agents() {
                   <ProxyProblemCallout agent={selected} down={selectedProxyDown} domainCount={agentDomains(selected).length} onRestarted={fetchData} />
                 )}
                 <StreamMissingCallout agent={selected} />
+                {anchorIPv6Only(selected) && (
+                  <div className="mt-4"><IPv6OnlyWarning domainCount={agentDomains(selected).length} /></div>
+                )}
                 {selected.status !== 'pending' && selected.dns_error && (
                   <div className="mt-4"><Callout tone="warning" title={t('agents.dnsProblem')}>{selected.dns_error}</Callout></div>
                 )}
@@ -652,6 +661,7 @@ export default function Agents() {
                         {selected.dns_mode === 'ddns' && <Row label={t('agents.ddnsInterval')} value={`${selected.ddns_interval}s`} />}
                         {selected.zones && selected.zones.length > 0 && <Row label={t('agents.zones')} value={selected.zones.map((z) => z.name).join(', ')} />}
                         {(selected.public_ip || selected.public_ip6) && <Row label={t('agents.ip')} value={<AgentIps agent={selected} />} />}
+                        <Row label={<span className="flex items-center gap-1">{t('anchorFamilies.label')} <HelpTip term="anchor-families" /></span>} value={<AnchorFamiliesValue agent={selected} />} />
                         {selected.version && (
                           <Row
                             label={t('agents.version')}
@@ -861,6 +871,7 @@ export default function Agents() {
             {editDnsMode === 'ddns' && (
               <DdnsIntervalField value={editDdnsInterval} onChange={setEditDdnsInterval} />
             )}
+            <AnchorFamiliesField name="edit-anchor-families" value={editFamilies} onChange={setEditFamilies} agent={editAgent} />
           </div>
         )}
       </Modal>
@@ -1575,17 +1586,18 @@ function EnvLine({ env }: { env: RuntimeEnv }) {
 function AgentIps({ agent }: { agent: Agent }) {
   const { t } = useTranslation();
   const ips = [
-    { ip: agent.public_ip, adopted: agent.dns_record_owned === false, type: 'A' },
-    { ip: agent.public_ip6, adopted: agent.dns_record_owned6 === false, type: 'AAAA' },
+    { ip: agent.public_ip, adopted: !!agent.dns_record_id && agent.dns_record_owned === false, type: 'A', published: anchorFamilies(agent) !== 'v6' },
+    { ip: agent.public_ip6, adopted: !!agent.dns_record_id6 && agent.dns_record_owned6 === false, type: 'AAAA', published: anchorFamilies(agent) !== 'v4' },
   ].filter((x) => !!x.ip);
   if (ips.length === 0) return <>—</>;
   return (
     <span className="flex flex-wrap gap-x-3 gap-y-0.5 whitespace-normal font-mono text-xs">
       {ips.map((x) => (
-        <span key={x.type} title={x.adopted ? t('agents.ip6.adopted', { type: x.type }) : undefined}
-          className={cn('break-all', x.adopted && 'underline decoration-dotted underline-offset-2')}>
+        <span key={x.type} title={!x.published ? t('anchorFamilies.notPublished', { type: x.type }) : x.adopted ? t('agents.ip6.adopted', { type: x.type }) : undefined}
+          className={cn('break-all', x.adopted && 'underline decoration-dotted underline-offset-2', !x.published && 'text-fg-faint line-through')}>
           {x.ip}
           {x.adopted && <span className="sr-only"> ({t('agents.ip6.adopted', { type: x.type })})</span>}
+          {!x.published && <span className="sr-only"> ({t('anchorFamilies.notPublished', { type: x.type })})</span>}
         </span>
       ))}
     </span>

@@ -22,11 +22,25 @@ export interface ProviderType {
   lists_zones: boolean;
   /** A domain may sit on the zone apex (Cloudflare flattens the CNAME). */
   apex_cname: boolean;
+  /** Shortest TTL in seconds the provider accepts; short TTLs are raised to it. */
+  min_ttl?: number;
   setup_url?: string;
   help_page?: string;
 }
 
 export type ConfigValues = Record<string, string>;
+
+/** TTL NurProxy wants for records that must move fast (DDNS anchors, failover). */
+export const FAST_DNS_TTL = 60;
+
+/**
+ * The TTL fast-moving records get on this provider when its minimum is above
+ * the short TTL NurProxy asks for, or null when the short TTL is accepted.
+ */
+export function raisedFastTTL(type: ProviderType): number | null {
+  const min = type.min_ttl ?? 0;
+  return min > FAST_DNS_TTL ? min : null;
+}
 
 /** Empty values for every field, or the stored non-secret ones when editing. */
 export function initialValues(type: ProviderType, stored: Record<string, unknown> = {}): ConfigValues {

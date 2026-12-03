@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrade notes
 
 - **Take a backup before upgrading** (`nurproxy backup`). The orchestrator
-  runs migrations 42 to 48 on its first start. They cannot be undone: going
+  runs migrations 42 to 49 on its first start. They cannot be undone: going
   back to 0.6.0 needs the backup from before the upgrade. A 0.6.0 started on
   the migrated database finds no API key any more (they moved to a new
   table), and this release refuses to start on a database migrated by a newer
@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 46: the unused `notifiers` table is dropped.
   - 47: discovery sources get `last_result_at`.
   - 48: one-time activity log cleanup (see below).
+  - 49: agents get `anchor_families` (default `both`).
 - **First-run setup always needs the setup token**, in the dashboard, for
   `POST /api/v1/auth/setup` and for `nurproxy auth setup`, also on
   `localhost`. The orchestrator prints the token in its log and writes it to
@@ -69,6 +70,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- IPv6-only and DS-Lite edges: an agent without public IPv4 now gets an
+  anchor with only AAAA instead of none. Per agent, the address families
+  (`both`, `v4`, `v6`) are selectable in the dashboard, API
+  (`anchor_families`) and CLI (`--anchor-families`); `v6` keeps the A record
+  off a DS-Lite gateway address. The dashboard warns on the agent and on each
+  of its domains that visitors without IPv6 cannot reach them. A deselected
+  family's own record is deleted; in DDNS mode an address the agent reports as
+  gone three heartbeats in a row (`ip_state`) is forgotten and its record
+  removed. Older agents send no `ip_state` and keep the previous behavior.
+- Custom error page instead of the proxy's bare 502, 503 or 504 when a
+  domain's backend is down or too slow (Settings → Error page): NurProxy's
+  own page (static, light and dark, no scripts or external resources) or
+  your own HTML up to 64 KiB. It applies to every domain on built-in Caddy,
+  nginx and Apache; a 5xx the backend sends itself passes through unchanged,
+  and raw configs stay as they are. Agents store the page as a file and the
+  proxy config only names its path, so placeholders in the HTML are never
+  expanded. Each page is stored once (`errorpage-<sha256>.html`) and shared
+  by all domains: the built-in Caddy keeps it in `errorpages-caddy/` in the
+  agent's data dir, the root helper in a root-owned `errorpages/` directory
+  beside `auth/`, and nginx or Apache without the helper in a
+  `nurproxy-errorpages/` subdirectory of the config dir, which agents before
+  this release ignore, so downgrading an agent does not read the page as a
+  vhost. On nginx (`internal`) and Apache (404 rule) the page URL cannot be
+  requested directly; on Apache the page needs `mod_headers` and
+  `mod_rewrite`. Only agents from this release get the page; older ones are
+  listed in the settings card. New endpoints
+  `GET`/`PUT /api/v1/settings/error-page`.
 - **DNS provider framework.** Each provider describes its settings, the
   permissions its credentials need and what it can do (`GET
   /api/v1/providers/types`). The dashboard builds the provider form, the
@@ -84,6 +112,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   queries, no zone transfer needed. The TSIG secret is stored encrypted and
   never returned or logged. Setup for BIND and PowerDNS in the wiki page
   "RFC 2136 DNS servers".
+- **deSEC as DNS provider.** Connects with one API token, lists the account's
+  domains and writes A, AAAA, CNAME and TXT records (including DNS-01) into
+  deSEC's record sets. Records get at least the domain's minimum TTL (usually
+  3600 s), also DDNS anchors and failover records, which the provider form
+  explains. deSEC's rate limits are respected: writes on one domain are spaced,
+  a short `429 Retry-After` is waited out, a longer one is shown as an error.
+  Apex domains are refused. Guide: wiki page "deSEC API token".
+- **Hetzner DNS provider.** Zones in the Hetzner Console are managed through
+  the Hetzner Cloud API (`api.hetzner.cloud`) with a Read & Write project
+  token: zones are listed, A, AAAA, CNAME and TXT are written, and
+  certificates are issued over DNS-01. The old `dns.hetzner.com` API was shut
+  down by Hetzner and is not supported. Apex domains are refused (Hetzner has
+  no CNAME flattening), TTLs below 60 s are raised to 60 s. Wiki page
+  "Hetzner DNS API token".
 - Connection state per agent: `GET /api/v1/agents` reports
   `connection{stream_connected, since, last_ack_at, reconnects_24h, family,
   via_proxy}` (additive). The agent detail shows it in one line with the

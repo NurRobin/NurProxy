@@ -305,10 +305,8 @@ func TestMigration48CleansRoutineAudit(t *testing.T) {
 			}
 		}
 	}
-	if _, err := d.sql.Exec(`DELETE FROM schema_version WHERE version = 48`); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.migrate(); err != nil {
+	// Run migration 48 itself again; later migrations are not idempotent.
+	if _, err := d.sql.Exec(migrations[47]); err != nil {
 		t.Fatal(err)
 	}
 

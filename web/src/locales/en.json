@@ -239,6 +239,9 @@
       "status_change": "Status changed",
       "caddy_state": "Proxy state reported",
       "proxy_mode": "Proxy mode changed",
+      "anchor_families": "Address families changed",
+      "a_record_released": "A record no longer published",
+      "aaaa_record_released": "AAAA record no longer published",
       "a_record_created": "A record created",
       "aaaa_record_created": "AAAA record created",
       "dns_created": "DNS records created",
@@ -1550,6 +1553,32 @@
       "days_other": "{{count}} days",
       "saved": "Session length saved. Applies from the next sign-in."
     },
+    "errorPage": {
+      "title": "Error page",
+      "description": "What visitors see instead of the proxy's bare error when a domain's backend is down or does not answer in time (502, 503, 504).",
+      "enabled": "Show a custom error page",
+      "enabledHint": "Applies to every domain. An error the backend sends itself is passed through unchanged.",
+      "which": "Page",
+      "mode": {
+        "builtin": "NurProxy's page",
+        "builtinHint": "A calm page in light and dark, English and German, without scripts or external resources.",
+        "custom": "My own HTML",
+        "customHint": "Static HTML, sent as it is. No placeholders are filled in."
+      },
+      "html": "HTML",
+      "htmlHint": "{{size}} of {{max}} KiB. Keep everything inline: the page is served while the backend is down, so it cannot load files from it.",
+      "empty": "Enter the HTML of your page.",
+      "tooLarge": "The page is larger than {{max}} KiB.",
+      "showPreview": "Show preview",
+      "hidePreview": "Hide preview",
+      "previewTitle": "Error page preview",
+      "unsupported_one": "{{agents}} cannot serve error pages yet; update the agent to show the page there.",
+      "unsupported_other": "{{count}} agents cannot serve error pages yet ({{agents}}); update them to show the page there.",
+      "scope": "Raw (hand-written) configs are not changed. On domains proxied through Cloudflare, Cloudflare may show its own page for some errors.",
+      "savedOn": "Error page saved. Agents pick it up with their next update.",
+      "savedOff": "Error page turned off.",
+      "loadFailed": "Could not load the error page setting."
+    },
     "auditRetention": {
       "title": "Activity log",
       "label": "Keep entries for",
@@ -2555,6 +2584,7 @@
       "proxy_stopped": "{{name}}: proxy stopped",
       "proxy_running": "{{name}}: proxy running",
       "proxy_mode": "{{name}}: proxy mode changed",
+      "anchor_families": "{{name}}: address families changed",
       "proxy_restart": "{{name}}: proxy restart requested",
       "a_record_created": "{{name}}: DNS record created",
       "aaaa_record_created": "{{name}}: DNS record created",
@@ -2665,6 +2695,29 @@
     "attention_one": "{{count}} agent without stream",
     "attention_other": "{{count}} agents without stream"
   },
+  "anchorFamilies": {
+    "label": "Address families",
+    "option": {
+      "both": "IPv4 and IPv6",
+      "v4": "IPv4 only",
+      "v6": "IPv6 only"
+    },
+    "hint": {
+      "both": "A and AAAA for every address the agent reports.",
+      "v4": "Only an A record, even if the agent has IPv6.",
+      "v6": "Only an AAAA record. For IPv6-only hosts and DS-Lite lines, where the IPv4 the agent sees belongs to the provider and never reaches it."
+    },
+    "hintOnlyV6Reported": "The agent reports no IPv4, so its anchor gets only an AAAA record. On DS-Lite, choose IPv6 only so no A record lands on the provider's address later.",
+    "warnTitle": "Reachable over IPv6 only",
+    "warnBody": "Visitors without IPv6 cannot reach this agent's domains.",
+    "warnBodyCount_one": "Visitors without IPv6 cannot reach the {{count}} domain on this agent.",
+    "warnBodyCount_other": "Visitors without IPv6 cannot reach the {{count}} domains on this agent.",
+    "warnTunnel": "To reach IPv4 visitors too, serve the domains from an agent with public IPv4 or, once available, through a tunnel edge.",
+    "chip": "IPv6 only",
+    "notPublished": "No {{type}} record: the address families exclude it",
+    "attention_one": "{{count}} agent reachable over IPv6 only",
+    "attention_other": "{{count}} agents reachable over IPv6 only"
+  },
   "providerForm": {
     "type": "Provider",
     "typesTitle": "provider types",
@@ -2688,6 +2741,7 @@
     "loadingSettings": "Loading settings…",
     "typeUnavailable": "Provider type {{type}} is not available in this orchestrator; only the name can be changed.",
     "apexRefused": "{{zone}} is the zone apex, and this zone's DNS provider cannot put a CNAME there. Use a subdomain such as www, or a cert-only domain.",
+    "minTTLNote": "Records here have a TTL of at least {{ttl}} seconds. Anchors in DDNS mode and records of domains with failover normally use 60 seconds; on this provider they get {{ttl}}, so resolvers may keep an old address for up to that long after a move.",
     "types": {
       "cloudflare": {
         "fields": {

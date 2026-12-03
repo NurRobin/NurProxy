@@ -183,8 +183,8 @@ func TestMigration_UpgradeFrom14(t *testing.T) {
 	if got := schemaVersion(t, d); got != len(migrations) {
 		t.Fatalf("schema_version = %d, want %d after upgrade", got, len(migrations))
 	}
-	if len(migrations) != 48 {
-		t.Fatalf("this test pins the schema target at 48 migrations; have %d — update the test", len(migrations))
+	if len(migrations) != 49 {
+		t.Fatalf("this test pins the schema target at 49 migrations; have %d — update the test", len(migrations))
 	}
 
 	// --- new columns exist with the declared defaults on pre-existing rows ---
@@ -194,12 +194,13 @@ func TestMigration_UpgradeFrom14(t *testing.T) {
 		col  string
 		want string
 	}{
-		{"detected_upstreams", ""}, // migration 15
-		{"detected_networks", ""},  // migration 16
-		{"public_ip6", ""},         // migration 18
-		{"dns_record_id6", ""},     // migration 18
-		{"token_enc", ""},          // migration 19
-		{"detected_certs", ""},     // migration 40
+		{"detected_upstreams", ""},  // migration 15
+		{"detected_networks", ""},   // migration 16
+		{"public_ip6", ""},          // migration 18
+		{"dns_record_id6", ""},      // migration 18
+		{"token_enc", ""},           // migration 19
+		{"detected_certs", ""},      // migration 40
+		{"anchor_families", "both"}, // migration 49
 	}
 	for _, tc := range agentStr {
 		t.Run("agent_col_"+tc.col, func(t *testing.T) {

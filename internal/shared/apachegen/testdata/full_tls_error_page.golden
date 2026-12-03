@@ -34,6 +34,9 @@
             Header always set Cache-Control "no-store"
         </Files>
     </Directory>
+    RewriteEngine On
+    RewriteCond %{ENV:REDIRECT_STATUS} ^$
+    RewriteRule ^/+__nurproxy_error\.html(/|$) - [R=404]
 
     Header always set X-Frame-Options "DENY"
 

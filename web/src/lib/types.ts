@@ -174,6 +174,8 @@ export interface ProxyCapabilities {
   path_routes?: boolean;
   /** True when the backend replaces ${NAME} in header values at config load (Apache). */
   header_config_vars?: boolean;
+  /** Absent on agents that predate custom error pages. */
+  error_page?: boolean;
 }
 
 /** The agent's live stream to the orchestrator; every time is the orchestrator's clock. */
@@ -198,9 +200,14 @@ export interface Agent {
   zones?: Zone[];
   dns_mode: 'static' | 'ddns';
   ddns_interval: number;
+  /** Which records the anchor gets: A and AAAA, A only, AAAA only. Absent on older orchestrators (both). */
+  anchor_families?: 'both' | 'v4' | 'v6';
   public_ip?: string;
   /** The agent's public IPv6 address, when it has one (AAAA record). */
   public_ip6?: string;
+  /** Provider record ids of the anchor's A and AAAA record; absent while there is none. */
+  dns_record_id?: string;
+  dns_record_id6?: string;
   /** false: the A record existed before and NurProxy only uses it. Absent on older orchestrators. */
   dns_record_owned?: boolean;
   /** The same for the AAAA record. */

@@ -239,6 +239,9 @@
       "status_change": "Status geändert",
       "caddy_state": "Proxy-Status gemeldet",
       "proxy_mode": "Proxy-Modus geändert",
+      "anchor_families": "Adressfamilien geändert",
+      "a_record_released": "A-Record wird nicht mehr veröffentlicht",
+      "aaaa_record_released": "AAAA-Record wird nicht mehr veröffentlicht",
       "a_record_created": "A-Record angelegt",
       "aaaa_record_created": "AAAA-Record angelegt",
       "dns_created": "DNS-Records angelegt",
@@ -1550,6 +1553,32 @@
       "days_other": "{{count}} Tage",
       "saved": "Sitzungsdauer gespeichert. Gilt ab der nächsten Anmeldung."
     },
+    "errorPage": {
+      "title": "Fehlerseite",
+      "description": "Was Besucher statt der nackten Fehlermeldung des Proxys sehen, wenn das Backend einer Domain nicht erreichbar ist oder nicht rechtzeitig antwortet (502, 503, 504).",
+      "enabled": "Eigene Fehlerseite anzeigen",
+      "enabledHint": "Gilt für alle Domains. Fehler, die das Backend selbst schickt, gehen unverändert durch.",
+      "which": "Seite",
+      "mode": {
+        "builtin": "Seite von NurProxy",
+        "builtinHint": "Eine ruhige Seite in hell und dunkel, auf Englisch und Deutsch, ohne Skripte und externe Ressourcen.",
+        "custom": "Eigenes HTML",
+        "customHint": "Statisches HTML, wird so ausgeliefert, wie es ist. Platzhalter werden nicht ersetzt."
+      },
+      "html": "HTML",
+      "htmlHint": "{{size}} von {{max}} KiB. Alles inline halten: Die Seite erscheint, wenn das Backend fehlt, und kann daher nichts von dort laden.",
+      "empty": "Gib das HTML deiner Seite ein.",
+      "tooLarge": "Die Seite ist größer als {{max}} KiB.",
+      "showPreview": "Vorschau zeigen",
+      "hidePreview": "Vorschau ausblenden",
+      "previewTitle": "Vorschau der Fehlerseite",
+      "unsupported_one": "{{agents}} kann noch keine Fehlerseiten ausliefern; nach einem Update des Agents erscheint die Seite auch dort.",
+      "unsupported_other": "{{count}} Agents können noch keine Fehlerseiten ausliefern ({{agents}}); nach einem Update erscheint die Seite auch dort.",
+      "scope": "Roh-Konfigurationen (von Hand geschrieben) bleiben unverändert. Bei Domains, die über Cloudflare laufen, zeigt Cloudflare bei manchen Fehlern eine eigene Seite.",
+      "savedOn": "Fehlerseite gespeichert. Die Agents übernehmen sie mit ihrem nächsten Abgleich.",
+      "savedOff": "Fehlerseite ausgeschaltet.",
+      "loadFailed": "Die Einstellung zur Fehlerseite konnte nicht geladen werden."
+    },
     "auditRetention": {
       "title": "Aktivitätsprotokoll",
       "label": "Einträge aufbewahren",
@@ -2555,6 +2584,7 @@
       "proxy_stopped": "{{name}}: Proxy gestoppt",
       "proxy_running": "{{name}}: Proxy läuft",
       "proxy_mode": "{{name}}: Proxy-Modus geändert",
+      "anchor_families": "{{name}}: Adressfamilien geändert",
       "proxy_restart": "{{name}}: Proxy-Neustart angefordert",
       "a_record_created": "{{name}}: DNS-Eintrag angelegt",
       "aaaa_record_created": "{{name}}: DNS-Eintrag angelegt",
@@ -2665,6 +2695,29 @@
     "attention_one": "{{count}} Agent ohne Stream",
     "attention_other": "{{count}} Agents ohne Stream"
   },
+  "anchorFamilies": {
+    "label": "Adressfamilien",
+    "option": {
+      "both": "IPv4 und IPv6",
+      "v4": "Nur IPv4",
+      "v6": "Nur IPv6"
+    },
+    "hint": {
+      "both": "A und AAAA für jede Adresse, die der Agent meldet.",
+      "v4": "Nur ein A-Record, auch wenn der Agent IPv6 hat.",
+      "v6": "Nur ein AAAA-Record. Für reine IPv6-Hosts und DS-Lite-Anschlüsse, bei denen die IPv4, die der Agent sieht, dem Provider gehört und nie bei ihm ankommt."
+    },
+    "hintOnlyV6Reported": "Der Agent meldet keine IPv4, sein Anker bekommt deshalb nur einen AAAA-Record. Bei DS-Lite „Nur IPv6“ wählen, damit später kein A-Record auf der Provider-Adresse landet.",
+    "warnTitle": "Nur über IPv6 erreichbar",
+    "warnBody": "Besucher ohne IPv6 erreichen die Domains dieses Agents nicht.",
+    "warnBodyCount_one": "Besucher ohne IPv6 erreichen die {{count}} Domain auf diesem Agent nicht.",
+    "warnBodyCount_other": "Besucher ohne IPv6 erreichen die {{count}} Domains auf diesem Agent nicht.",
+    "warnTunnel": "Damit auch IPv4-Besucher ankommen, die Domains über einen Agent mit öffentlicher IPv4 ausliefern oder, sobald verfügbar, über eine Tunnel-Edge.",
+    "chip": "Nur IPv6",
+    "notPublished": "Kein {{type}}-Record: die Adressfamilien schließen ihn aus",
+    "attention_one": "{{count}} Agent nur über IPv6 erreichbar",
+    "attention_other": "{{count}} Agents nur über IPv6 erreichbar"
+  },
   "providerForm": {
     "type": "Anbieter",
     "typesTitle": "Anbietertypen",
@@ -2688,6 +2741,7 @@
     "loadingSettings": "Einstellungen werden geladen …",
     "typeUnavailable": "Der Anbietertyp {{type}} ist in diesem Orchestrator nicht verfügbar; nur der Name lässt sich ändern.",
     "apexRefused": "{{zone}} ist der Zonen-Apex, und der DNS-Anbieter dieser Zone kann dort keinen CNAME anlegen. Nimm eine Subdomain wie www oder eine reine Zertifikats-Domain.",
+    "minTTLNote": "Einträge haben hier eine TTL von mindestens {{ttl}} Sekunden. Anker im DDNS-Modus und Einträge von Domains mit Failover nutzen sonst 60 Sekunden; bei diesem Anbieter bekommen sie {{ttl}}, Resolver können nach einem Wechsel also bis zu so lange die alte Adresse ausliefern.",
     "types": {
       "cloudflare": {
         "fields": {
@@ -2732,6 +2786,31 @@
           "PowerDNS: dnsupdate=yes, Schlüssel per pdnsutil importiert, in jeder Zone TSIG-ALLOW-DNSUPDATE auf den Schlüssel und ALLOW-DNSUPDATE-FROM auf die Adresse des Orchestrators",
           "Knot: eine ACL mit dem Schlüssel und action update, in jeder Zone eingetragen",
           "Technitium: Schlüssel unter Settings → TSIG, in der Zone Dynamic Updates mit diesem Schlüssel erlauben"
+        ]
+      },
+      "desec": {
+        "fields": {
+          "api_token": {
+            "label": "API-Token",
+            "help": "Unter Token Management in der deSEC-Weboberfläche anlegen. Wird verschlüsselt gespeichert."
+          }
+        },
+        "permissions": [
+          "Ein Token des deSEC-Kontos, in dem die Domains liegen; jedes Token kann alle Domains seines Kontos lesen",
+          "Schreibrecht auf die Einträge jeder Domain, die NurProxy verwaltet: entweder keine Scoping-Policy oder eine Standard-Policy ohne Schreibrecht plus je Domain eine Policy mit perm_write",
+          "Keine weiteren Rechte: perm_create_domain, perm_delete_domain und perm_manage_tokens bleiben aus"
+        ]
+      },
+      "hetzner": {
+        "fields": {
+          "api_token": {
+            "label": "API-Token",
+            "help": "Ein Token mit „Read & Write“ aus dem Projekt in der Hetzner Console, in dem deine Zonen liegen (Security → API tokens). Wird verschlüsselt gespeichert."
+          }
+        },
+        "permissions": [
+          "API-Token des Projekts, in dem die Zonen liegen, mit der Berechtigung „Read & Write“",
+          "Feinere Rechte gibt es bei Hetzner nicht: Das Token darf alle Ressourcen dieses Projekts ändern, nicht nur DNS"
         ]
       },
       "fakedns": {

@@ -2,6 +2,7 @@ import type { ProviderType } from './provider-form';
 import type { Provider, Zone, Agent, Server, DiscoveryType, DiscoverySource, DiscoveryView, DiscoveryImportResult, Domain, DNSTakeoverPlan, DomainFailoverStatus, AuditLogEntry, Setting, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, LogTailPoll, AdminOpType, PreparedAdminOp, AdminOpView, RecoveryAction, RecoveryDiagnostic, RecoveryOperation, HardRecoveryPlan, RecoveryHelperInstance, RecoveryHelperStatus, AgentUpgrade, UpgradeRollout, CertCandidates } from './types';
 import type { ProxyConfigUpdate } from './proxy-config';
 import type { CertificateView } from './certificates';
+import type { ErrorPageSetting, ErrorPageView } from './error-page';
 
 const BASE = '/api/v1';
 
@@ -239,9 +240,9 @@ export const api = {
 
   // Agents
   listAgents: () => request<Agent[]>('/agents'),
-  updateAgent: (id: string, data: { name?: string; fqdn?: string; zone_ids?: string[]; dns_mode?: string; ddns_interval?: number }) =>
+  updateAgent: (id: string, data: { name?: string; fqdn?: string; zone_ids?: string[]; dns_mode?: string; ddns_interval?: number; anchor_families?: 'both' | 'v4' | 'v6' }) =>
     request<Agent>(`/agents/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
-  adoptAgent: (id: string, data: { name?: string; fqdn?: string; zone_ids?: string[]; dns_mode?: string; ddns_interval?: number }) =>
+  adoptAgent: (id: string, data: { name?: string; fqdn?: string; zone_ids?: string[]; dns_mode?: string; ddns_interval?: number; anchor_families?: 'both' | 'v4' | 'v6' }) =>
     request<Agent>(`/agents/${id}/adopt`, { method: 'PUT', body: JSON.stringify(data) }),
   rejectAgent: (id: string) => request<{ message: string }>(`/agents/${id}/reject`, { method: 'PUT' }),
   deleteAgent: (id: string, cascade = false) => request<{ message: string }>(`/agents/${id}${cascade ? '?cascade=true' : ''}`, { method: 'DELETE' }),
@@ -417,6 +418,9 @@ export const api = {
   getSettings: () => request<Setting[]>('/settings'),
   updateSetting: (key: string, value: string) =>
     request<{ key: string; value: string }>(`/settings/${key}`, { method: 'PUT', body: JSON.stringify({ value }) }),
+  getErrorPage: () => request<ErrorPageView>('/settings/error-page'),
+  updateErrorPage: (setting: ErrorPageSetting) =>
+    request<ErrorPageView>('/settings/error-page', { method: 'PUT', body: JSON.stringify(setting) }),
 
   // On-demand log tailing (§15): open → poll → close. The agent tails the file
   // and posts chunks back up its stream; the dashboard never reaches the agent.

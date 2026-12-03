@@ -16,15 +16,18 @@ import (
 // every beat (nil clears it).
 type HeartbeatUpdate struct {
 	PublicIP, PublicIP6 string // "" keeps the stored address
-	CaddyRunning        bool
-	LastError           string
-	ProxyMode           string // "" keeps the stored mode
-	Detection           *models.ProxyDetection
-	Capabilities        *models.ProxyCapabilities
-	Permissions         *models.ProxyPermissions
-	RecoveryCapability  *recoverymodel.Capability
-	Version             string // "" keeps the stored version
-	SelfUpdate          *models.SelfUpdateStatus
+	// ClearPublicIP and ClearPublicIP6 forget the stored address of a family
+	// the agent keeps reporting as gone. A reported address wins.
+	ClearPublicIP, ClearPublicIP6 bool
+	CaddyRunning                  bool
+	LastError                     string
+	ProxyMode                     string // "" keeps the stored mode
+	Detection                     *models.ProxyDetection
+	Capabilities                  *models.ProxyCapabilities
+	Permissions                   *models.ProxyPermissions
+	RecoveryCapability            *recoverymodel.Capability
+	Version                       string // "" keeps the stored version
+	SelfUpdate                    *models.SelfUpdateStatus
 }
 
 // ErrInvalidRecoveryCapability rejects a heartbeat whose recovery capability
@@ -59,6 +62,14 @@ func (d *DB) ApplyHeartbeat(prev *models.Agent, u HeartbeatUpdate) (*models.Agen
 	if u.PublicIP6 != "" && u.PublicIP6 != prev.PublicIP6 {
 		set("public_ip6", u.PublicIP6)
 		next.PublicIP6 = u.PublicIP6
+	}
+	if u.ClearPublicIP && u.PublicIP == "" && prev.PublicIP != "" {
+		set("public_ip", "")
+		next.PublicIP = ""
+	}
+	if u.ClearPublicIP6 && u.PublicIP6 == "" && prev.PublicIP6 != "" {
+		set("public_ip6", "")
+		next.PublicIP6 = ""
 	}
 	if u.CaddyRunning != prev.CaddyRunning {
 		set("caddy_running", boolToInt(u.CaddyRunning))

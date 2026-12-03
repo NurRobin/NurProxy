@@ -112,6 +112,11 @@ type ProxyCapabilities struct {
 	// values with an environment variable or Define value when it loads the
 	// config (Apache), so such values are refused.
 	HeaderConfigVars bool `json:"header_config_vars"`
+	// ErrorPage reports that the agent serves a custom error page file for
+	// the 502, 503 and 504 its proxy answers itself. The orchestrator sends
+	// Route.ErrorPage and IntentSet.ErrorPages only to such an agent: a
+	// helper that predates them decodes strictly and would refuse the apply.
+	ErrorPage bool `json:"error_page"`
 }
 
 // ProxyDetection is the agent's read-only Phase-0 detection result (§13.0, §2.1,
@@ -277,7 +282,9 @@ type Agent struct {
 	TokenHash    string  `json:"-"`
 	DNSMode      DNSMode `json:"dns_mode"`
 	DDNSInterval int     `json:"ddns_interval"`
-	PublicIP     string  `json:"public_ip,omitempty"`
+	// AnchorFamilies chooses which of A and AAAA the anchor gets.
+	AnchorFamilies AnchorFamilies `json:"anchor_families"`
+	PublicIP       string         `json:"public_ip,omitempty"`
 	// PublicIP6 is the agent's detected public IPv6 address, used to publish an
 	// AAAA record for its anchor FQDN alongside the A record. Empty when the agent
 	// has no routable IPv6 (IPv4-only host); in that case no AAAA record is made.

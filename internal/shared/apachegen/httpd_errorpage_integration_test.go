@@ -53,7 +53,8 @@ Include %s
 // page, checks them with `httpd -t` and sends requests through a real httpd:
 // an unreachable upstream gets the page with the original status, a catch-all
 // rewrite does not proxy the page, and an error status the upstream sends
-// itself passes through. The server denies the file system by default, as
+// itself passes through, and a client asking for the page URL itself gets
+// 404. The server denies the file system by default, as
 // Debian and RHEL do, so the page needs the vhost's own grant.
 func TestIntegration_httpdServesErrorPage(t *testing.T) {
 	if _, err := exec.LookPath("docker"); err != nil {
@@ -73,9 +74,9 @@ func TestIntegration_httpdServesErrorPage(t *testing.T) {
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	pagePath := filepath.Join(dir, "errorpage-err.example.com.html")
-	writeFile(t, pagePath, errorPageHTML)
 	ref := &proxymodel.ErrorPageRef{Digest: proxymodel.ErrorPageDigest(errorPageHTML)}
+	pagePath := filepath.Join(dir, proxymodel.ErrorPageFileName(ref.Digest))
+	writeFile(t, pagePath, errorPageHTML)
 
 	var vhosts strings.Builder
 	for _, tc := range []struct {
@@ -168,6 +169,16 @@ func TestIntegration_httpdServesErrorPage(t *testing.T) {
 	}
 	if _, _, body := get("plain.example.com", "/"); strings.Contains(body, "nurproxy-down") {
 		t.Errorf("route without error page served it: %q", body)
+	}
+	// Like nginx's `internal`, the page URL is not reachable from outside:
+	// a client asking for it gets 404, whatever the route's shape.
+	for _, host := range []string{"err.example.com", "ws.example.com", "strip.example.com", "rewrite.example.com", "paths.example.com", "own.example.com"} {
+		for _, target := range []string{proxymodel.ErrorPageURI, "/" + proxymodel.ErrorPageURI, proxymodel.ErrorPageURI + "/x", proxymodel.ErrorPageURI + "?q=1"} {
+			status, _, body := get(host, target)
+			if status != http.StatusNotFound || strings.Contains(body, "nurproxy-down") {
+				t.Errorf("direct GET %s%s = %d %q, want 404 without the page", host, target, status, body)
+			}
+		}
 	}
 }
 

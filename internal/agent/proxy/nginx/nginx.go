@@ -73,6 +73,9 @@ type Runner interface {
 // It owns files under sites-available / sites-enabled and reloads via the
 // injected Runner.
 type Backend struct {
+	// errorPages holds the custom error pages of the latest push; Render
+	// writes a route's page into errorPageDir.
+	errorPages proxy.ErrorPageFiles
 	// layout is the resolved sites-available / sites-enabled directory pair (§9).
 	layout Layout
 	// version is the parsed nginx version reported in Info, empty if unknown.
@@ -191,6 +194,7 @@ func (b *Backend) Capabilities() proxy.Capabilities {
 		AccessLog:     true,
 		ErrorLogLevel: b.errorLogLevel,
 		PathRoutes:    true,
+		ErrorPage:     true,
 	}
 }
 
@@ -224,6 +228,18 @@ func (b *Backend) Render(ctx context.Context, route proxymodel.Route) (proxy.Art
 		} else {
 			in.AuthFile = authPath
 		}
+	}
+
+	// Write the route's custom error page into the page directory. A failure
+	// renders the route without the page, and the renderer reports that as a
+	// dropped option.
+	if !route.IsRaw() && route.Host != "" {
+		pagePath, err := b.errorPages.Sync(b.errorPageDir(), route.ErrorPage)
+		if err != nil {
+			slog.WarnContext(ctx, "nginx: could not write the custom error page; serving without it",
+				slog.String("host", route.Host), slog.Any("err", err))
+		}
+		in.ErrorPagePath = pagePath
 	}
 
 	res, err := nginxgen.Render(in)
@@ -609,6 +625,27 @@ func (b *Backend) enabledLinkFor(availablePath string) string {
 // ReadManaged/Prune treat it as auxiliary (skipped from the artifact set, removed
 // alongside its vhost).
 const htpasswdSuffix = ".htpasswd"
+
+// errorPageDir holds the custom error pages, one file per page digest, in a
+// subdirectory of the config dir: the workers can read it, no include
+// pattern loads it, and agents before the error page feature skip
+// directories when they read the config dir.
+func (b *Backend) errorPageDir() string {
+	return filepath.Join(b.layout.Available, proxy.ExistingErrorPageDirName)
+}
+
+// PruneErrorPages implements proxy.ErrorPagePruner.
+func (b *Backend) PruneErrorPages() error {
+	return b.errorPages.Prune(b.errorPageDir())
+}
+
+// SetErrorPages implements proxy.ErrorPageReceiver. It also removes the page
+// files no recent push carries.
+func (b *Backend) SetErrorPages(pages []proxymodel.ErrorPage, _ []string) {
+	if err := b.errorPages.Set(b.errorPageDir(), pages); err != nil {
+		slog.Warn("nginx: could not remove error pages no route uses", slog.Any("err", err))
+	}
+}
 
 // authFilePath is the htpasswd path for a host's managed vhost: the same
 // nurproxy-<host> base in the config dir, with a .htpasswd suffix.

@@ -688,7 +688,7 @@ func TestManagedApplyPreservesExactLegacyGeneratedBasicAuthSidecarLayout(t *test
 	intent.Routes[0].Route.BasicAuth = &proxymodel.BasicAuth{Username: "operator", PasswordHash: "$2a$10$abcdefghijklmnopqrstuuuuuuuuuuuuuuuuuuuuuuuuuuuu"}
 	available := filepath.Join(action.layout.AvailableDir, managedFileName("nginx", "app.example.com"))
 	legacyAuthPath := strings.TrimSuffix(available, ".conf") + ".htpasswd"
-	legacyContent, err := action.renderRoute(intent.Routes[0].Route, "", "", legacyAuthPath)
+	legacyContent, err := action.renderRoute(intent.Routes[0].Route, "", "", legacyAuthPath, "")
 	if err != nil {
 		t.Fatal(err)
 	}

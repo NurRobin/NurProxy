@@ -364,3 +364,32 @@ test('heartbeat without stream is a warning after a minute, on the orchestrator 
     }
   }
 });
+
+test('an anchor with only AAAA is a warning naming the agent and its domains', () => {
+  const cases: [string, Partial<Agent>, Agent['status'], boolean][] = [
+    ['families v6', { anchor_families: 'v6', public_ip: '192.0.2.44', public_ip6: '2001:db8::1' }, 'adopted', true],
+    ['both, no IPv4 reported', { anchor_families: 'both', public_ip6: '2001:db8::1' }, 'adopted', true],
+    ['older orchestrator, no IPv4 reported', { public_ip6: '2001:db8::1' }, 'adopted', true],
+    ['dual stack', { anchor_families: 'both', public_ip: '203.0.113.1', public_ip6: '2001:db8::1' }, 'adopted', false],
+    ['IPv4 only', { anchor_families: 'v4', public_ip6: '2001:db8::1' }, 'adopted', false],
+    ['no address yet', { anchor_families: 'both' }, 'adopted', false],
+    ['pending agent has no anchor yet', { anchor_families: 'v6' }, 'pending', false],
+  ];
+  for (const [name, extra, status, want] of cases) {
+    const a = computeAttention({ ...healthy, agents: [agent('a1', status, extra)], serverAgent: { s1: 'a1' } });
+    assert.equal(a.agentsIPv6Only, want ? 1 : 0, name);
+    assert.equal(a.ipv6OnlyAgentId, want ? 'a1' : undefined, name);
+    assert.equal(a.ipv6OnlyDomains, want ? 1 : 0, name);
+    const part = attentionParts(a).find((p) => p.key === 'ipv6-only');
+    assert.equal(!!part, want, name);
+    if (part) {
+      assert.equal(part.severe, false, `${name}: amber, IPv6 visitors are served`);
+      assert.deepEqual(part.ids, ['a1', 'domain:1'], name);
+    }
+  }
+  // A certificate-only domain serves no visitors, so it is not named.
+  const certOnly = computeAttention({
+    ...healthy, agents: [agent('a1', 'adopted', { anchor_families: 'v6' })], domains: [domain(1, 'active', 's1', { cert_only: true })], serverAgent: { s1: 'a1' },
+  });
+  assert.equal(certOnly.ipv6OnlyDomains, 0);
+});

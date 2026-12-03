@@ -215,6 +215,23 @@ func (h *Holder) ReloadRecovery(ctx context.Context) error {
 // admin-API route path simply does not apply to a file backend, and the Holder
 // must never panic or surface a spurious error that would break the live path.
 
+// SetErrorPages forwards to the current backend when it serves custom error
+// pages (ErrorPageReceiver), and is a no-op otherwise.
+func (h *Holder) SetErrorPages(pages []proxymodel.ErrorPage, hosts []string) {
+	if r, ok := h.Current().(ErrorPageReceiver); ok {
+		r.SetErrorPages(pages, hosts)
+	}
+}
+
+// PruneErrorPages forwards to the current backend when it keeps page files
+// (ErrorPagePruner), and is a no-op otherwise.
+func (h *Holder) PruneErrorPages() error {
+	if p, ok := h.Current().(ErrorPagePruner); ok {
+		return p.PruneErrorPages()
+	}
+	return nil
+}
+
 // EnsureServer forwards to the current backend's admin-API primitive, or is a
 // no-op when the current backend is not admin-API driven.
 func (h *Holder) EnsureServer(ctx context.Context) error {

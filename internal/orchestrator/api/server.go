@@ -118,6 +118,9 @@ type Server struct {
 	// ipRefreshPeers holds, per DDNS agent, the public peer address its
 	// last heartbeat came from (ddnsAddressCheck).
 	ipRefreshPeers sync.Map
+	// ipGone counts, per agent, the heartbeats in a row that reported an
+	// address family as gone.
+	ipGone ipGoneCounter
 
 	// tokenBackfilled guards the once-per-agent encrypted-token backfill in
 	// requireAgentAuth (see backfillAgentToken).
@@ -465,6 +468,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/audit-log", s.requireAuth(s.handleAuditLog))
 	s.mux.HandleFunc("GET /api/v1/settings", s.requireAuth(s.handleListSettings))
 	s.mux.HandleFunc("PUT /api/v1/settings/{key}", s.requireAuth(s.handleUpdateSetting))
+	s.mux.HandleFunc("GET /api/v1/settings/error-page", s.requireAuth(s.handleGetErrorPage))
+	s.mux.HandleFunc("PUT /api/v1/settings/error-page", s.requireAuth(s.handleUpdateErrorPage))
 	s.mux.HandleFunc("GET /api/v1/notifications/webhook", s.requireAuth(s.handleGetWebhook))
 	s.mux.HandleFunc("POST /api/v1/notifications/webhook/test", s.requireAuth(s.handleTestWebhook))
 	s.mux.HandleFunc("GET /api/v1/api-key", s.requireAuth(s.handleGetAPIKey))

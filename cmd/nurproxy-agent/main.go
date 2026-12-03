@@ -339,6 +339,16 @@ func main() {
 	// admin client. Behavior is byte-for-byte unchanged — the backend wraps the
 	// same client (real or mock) and issues the same admin-API calls.
 	caddyBackend := caddybackend.New(caddyClient)
+	// Custom error pages are files under the data dir, which the Caddy child
+	// process (same user) reads; the HTML never enters the Caddy config. The
+	// directory is not the root helper's errorpages/, which sits in the same
+	// parent on a default install, so switching between Caddy and a
+	// helper-managed nginx or Apache never shares a directory between owners.
+	var errorPageDir string
+	if cfg.DataDir != "" {
+		errorPageDir = filepath.Join(cfg.DataDir, proxy.BuiltinErrorPageDirName)
+		caddyBackend.WithErrorPageDir(errorPageDir)
+	}
 
 	// Central TLS (§7): attach a cert store so InstallCerts can write
 	// orchestrator-issued bundles to disk, encrypting private keys at rest with an
@@ -451,6 +461,9 @@ func main() {
 				WithListen(cfg.CaddyListenHost, cfg.CaddyHTTPPort, cfg.CaddyHTTPSPort))
 			if certStore != nil {
 				b.WithCertStore(certStore)
+			}
+			if errorPageDir != "" {
+				b.WithErrorPageDir(errorPageDir)
 			}
 			return b
 		},

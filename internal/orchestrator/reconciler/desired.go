@@ -25,6 +25,8 @@ type desiredBuild struct {
 	// domain's orphan (invariant #3).
 	keepExtra []string
 	writes    []desiredWrite
+	// errorPages are the custom error pages the desired routes refer to.
+	errorPages []proxymodel.ErrorPage
 }
 
 // desiredWrite is a status the build found out of date: a domain's status
@@ -153,6 +155,13 @@ func buildDesired(agent *models.Agent, snap *db.AgentPushSnapshot, now time.Time
 			}
 		}
 
+		if !intent.IsRaw() && snap.ErrorPage != nil && servesErrorPages(agent) {
+			intent.ErrorPage = &proxymodel.ErrorPageRef{Digest: snap.ErrorPage.Digest}
+			if len(b.errorPages) == 0 {
+				b.errorPages = []proxymodel.ErrorPage{*snap.ErrorPage}
+			}
+		}
+
 		// route (Caddy JSON) feeds only the inbound same-host fallback; the stream
 		// path uses intent. A raw intent for a file backend can't render to Caddy
 		// JSON, so fall back to the raw bytes there.
@@ -194,6 +203,14 @@ func buildDesired(agent *models.Agent, snap *db.AgentPushSnapshot, now time.Time
 		}
 	}
 	return b
+}
+
+// servesErrorPages reports whether agent announced that it serves custom
+// error pages. Any other agent never gets Route.ErrorPage or
+// IntentSet.ErrorPages: its root helper decodes strictly and would refuse the
+// whole apply over an unknown field.
+func servesErrorPages(agent *models.Agent) bool {
+	return agent != nil && agent.ProxyCapabilities != nil && agent.ProxyCapabilities.ErrorPage
 }
 
 // applyDesiredWrites stores what buildDesired found out of date. Failures are
@@ -303,10 +320,24 @@ func (r *Reconciler) intentSet(agent *models.Agent, snap *db.AgentPushSnapshot, 
 		// Like a missing cert: never fail the push over a cert read.
 		log.Printf("reconciler: cannot read certificates for agent %s: %v", agent.ID, err)
 	}
-	return assembleIntentSet(agent, desired, keepExtra, needs, keep, bundles)
+	return assembleIntentSet(agent, desired, keepExtra, needs, keep, bundles, errorPagesOf(desired, snap))
 }
 
-func assembleIntentSet(agent *models.Agent, desired map[string]desiredRoute, keepExtra []string, needs []certNeed, keep []string, bundles map[string]*models.Certificate) proxymodel.IntentSet {
+// errorPagesOf returns the error page desired routes refer to, for callers
+// that only kept the routes of a desiredBuild.
+func errorPagesOf(desired map[string]desiredRoute, snap *db.AgentPushSnapshot) []proxymodel.ErrorPage {
+	if snap == nil || snap.ErrorPage == nil {
+		return nil
+	}
+	for _, d := range desired {
+		if d.intent.ErrorPage != nil {
+			return []proxymodel.ErrorPage{*snap.ErrorPage}
+		}
+	}
+	return nil
+}
+
+func assembleIntentSet(agent *models.Agent, desired map[string]desiredRoute, keepExtra []string, needs []certNeed, keep []string, bundles map[string]*models.Certificate, errorPages []proxymodel.ErrorPage) proxymodel.IntentSet {
 	var certs []proxymodel.CertBundle
 	for _, n := range needs {
 		cert := bundles[n.storeHost]
@@ -336,6 +367,7 @@ func assembleIntentSet(agent *models.Agent, desired map[string]desiredRoute, kee
 		Intents: intents,
 		Certs:   certs, Keep: keepExtra,
 		PruneCerts: true, CertKeep: certKeep,
+		ErrorPages: errorPages,
 	}
 }
 

@@ -5,6 +5,7 @@ import { agentHealth, backendApplies, cannotApply, domainBackend, domainServing,
 import { matchesCertFilter, type CertificateView } from './certificates.ts';
 import type { TFunction } from 'i18next';
 import { sourceProblem } from './discovery.ts';
+import { anchorIPv6Only } from './anchorFamilies.ts';
 import type { Agent, CertificateInfo, ConfigArtifact, DiscoverySource, Domain, Server } from './types';
 
 /**
@@ -33,6 +34,11 @@ export interface Attention {
   /** Agents whose heartbeats arrive while their stream has been down for STREAM_GRACE_MS: no change reaches them. */
   agentsStreamDown: number;
   streamDownAgentId?: string;
+  /** Agents whose anchor has only AAAA: visitors without IPv6 cannot reach their domains. */
+  agentsIPv6Only: number;
+  ipv6OnlyAgentId?: string;
+  /** Domains on those agents (not part of `total`, it explains agentsIPv6Only). */
+  ipv6OnlyDomains: number;
   /** Existing-mode agents that may not reload their host proxy: they serve, but no change arrives. */
   agentsCantApply: number;
   cantApplyAgentId?: string;
@@ -261,6 +267,9 @@ export function computeAttention({
   const withIssues = agents.filter((ag) => ag.status !== 'offline' && (diagnostics[ag.id] ?? 0) > 0);
   const cantApply = agents.filter(cannotApply);
   const streamDown = agents.filter(streamMissing);
+  const ipv6Only = agents.filter(anchorIPv6Only);
+  const ipv6OnlyIds = new Set(ipv6Only.map((ag) => ag.id));
+  const ipv6OnlyDomains = live.filter((d) => !d.cert_only && ipv6OnlyIds.has(serverAgent[d.active_server_id || d.server_id] ?? ''));
   const certs = certProblemCounts(certificates);
   const backends = downBackends(servers);
   const serverById = new Map(servers.map((srv) => [srv.id, srv]));
@@ -292,6 +301,9 @@ export function computeAttention({
     agentsDegraded: agentsLimited.length,
     agentsStreamDown: streamDown.length,
     streamDownAgentId: streamDown.length === 1 ? streamDown[0].id : undefined,
+    agentsIPv6Only: ipv6Only.length,
+    ipv6OnlyAgentId: ipv6Only.length === 1 ? ipv6Only[0].id : undefined,
+    ipv6OnlyDomains: ipv6OnlyDomains.length,
     agentsCantApply: cantApply.length,
     cantApplyAgentId: cantApply.length === 1 ? cantApply[0].id : undefined,
     notAppliedDomains: live.filter((d, i) => serving[i] === 'not_applied' && d.status === 'active').length,
@@ -332,6 +344,8 @@ export function computeAttention({
       'backends-down': [...backends.map((b) => `${b.serverId}:${b.port}`), ...backendDomains.map((d) => `domain:${d.id}`)],
       'cant-apply': cantApply.map((ag) => ag.id),
       'stream-down': streamDown.map((ag) => ag.id),
+      // A further domain on the agent is news even when the agent was acknowledged.
+      'ipv6-only': [...ipv6Only.map((ag) => ag.id), ...ipv6OnlyDomains.map((d) => `domain:${d.id}`)],
       'acme-email': ['acme-email'],
       'certs-expiring': expiring.map((c) => c.host),
       'domains-limited': limited.map((d) => String(d.id)),
@@ -411,6 +425,8 @@ export function attentionParts(a: Attention): AttentionPart[] {
     { key: 'cant-apply', count: a.agentsCantApply, severe: false },
     // Served as before, but changes wait until the stream is back.
     { key: 'stream-down', count: a.agentsStreamDown, severe: false },
+    // Served, but only to visitors with IPv6.
+    { key: 'ipv6-only', count: a.agentsIPv6Only, severe: false },
     { key: 'acme-email', count: a.noAcmeEmail ? 1 : 0, severe: false },
     { key: 'certs-expiring', count: a.certsExpiring, severe: false },
     { key: 'domains-limited', count: a.domainDegraded, severe: false },
