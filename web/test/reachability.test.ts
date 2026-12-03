@@ -50,6 +50,16 @@ test('another agent reaching the edge outweighs the orchestrator failing', () =>
   assert.deepEqual(unreachableFamilies(rows), []);
 });
 
+test('a hairpin answer does not outweigh another agent failing', () => {
+  const rows = [
+    row('v4', 443, 'reachable', 'hairpin'),
+    row('v4', 443, 'unreachable', 'refused', { vantage: 'agent-2' }),
+  ];
+  assert.equal(reachVerdict(rows), 'unreachable');
+  assert.deepEqual(unreachableFamilies(rows), ['v4']);
+  assert.equal(reachVerdict([row('v4', 443, 'reachable', 'hairpin')]), 'reachable');
+});
+
 test('unreachable families for the domain hint', () => {
   const rows = [row('v4', 80, 'unreachable', 'refused'), row('v6', 80, 'unknown', 'not_public'), row('v6', 443, 'reachable', 'ok')];
   assert.deepEqual(unreachableFamilies(rows), ['v4']);

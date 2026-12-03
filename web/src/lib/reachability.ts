@@ -41,26 +41,35 @@ export function familyPublished(family: string, families: AnchorFamilies = 'both
 /**
  * One verdict per family and port when several vantage points checked it:
  * an answer from anywhere outside proves the edge is reachable, a failure
- * only counts when nobody got an answer.
+ * only counts when nobody got an answer. A hairpin answer (from inside the
+ * edge's own network) proves nothing about outside, so it only counts when no
+ * other vantage point saw a failure.
  */
-export function mergeReachStates(states: ReachState[]): ReachState | undefined {
-  if (states.length === 0) return undefined;
+export function mergeReachStates(states: ReachState[], hairpinAnswered = false): ReachState | undefined {
+  if (states.length === 0 && !hairpinAnswered) return undefined;
   if (states.includes('reachable')) return 'reachable';
   if (states.includes('unreachable')) return 'unreachable';
+  if (hairpinAnswered) return 'reachable';
   return 'unknown';
 }
 
 /** The merged verdict per "family:port" over all vantage points. */
 function mergedCells(rows: AgentReachability[], families: AnchorFamilies): Map<string, ReachState> {
   const by = new Map<string, ReachState[]>();
+  const hairpin = new Set<string>();
   for (const r of rows) {
     if (!familyPublished(r.family, families)) continue;
     const key = `${r.family}:${r.port}`;
-    by.set(key, [...(by.get(key) ?? []), r.state]);
+    if (!by.has(key)) by.set(key, []);
+    if (r.state === 'reachable' && r.cause === 'hairpin') {
+      hairpin.add(key);
+      continue;
+    }
+    by.get(key)!.push(r.state);
   }
   const out = new Map<string, ReachState>();
   for (const [key, states] of by) {
-    const merged = mergeReachStates(states);
+    const merged = mergeReachStates(states, hairpin.has(key));
     if (merged) out.set(key, merged);
   }
   return out;
