@@ -72,6 +72,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Dashboard live: `GET /api/v1/events` is a Server-Sent Events stream of
+  change hints (`{"topic":"domain","id":"12"}`, topics `domain`, `agent`,
+  `server`, `artifact`, `cert`, `recovery`, `attention`, `audit`). The
+  orchestrator sends one when the state of a domain, agent, certificate or
+  config artifact changes in the database, when an agent's stream opens or
+  closes and for every activity log entry. A hint carries no data; the
+  dashboard reloads through the usual endpoints. Pages listen and reload
+  within 200 ms; while the stream is up their poll slows to 60 s, and once
+  it has been gone for 5 s they poll at their old pace again. A stream that
+  falls behind gets `resync` and the page reloads everything. Same auth as
+  every dashboard read (session cookie or API key, never an agent token), at
+  most 4 streams per session or key (429 beyond), 256 in total. Logout,
+  logout everywhere, a password change or revoking the key ends its streams
+  at once; an expired session is noticed at the next keepalive (every 20 s).
+  The stream sends `X-Accel-Buffering: no` and keepalive comments, so nginx
+  and other reverse proxies pass it through unbuffered; a proxy read timeout
+  must be longer than 20 s. No migration.
 - Offline start: an agent keeps the last desired state it applied cleanly
   in `<data-dir>/state/last-applied.bin` and, after a restart, serves it
   before it reaches the orchestrator. Until now the built-in Caddy only
