@@ -67,6 +67,7 @@ func (d *DB) CreateDomain(dom *models.Domain) error {
 		return fmt.Errorf("getting domain id: %w", err)
 	}
 	dom.ID = id
+	d.domainChanged(id)
 
 	return nil
 }
@@ -268,6 +269,7 @@ func (d *DB) UpdateDomain(dom *models.Domain) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("committing domain update: %w", err)
 	}
+	d.domainChanged(dom.ID)
 	return nil
 }
 
@@ -293,6 +295,7 @@ func (d *DB) DeleteDomain(id int64) error {
 	if n == 0 {
 		return fmt.Errorf("domain not found: %d", id)
 	}
+	d.domainChanged(id)
 	return nil
 }
 
@@ -312,6 +315,7 @@ func (d *DB) UpdateDomainStatus(id int64, status models.DomainStatus, errMsg str
 // the domain exists and was skipped because it is being deleted.
 func (d *DB) domainStatusWritten(res sql.Result, id int64) error {
 	if n, _ := res.RowsAffected(); n > 0 {
+		d.domainChanged(id)
 		return nil
 	}
 	var exists int
@@ -414,12 +418,14 @@ func updateDomainStatus(x sqlExecer, id int64, status models.DomainStatus, errMs
 // meanwhile keeps that status.
 func (d *DB) ResetDomainPending(id int64) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	if _, err := d.sql.Exec(`
+	if res, err := d.sql.Exec(`
 		UPDATE domains SET status = ?, error_msg = '', updated_at = ?
 		WHERE id = ? AND status != ?`,
 		string(models.DomainStatusPending), now, id, string(models.DomainStatusDeleting),
 	); err != nil {
 		return fmt.Errorf("resetting status of domain %d: %w", id, err)
+	} else if rowsChanged(res) {
+		d.domainChanged(id)
 	}
 	return nil
 }
@@ -429,12 +435,14 @@ func (d *DB) ResetDomainPending(id int64) error {
 // deleted is left alone.
 func (d *DB) SetDomainDNSError(id int64, msg string) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	if _, err := d.sql.Exec(`
+	if res, err := d.sql.Exec(`
 		UPDATE domains SET dns_error = ?, status = ?, error_msg = ?, updated_at = ?
 		WHERE id = ? AND status != ?`,
 		msg, string(models.DomainStatusError), msg, now, id, string(models.DomainStatusDeleting),
 	); err != nil {
 		return fmt.Errorf("recording DNS error for domain %d: %w", id, err)
+	} else if rowsChanged(res) {
+		d.domainChanged(id)
 	}
 	return nil
 }
@@ -445,7 +453,7 @@ func (d *DB) SetDomainDNSError(id int64, msg string) error {
 // message (a route error, say) is kept.
 func (d *DB) ClearDomainDNSError(id int64) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	if _, err := d.sql.Exec(`
+	if res, err := d.sql.Exec(`
 		UPDATE domains SET
 			status = CASE WHEN status = ? AND error_msg = dns_error THEN ? ELSE status END,
 			error_msg = CASE WHEN error_msg = dns_error THEN '' ELSE error_msg END,
@@ -454,6 +462,8 @@ func (d *DB) ClearDomainDNSError(id int64) error {
 		string(models.DomainStatusError), string(models.DomainStatusPending), now, id,
 	); err != nil {
 		return fmt.Errorf("clearing DNS error for domain %d: %w", id, err)
+	} else if rowsChanged(res) {
+		d.domainChanged(id)
 	}
 	return nil
 }

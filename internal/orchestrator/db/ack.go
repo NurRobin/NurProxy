@@ -15,6 +15,8 @@ type AckTx struct {
 	tx      *sql.Tx
 	now     time.Time
 	audited []models.AuditLogEntry
+	// changes are reported to the change notifier once the ACK committed.
+	changes []func(*DB)
 }
 
 // ApplyAck runs fn in one transaction and commits it when fn returns nil. A
@@ -37,6 +39,9 @@ func (d *DB) ApplyAck(fn func(*AckTx) error) error {
 		for _, e := range a.audited {
 			d.auditNotify(e)
 		}
+	}
+	for _, report := range a.changes {
+		report(d)
 	}
 	return nil
 }
@@ -80,7 +85,12 @@ func (a *AckTx) step(fn func() error) error {
 
 // CreateArtifact is CreateConfigArtifact inside the ACK.
 func (a *AckTx) CreateArtifact(art *models.ConfigArtifact, actor, note string) error {
-	return a.step(func() error { return createConfigArtifact(a.tx, art, actor, note) })
+	if err := a.step(func() error { return createConfigArtifact(a.tx, art, actor, note) }); err != nil {
+		return err
+	}
+	id := art.ID
+	a.changes = append(a.changes, func(d *DB) { d.artifactChanged(id) })
+	return nil
 }
 
 // ReplaceArtifactTarget is ReplaceConfigArtifactTarget inside the ACK.
@@ -105,7 +115,11 @@ func (a *AckTx) AppendArtifactVersion(artifactID, content string, source models.
 
 // SetArtifactApplyState is SetConfigArtifactApplyState inside the ACK.
 func (a *AckTx) SetArtifactApplyState(id string, state models.ArtifactApplyState, lastError string) error {
-	return setConfigArtifactApplyState(a.tx, id, state, lastError)
+	if err := setConfigArtifactApplyState(a.tx, id, state, lastError); err != nil {
+		return err
+	}
+	a.changes = append(a.changes, func(d *DB) { d.artifactChanged(id) })
+	return nil
 }
 
 // RecordStandbyApply is DB.RecordStandbyApply inside the ACK.
@@ -118,6 +132,7 @@ func (a *AckTx) SetDomainStatus(id int64, status models.DomainStatus, msg string
 	if _, err := updateDomainStatus(a.tx, id, status, msg, a.now); err != nil {
 		return fmt.Errorf("updating domain status: %w", err)
 	}
+	a.changes = append(a.changes, func(d *DB) { d.domainChanged(id) })
 	return nil
 }
 
@@ -134,6 +149,7 @@ func (a *AckTx) MarkDomainApplied(id int64, certMissing bool) error {
 	if err != nil {
 		return fmt.Errorf("marking domain %d applied: %w", id, err)
 	}
+	a.changes = append(a.changes, func(d *DB) { d.domainChanged(id) })
 	return nil
 }
 

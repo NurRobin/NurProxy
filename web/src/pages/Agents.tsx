@@ -151,7 +151,7 @@ export default function Agents() {
   // detection change out-of-band (e.g. a §19 hot-switch flips it to existing,
   // or a permission grant clears an error). Polling makes the detail view
   // reflect those without a full page reload. Pauses while the tab is hidden.
-  usePolling(poll, AGENT_POLL_MS);
+  usePolling(poll, AGENT_POLL_MS, { topics: ['agent', 'server'] });
 
   // After an approval or delete, reload in quick succession until the list
   // shows the result; the 5 s poll takes over after that.

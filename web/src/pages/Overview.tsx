@@ -53,7 +53,7 @@ export default function Overview() {
     } catch { /* the health summary already reports an unreachable orchestrator */ }
   }, []);
 
-  usePolling(fetchLog, 30000);
+  usePolling(fetchLog, 30000, { topics: ['audit'] });
 
   if (!loaded) {
     return <div className="py-12 text-center text-sm text-fg-muted">{t('common.loading')}</div>;

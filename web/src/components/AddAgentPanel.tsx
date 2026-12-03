@@ -50,7 +50,7 @@ export function AddAgentBody({ agents, zones, onRefresh, onApprove }: AddAgentBo
   const [copied, setCopied] = useState(false);
   const [waitedLong, setWaitedLong] = useState(false);
 
-  usePolling(onRefresh, 3000);
+  usePolling(onRefresh, 3000, { topics: ['agent'] });
 
   useEffect(() => {
     if (!copied) return;

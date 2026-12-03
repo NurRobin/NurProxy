@@ -124,6 +124,11 @@ type ProxyCapabilities struct {
 	// Route.ErrorPage and IntentSet.ErrorPages only to such an agent: a
 	// helper that predates them decodes strictly and would refuse the apply.
 	ErrorPage bool `json:"error_page"`
+	// ClientIPHeader reports that the agent renders Route.ClientIP (the
+	// visitor address from CF-Connecting-IP for trusted proxies only). The
+	// orchestrator sends Route.ClientIP only to such an agent, for the same
+	// strict-helper reason as ErrorPage.
+	ClientIPHeader bool `json:"client_ip_header"`
 }
 
 // ProxyDetection is the agent's read-only Phase-0 detection result (§13.0, §2.1,

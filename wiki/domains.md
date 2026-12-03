@@ -46,6 +46,19 @@ body size and the log options are in **Advanced**, above the raw config.
 - **Cloudflare proxy** — *DNS only* (grey cloud, the default for new domains) or
   *Proxied* (orange cloud). Domains created before this setting existed show
   *Not set* and keep whatever the record has on Cloudflare.
+  With *Proxied*, every visitor arrives from a Cloudflare address. The proxy
+  then takes the visitor's address from the `CF-Connecting-IP` header, but
+  only for connections from Cloudflare's published networks (built into
+  NurProxy); a request from anywhere else keeps its own address and its header
+  is ignored. IP access lists, the rate limit, the access log and the
+  `X-Real-IP` / `X-Forwarded-For` your server gets all use the visitor's
+  address. *DNS only* and *Not set* keep the connection's address.
+  The agent needs: built-in Caddy 2.7 or newer, nginx with
+  `ngx_http_realip_module` (all distribution packages have it), or Apache with
+  `mod_remoteip` (`a2enmod remoteip`; without it the domain shows a warning
+  and keeps the Cloudflare address). Apache's default log formats write `%h`,
+  the connection's address; use `%a` for the visitor. An agent without
+  support keeps the connection's address, as before.
 - **Max body size** — the largest request the proxy accepts: a number with an
   optional unit, e.g. `10m`, `1g`; `0` means unlimited. Raise it for large
   uploads; leave blank for the default.
@@ -272,7 +285,8 @@ Directives allowed in the server block and in `location /`:
 
 Each directive may appear only once per block, except `add_header`,
 `proxy_set_header`, `proxy_hide_header`, `access_log`, `gzip_types` and
-`gzip_proxied` (and `allow`, `deny`, `error_log` in the server block), which
+`gzip_proxied` (and `allow`, `deny`, `set_real_ip_from`, `error_log` in the
+server block), which
 nginx accepts repeatedly.
 
 The three proxy buffer directives must be set together (in the server block,
@@ -285,6 +299,7 @@ nginx's defaults for them depend on the host's memory page size, so setting
 only one of them could pass on one host and fail `nginx -t` on another.
 
 Only in the server block: `allow` / `deny` (an address, CIDR or `all`),
+`set_real_ip_from` (an address or CIDR) and `real_ip_header` (a header name),
 `server_tokens on|off`, and `error_log /var/log/nginx/error.log <level>`
 (level `info` … `emerg`, the same form the Logging setting renders). Only in
 `location /`: `proxy_pass` and the two rewrite forms the path settings render,

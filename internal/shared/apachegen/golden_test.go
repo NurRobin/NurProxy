@@ -56,6 +56,11 @@ func goldenCases() []struct {
 		return in
 	}
 
+	withClientIP := func(in Input, source proxymodel.ClientIPSource) Input {
+		in.Route.ClientIP = &proxymodel.ClientIP{Source: source}
+		return in
+	}
+
 	return []struct {
 		name  string
 		input Input
@@ -73,6 +78,9 @@ func goldenCases() []struct {
 		{"full_tls_error_page", withErrorPage(fullTLS)},
 		{"full_tls_path_routes_error_page", withErrorPage(withPaths(fullTLS))},
 		{"strip_prefix_error_page", withErrorPage(stripped)},
+		{"plain_client_ip_cloudflare", withClientIP(Input{Route: baseRoute()}, proxymodel.ClientIPSourceCloudflare)},
+		{"plain_client_ip_tunnel", withClientIP(Input{Route: baseRoute()}, proxymodel.ClientIPSourceTunnel)},
+		{"full_tls_client_ip_cloudflare", withClientIP(fullTLS, proxymodel.ClientIPSourceCloudflare)},
 	}
 }
 

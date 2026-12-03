@@ -1,6 +1,7 @@
 package apacheparse
 
 import (
+	"net/netip"
 	"path"
 	"regexp"
 	"strconv"
@@ -213,8 +214,17 @@ func validateVirtualHost(vhost section, policy ManagedPolicy) (bool, error) {
 	if count["proxypass"] == 0 && count["rewriterule"] == 0 {
 		return false, refuse(vhost.line, "<VirtualHost>", "the proxied vhost needs a ProxyPass or RewriteRule [P]")
 	}
-	locations, directories := 0, 0
+	locations, directories, remoteIP := 0, 0, 0
 	for _, s := range vhost.sections {
+		if asciiEqualFold(s.name, "IfModule") {
+			if remoteIP++; remoteIP > 1 {
+				return false, refuse(s.line, "<"+s.name+">", "only one <IfModule remoteip_module> is allowed")
+			}
+			if err := validateRemoteIP(s, policy); err != nil {
+				return false, err
+			}
+			continue
+		}
 		if policy.ErrorPagePath != "" && asciiEqualFold(s.name, "Directory") {
 			if directories++; directories > 1 {
 				return false, refuse(s.line, "<"+s.name+">", "only one <Directory> for the custom error page is allowed")
@@ -235,6 +245,62 @@ func validateVirtualHost(vhost section, policy ManagedPolicy) (bool, error) {
 		return false, err
 	}
 	return false, nil
+}
+
+// ipOrCIDR reports whether v is an IP address or a CIDR range httpd parses.
+func ipOrCIDR(v string) bool {
+	if _, err := netip.ParseAddr(v); err == nil {
+		return true
+	}
+	_, err := netip.ParsePrefix(v)
+	return err == nil
+}
+
+// remoteIPDirectives are the only directives allowed in
+// <IfModule remoteip_module>: the header that carries the visitor address and
+// the proxies trusted to set it. Both only change which address httpd
+// attributes the request to.
+var remoteIPDirectives = map[string]argRule{
+	"remoteipheader": func(a []word, _ ManagedPolicy) bool { return plainMatch(a, headerNameRe) },
+	"remoteiptrustedproxy": func(a []word, _ ManagedPolicy) bool {
+		if len(a) == 0 {
+			return false
+		}
+		for _, w := range a {
+			if !plainMatch([]word{w}, addressRe) || !ipOrCIDR(w.value) {
+				return false
+			}
+		}
+		return true
+	},
+}
+
+// validateRemoteIP checks the <IfModule remoteip_module> section apachegen
+// renders for a route's ClientIP: exactly one RemoteIPHeader, at least one
+// RemoteIPTrustedProxy, nothing else.
+func validateRemoteIP(s section, policy ManagedPolicy) error {
+	name := "<" + s.name + ">"
+	if len(s.args) != 1 || !plainExact(s.args, "remoteip_module") {
+		return refuse(s.line, name, "only <IfModule remoteip_module> is allowed in <VirtualHost>")
+	}
+	if len(s.sections) != 0 {
+		return refuse(s.sections[0].line, "<"+s.sections[0].name+">", "not allowed in <IfModule remoteip_module>")
+	}
+	if err := validateDirectives(s.directives, remoteIPDirectives, policy, "in <IfModule remoteip_module>"); err != nil {
+		return err
+	}
+	headers, proxies := 0, 0
+	for _, d := range s.directives {
+		if strings.EqualFold(d.name, "RemoteIPHeader") {
+			headers++
+		} else {
+			proxies++
+		}
+	}
+	if headers != 1 || proxies == 0 {
+		return refuse(s.line, name, "needs exactly one RemoteIPHeader and at least one RemoteIPTrustedProxy")
+	}
+	return nil
 }
 
 // validateErrorPageDirectory checks the grant apachegen renders for the

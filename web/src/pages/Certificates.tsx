@@ -177,7 +177,7 @@ export default function Certificates() {
       .then((list) => { setCerts(list); setLoadError(null); setLastOkAt(Date.now()); })
       .catch((err) => setLoadError(err));
   }, []);
-  usePolling(load, 30000);
+  usePolling(load, 30000, { topics: ['cert', 'domain'] });
   const { renew, busy, renewed, dialog: renewDialog } = useRenewCertificate(load, (host) => certs?.find((c) => c.host === host));
   const { download, dialog: downloadDialog } = useCertificateDownload();
   const [menu, setMenu] = useState<MenuState | null>(null);

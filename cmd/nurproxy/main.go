@@ -24,6 +24,7 @@ import (
 	"github.com/NurRobin/NurProxy/internal/orchestrator/dataperms"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/discoverysvc"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/eventhub"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/mcp"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/metrics"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/reachext"
@@ -237,11 +238,20 @@ func main() {
 		// when they stop.
 		WithResult(api.WebhookDeliveryRecorder(database))
 	dispatcher.Start(rootCtx)
+	// Dashboard change stream (GET /api/v1/events): audit entries and the
+	// database's state writes become hints that make open dashboards reload.
+	events := eventhub.New(eventhub.Options{})
 	database.SetAuditNotify(func(e models.AuditLogEntry) {
 		dispatcher.Publish(notifier.Event{
 			Action: e.Action, EntityType: e.EntityType, EntityID: e.EntityID,
 			Actor: e.Actor, Source: e.Source, Details: e.Details, Time: e.CreatedAt,
 		})
+		for _, ev := range eventhub.FromAudit(e.EntityType, e.EntityID) {
+			events.Publish(ev)
+		}
+	})
+	database.SetChangeNotify(func(topic, id string) {
+		events.Publish(eventhub.Event{Topic: topic, ID: id})
 	})
 
 	// Live agent connection hub: agents dial out and hold a stream open, and the
@@ -289,6 +299,7 @@ func main() {
 	// Create API server, wiring in the hub + reconciler so the stream endpoint
 	// works and domain changes push to connected agents immediately.
 	srv := api.NewServer(database, version)
+	srv.SetEventHub(events)
 	srv.SetRecoveryAuthority(recoveryAuthority)
 	srv.SetAgentHub(hub, rec)
 	// Agent self-update (#73): fail stalled upgrades, run opt-in auto-upgrades.
