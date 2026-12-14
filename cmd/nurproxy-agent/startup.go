@@ -454,7 +454,12 @@ func (a *agentRun) startProxy(ctx context.Context) {
 	// group ownership + scoped sudoers — for both the hot-switch and the heartbeat,
 	// and is reported to the dashboard as context behind the fix.
 	a.env = runtimeenv.Detect()
+	pinned := ""
+	if cfg.Instance != "" {
+		pinned = cfg.ProxyConfigDir
+	}
 	a.reconfigureDeps = proxy.ReconfigureDeps{
+		PinnedConfigDir:    pinned,
 		Health:             hs,
 		StopCaddy:          caddyProc.Stop,
 		Env:                a.env,

@@ -190,7 +190,9 @@ orchestrator (for example a private one and a company one). Rules:
   remove the ones its orchestrator does not know.
 - **Own API port.** The local agent API listens on 127.0.0.1:8780 by default;
   give the second agent another one with `NP_API_PORT`.
-- **Name the second agent** with `NP_INSTANCE=<name>`. A named agent reports
+- **Name the second agent** with `NP_INSTANCE=<name>`. A named agent in
+  existing mode refuses to start without its own `NP_PROXY_CONFIG_DIR`, and
+  refuses a switch to any other directory from the dashboard. It reports
   only what is in its own directory to its orchestrator: no upstreams or
   certificates from `conf.d`, `nginx.conf`, certbot or acme.sh, which belong
   to the other operator.

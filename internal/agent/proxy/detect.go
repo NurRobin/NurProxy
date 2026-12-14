@@ -161,7 +161,12 @@ func (d *Detector) WithOwnConfigOnly(own bool) *Detector {
 // gatherConfig returns the config text discovery reads for kind.
 func (d *Detector) gatherConfig(kind Kind, configDir string) string {
 	if d.ownConfigOnly {
-		return gatherOwnConfig(configDir)
+		// Only the operator-set dir counts as the instance's own; the OS
+		// default belongs to whoever else runs the host proxy.
+		if d.configDirOverride == "" {
+			return ""
+		}
+		return gatherOwnConfig(d.configDirOverride)
 	}
 	if kind == KindApache {
 		return gatherApacheConfig(configDir)

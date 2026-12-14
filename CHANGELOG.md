@@ -94,7 +94,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   share the host's nginx or Apache, for example a second operator's agent.
   A named instance looks for upstreams and certificates only in its own
   config dir: it no longer reads `/etc/nginx/conf.d`, the main config file,
-  certbot or acme.sh, where the other operator's names are. Without a name
+  certbot or acme.sh, where the other operator's names are. In existing
+  mode it needs its own `NP_PROXY_CONFIG_DIR` and refuses a switch to
+  another directory. Without a name
   nothing changes. Give every agent its own `NP_PROXY_CONFIG_DIR`: two
   agents on the same dir take each other's vhosts for their own.
 - Dashboard live: `GET /api/v1/events` is a Server-Sent Events stream of

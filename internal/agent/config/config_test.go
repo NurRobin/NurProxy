@@ -556,3 +556,22 @@ func TestLoadCloudflaredBinary(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadNamedInstanceNeedsOwnConfigDir(t *testing.T) {
+	dir := t.TempDir()
+	base := Flags{Orchestrator: "http://orch:8080", FQDN: "edge.example.com", DataDir: dir, Instance: "dwl", ProxyMode: "existing"}
+	if _, err := Load(base); err == nil || !strings.Contains(err.Error(), "/etc/nginx/nurproxy-dwl/conf.d") {
+		t.Fatalf("named existing-mode instance without config dir: %v", err)
+	}
+	base.ProxyConfigDir = "/etc/nginx/nurproxy-dwl/conf.d"
+	if cfg, err := Load(base); err != nil || cfg.Instance != "dwl" {
+		t.Fatalf("with own dir: %v", err)
+	}
+	if _, err := Load(Flags{Orchestrator: "http://orch:8080", FQDN: "edge.example.com", DataDir: dir, Instance: "Bad/Name"}); err == nil {
+		t.Fatal("invalid instance name accepted")
+	}
+	cfg, err := Load(Flags{Orchestrator: "http://orch:8080", FQDN: "edge.example.com", DataDir: dir, Instance: "default", ProxyMode: "existing"})
+	if err != nil || cfg.Instance != "" {
+		t.Fatalf("default instance: %+v %v", cfg, err)
+	}
+}

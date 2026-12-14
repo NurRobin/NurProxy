@@ -255,6 +255,9 @@ func Load(f Flags) (*Config, error) {
 	if instance.IsDefault(cfg.Instance) {
 		cfg.Instance = ""
 	}
+	if cfg.Instance != "" && cfg.ProxyMode == ProxyModeExisting && strings.TrimSpace(cfg.ProxyConfigDir) == "" {
+		return nil, fmt.Errorf("agent instance %q in existing mode needs its own proxy_config_dir (NP_PROXY_CONFIG_DIR), e.g. %s", cfg.Instance, instance.For(cfg.Instance).NginxIncludeDir)
+	}
 	if err := validateListenHost(cfg.CaddyListenHost); err != nil {
 		return nil, err
 	}

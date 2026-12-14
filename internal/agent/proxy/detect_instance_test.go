@@ -60,6 +60,22 @@ func TestDetectOwnConfigOnly(t *testing.T) {
 		}
 	}
 
+	// Without an operator-set dir a named instance has no own dir: the
+	// detected OS default belongs to the host's other operator.
+	noOverride := (&Detector{
+		lookPath: func(name string) (string, error) {
+			if name == "nginx" {
+				return "/usr/sbin/nginx", nil
+			}
+			return "", exec.ErrNotFound
+		},
+		run:           func(context.Context, string, ...string) (string, error) { return "nginx version: nginx/1.24.0\n", nil },
+		listListeners: func(context.Context) ([]listener, error) { return nil, nil },
+	}).WithOwnConfigOnly(true)
+	if det, err := noOverride.Detect(context.Background()); err != nil || len(det.DiscoveredUpstreams) != 0 || hostWide {
+		t.Fatalf("named instance without its own dir discovered %+v (host-wide read %v, err %v)", det.DiscoveredUpstreams, hostWide, err)
+	}
+
 	// The default instance keeps reading the host-wide config, as before.
 	if _, err := newDetector(false).Detect(context.Background()); err != nil {
 		t.Fatal(err)
