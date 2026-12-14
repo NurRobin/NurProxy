@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -91,6 +92,7 @@ func main() {
 	}
 
 	port := flag.Int("port", 8080, "HTTP port")
+	listenFlag := flag.String("listen", "", "Comma-separated listen addresses, e.g. 127.0.0.1,100.64.0.5 or 10.0.0.1:9000 (env NP_LISTEN; default every address on -port)")
 	dataDir := flag.String("data-dir", "./data", "Data directory")
 	dryRunFlag := flag.Bool("dry-run", false, "Sandbox mode: simulate all DNS and ACME calls (no external requests)")
 	flag.Parse()
@@ -103,6 +105,18 @@ func main() {
 	}
 	if envDataDir := os.Getenv("NP_DATA_DIR"); envDataDir != "" {
 		*dataDir = envDataDir
+	}
+	listenSpec := *listenFlag
+	if listenSpec == "" {
+		listenSpec = os.Getenv("NP_LISTEN")
+	}
+	addrs, err := listenAddrs(listenSpec, *port)
+	if err != nil {
+		log.Fatalf("listen: %v", err)
+	}
+	wait, err := listenWait(os.Getenv("NP_LISTEN_WAIT"))
+	if err != nil {
+		log.Fatalf("listen: %v", err)
 	}
 
 	// Dry-run / sandbox mode (#93). NP_DRY_RUN (or -dry-run) turns on both the DNS
@@ -407,7 +421,7 @@ func main() {
 	// client may dribble request headers, IdleTimeout reaps idle keep-alive conns,
 	// and MaxHeaderBytes bounds header size. WriteTimeout is deliberately left
 	// unset — the agent SSE stream and on-demand log-tail responses are long-lived.
-	httpSrv := newHTTPServer(fmt.Sprintf(":%d", *port), mux)
+	httpSrv := newHTTPServer(addrs[0], mux)
 
 	// Graceful shutdown
 	go func() {
@@ -422,9 +436,24 @@ func main() {
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("NurProxy %s listening on :%d", version, *port)
-	if err := httpSrv.ListenAndServe(); err != http.ErrServerClosed {
-		log.Fatalf("HTTP server error: %v", err)
+	listeners, err := bindAll(rootCtx, addrs, wait, 2*time.Second, func(addr string) (net.Listener, error) {
+		return net.Listen("tcp", addr)
+	})
+	if err != nil {
+		if rootCtx.Err() != nil {
+			return
+		}
+		log.Fatalf("HTTP server: %v", err)
+	}
+	log.Printf("NurProxy %s listening on %s", version, strings.Join(addrs, ", "))
+	serveErr := make(chan error, len(listeners))
+	for _, ln := range listeners {
+		go func(ln net.Listener) { serveErr <- httpSrv.Serve(ln) }(ln)
+	}
+	for range listeners {
+		if err := <-serveErr; err != http.ErrServerClosed {
+			log.Fatalf("HTTP server error: %v", err)
+		}
 	}
 }
 
@@ -453,7 +482,7 @@ Talk to a running orchestrator (--url, --key or --password; each supports -h):
   auth       setup, status
 
 Running nurproxy without a command starts the orchestrator
-(flags: -port, -data-dir, -dry-run).
+(flags: -port, -listen, -data-dir, -dry-run).
 `
 
 // failUnknownCommand exits non-zero for a typo'd subcommand. A first argument
