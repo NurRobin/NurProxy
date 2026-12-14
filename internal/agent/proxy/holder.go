@@ -390,6 +390,10 @@ type ReconfigureDeps struct {
 	// manage: a named instance sharing the host with other operators must not
 	// be switched onto another operator's directory over the network.
 	PinnedConfigDir string
+	// NamedInstance marks an agent instance that shares the host with other
+	// operators. It may enter existing mode only on PinnedConfigDir; without
+	// one it may not enter existing mode at all.
+	NamedInstance bool
 	// Health receives the actionable outcome message (non-fatal on a failing probe).
 	Health healthSetter
 	// StopCaddy stops the bundled Caddy subprocess when leaving built-in mode, so
@@ -494,8 +498,12 @@ func (h *Holder) Reconfigure(ctx context.Context, req ReconfigureRequest, deps R
 		}
 		return ReconfigureResult{OK: false, Message: msg}
 	}
-	if req.Mode == "existing" && deps.PinnedConfigDir != "" && filepath.Clean(req.ConfigDir) != filepath.Clean(deps.PinnedConfigDir) {
+	if req.Mode == "existing" && (deps.NamedInstance || deps.PinnedConfigDir != "") &&
+		(deps.PinnedConfigDir == "" || filepath.Clean(req.ConfigDir) != filepath.Clean(deps.PinnedConfigDir)) {
 		msg := fmt.Sprintf("reconfigure rejected: this agent instance only manages %s (NP_PROXY_CONFIG_DIR), not %q", deps.PinnedConfigDir, req.ConfigDir)
+		if deps.PinnedConfigDir == "" {
+			msg = "reconfigure rejected: a named agent instance needs its own NP_PROXY_CONFIG_DIR, set on the host, before it can manage an existing proxy"
+		}
 		log.Printf("WARNING: %s", msg)
 		if deps.Health != nil {
 			deps.Health.SetError(msg)

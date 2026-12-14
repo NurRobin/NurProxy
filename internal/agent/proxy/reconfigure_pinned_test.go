@@ -28,3 +28,17 @@ func TestReconfigureRefusesConfigDirOutsidePinned(t *testing.T) {
 		t.Fatalf("mode switched to %q", got)
 	}
 }
+
+func TestReconfigureRefusesExistingForNamedInstanceWithoutDir(t *testing.T) {
+	h := proxy.NewHolder(seedBackend{}, "built-in")
+	deps := proxy.ReconfigureDeps{Health: &fakeHealth{}, NamedInstance: true}
+	for _, dir := range []string{"/etc/nginx/sites-available", ""} {
+		res := h.Reconfigure(context.Background(), proxy.ReconfigureRequest{Mode: "existing", Type: "nginx", ConfigDir: dir}, deps)
+		if res.OK || !strings.Contains(res.Message, "needs its own NP_PROXY_CONFIG_DIR") {
+			t.Fatalf("config dir %q: %+v", dir, res)
+		}
+	}
+	if got := h.Mode(); got != "built-in" {
+		t.Fatalf("mode switched to %q", got)
+	}
+}

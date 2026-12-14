@@ -460,6 +460,7 @@ func (a *agentRun) startProxy(ctx context.Context) {
 	}
 	a.reconfigureDeps = proxy.ReconfigureDeps{
 		PinnedConfigDir:    pinned,
+		NamedInstance:      cfg.Instance != "",
 		Health:             hs,
 		StopCaddy:          caddyProc.Stop,
 		Env:                a.env,
