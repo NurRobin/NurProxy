@@ -74,6 +74,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The orchestrator can listen on chosen addresses only: `NP_LISTEN` (or
+  `-listen`) takes a comma-separated list such as
+  `127.0.0.1,100.64.0.5` or `10.0.0.1:9000`; without it the orchestrator
+  listens on every address as before. An address that is not on the host yet
+  (a VPN interface coming up later) is retried for `NP_LISTEN_WAIT` (default
+  2 minutes), then the start fails with an error naming it. There is no
+  fallback to all addresses. See the wiki page "Security notes".
 - Dashboard live: `GET /api/v1/events` is a Server-Sent Events stream of
   change hints (`{"topic":"domain","id":"12"}`, topics `domain`, `agent`,
   `server`, `artifact`, `cert`, `recovery`, `attention`, `audit`). The

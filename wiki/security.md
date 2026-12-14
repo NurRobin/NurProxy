@@ -68,6 +68,33 @@ works while the orchestrator is running, signs out every session, and writes
 session counter, never runs database migrations, and refuses an install that
 never finished setup (open the dashboard for that).
 
+## Listen address
+
+By default the orchestrator listens on every address of the host
+(`*:NP_PORT`). To serve the dashboard, API and agent stream only on chosen
+addresses, set `NP_LISTEN` (or the flag `-listen`) to a comma-separated
+list. An entry without a port uses `NP_PORT`.
+
+```bash
+# /etc/nurproxy/nurproxy.env: only localhost and the NetBird/Tailscale address
+NP_LISTEN=127.0.0.1,100.64.0.5
+# or with its own port per address
+NP_LISTEN=127.0.0.1:8080,10.253.197.248:8443
+```
+
+Use IP addresses; a hostname is resolved once at start and bound to the first
+address it resolves to. Agents must reach one of the listed addresses (their
+`NP_ORCHESTRATOR`).
+
+If an address is not on the host yet when the orchestrator starts (the VPN
+interface comes up later), it retries every 2 seconds for up to
+`NP_LISTEN_WAIT` (default `2m`, a Go duration; `0` does not wait). It then
+stops with an error naming the address, and systemd restarts it. It never
+falls back to listening on every address, and it does not serve on only some
+of the listed addresses. A port already in use stops the start at once. To
+order the start after the VPN, add a drop-in such as
+`After=netbird.service` / `Wants=netbird.service`.
+
 ## Sessions
 
 - A sign-in lasts 7 days by default (setting `session_expiry_hours`, 1–8760).
