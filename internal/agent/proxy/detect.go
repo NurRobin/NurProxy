@@ -14,6 +14,7 @@ package proxy
 import (
 	"context"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/NurRobin/NurProxy/internal/agent/certdiscover"
@@ -144,6 +145,46 @@ type Detector struct {
 	// host (#80), including those the detected proxy's vhosts reference.
 	certScanner    *certdiscover.Scanner
 	certConfigRefs bool
+	// ownConfigOnly limits upstream and certificate discovery to the config
+	// dir itself: a named agent instance sharing the host proxy with others
+	// must not report their files to its orchestrator (DEC-67).
+	ownConfigOnly bool
+}
+
+// WithOwnConfigOnly limits discovery to the agent's own config dir (and its
+// sites-enabled sibling), leaving out conf.d and the main config file.
+func (d *Detector) WithOwnConfigOnly(own bool) *Detector {
+	d.ownConfigOnly = own
+	return d
+}
+
+// gatherConfig returns the config text discovery reads for kind.
+func (d *Detector) gatherConfig(kind Kind, configDir string) string {
+	if d.ownConfigOnly {
+		// Only the operator-set dir counts as the instance's own; the OS
+		// default belongs to whoever else runs the host proxy.
+		if d.configDirOverride == "" {
+			return ""
+		}
+		return gatherOwnConfig(d.configDirOverride)
+	}
+	if kind == KindApache {
+		return gatherApacheConfig(configDir)
+	}
+	return gatherNginxConfig(configDir)
+}
+
+// gatherOwnConfig reads only configDir and, for a sites-available dir, its
+// sites-enabled sibling: the files of one agent's own layout.
+func gatherOwnConfig(configDir string) string {
+	if configDir == "" {
+		return ""
+	}
+	dirs := []string{configDir}
+	if filepath.Base(configDir) == "sites-available" {
+		dirs = append(dirs, filepath.Join(filepath.Dir(configDir), "sites-enabled"))
+	}
+	return readConfigTree(dirs, nil)
 }
 
 // WithCertScanner enables certificate discovery with the given base scanner.
@@ -179,23 +220,23 @@ func (d *Detector) CertScanner() (certdiscover.Scanner, bool) {
 		if d.configDirOverride != "" {
 			configDir = d.configDirOverride
 		}
-		s.Refs = append(s.Refs, configCertRefs(c.kind, configDir)...)
+		s.Refs = append(s.Refs, configCertRefs(c.kind, d.gatherConfig(c.kind, configDir))...)
 		break
 	}
 	return s, true
 }
 
 // configCertRefs extracts the certificate pairs a proxy config serves.
-func configCertRefs(kind Kind, configDir string) []certdiscover.Pair {
+func configCertRefs(kind Kind, config string) []certdiscover.Pair {
 	var refs []certdiscover.Pair
 	switch kind {
 	case KindNginx:
-		for _, r := range nginxdiscover.CertRefs(gatherNginxConfig(configDir), "/etc/nginx") {
+		for _, r := range nginxdiscover.CertRefs(config, "/etc/nginx") {
 			refs = append(refs, certdiscover.Pair{CertPath: r.CertPath, KeyPath: r.KeyPath, Source: certdiscover.SourceNginx})
 		}
 	case KindApache:
 		root := firstExistingDir("/etc/apache2", "/etc/httpd")
-		refs = certdiscover.ApacheRefs(gatherApacheConfig(configDir), root)
+		refs = certdiscover.ApacheRefs(config, root)
 	}
 	return refs
 }
@@ -255,7 +296,7 @@ func (d *Detector) Detect(ctx context.Context) (Detection, error) {
 		det.Version = d.version(ctx, c, bin)
 		det.ConfigDir, det.LogPaths = d.paths(c.kind)
 		if c.kind == KindNginx {
-			det.DiscoveredUpstreams = nginxdiscover.Discover(gatherNginxConfig(det.ConfigDir))
+			det.DiscoveredUpstreams = nginxdiscover.Discover(d.gatherConfig(KindNginx, det.ConfigDir))
 		}
 	}
 

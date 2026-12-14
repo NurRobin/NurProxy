@@ -165,7 +165,8 @@ func (a *agentRun) identify(ctx context.Context) {
 	// OS default) and the certificate scan (#80) to every detection run.
 	certScanner, certConfigRefs := diskCertScanner(cfg)
 	a.newDetector = func() *proxy.Detector {
-		return proxy.NewDetector().WithConfigDir(cfg.ProxyConfigDir).WithCertScanner(certScanner, certConfigRefs)
+		return proxy.NewDetector().WithConfigDir(cfg.ProxyConfigDir).WithCertScanner(certScanner, certConfigRefs).
+			WithOwnConfigOnly(cfg.Instance != "")
 	}
 	rawDetection, detection := detectProxy(ctx, a.newDetector())
 	a.rawDetection = rawDetection
@@ -453,7 +454,13 @@ func (a *agentRun) startProxy(ctx context.Context) {
 	// group ownership + scoped sudoers — for both the hot-switch and the heartbeat,
 	// and is reported to the dashboard as context behind the fix.
 	a.env = runtimeenv.Detect()
+	pinned := ""
+	if cfg.Instance != "" {
+		pinned = cfg.ProxyConfigDir
+	}
 	a.reconfigureDeps = proxy.ReconfigureDeps{
+		PinnedConfigDir:    pinned,
+		NamedInstance:      cfg.Instance != "",
 		Health:             hs,
 		StopCaddy:          caddyProc.Stop,
 		Env:                a.env,

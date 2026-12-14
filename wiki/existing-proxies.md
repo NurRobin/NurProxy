@@ -176,3 +176,29 @@ version to the orchestrator (agent page: *Built-in (Caddy 2.8.4)*).
 
   Masking does not uninstall the package, so the binary stays and is updated
   with the system.
+
+## Several agents on one host
+
+Two operators can share one nginx or Apache, each with its own agent and
+orchestrator (for example a private one and a company one). Rules:
+
+- **Own config dir per agent.** Point each agent at its own directory with
+  `NP_PROXY_CONFIG_DIR` (for nginx e.g. `/etc/nginx/nurproxy-<name>/conf.d`)
+  and include that directory from `nginx.conf`. An agent only adopts, checks
+  and removes files in its own directory. Never give two agents the same
+  directory: each would take the other's `nurproxy-*.conf` for its own and
+  remove the ones its orchestrator does not know.
+- **Own API port.** The local agent API listens on 127.0.0.1:8780 by default;
+  give the second agent another one with `NP_API_PORT`.
+- **Name the second agent** with `NP_INSTANCE=<name>`. A named agent in
+  existing mode refuses to start without its own `NP_PROXY_CONFIG_DIR`, and
+  refuses a switch to any other directory from the dashboard. It reports
+  only what is in its own directory to its orchestrator: no upstreams or
+  certificates from `conf.d`, `nginx.conf`, certbot or acme.sh, which belong
+  to the other operator.
+- **One configuration check for all.** `nginx -t` checks the whole host
+  configuration, so a broken file of one operator also stops the other's
+  changes until it is fixed.
+
+The second agent still needs its own service unit, user and sudo rule, set up
+by hand; the root helper serves only the first agent so far.

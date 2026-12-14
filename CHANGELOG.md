@@ -89,6 +89,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (a VPN interface coming up later) is retried for `NP_LISTEN_WAIT` (default
   2 minutes), then the start fails with an error naming it. There is no
   fallback to all addresses. See the wiki page "Security notes".
+- Several agents on one host (first step, REQ-879): `NP_INSTANCE` (or
+  `--instance`, `instance` in `agent.yaml`) names an agent among others that
+  share the host's nginx or Apache, for example a second operator's agent.
+  A named instance looks for upstreams and certificates only in its own
+  config dir: it no longer reads `/etc/nginx/conf.d`, the main config file,
+  certbot or acme.sh, where the other operator's names are. In existing
+  mode it needs its own `NP_PROXY_CONFIG_DIR` and refuses a switch to
+  another directory. Without a name
+  nothing changes. Give every agent its own `NP_PROXY_CONFIG_DIR`: two
+  agents on the same dir take each other's vhosts for their own.
 - Dashboard live: `GET /api/v1/events` is a Server-Sent Events stream of
   change hints (`{"topic":"domain","id":"12"}`, topics `domain`, `agent`,
   `server`, `artifact`, `cert`, `recovery`, `attention`, `audit`). The
