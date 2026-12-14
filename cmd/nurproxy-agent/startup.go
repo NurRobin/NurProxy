@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -470,8 +471,11 @@ func (a *agentRun) startProxy(ctx context.Context) {
 	}
 	apiServer.SetReconfigurer(holder, a.reconfigureDeps)
 	if err := apiServer.Start(ctx); err != nil {
-		log.Printf("WARNING: failed to start agent API server: %v", err)
-		hs.SetError(fmt.Sprintf("failed to start agent API server: %v", err))
+		// Non-fatal: the stream to the orchestrator works without the local
+		// API, but `nurproxy-agent apply` and the inbound fallback do not.
+		// Log at ERROR and keep it in the reported health until a restart.
+		slog.Error("agent API not available; set NP_API_PORT / --api-port to a free port", "port", cfg.APIPort, "bind", cfg.APIBind, "err", err)
+		hs.SetStartupError(fmt.Sprintf("%v (set NP_API_PORT or --api-port to a free port)", err))
 	}
 
 	// Honor a persisted Existing mode at startup (§19). agent.yaml may say

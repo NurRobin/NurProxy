@@ -42,33 +42,91 @@ const heartbeatInterval = 30 * time.Second
 // managed vhosts.
 const helperCertificateDir = "/var/lib/nurproxy-agent/certs"
 
-var (
-	orchestratorURL = flag.String("orchestrator", "", "Orchestrator URL (required)")
-	fqdn            = flag.String("fqdn", "", "Agent FQDN (required)")
-	dataDir         = flag.String("data-dir", "/var/lib/nurproxy-agent", "Data directory")
-	apiPort         = flag.Int("api-port", 8780, "Agent API port")
-	apiBind         = flag.String("api-bind", "", "Agent API bind address (default 127.0.0.1; widen only if the orchestrator must reach this agent inbound)")
-	caddyAdminPort  = flag.Int("caddy-admin-port", 2019, "Caddy admin API port (localhost)")
-	caddyHTTPPort   = flag.Int("caddy-http-port", 0, "Port the bundled Caddy serves plain HTTP on (default 80)")
-	caddyHTTPSPort  = flag.Int("caddy-https-port", 0, "Port the bundled Caddy serves HTTPS on (default 443)")
-	caddyListenHost = flag.String("caddy-listen-host", "", "Address the bundled Caddy's HTTP/HTTPS listeners bind (default all interfaces)")
-	showVersion     = flag.Bool("version", false, "Print version and exit")
-	dryRun          = flag.Bool("dry-run", false, "Sandbox mode: simulate the proxy in-memory (no Caddy process, no :80/:443, unprivileged)")
+// registerAgentFlags defines the daemon's flags on fs. The defaults shown in
+// -help are the effective defaults from agentconfig; they are not passed to
+// Load, which only sees the flags the operator actually set (configFlags).
+func registerAgentFlags(fs *flag.FlagSet) {
+	fs.String("orchestrator", "", "Orchestrator URL (required; env NP_ORCHESTRATOR)")
+	fs.String("fqdn", "", "Agent FQDN (required; env NP_FQDN)")
+	fs.String("data-dir", "/var/lib/nurproxy-agent", "Data directory (env NP_DATA_DIR)")
+	fs.Int("api-port", 8780, "Agent API port (env NP_API_PORT)")
+	fs.String("api-bind", "", "Agent API bind address (default 127.0.0.1; widen only if the orchestrator must reach this agent inbound; env NP_API_BIND)")
+	fs.Int("caddy-admin-port", 2019, "Caddy admin API port (localhost; env NP_CADDY_ADMIN_PORT)")
+	fs.Int("caddy-http-port", 0, "Port the bundled Caddy serves plain HTTP on (default 80; env NP_CADDY_HTTP_PORT)")
+	fs.Int("caddy-https-port", 0, "Port the bundled Caddy serves HTTPS on (default 443; env NP_CADDY_HTTPS_PORT)")
+	fs.String("caddy-listen-host", "", "Address the bundled Caddy's HTTP/HTTPS listeners bind (default all interfaces; env NP_CADDY_LISTEN_HOST)")
+	fs.Bool("version", false, "Print version and exit")
+	fs.Bool("dry-run", false, "Sandbox mode: simulate the proxy in-memory (no Caddy process, no :80/:443, unprivileged)")
 
 	// Proxy backend config (§9). Empty = autodetect / OS default; proxy-mode
 	// defaults to built-in (bundled Caddy). These are also settable via env
 	// (NP_PROXY_*) and the agent.yaml config file.
-	proxyMode      = flag.String("proxy-mode", "", "Proxy mode: built-in (default) | existing")
-	proxyType      = flag.String("proxy-type", "", "Existing proxy type: caddy | nginx | apache")
-	proxyBinary    = flag.String("proxy-binary", "", "Override detected proxy binary path")
-	proxyConfigDir = flag.String("proxy-config-dir", "", "Override detected proxy config directory")
-	proxyReloadCmd = flag.String("proxy-reload-cmd", "", "Override proxy reload command")
-	proxyTestCmd   = flag.String("proxy-test-cmd", "", "Override proxy config-test command")
-	proxyLogPaths  = flag.String("proxy-log-paths", "", "Comma-separated proxy log paths to surface")
-	proxyService   = flag.String("proxy-service", "", "Service unit (systemd/openrc/launchd) for reloads")
+	fs.String("proxy-mode", "", "Proxy mode: built-in (default) | existing")
+	fs.String("proxy-type", "", "Existing proxy type: caddy | nginx | apache")
+	fs.String("proxy-binary", "", "Override detected proxy binary path")
+	fs.String("proxy-config-dir", "", "Override detected proxy config directory")
+	fs.String("proxy-reload-cmd", "", "Override proxy reload command")
+	fs.String("proxy-test-cmd", "", "Override proxy config-test command")
+	fs.String("proxy-log-paths", "", "Comma-separated proxy log paths to surface")
+	fs.String("proxy-service", "", "Service unit (systemd/openrc/launchd) for reloads")
 
-	cloudflaredBinary = flag.String("cloudflared-binary", "", "cloudflared executable for a Cloudflare tunnel edge (default: cloudflared on PATH)")
-)
+	fs.String("cloudflared-binary", "", "cloudflared executable for a Cloudflare tunnel edge (default: cloudflared on PATH)")
+}
+
+// configFlags returns the flags that were set on the command line. A flag left
+// at its default stays zero, so it does not override NP_* env or agent.yaml:
+// agentconfig.Load treats a zero field as "not set" (precedence flag > env >
+// agent.yaml > default).
+func configFlags(fs *flag.FlagSet) agentconfig.Flags {
+	var out agentconfig.Flags
+	fs.Visit(func(f *flag.Flag) {
+		value := f.Value.(flag.Getter).Get()
+		str, _ := value.(string)
+		num, _ := value.(int)
+		on, _ := value.(bool)
+		switch f.Name {
+		case "orchestrator":
+			out.Orchestrator = str
+		case "fqdn":
+			out.FQDN = str
+		case "data-dir":
+			out.DataDir = str
+		case "api-port":
+			out.APIPort = num
+		case "api-bind":
+			out.APIBind = str
+		case "caddy-admin-port":
+			out.CaddyPort = num
+		case "caddy-http-port":
+			out.CaddyHTTPPort = num
+		case "caddy-https-port":
+			out.CaddyHTTPSPort = num
+		case "caddy-listen-host":
+			out.CaddyListenHost = str
+		case "dry-run":
+			out.DryRun = on
+		case "proxy-mode":
+			out.ProxyMode = str
+		case "proxy-type":
+			out.ProxyType = str
+		case "proxy-binary":
+			out.ProxyBinary = str
+		case "proxy-config-dir":
+			out.ProxyConfigDir = str
+		case "proxy-reload-cmd":
+			out.ProxyReloadCmd = str
+		case "proxy-test-cmd":
+			out.ProxyTestCmd = str
+		case "proxy-log-paths":
+			out.ProxyLogPaths = str
+		case "proxy-service":
+			out.ProxyService = str
+		case "cloudflared-binary":
+			out.CloudflaredBinary = str
+		}
+	})
+	return out
+}
 
 func main() {
 	// Configure structured logging first so every log line (including the legacy
@@ -112,35 +170,16 @@ func main() {
 		}
 	}
 
+	registerAgentFlags(flag.CommandLine)
 	flag.Parse()
 
-	if *showVersion {
+	if flag.Lookup("version").Value.(flag.Getter).Get().(bool) {
 		fmt.Printf("nurproxy-agent %s\n", version)
 		os.Exit(0)
 	}
 
-	// Load config with priority: flags > env > config file > defaults.
-	cfg, err := agentconfig.Load(agentconfig.Flags{
-		Orchestrator:      *orchestratorURL,
-		FQDN:              *fqdn,
-		DataDir:           *dataDir,
-		APIPort:           *apiPort,
-		APIBind:           *apiBind,
-		CaddyPort:         *caddyAdminPort,
-		CaddyHTTPPort:     *caddyHTTPPort,
-		CaddyHTTPSPort:    *caddyHTTPSPort,
-		CaddyListenHost:   *caddyListenHost,
-		ProxyMode:         *proxyMode,
-		ProxyType:         *proxyType,
-		ProxyBinary:       *proxyBinary,
-		ProxyConfigDir:    *proxyConfigDir,
-		ProxyReloadCmd:    *proxyReloadCmd,
-		ProxyTestCmd:      *proxyTestCmd,
-		ProxyLogPaths:     *proxyLogPaths,
-		ProxyService:      *proxyService,
-		CloudflaredBinary: *cloudflaredBinary,
-		DryRun:            *dryRun,
-	})
+	// Load config with priority: flags (only those set) > env > config file > defaults.
+	cfg, err := agentconfig.Load(configFlags(flag.CommandLine))
 	if err != nil {
 		log.Fatalf("Configuration error: %v", err)
 	}
@@ -153,6 +192,9 @@ func main() {
 	log.Printf("  Orchestrator: %s", cfg.OrchestratorURL)
 	log.Printf("  FQDN:         %s", cfg.FQDN)
 	log.Printf("  Data dir:     %s", cfg.DataDir)
+	if msg := identityLeftBehind(cfg.DataDir, "/var/lib/nurproxy-agent"); msg != "" {
+		log.Printf("WARNING: %s", msg)
+	}
 	log.Printf("  API port:     %d", cfg.APIPort)
 	log.Printf("  Caddy admin:  %d", cfg.CaddyAdminPort)
 	if cfg.CaddyHTTPPort != 0 || cfg.CaddyHTTPSPort != 0 || cfg.CaddyListenHost != "" {
@@ -186,6 +228,24 @@ func main() {
 	go watchSignals(sigCh, cancel)
 
 	runAgent(ctx, cfg, own)
+}
+
+// identityLeftBehind warns when the agent's identity sits in the old default
+// data dir but not in the one now in use. NP_DATA_DIR used to be ignored
+// unless -data-dir was passed too, so an agent whose env names another dir
+// would otherwise register as a new one without a hint.
+func identityLeftBehind(dataDir, oldDefault string) string {
+	if filepath.Clean(dataDir) == filepath.Clean(oldDefault) {
+		return ""
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "agent-id")); err == nil {
+		return ""
+	}
+	if _, err := os.Stat(filepath.Join(oldDefault, "agent-id")); err != nil {
+		return ""
+	}
+	return fmt.Sprintf("data dir %s has no agent identity, but %s does; this agent will register as a new one. "+
+		"If it ran from %s before, pass --data-dir %s or move the files", dataDir, oldDefault, oldDefault, oldDefault)
 }
 
 func helperManagedApplyEnabled(env runtimeenv.Env) bool {

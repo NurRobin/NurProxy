@@ -16,6 +16,10 @@ type State struct {
 	mu           sync.RWMutex
 	caddyRunning bool
 	lastError    string
+	// startupError is a problem found once at start that no later component
+	// can fix (e.g. the agent API port is taken). SetError("") from the proxy
+	// paths must not hide it, so it is kept apart from lastError.
+	startupError string
 	diagnostics  []recoverymodel.Diagnostic
 }
 
@@ -46,11 +50,23 @@ func (s *State) SetError(msg string) {
 	s.lastError = msg
 }
 
+// SetStartupError records a problem found at start that stays until the agent
+// restarts. It is reported whenever no other error is active, so a later
+// SetError("") from a healthy proxy does not hide it.
+func (s *State) SetStartupError(msg string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.startupError = msg
+}
+
 // Snapshot returns the current Caddy state and last error together.
 func (s *State) Snapshot() (caddyRunning bool, lastError string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	lastError = s.lastError
+	if lastError == "" {
+		lastError = s.startupError
+	}
 	best := -1
 	for _, diagnostic := range s.diagnostics {
 		priority := severityPriority(diagnostic.Severity)

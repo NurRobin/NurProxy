@@ -68,3 +68,22 @@ func TestStateDerivesLastErrorFromHighestSeverityActiveDiagnostic(t *testing.T) 
 		t.Fatalf("legacy fallback=%q", lastErr)
 	}
 }
+
+// A startup error (the agent API port was taken) must survive the proxy paths
+// clearing their own error, and step back while a newer error is active.
+func TestStateStartupErrorSurvivesClear(t *testing.T) {
+	s := New()
+	s.SetStartupError("agent API cannot listen on 127.0.0.1:8780")
+	s.SetError("")
+	if _, lastErr := s.Snapshot(); lastErr != "agent API cannot listen on 127.0.0.1:8780" {
+		t.Fatalf("after SetError(\"\"): %q, want the startup error", lastErr)
+	}
+	s.SetError("Caddy could not bind :80/:443")
+	if _, lastErr := s.Snapshot(); lastErr != "Caddy could not bind :80/:443" {
+		t.Fatalf("active error hidden by the startup error: %q", lastErr)
+	}
+	s.SetError("")
+	if _, lastErr := s.Snapshot(); lastErr != "agent API cannot listen on 127.0.0.1:8780" {
+		t.Fatalf("startup error lost after the active one cleared: %q", lastErr)
+	}
+}
