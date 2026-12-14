@@ -113,7 +113,10 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("/caddy/config", s.authMiddleware(s.handleCaddyConfig))
 	mux.HandleFunc("/admin/reconfigure", s.authMiddleware(s.handleReconfigure))
 
-	addr := net.JoinHostPort(s.bind, fmt.Sprint(s.port))
+	// NP_API_BIND may name an IPv6 address with or without brackets ("[::]"
+	// was the only form that worked before JoinHostPort).
+	host := strings.TrimSuffix(strings.TrimPrefix(s.bind, "["), "]")
+	addr := net.JoinHostPort(host, fmt.Sprint(s.port))
 	// Bind before returning so a taken port (a second agent on the same host
 	// still on the default 8780) is reported to the caller at once instead of
 	// only in a goroutine's log line.

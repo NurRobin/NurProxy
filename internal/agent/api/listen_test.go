@@ -40,3 +40,18 @@ func TestStartServesOnFreePort(t *testing.T) {
 		t.Fatalf("Stop: %v", err)
 	}
 }
+
+func TestStartAcceptsIPv6BindWithAndWithoutBrackets(t *testing.T) {
+	probe, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skip("no IPv6 loopback")
+	}
+	_ = probe.Close()
+	for _, bind := range []string{"::1", "[::1]"} {
+		s := New(0, caddy.NewMockClient(), testToken).WithBind(bind)
+		if err := s.Start(context.Background()); err != nil {
+			t.Fatalf("bind %q: %v", bind, err)
+		}
+		_ = s.Stop(context.Background())
+	}
+}
