@@ -45,7 +45,7 @@ Your DNS token never leaves the orchestrator. Agents get routes and certificates
   <img src="docs/media/domains-light.webp" width="880" alt="The Create domain dialog with subdomain immich, zone example.com, server docker-01 on the agent homelab and port 2283, in front of the domain list." />
 </picture>
 
-**Agents.** One agent per server. It brings its own Caddy or drives the nginx or Apache that is already installed, and agents installed with the install script can be upgraded from the dashboard.
+**Agents.** One agent per server. It runs its own Caddy process (Caddy 2.7 or newer, installed on the host; the Docker image includes it) or drives the nginx or Apache that is already installed, and agents installed with the install script can be upgraded from the dashboard.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/agents-dark.webp" />

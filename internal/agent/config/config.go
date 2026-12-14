@@ -44,6 +44,9 @@ type Config struct {
 	// CaddyListenHost restricts the bundled Caddy's HTTP/HTTPS listeners to one
 	// address (e.g. "127.0.0.1"). Empty binds every interface.
 	CaddyListenHost string `yaml:"caddy_listen_host"`
+	// CaddyBinary is the Caddy executable of built-in mode. Empty tries
+	// /usr/lib/nurproxy-agent/caddy, then caddy on PATH.
+	CaddyBinary string `yaml:"caddy_binary"`
 
 	// ProxyMode selects built-in (bundled Caddy, default) vs existing (manage an
 	// installed proxy on disk), per §2/§9.
@@ -130,6 +133,7 @@ type Flags struct {
 	CaddyHTTPPort   int
 	CaddyHTTPSPort  int
 	CaddyListenHost string
+	CaddyBinary     string
 
 	ProxyMode      string
 	ProxyType      string
@@ -291,6 +295,9 @@ func mergeFile(dst *Config, src *Config) {
 	if src.CaddyListenHost != "" {
 		dst.CaddyListenHost = src.CaddyListenHost
 	}
+	if src.CaddyBinary != "" {
+		dst.CaddyBinary = src.CaddyBinary
+	}
 	if src.ProxyMode != "" {
 		dst.ProxyMode = src.ProxyMode
 	}
@@ -378,6 +385,9 @@ func mergeEnv(cfg *Config) error {
 	}
 	if v := os.Getenv("NP_CADDY_LISTEN_HOST"); v != "" {
 		cfg.CaddyListenHost = v
+	}
+	if v := os.Getenv("NP_CADDY_BINARY"); v != "" {
+		cfg.CaddyBinary = v
 	}
 	if v := os.Getenv("NP_PROXY_MODE"); v != "" {
 		cfg.ProxyMode = ProxyMode(v)
@@ -533,6 +543,9 @@ func mergeFlags(cfg *Config, f Flags) {
 	}
 	if f.CaddyListenHost != "" {
 		cfg.CaddyListenHost = f.CaddyListenHost
+	}
+	if f.CaddyBinary != "" {
+		cfg.CaddyBinary = f.CaddyBinary
 	}
 	if f.ProxyMode != "" {
 		cfg.ProxyMode = ProxyMode(f.ProxyMode)

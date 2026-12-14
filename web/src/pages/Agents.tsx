@@ -729,7 +729,9 @@ export default function Agents() {
                           value={
                             selected.proxy_mode === 'existing'
                               ? t('agents.proxyModeExisting', { kind: selected.proxy_detection?.kind || t('agents.proxyExternalGeneric') })
-                              : t('agents.proxyModeBuiltIn')
+                              : selected.proxy_capabilities?.engine_version
+                                ? t('agents.proxyModeBuiltInVersion', { version: selected.proxy_capabilities.engine_version })
+                                : t('agents.proxyModeBuiltIn')
                           }
                         />
                         {/* The bundled-Caddy running indicator only makes sense in built-in

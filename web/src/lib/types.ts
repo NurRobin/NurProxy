@@ -182,6 +182,8 @@ export interface ProxyCapabilities {
    * nginx without the realip module.
    */
   client_ip_header?: boolean;
+  /** Version of the proxy the agent drives (built-in Caddy). Absent on older agents. */
+  engine_version?: string;
 }
 
 /** The agent's live stream to the orchestrator; every time is the orchestrator's clock. */

@@ -129,6 +129,10 @@ type ProxyCapabilities struct {
 	// orchestrator sends Route.ClientIP only to such an agent, for the same
 	// strict-helper reason as ErrorPage.
 	ClientIPHeader bool `json:"client_ip_header"`
+	// EngineVersion is the version of the proxy the agent drives (the
+	// built-in Caddy, or the host's nginx/Apache when the backend reports it).
+	// Empty when unknown or from an older agent.
+	EngineVersion string `json:"engine_version,omitempty"`
 }
 
 // ProxyDetection is the agent's read-only Phase-0 detection result (§13.0, §2.1,

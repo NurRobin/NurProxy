@@ -2,8 +2,10 @@
 
 Every agent serves traffic through a **proxy backend**. There are two:
 
-- **Built-in** (default) — the agent runs its own bundled **Caddy**. Nothing else
-  to install; the agent owns the process and the config end to end.
+- **Built-in** (default) — the agent runs its own **Caddy** process and owns it
+  and its config end to end. The packages and the install script do not
+  include Caddy: install Caddy 2.7 or newer on the host (the Docker image has
+  it already). See [Caddy for the built-in proxy](#caddy-for-the-built-in-proxy).
 - **Existing** — the agent manages an **already-installed nginx or Apache** on the
   host. It writes that proxy's config files on disk and reloads the service, but
   leaves the process itself under your control (systemd, your package manager).
@@ -140,3 +142,37 @@ That is the cost of letting NurProxy manage an already-installed proxy. It stays
 commands), never blanket sudo. For the full threat-model note, read
 [Existing-mode permissions → Threat model](existing-proxy-permissions) and the
 [Security notes](security).
+
+## Caddy for the built-in proxy
+
+The agent looks for the Caddy it runs in this order:
+
+1. `NP_CADDY_BINARY` (or `--caddy-binary`, or `caddy_binary` in `agent.yaml`).
+   If that path is not an executable file, the agent reports it and does not
+   fall back to another Caddy.
+2. `/usr/lib/nurproxy-agent/caddy`.
+3. `caddy` on `PATH`.
+
+At start the agent logs which Caddy it uses and its version, and reports the
+version to the orchestrator (agent page: *Built-in (Caddy 2.8.4)*).
+`nurproxy-agent setup` checks the same and says what is missing.
+
+- **Version.** Caddy 2.7 or newer is needed for domains behind Cloudflare to
+  see the visitor's address (`CF-Connecting-IP`). An older Caddy serves
+  everything else; the agent logs a warning and the dashboard shows a note
+  on the agent and on such domains. Some distributions ship older versions
+  (Ubuntu 26.04: 2.6.2). Caddy's own package repositories carry the
+  current one: <https://caddyserver.com/docs/install>.
+- **caddy.service.** A Caddy package starts its own `caddy.service`, which
+  takes ports 80 and 443 before the agent's Caddy can. The agent names it in
+  the error when the bind fails, and `setup` warns about it. Stop it and keep
+  it from coming back:
+
+  ```bash
+  sudo systemctl disable --now caddy
+  sudo systemctl mask caddy
+  sudo systemctl restart nurproxy-agent
+  ```
+
+  Masking does not uninstall the package, so the binary stays and is updated
+  with the system.

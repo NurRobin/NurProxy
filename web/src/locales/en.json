@@ -418,7 +418,7 @@
       "domains_other": "{{count}} domains on this agent are not served.",
       "portInUse": "Another program already uses port {{ports}}.",
       "portDenied": "The agent may not open port {{ports}}. Run it as root or allow Caddy to bind low ports.",
-      "caddyMissing": "Caddy is not installed on this host. Install caddy, then restart the agent.",
+      "caddyMissing": "No Caddy found for this agent. Install Caddy 2.7 or newer (or set NP_CADDY_BINARY), then restart the agent.",
       "caddyStart": "Caddy could not start. The proxy log says why.",
       "whoHoldsPort": "Find that program on the host",
       "raw": "Message from the agent",
@@ -626,6 +626,7 @@
     "notRunning": "Stopped",
     "proxyMode": "Proxy mode",
     "proxyModeBuiltIn": "Built-in (Caddy)",
+    "proxyModeBuiltInVersion": "Built-in (Caddy {{version}})",
     "proxyModeExisting": "Existing ({{kind}})",
     "proxyExternalGeneric": "external proxy",
     "proxyStatus": "Proxy status",
@@ -3074,7 +3075,7 @@
     "bodyAgent": "Requests to {{agent}} come in through Cloudflare, but its proxy cannot take the visitor's address from CF-Connecting-IP. IP lists, the rate limit, the access log and the backend see a Cloudflare address instead of the visitor.",
     "bodyDomain": "This domain comes in through Cloudflare, but the proxy on {{agent}} cannot take the visitor's address from CF-Connecting-IP. IP lists, the rate limit, the access log and the backend see a Cloudflare address instead of the visitor.",
     "next": {
-      "caddy": "Upgrade the agent; the built-in Caddy needs version 2.7 or newer.",
+      "caddy": "Install Caddy 2.7 or newer for this agent (the Caddy on the host is older), or point NP_CADDY_BINARY at a newer one, then restart the agent.",
       "nginx": "Use an nginx built with the realip module (nginx -V shows --with-http_realip_module), or upgrade the agent.",
       "apache": "Upgrade the agent and enable mod_remoteip in Apache."
     }

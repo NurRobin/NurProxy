@@ -24,6 +24,8 @@ type Process struct {
 	mu        sync.Mutex
 	mock      bool
 	running   bool
+	// missing says why no Caddy binary was found at the last Start.
+	missing string
 	// logOut receives Caddy's stdout and stderr. Nil discards them, as exec does.
 	logOut io.Writer
 }
@@ -51,15 +53,17 @@ func (p *Process) Start(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	caddyPath, err := exec.LookPath("caddy")
+	caddyPath, err := FindBinary()
 	if err != nil {
-		log.Printf("WARNING: caddy binary not found, running in mock mode")
+		log.Printf("WARNING: %v; no local reverse proxy until Caddy is installed", err)
 		p.mock = true
 		p.running = true
+		p.missing = err.Error()
 		return nil
 	}
 	// A binary that was missing at an earlier start has been installed since.
 	p.mock = false
+	p.missing = ""
 
 	// Build a minimal initial config with just the admin listener. Keeping the
 	// HTTP server out of the bootstrap means Caddy reliably starts (binding only
@@ -148,6 +152,14 @@ func (p *Process) Running() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.running
+}
+
+// MissingReason says why no Caddy binary was found at the last Start, or ""
+// when one was.
+func (p *Process) MissingReason() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.missing
 }
 
 // IsMock returns true if running in mock mode (no caddy binary).

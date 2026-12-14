@@ -112,7 +112,11 @@ nfpms:
     ids: [nurproxy-agent]
     formats: [deb, rpm]
     maintainer: "NurRobin <grambrobin@gmail.com>"
-    description: "NurProxy agent — manages a local reverse proxy on an edge server"
+    description: |-
+      NurProxy agent — manages a local reverse proxy on an edge server.
+      Built-in mode runs Caddy 2.7 or newer, which is not part of this package:
+      install Caddy (and mask its caddy.service), or let the agent manage an
+      existing nginx or Apache.
     homepage: "https://github.com/NurRobin/NurProxy"
     license: MIT
     bindir: /usr/bin

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/NurRobin/NurProxy/internal/agent/caddy"
 	"github.com/NurRobin/NurProxy/internal/agent/recoverycontrol"
 	"github.com/NurRobin/NurProxy/internal/shared/install"
 )
@@ -50,6 +52,8 @@ func cmdSetup(args []string) {
 	}
 
 	checkReachable(orch)
+	caddy.SetConfiguredBinary(envFileValue(agentEnvFile, "NP_CADDY_BINARY"))
+	reportBuiltinCaddy(os.Stdout, builtinCaddyFacts(context.Background()))
 
 	env := map[string]string{"NP_ORCHESTRATOR": orch, "NP_FQDN": fq}
 
@@ -133,4 +137,21 @@ func unitInstalled() bool {
 		}
 	}
 	return false
+}
+
+// envFileValue returns the last value of key in a KEY=value env file, or ""
+// when the file or key is missing. Quotes around the value are dropped.
+func envFileValue(path, key string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	value := ""
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if v, ok := strings.CutPrefix(line, key+"="); ok {
+			value = strings.Trim(strings.TrimSpace(v), `"'`)
+		}
+	}
+	return value
 }

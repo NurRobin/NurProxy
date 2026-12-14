@@ -55,6 +55,7 @@ func registerAgentFlags(fs *flag.FlagSet) {
 	fs.Int("caddy-http-port", 0, "Port the bundled Caddy serves plain HTTP on (default 80; env NP_CADDY_HTTP_PORT)")
 	fs.Int("caddy-https-port", 0, "Port the bundled Caddy serves HTTPS on (default 443; env NP_CADDY_HTTPS_PORT)")
 	fs.String("caddy-listen-host", "", "Address the bundled Caddy's HTTP/HTTPS listeners bind (default all interfaces; env NP_CADDY_LISTEN_HOST)")
+	fs.String("caddy-binary", "", "Caddy executable for built-in mode (default /usr/lib/nurproxy-agent/caddy, then caddy on PATH; env NP_CADDY_BINARY)")
 	fs.Bool("version", false, "Print version and exit")
 	fs.Bool("dry-run", false, "Sandbox mode: simulate the proxy in-memory (no Caddy process, no :80/:443, unprivileged)")
 
@@ -103,6 +104,8 @@ func configFlags(fs *flag.FlagSet) agentconfig.Flags {
 			out.CaddyHTTPSPort = num
 		case "caddy-listen-host":
 			out.CaddyListenHost = str
+		case "caddy-binary":
+			out.CaddyBinary = str
 		case "dry-run":
 			out.DryRun = on
 		case "proxy-mode":
@@ -183,6 +186,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("Configuration error: %v", err)
 	}
+	// Before anything probes Caddy (the capability report at registration
+	// lists its modules), so every lookup uses the configured binary.
+	caddy.SetConfiguredBinary(cfg.CaddyBinary)
 
 	// Mirror the agent log (and, when the bundled Caddy really runs, its output)
 	// into rotating files under the data dir so the dashboard can tail them.

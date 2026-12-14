@@ -924,3 +924,39 @@ func TestBackend_EnsureServerClientIP(t *testing.T) {
 		t.Fatalf("keys left after the last ClientIP route went: %s", raw)
 	}
 }
+
+func TestCapabilitiesEngineVersion(t *testing.T) {
+	calls := 0
+	b := New(agentcaddy.NewClient(2019))
+	b.listModules = func(context.Context) ([]string, error) { return nil, nil }
+	b.readVersion = func(context.Context) (string, error) { calls++; return "2.6.2", nil }
+	if got := b.Capabilities().EngineVersion; got != "2.6.2" {
+		t.Fatalf("EngineVersion = %q", got)
+	}
+	_ = b.Capabilities()
+	if calls != 1 {
+		t.Fatalf("version read %d times, want once", calls)
+	}
+	if got := New(agentcaddy.NewMockClient()).Capabilities().EngineVersion; got != "" {
+		t.Fatalf("mock client reported version %q", got)
+	}
+}
+
+func TestEngineVersionRetriesAfterFailedRead(t *testing.T) {
+	fail := true
+	b := New(agentcaddy.NewClient(2019))
+	b.listModules = func(context.Context) ([]string, error) { return nil, nil }
+	b.readVersion = func(context.Context) (string, error) {
+		if fail {
+			return "", context.DeadlineExceeded
+		}
+		return "2.8.4", nil
+	}
+	if got := b.Capabilities().EngineVersion; got != "" {
+		t.Fatalf("failed read reported %q", got)
+	}
+	fail = false
+	if got := b.Capabilities().EngineVersion; got != "2.8.4" {
+		t.Fatalf("version after a failed read = %q, want a retry", got)
+	}
+}

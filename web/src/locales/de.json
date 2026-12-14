@@ -418,7 +418,7 @@
       "domains_other": "{{count}} Domains dieses Agents werden nicht ausgeliefert.",
       "portInUse": "Ein anderes Programm belegt schon Port {{ports}}.",
       "portDenied": "Der Agent darf Port {{ports}} nicht öffnen. Starte ihn als root oder erlaube Caddy niedrige Ports.",
-      "caddyMissing": "Caddy ist auf diesem Host nicht installiert. Installiere caddy und starte den Agent neu.",
+      "caddyMissing": "Für diesen Agent wurde kein Caddy gefunden. Installiere Caddy 2.7 oder neuer (oder setze NP_CADDY_BINARY) und starte den Agent neu.",
       "caddyStart": "Caddy konnte nicht starten. Das Proxy-Log sagt, warum.",
       "whoHoldsPort": "Programm auf dem Host finden",
       "raw": "Meldung des Agents",
@@ -626,6 +626,7 @@
     "notRunning": "Gestoppt",
     "proxyMode": "Proxy-Modus",
     "proxyModeBuiltIn": "Integriert (Caddy)",
+    "proxyModeBuiltInVersion": "Integriert (Caddy {{version}})",
     "proxyModeExisting": "Bestehend ({{kind}})",
     "proxyExternalGeneric": "externer Proxy",
     "proxyStatus": "Proxy-Status",
@@ -3156,7 +3157,7 @@
     "bodyAgent": "Anfragen an {{agent}} kommen über Cloudflare, aber sein Proxy kann die Adresse der Besucher nicht aus CF-Connecting-IP übernehmen. IP-Listen, Rate-Limit, Zugriffslog und Backend sehen eine Cloudflare-Adresse statt der Besucher.",
     "bodyDomain": "Diese Domain kommt über Cloudflare, aber der Proxy auf {{agent}} kann die Adresse der Besucher nicht aus CF-Connecting-IP übernehmen. IP-Listen, Rate-Limit, Zugriffslog und Backend sehen eine Cloudflare-Adresse statt der Besucher.",
     "next": {
-      "caddy": "Den Agent aktualisieren; das eingebaute Caddy braucht Version 2.7 oder neuer.",
+      "caddy": "Für diesen Agent Caddy 2.7 oder neuer installieren (das Caddy auf dem Host ist älter) oder NP_CADDY_BINARY auf ein neueres zeigen lassen, dann den Agent neu starten.",
       "nginx": "Ein nginx mit realip-Modul verwenden (nginx -V zeigt --with-http_realip_module) oder den Agent aktualisieren.",
       "apache": "Den Agent aktualisieren und mod_remoteip in Apache einschalten."
     }
