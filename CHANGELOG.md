@@ -71,6 +71,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   running again" and "backend not reachable / reachable again". A selection
   you chose yourself is not changed.
 - Building from source needs Go 1.26.
+- **Agent settings in the environment now take effect.** `NP_API_PORT`,
+  `NP_DATA_DIR`, `NP_API_BIND` and the matching `agent.yaml` keys used to be
+  overridden by the default of the command-line flag, even when the flag was
+  not passed. An agent whose environment names a data dir other than the one
+  it ran from, without `--data-dir` on the command line, now uses that dir;
+  the packaged unit, `nurproxy-agent setup`, `install` and the Docker image
+  all pass `--data-dir`, so they are not affected. If the identity is only
+  in `/var/lib/nurproxy-agent`, the agent logs a warning at start.
 
 ### Added
 
@@ -530,6 +538,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The agent honours `NP_API_PORT`, `NP_DATA_DIR`, `NP_API_BIND` and the
+  other settings it reads from the environment and `agent.yaml` again: a
+  command-line flag now only wins when it is passed, not with its default.
+  Order: flag, then environment, then `agent.yaml`, then the default.
+  `NP_CADDY_ADMIN_PORT` is new (it was only settable as flag or in
+  `agent.yaml`), and a port variable that is not a number stops the start
+  with an error instead of being ignored. If the agent API port is taken
+  (for example by a second agent on the same host), the agent logs an error
+  and reports it in its health status until it restarts.
 - Cloudflare-proxied domains now see the real visitor. Until now IP allow and
   block lists, the rate limit, the access log and the `X-Real-IP` /
   `X-Forwarded-For` sent to the server used the connection's address, which

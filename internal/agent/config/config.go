@@ -116,7 +116,9 @@ type Config struct {
 
 // Flags carries the command-line flag values into Load. Each field mirrors a
 // flag; an empty / zero value means "flag not set", so the layered priority
-// (flags > env > config file > defaults) can skip it.
+// (flags > env > config file > defaults) can skip it. Callers must therefore
+// fill in only the flags the operator actually passed, never a flag's default:
+// a default here silently beats NP_* env and agent.yaml.
 type Flags struct {
 	Orchestrator string
 	FQDN         string
@@ -198,7 +200,9 @@ func Load(f Flags) (*Config, error) {
 	}
 
 	// Layer 2: environment variables over config file.
-	mergeEnv(&cfg)
+	if err := mergeEnv(&cfg); err != nil {
+		return nil, err
+	}
 
 	// Layer 3: flags over everything.
 	mergeFlags(&cfg, f)
@@ -340,7 +344,7 @@ func mergeFile(dst *Config, src *Config) {
 	}
 }
 
-func mergeEnv(cfg *Config) {
+func mergeEnv(cfg *Config) error {
 	if v := os.Getenv("NP_ORCHESTRATOR"); v != "" {
 		cfg.OrchestratorURL = v
 	}
@@ -350,23 +354,27 @@ func mergeEnv(cfg *Config) {
 	if v := os.Getenv("NP_DATA_DIR"); v != "" {
 		cfg.DataDir = v
 	}
-	if v := os.Getenv("NP_API_PORT"); v != "" {
-		if port, err := strconv.Atoi(v); err == nil {
-			cfg.APIPort = port
+	for _, p := range []struct {
+		key string
+		dst *int
+	}{
+		{"NP_API_PORT", &cfg.APIPort},
+		{"NP_CADDY_ADMIN_PORT", &cfg.CaddyAdminPort},
+		{"NP_CADDY_HTTP_PORT", &cfg.CaddyHTTPPort},
+		{"NP_CADDY_HTTPS_PORT", &cfg.CaddyHTTPSPort},
+	} {
+		v := strings.TrimSpace(os.Getenv(p.key))
+		if v == "" {
+			continue
 		}
+		port, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid %s %q: not a port number", p.key, v)
+		}
+		*p.dst = port
 	}
 	if v := os.Getenv("NP_API_BIND"); v != "" {
 		cfg.APIBind = v
-	}
-	if v := os.Getenv("NP_CADDY_HTTP_PORT"); v != "" {
-		if port, err := strconv.Atoi(v); err == nil {
-			cfg.CaddyHTTPPort = port
-		}
-	}
-	if v := os.Getenv("NP_CADDY_HTTPS_PORT"); v != "" {
-		if port, err := strconv.Atoi(v); err == nil {
-			cfg.CaddyHTTPSPort = port
-		}
 	}
 	if v := os.Getenv("NP_CADDY_LISTEN_HOST"); v != "" {
 		cfg.CaddyListenHost = v
@@ -422,6 +430,7 @@ func mergeEnv(cfg *Config) {
 	if envBool("NP_NO_REACH_PROBER") {
 		cfg.NoReachProber = true
 	}
+	return nil
 }
 
 // validateListenHost accepts an empty value, an IP address (IPv6 without

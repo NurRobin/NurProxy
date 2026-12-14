@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -112,7 +113,17 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("/caddy/config", s.authMiddleware(s.handleCaddyConfig))
 	mux.HandleFunc("/admin/reconfigure", s.authMiddleware(s.handleReconfigure))
 
-	addr := fmt.Sprintf("%s:%d", s.bind, s.port)
+	// NP_API_BIND may name an IPv6 address with or without brackets ("[::]"
+	// was the only form that worked before JoinHostPort).
+	host := strings.TrimSuffix(strings.TrimPrefix(s.bind, "["), "]")
+	addr := net.JoinHostPort(host, fmt.Sprint(s.port))
+	// Bind before returning so a taken port (a second agent on the same host
+	// still on the default 8780) is reported to the caller at once instead of
+	// only in a goroutine's log line.
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("agent API cannot listen on %s: %w", addr, err)
+	}
 	s.server = &http.Server{
 		Addr:              addr,
 		Handler:           mux,
@@ -121,10 +132,10 @@ func (s *Server) Start(ctx context.Context) error {
 
 	go func() {
 		log.Printf("Agent API listening on %s", addr)
-		if err := s.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := s.server.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Printf("Agent API error: %v", err)
 			if s.health != nil {
-				s.health.SetError(fmt.Sprintf("agent API failed to listen on %s: %v", addr, err))
+				s.health.SetStartupError(fmt.Sprintf("agent API stopped serving on %s: %v", addr, err))
 			}
 		}
 	}()
