@@ -48,6 +48,7 @@ const helperCertificateDir = "/var/lib/nurproxy-agent/certs"
 func registerAgentFlags(fs *flag.FlagSet) {
 	fs.String("orchestrator", "", "Orchestrator URL (required; env NP_ORCHESTRATOR)")
 	fs.String("fqdn", "", "Agent FQDN (required; env NP_FQDN)")
+	fs.String("instance", "", "Instance name when several agents share this host (env NP_INSTANCE; default: the unnamed instance)")
 	fs.String("data-dir", "/var/lib/nurproxy-agent", "Data directory (env NP_DATA_DIR)")
 	fs.Int("api-port", 8780, "Agent API port (env NP_API_PORT)")
 	fs.String("api-bind", "", "Agent API bind address (default 127.0.0.1; widen only if the orchestrator must reach this agent inbound; env NP_API_BIND)")
@@ -90,6 +91,8 @@ func configFlags(fs *flag.FlagSet) agentconfig.Flags {
 			out.Orchestrator = str
 		case "fqdn":
 			out.FQDN = str
+		case "instance":
+			out.Instance = str
 		case "data-dir":
 			out.DataDir = str
 		case "api-port":
@@ -197,6 +200,9 @@ func main() {
 	log.Printf("nurproxy-agent %s starting", version)
 	log.Printf("  Orchestrator: %s", cfg.OrchestratorURL)
 	log.Printf("  FQDN:         %s", cfg.FQDN)
+	if cfg.Instance != "" {
+		log.Printf("  Instance:     %s (reports only its own proxy config dir)", cfg.Instance)
+	}
 	log.Printf("  Data dir:     %s", cfg.DataDir)
 	if msg := identityLeftBehind(cfg.DataDir, "/var/lib/nurproxy-agent"); msg != "" {
 		log.Printf("WARNING: %s", msg)
@@ -301,6 +307,12 @@ func watchSignals(sigCh <-chan os.Signal, cancel context.CancelFunc) {
 func diskCertScanner(cfg *agentconfig.Config) (certdiscover.Scanner, bool) {
 	if !cfg.DryRun {
 		s := certdiscover.Default()
+		if cfg.Instance != "" {
+			// A named instance shares the host with other operators: certbot
+			// and acme.sh hold their certificates too (DEC-67). It only sees
+			// the pairs its own vhosts reference.
+			s = certdiscover.Scanner{}
+		}
 		// Vhosts NurProxy rendered reference the certificates it installed, per
 		// FQDN and including copies of zone wildcard certs: under the data dir,
 		// or the root helper's fixed certificate dir. Those are not candidates.

@@ -165,7 +165,8 @@ func (a *agentRun) identify(ctx context.Context) {
 	// OS default) and the certificate scan (#80) to every detection run.
 	certScanner, certConfigRefs := diskCertScanner(cfg)
 	a.newDetector = func() *proxy.Detector {
-		return proxy.NewDetector().WithConfigDir(cfg.ProxyConfigDir).WithCertScanner(certScanner, certConfigRefs)
+		return proxy.NewDetector().WithConfigDir(cfg.ProxyConfigDir).WithCertScanner(certScanner, certConfigRefs).
+			WithOwnConfigOnly(cfg.Instance != "")
 	}
 	rawDetection, detection := detectProxy(ctx, a.newDetector())
 	a.rawDetection = rawDetection

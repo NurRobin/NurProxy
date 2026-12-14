@@ -67,7 +67,7 @@ func NewCachedDetector(d *Detector, urgentPorts func() bool) *CachedDetector {
 		now:         time.Now,
 		stat:        os.Stat,
 		upstreams: func(configDir string) []nginxdiscover.Upstream {
-			return nginxdiscover.Discover(gatherNginxConfig(configDir))
+			return nginxdiscover.Discover(d.gatherConfig(KindNginx, configDir))
 		},
 		scanCerts: func() []models.DiscoveredCert {
 			if s, ok := d.CertScanner(); ok {

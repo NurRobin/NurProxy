@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/NurRobin/NurProxy/internal/agent/instance"
 )
 
 // ProxyMode selects how the agent manages a reverse proxy on its host (§2).
@@ -28,8 +30,12 @@ const (
 type Config struct {
 	OrchestratorURL string `yaml:"orchestrator"`
 	FQDN            string `yaml:"fqdn"`
-	DataDir         string `yaml:"data_dir"`
-	APIPort         int    `yaml:"api_port"`
+	// Instance names this agent among several on one host ("" is the default
+	// instance). A named instance reports only its own config dir to its
+	// orchestrator (DEC-67).
+	Instance string `yaml:"instance"`
+	DataDir  string `yaml:"data_dir"`
+	APIPort  int    `yaml:"api_port"`
 	// APIBind is the agent API listen address. Loopback by default: the API is
 	// the local control surface (CLI reconfigure, route sync, config dump) and
 	// the production control plane is the agent-dialed stream. Widen it (e.g.
@@ -125,6 +131,7 @@ type Config struct {
 type Flags struct {
 	Orchestrator string
 	FQDN         string
+	Instance     string
 	DataDir      string
 	APIPort      int
 	APIBind      string
@@ -242,6 +249,12 @@ func Load(f Flags) (*Config, error) {
 	if httpPort == httpsPort {
 		return nil, fmt.Errorf("caddy_http_port and caddy_https_port must differ (both %d, 0 means 80/443)", httpPort)
 	}
+	if err := instance.Validate(cfg.Instance); err != nil {
+		return nil, err
+	}
+	if instance.IsDefault(cfg.Instance) {
+		cfg.Instance = ""
+	}
 	if err := validateListenHost(cfg.CaddyListenHost); err != nil {
 		return nil, err
 	}
@@ -273,6 +286,9 @@ func mergeFile(dst *Config, src *Config) {
 	}
 	if src.FQDN != "" {
 		dst.FQDN = src.FQDN
+	}
+	if src.Instance != "" {
+		dst.Instance = src.Instance
 	}
 	if src.DataDir != "" {
 		dst.DataDir = src.DataDir
@@ -357,6 +373,9 @@ func mergeEnv(cfg *Config) error {
 	}
 	if v := os.Getenv("NP_FQDN"); v != "" {
 		cfg.FQDN = v
+	}
+	if v := os.Getenv("NP_INSTANCE"); v != "" {
+		cfg.Instance = v
 	}
 	if v := os.Getenv("NP_DATA_DIR"); v != "" {
 		cfg.DataDir = v
@@ -522,6 +541,9 @@ func mergeFlags(cfg *Config, f Flags) {
 	}
 	if f.FQDN != "" {
 		cfg.FQDN = f.FQDN
+	}
+	if f.Instance != "" {
+		cfg.Instance = f.Instance
 	}
 	if f.DataDir != "" {
 		cfg.DataDir = f.DataDir
