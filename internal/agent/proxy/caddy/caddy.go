@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"os/exec"
 	"strings"
+	"sync"
 
 	agentcaddy "github.com/NurRobin/NurProxy/internal/agent/caddy"
 	"github.com/NurRobin/NurProxy/internal/agent/proxy"
@@ -71,6 +72,12 @@ type Backend struct {
 	// real binary; the default shells out to the caddy binary (§8). An error or a
 	// missing binary yields a nil list — the probe degrades gracefully.
 	listModules func(ctx context.Context) ([]string, error)
+	// readVersion returns the live binary's version; nil or an error leaves
+	// EngineVersion empty. Read once per backend: the running Caddy process
+	// does not change version without a restart of the agent.
+	readVersion func(ctx context.Context) (string, error)
+	versionOnce sync.Once
+	version     string
 	// errorPageDir is where the custom error pages of routes are written,
 	// one file per page digest. Empty leaves error pages unsupported.
 	errorPageDir string
@@ -83,6 +90,7 @@ type Backend struct {
 func New(client *agentcaddy.Client) *Backend {
 	b := &Backend{client: client}
 	b.listModules = listInstalledModules
+	b.readVersion = installedVersion
 	return b
 }
 
@@ -161,7 +169,30 @@ func (b *Backend) Capabilities() proxy.Capabilities {
 		ErrorPage:     b.errorPageDir != "",
 		// The in-memory Caddy of a dry-run agent stands for a current Caddy.
 		ClientIPHeader: b.client.IsMock() || moduleListHas(mods, clientIPMatcherModule),
+		EngineVersion:  b.engineVersion(),
 	}
+}
+
+// engineVersion reports the live Caddy's version; empty for the in-memory
+// mock, which stands for no real binary.
+func (b *Backend) engineVersion() string {
+	if b.client.IsMock() || b.readVersion == nil {
+		return ""
+	}
+	b.versionOnce.Do(func() {
+		if v, err := b.readVersion(context.Background()); err == nil {
+			b.version = v
+		}
+	})
+	return b.version
+}
+
+func installedVersion(ctx context.Context) (string, error) {
+	bin, err := agentcaddy.FindBinary()
+	if err != nil {
+		return "", err
+	}
+	return agentcaddy.ReadVersion(ctx, bin)
 }
 
 // probeModules returns the module IDs compiled into the live binary. It
@@ -215,9 +246,9 @@ func parseListModules(out string) []string {
 // A missing binary or a command error yields a nil list (no modules probed), so
 // Capabilities degrades to "no optional modules" rather than failing.
 func listInstalledModules(ctx context.Context) ([]string, error) {
-	bin, err := exec.LookPath("caddy")
+	bin, err := agentcaddy.FindBinary()
 	if err != nil {
-		return nil, fmt.Errorf("caddy binary not found: %w", err)
+		return nil, err
 	}
 	out, err := exec.CommandContext(ctx, bin, "list-modules").CombinedOutput()
 	if err != nil {

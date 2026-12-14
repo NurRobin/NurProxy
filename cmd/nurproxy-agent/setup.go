@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -50,6 +51,7 @@ func cmdSetup(args []string) {
 	}
 
 	checkReachable(orch)
+	reportBuiltinCaddy(os.Stdout, builtinCaddyFacts(context.Background()))
 
 	env := map[string]string{"NP_ORCHESTRATOR": orch, "NP_FQDN": fq}
 

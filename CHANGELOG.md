@@ -538,6 +538,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Built-in agents say what is wrong with their Caddy. The packages and the
+  install script never contained Caddy, although the documentation said it
+  was bundled; the documentation now says to install Caddy 2.7 or newer.
+  The agent looks for Caddy at `NP_CADDY_BINARY` (new, also `--caddy-binary`
+  and `caddy_binary`), then `/usr/lib/nurproxy-agent/caddy`, then `PATH`,
+  logs the version it found and reports it to the orchestrator; the agent
+  page shows it. A Caddy older than 2.7 is logged as a warning, and the
+  dashboard's note about the visitor address no longer says to upgrade the
+  agent but to install a newer Caddy. When a distribution's `caddy.service`
+  holds ports 80/443, the error names it and the command to stop it.
+  `nurproxy-agent setup` reports a missing or old Caddy and a running
+  `caddy.service`.
 - The agent honours `NP_API_PORT`, `NP_DATA_DIR`, `NP_API_BIND` and the
   other settings it reads from the environment and `agent.yaml` again: a
   command-line flag now only wins when it is passed, not with its default.

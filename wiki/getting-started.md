@@ -57,6 +57,13 @@ hardened service (systemd on most Linux, OpenRC on Alpine, launchd on macOS,
 rc.d on FreeBSD — auto-detected). The agent then registers itself with the
 orchestrator and shows up for **approval** (we also call this "adoption").
 
+By default the agent serves through its own Caddy process, which is not part
+of the install: put Caddy 2.7 or newer on the server and keep the
+distribution's `caddy.service` from starting (see
+[Caddy for the built-in proxy](existing-proxies#caddy-for-the-built-in-proxy)).
+To drive an nginx or Apache that is already there instead, see
+[Managing existing proxies](existing-proxies).
+
 When you approve it, pick the DNS zones it may use. The assistant preselects the
 zone its FQDN lies in (`edge1.example.com` → `example.com`), or the only zone
 you have. An agent without a zone gets no DNS record, and its domains would not

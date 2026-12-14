@@ -318,7 +318,9 @@ func (a *agentRun) startProxy(ctx context.Context) {
 	// onto the file backend below; Caddy stays dormant.
 	existingMode := cfg.ProxyMode == agentconfig.ProxyModeExisting
 	a.existingMode = existingMode
+	caddy.SetConfiguredBinary(cfg.CaddyBinary)
 
+	caddyServiceActive := false
 	// Start Caddy subprocess (built-in mode only). Failures are reported, not
 	// fatal. Dry-run skips it entirely: the proxy is simulated in-memory, so no
 	// subprocess is spawned and :80/:443 are never bound (runs unprivileged).
@@ -331,10 +333,13 @@ func (a *agentRun) startProxy(ctx context.Context) {
 		log.Printf("Dry-run: not starting the bundled Caddy (proxy simulated in-memory)")
 	} else if existingMode {
 		log.Printf("Existing mode: not starting the bundled Caddy (the host proxy owns :80/:443)")
-	} else if err := caddyProc.Start(ctx); err != nil {
-		log.Printf("WARNING: failed to start Caddy: %v (continuing — agent stays connected)", err)
-		hs.SetCaddyRunning(false)
-		hs.SetError(fmt.Sprintf("failed to start Caddy: %v", err))
+	} else {
+		caddyServiceActive = checkBuiltinCaddy(ctx, distroCaddyServiceActive)
+		if err := caddyProc.Start(ctx); err != nil {
+			log.Printf("WARNING: failed to start Caddy: %v (continuing — agent stays connected)", err)
+			hs.SetCaddyRunning(false)
+			hs.SetError(fmt.Sprintf("failed to start Caddy: %v", err))
+		}
 	}
 
 	// Create Caddy client. Use the in-memory mock in dry-run (intentional sandbox),
@@ -351,7 +356,7 @@ func (a *agentRun) startProxy(ctx context.Context) {
 			hs.SetError("")
 		} else if caddyProc.IsMock() {
 			hs.SetCaddyRunning(false)
-			hs.SetError("Caddy binary not found — no local reverse proxy (install caddy on this host)")
+			hs.SetError("no local reverse proxy: " + caddyProc.MissingReason())
 		}
 	} else {
 		caddyClient = caddy.NewClient(cfg.CaddyAdminPort)
@@ -424,7 +429,7 @@ func (a *agentRun) startProxy(ctx context.Context) {
 	} else if err := caddyBackend.EnsureServer(ctx); err != nil {
 		log.Printf("WARNING: Caddy could not start its HTTP server: %v", err)
 		hs.SetCaddyRunning(false)
-		hs.SetError(fmt.Sprintf("Caddy could not bind :80/:443 — are the ports already in use (nginx/apache)? %v", err))
+		hs.SetError(bindFailureMessage(err, caddyServiceActive))
 	} else if !caddyProc.IsMock() && caddyProc.Running() {
 		// Real Caddy is serving — healthy.
 		hs.SetCaddyRunning(true)
