@@ -76,7 +76,7 @@ type Backend struct {
 	// EngineVersion empty. Read once per backend: the running Caddy process
 	// does not change version without a restart of the agent.
 	readVersion func(ctx context.Context) (string, error)
-	versionOnce sync.Once
+	versionMu   sync.Mutex
 	version     string
 	// errorPageDir is where the custom error pages of routes are written,
 	// one file per page digest. Empty leaves error pages unsupported.
@@ -179,11 +179,15 @@ func (b *Backend) engineVersion() string {
 	if b.client.IsMock() || b.readVersion == nil {
 		return ""
 	}
-	b.versionOnce.Do(func() {
+	b.versionMu.Lock()
+	defer b.versionMu.Unlock()
+	// Only a successful read is kept, so a timeout under load is retried on
+	// the next capability report instead of hiding the version until restart.
+	if b.version == "" {
 		if v, err := b.readVersion(context.Background()); err == nil {
 			b.version = v
 		}
-	})
+	}
 	return b.version
 }
 

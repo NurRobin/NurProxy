@@ -318,7 +318,6 @@ func (a *agentRun) startProxy(ctx context.Context) {
 	// onto the file backend below; Caddy stays dormant.
 	existingMode := cfg.ProxyMode == agentconfig.ProxyModeExisting
 	a.existingMode = existingMode
-	caddy.SetConfiguredBinary(cfg.CaddyBinary)
 
 	caddyServiceActive := false
 	// Start Caddy subprocess (built-in mode only). Failures are reported, not

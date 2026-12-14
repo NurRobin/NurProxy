@@ -186,6 +186,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("Configuration error: %v", err)
 	}
+	// Before anything probes Caddy (the capability report at registration
+	// lists its modules), so every lookup uses the configured binary.
+	caddy.SetConfiguredBinary(cfg.CaddyBinary)
 
 	// Mirror the agent log (and, when the bundled Caddy really runs, its output)
 	// into rotating files under the data dir so the dashboard can tail them.

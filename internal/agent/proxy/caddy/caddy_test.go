@@ -941,3 +941,22 @@ func TestCapabilitiesEngineVersion(t *testing.T) {
 		t.Fatalf("mock client reported version %q", got)
 	}
 }
+
+func TestEngineVersionRetriesAfterFailedRead(t *testing.T) {
+	fail := true
+	b := New(agentcaddy.NewClient(2019))
+	b.listModules = func(context.Context) ([]string, error) { return nil, nil }
+	b.readVersion = func(context.Context) (string, error) {
+		if fail {
+			return "", context.DeadlineExceeded
+		}
+		return "2.8.4", nil
+	}
+	if got := b.Capabilities().EngineVersion; got != "" {
+		t.Fatalf("failed read reported %q", got)
+	}
+	fail = false
+	if got := b.Capabilities().EngineVersion; got != "2.8.4" {
+		t.Fatalf("version after a failed read = %q, want a retry", got)
+	}
+}

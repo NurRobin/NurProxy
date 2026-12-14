@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -58,5 +60,21 @@ func TestReportBuiltinCaddy(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestEnvFileValue(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agent.env")
+	if err := os.WriteFile(path, []byte("NP_ORCHESTRATOR=http://x\n# NP_CADDY_BINARY=/old\nNP_CADDY_BINARY=\"/opt/caddy/bin/caddy\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := envFileValue(path, "NP_CADDY_BINARY"); got != "/opt/caddy/bin/caddy" {
+		t.Fatalf("got %q", got)
+	}
+	if got := envFileValue(path, "NP_MISSING"); got != "" {
+		t.Fatalf("missing key: %q", got)
+	}
+	if got := envFileValue(filepath.Join(t.TempDir(), "none"), "NP_CADDY_BINARY"); got != "" {
+		t.Fatalf("missing file: %q", got)
 	}
 }
