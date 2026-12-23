@@ -263,25 +263,36 @@ func (c *Client) httpAppPorts() map[string]interface{} {
 	return out
 }
 
+// newAdminHTTPClient returns the HTTP client for the Caddy admin API. Keep-alives
+// are off: a config load (PUT/POST /load, PUT on a server) makes Caddy restart
+// its admin endpoint and drop open connections, and a POST sent over such a
+// stale pooled connection fails because Go never replays a POST. A fresh
+// loopback connection per request costs next to nothing.
+func newAdminHTTPClient() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DisableKeepAlives = true
+	return &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: tr,
+	}
+}
+
 // NewClient creates a new Caddy Admin API client.
 func NewClient(adminPort int) *Client {
 	return &Client{
-		baseURL: fmt.Sprintf("http://localhost:%d", adminPort),
-		http: &http.Client{
-			Timeout: 10 * time.Second,
-		},
+		baseURL:    fmt.Sprintf("http://localhost:%d", adminPort),
+		http:       newAdminHTTPClient(),
 		mockConfig: make(map[string]interface{}),
 	}
 }
 
 // NewMockClient creates a client that operates in mock mode (no real Caddy).
+// It gets the same admin HTTP client, since UseAdmin can turn it into a real one.
 func NewMockClient() *Client {
 	return &Client{
 		mock:       true,
 		mockConfig: make(map[string]interface{}),
-		http: &http.Client{
-			Timeout: 10 * time.Second,
-		},
+		http:       newAdminHTTPClient(),
 	}
 }
 
