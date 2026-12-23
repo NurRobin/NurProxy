@@ -90,62 +90,45 @@ func RunRootHelper(ctx context.Context, buildID, name string) error {
 	return err
 }
 
-// namedInstanceRootActions are the hard actions a named instance's helper
-// offers besides managed apply: reloading the proxy it shares with the other
-// instances after an apply. Installing packages, the firewall and starting or
-// restarting the proxy act on the whole host and stay with the default
-// instance's helper.
-var namedInstanceRootActions = []helperprotocol.Action{helperprotocol.ActionValidateReloadProxy}
+// namedInstanceProxyActions are the proxy service actions a named instance's
+// helper offers: reloading the proxy it shares with the other instances after
+// an apply. Installing packages, the firewall and starting or restarting the
+// proxy act on the whole host and stay with the default instance's helper.
+// Besides these, a named helper repairs its own agent unit's sandbox and its
+// own staging directory (instanceRootActions).
+var namedInstanceProxyActions = []helperprotocol.Action{helperprotocol.ActionValidateReloadProxy}
 
 func compiledRootActions(name string, config RootConfig, journal *Journal, proxyHost proxyServiceHost) (map[helperprotocol.Action]ActionHandler, error) {
 	if err := instance.Validate(name); err != nil {
 		return nil, fmt.Errorf("invalid helper instance: %w", err)
 	}
 	actions := make(map[helperprotocol.Action]ActionHandler, 7)
-	if !instance.IsDefault(name) {
-		for _, action := range namedInstanceRootActions {
-			handler, err := newProxyServiceAction(action, config.ProxyTarget, journal, proxyHost)
-			if err != nil {
-				return nil, err
-			}
-			actions[action] = handler
-		}
-		return actions, nil
-	}
-	for _, action := range []helperprotocol.Action{
+	proxyActions := []helperprotocol.Action{
 		helperprotocol.ActionValidateReloadProxy,
 		helperprotocol.ActionStartProxy,
 		helperprotocol.ActionRestartProxy,
-	} {
+	}
+	if !instance.IsDefault(name) {
+		proxyActions = namedInstanceProxyActions
+	}
+	for _, action := range proxyActions {
 		handler, err := newProxyServiceAction(action, config.ProxyTarget, journal, proxyHost)
 		if err != nil {
 			return nil, err
 		}
 		actions[action] = handler
 	}
+	if err := addInstanceRootActions(actions, name, config, journal); err != nil {
+		return nil, err
+	}
+	if !instance.IsDefault(name) {
+		return actions, nil
+	}
 	packageHandler, err := newPackageInstallAction(config.ProxyTarget, config.PackageTarget, journal, systemPackageHost{})
 	if err != nil {
 		return nil, err
 	}
 	actions[helperprotocol.ActionInstallSupportedPackage] = packageHandler
-	sandboxHandler, err := newAgentSandboxAction(config.ProxyTarget.Kind, journal, systemAgentSandboxHost{systemctl: config.ProxyTarget.SystemctlBinary})
-	if err != nil {
-		return nil, err
-	}
-	actions[helperprotocol.ActionRepairAgentSandboxPaths] = sandboxHandler
-	account, err := user.Lookup(config.AgentUser)
-	if err != nil {
-		return nil, err
-	}
-	agentGID, err := strconv.ParseUint(account.Gid, 10, 32)
-	if err != nil || agentGID == 0 {
-		return nil, fmt.Errorf("configured agent group identity is invalid")
-	}
-	accessHandler, err := newManagedAccessAction(config.ProxyTarget.Kind, uint32(agentGID), journal, systemManagedAccessHost{})
-	if err != nil {
-		return nil, err
-	}
-	actions[helperprotocol.ActionRepairManagedPathAccess] = accessHandler
 	if config.FirewallTarget != nil {
 		firewallHandler, err := newFirewallAction(config.ProxyTarget.Kind, *config.FirewallTarget, journal, systemFirewallHost{})
 		if err != nil {
@@ -154,4 +137,37 @@ func compiledRootActions(name string, config RootConfig, journal *Journal, proxy
 		actions[helperprotocol.ActionOpenProxyFirewallPorts] = firewallHandler
 	}
 	return actions, nil
+}
+
+// addInstanceRootActions registers the actions that touch only the instance
+// name's own agent unit and staging directory. Their targets come from
+// instance.For, never from the configuration or a request.
+func addInstanceRootActions(actions map[helperprotocol.Action]ActionHandler, name string, config RootConfig, journal *Journal) error {
+	target, err := agentSandboxTargetFor(name)
+	if err != nil {
+		return err
+	}
+	sandboxHandler, err := newAgentSandboxAction(config.ProxyTarget.Kind, target, journal, systemAgentSandboxHost{systemctl: config.ProxyTarget.SystemctlBinary, target: target})
+	if err != nil {
+		return err
+	}
+	actions[helperprotocol.ActionRepairAgentSandboxPaths] = sandboxHandler
+	stagingDir, err := managedAccessPathFor(name)
+	if err != nil {
+		return err
+	}
+	account, err := user.Lookup(config.AgentUser)
+	if err != nil {
+		return err
+	}
+	agentGID, err := strconv.ParseUint(account.Gid, 10, 32)
+	if err != nil || agentGID == 0 {
+		return fmt.Errorf("configured agent group identity is invalid")
+	}
+	accessHandler, err := newManagedAccessAction(config.ProxyTarget.Kind, stagingDir, uint32(agentGID), journal, newSystemManagedAccessHost(stagingDir))
+	if err != nil {
+		return err
+	}
+	actions[helperprotocol.ActionRepairManagedPathAccess] = accessHandler
+	return nil
 }

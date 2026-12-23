@@ -7,7 +7,6 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 
 	"github.com/NurRobin/NurProxy/internal/agent/helper"
@@ -68,79 +67,45 @@ func cmdHelperRefreshBuild(args []string) {
 	if err := validateHelperRefreshInvocation(args, os.Geteuid(), version); err != nil {
 		log.Fatalf("Root helper build refresh refused: %v", err)
 	}
-	refreshed, err := refreshAllRootHelperBuildIDs(version)
-	for _, name := range refreshed {
-		log.Printf("Root helper build identity refreshed (instance %s)", name)
-	}
-	if err != nil {
+	if err := runHelperRefreshBuild(helper.RefreshAllRootConfigBuildIDs, version, log.Printf); err != nil {
 		log.Fatalf("Root helper build refresh failed: %v", err)
 	}
 }
 
-// helperInstancesDir holds one directory per named instance, each with that
-// instance's root-helper.json.
-var helperInstancesDir = filepath.Dir(filepath.Dir(instance.For("x").HelperConfig))
-
-// configuredHelperInstances lists the named instances that have a
-// configuration directory: real directories under /etc/nurproxy-agent/instances
-// with a valid instance name. Anything else there is ignored.
-func configuredHelperInstances() ([]string, error) {
-	entries, err := os.ReadDir(helperInstancesDir)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var names []string
-	for _, entry := range entries {
-		name := entry.Name()
-		if !entry.IsDir() || instance.IsDefault(name) || instance.Validate(name) != nil {
-			continue
-		}
-		names = append(names, name)
-	}
-	return names, nil
+// runHelperRefreshBuild refreshes the default and every named instance's
+// root configuration and logs each outcome. It returns an error when any
+// instance failed, so the package postinstall sees a non-zero exit even
+// though the other instances were refreshed.
+func runHelperRefreshBuild(refresh func(string) ([]helper.RootConfigRefresh, error), buildID string, logf func(string, ...any)) error {
+	results, err := refresh(buildID)
+	logRootHelperRefresh(results, logf)
+	return err
 }
 
-// refreshRootHelperBuildIDs re-pins every root helper on this host to buildID:
-// the default instance's and each named instance's. The instances share the
-// one agent binary, so after an upgrade a helper left on the old build would
-// refuse its agent. It tries every instance and returns the ones it changed.
-//
-// Only the default instance's failure is returned as err. A named instance's
-// failure (or a failed listing of them) comes back in warnings: one stale or
-// broken /etc/nurproxy-agent/instances/NAME must not abort the package
-// postinstall or roll back a self-update whose default helper re-pinned fine.
-func refreshRootHelperBuildIDs(buildID string, list func() ([]string, error), refresh func(name, buildID string) (bool, error)) (refreshed []string, warnings []error, err error) {
-	if changed, defErr := refresh(instance.Default, buildID); defErr != nil {
-		err = fmt.Errorf("instance %s: %w", instance.Default, defErr)
-	} else if changed {
-		refreshed = append(refreshed, instance.Default)
-	}
-	names, listErr := list()
-	if listErr != nil {
-		warnings = append(warnings, fmt.Errorf("list helper instances: %w", listErr))
-	}
-	for _, name := range names {
-		changed, nameErr := refresh(name, buildID)
-		if nameErr != nil {
-			warnings = append(warnings, fmt.Errorf("instance %s: %w", name, nameErr))
-			continue
-		}
-		if changed {
-			refreshed = append(refreshed, name)
+func logRootHelperRefresh(results []helper.RootConfigRefresh, logf func(string, ...any)) {
+	for _, result := range results {
+		switch {
+		case result.Err != nil:
+			logf("Root helper build refresh failed for %v", result.Err)
+		case result.Skipped != "":
+			logf("Root helper build refresh skipped instances entry %q: %s", result.Instance, result.Skipped)
+		case result.Changed:
+			logf("Root helper build identity refreshed for instance %s", result.Instance)
 		}
 	}
-	return refreshed, warnings, err
 }
 
-// refreshAllRootHelperBuildIDs is refreshRootHelperBuildIDs for this host's
-// configured instances; named-instance failures are logged, not returned.
-func refreshAllRootHelperBuildIDs(buildID string) ([]string, error) {
-	refreshed, warnings, err := refreshRootHelperBuildIDs(buildID, configuredHelperInstances, helper.RefreshRootConfigBuildIDFor)
-	for _, w := range warnings {
-		log.Printf("WARNING: root helper build refresh skipped a named instance: %v", w)
+// selfUpdateRefreshBuildID re-pins every root helper on the host after a
+// self-update, since all instances run the one binary. Only the default
+// instance's failure is returned: it rolls the update back, while a stale or
+// broken named instance is logged and left for helper-refresh-build.
+func selfUpdateRefreshBuildID(refresh func(string) ([]helper.RootConfigRefresh, error), buildID string, logf func(string, ...any)) error {
+	results, _ := refresh(buildID)
+	logRootHelperRefresh(results, logf)
+	for _, result := range results {
+		if result.Instance == instance.Default && result.Err != nil {
+			return result.Err
+		}
 	}
-	return refreshed, err
+	return nil
 }

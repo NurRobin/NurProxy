@@ -222,14 +222,21 @@ export function hardActionForDiagnostic(diagnostic: Pick<RecoveryDiagnostic, 'co
   }
 }
 
-/** The privileged actions a named instance's helper offers (internal/agent/helper namedInstanceRootActions). */
-const NAMED_INSTANCE_HARD_ACTIONS: readonly HardRecoveryAction[] = ['validate_reload_proxy'];
+/**
+ * The privileged actions a named instance's helper offers (internal/agent/helper
+ * namedInstanceProxyActions plus addInstanceRootActions): reloading the shared
+ * proxy and repairing its own agent unit's sandbox and staging directory.
+ */
+const NAMED_INSTANCE_HARD_ACTIONS: readonly HardRecoveryAction[] = [
+  'validate_reload_proxy',
+  'repair_agent_sandbox_paths',
+  'repair_managed_path_access',
+];
 
 /**
  * hardRepairHostWide reports whether a privileged fix is out of reach for a
- * named instance: its helper only reloads the shared proxy, while installing
- * packages, the firewall, starting the proxy and the unit and path repairs act
- * on the whole host and stay with the default instance's helper.
+ * named instance: installing packages, the firewall and starting or restarting
+ * the proxy act on the whole host and stay with the default instance's helper.
  */
 export function hardRepairHostWide(agent: Pick<Agent, 'instance'>, diagnostic: Pick<RecoveryDiagnostic, 'code' | 'repair_scope' | 'hard_change'>): boolean {
   if (!diagnostic.hard_change || !namedInstance(agent.instance)) return false;

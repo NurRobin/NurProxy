@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"syscall"
 
+	"github.com/NurRobin/NurProxy/internal/agent/helper"
 	"github.com/NurRobin/NurProxy/internal/agent/runtimeenv"
 	"github.com/NurRobin/NurProxy/internal/agent/selfupdate"
 	"github.com/NurRobin/NurProxy/internal/shared/install"
@@ -58,8 +59,7 @@ func cmdSelfUpdateApply(args []string) {
 		// Every instance on the host runs this binary: re-pin each helper. Only
 		// the default helper's failure aborts (and rolls back) the update.
 		RefreshBuildID: func(buildID string) error {
-			_, err := refreshAllRootHelperBuildIDs(buildID)
-			return err
+			return selfUpdateRefreshBuildID(helper.RefreshAllRootConfigBuildIDs, buildID, log.Printf)
 		},
 	}
 	res, err := applier.Run(ctx)

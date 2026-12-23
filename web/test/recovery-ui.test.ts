@@ -233,13 +233,18 @@ test('hardRepairHostWide hides privileged fixes a named instance helper does not
   const diag = (code: RecoveryDiagnostic['code'], repair_scope: string) => ({ code, repair_scope, hard_change: true });
   const named = { instance: 'edge2' };
   assert.equal(hardActionForDiagnostic(diag('proxy_reload_failed', 'detected_proxy_service')), 'validate_reload_proxy');
-  assert.equal(hardRepairHostWide(named, diag('proxy_reload_failed', 'detected_proxy_service')), false);
+  // A named helper reloads the shared proxy and repairs its own unit and staging directory.
+  for (const [code, scope] of [
+    ['proxy_reload_failed', 'detected_proxy_service'],
+    ['systemd_sandbox_denied', 'agent_sandbox'],
+    ['permission_denied', 'exclusive_managed_directory'],
+  ] as const) {
+    assert.equal(hardRepairHostWide(named, diag(code, scope)), false, code);
+  }
   for (const [code, scope] of [
     ['proxy_binary_missing', 'supported_package'],
     ['unknown_proxy_error', 'local_firewall'],
     ['proxy_not_running', 'detected_proxy_service'],
-    ['systemd_sandbox_denied', 'agent_sandbox'],
-    ['permission_denied', 'exclusive_managed_directory'],
   ] as const) {
     assert.equal(hardRepairHostWide(named, diag(code, scope)), true, code);
     // The default instance keeps every privileged fix.

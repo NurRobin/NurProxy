@@ -748,7 +748,7 @@
     "helperBootstrapLabel": "Auf dem Agent-Host ausführen",
     "code": "Code",
     "manualFix": "NurProxy behebt das nicht automatisch.",
-    "instanceHostWide": "Dieser Agent ist die Instanz {{instance}}. Ihr Root-Helfer lädt nur den gemeinsamen Proxy neu; Änderungen für den ganzen Host macht die Standard-Instanz oder du direkt auf dem Host.",
+    "instanceHostWide": "Dieser Agent ist die Instanz {{instance}}. Ihr Root-Helfer lädt den gemeinsamen Proxy neu und repariert nur den eigenen Dienst und die eigenen Pfade; Änderungen für den ganzen Host macht die Standard-Instanz oder du direkt auf dem Host.",
     "onHost": "Auf dem Host:",
     "technicalDetails": "Technische Details",
     "helperOptional": "Root-Hilfsdienst nicht eingerichtet. Nur für Korrekturen nötig, die root brauchen.",

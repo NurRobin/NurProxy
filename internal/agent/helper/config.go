@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"os/user"
@@ -449,6 +450,82 @@ func RefreshRootConfigBuildIDFor(name, buildID string) (bool, error) {
 		return false, err
 	}
 	return refreshRootConfigBuildID(location, buildID, 0, user.Lookup)
+}
+
+// RootConfigRefresh is the outcome of refreshing one instance's root
+// configuration.
+type RootConfigRefresh struct {
+	// Instance is the instance name, instance.Default for the default
+	// configuration, or the raw directory name of a skipped entry.
+	Instance string
+	Changed  bool
+	// Skipped says why an entry of the instances directory was not touched;
+	// empty when it was refreshed or failed.
+	Skipped string
+	Err     error
+}
+
+// RefreshAllRootConfigBuildIDs updates the default instance's configuration
+// and every /etc/nurproxy-agent/instances/NAME/root-helper.json to buildID.
+// A failure for one instance does not stop the others; the returned error
+// joins all failures.
+func RefreshAllRootConfigBuildIDs(buildID string) ([]RootConfigRefresh, error) {
+	return refreshAllRootConfigBuildIDs(defaultRootConfigLocation(DefaultRootConfigPath), rootConfigTrustRoot, buildID, 0, user.Lookup)
+}
+
+func refreshAllRootConfigBuildIDs(defaultLocation rootConfigLocation, trustRoot, buildID string, expectedOwnerUID uint32, lookup func(string) (*user.User, error)) ([]RootConfigRefresh, error) {
+	var results []RootConfigRefresh
+	var failures []error
+	record := func(result RootConfigRefresh) {
+		if result.Err != nil {
+			result.Err = fmt.Errorf("instance %s: %w", result.Instance, result.Err)
+			failures = append(failures, result.Err)
+		}
+		results = append(results, result)
+	}
+	changed, err := refreshRootConfigBuildID(defaultLocation, buildID, expectedOwnerUID, lookup)
+	record(RootConfigRefresh{Instance: instance.Default, Changed: changed, Err: err})
+
+	instancesDir := filepath.Join(trustRoot, "instances")
+	info, err := os.Lstat(instancesDir)
+	switch {
+	case os.IsNotExist(err):
+		return results, errors.Join(failures...)
+	case err != nil:
+		record(RootConfigRefresh{Instance: "instances", Err: err})
+		return results, errors.Join(failures...)
+	case !info.IsDir():
+		record(RootConfigRefresh{Instance: "instances", Err: fmt.Errorf("%s is not a real directory", instancesDir)})
+		return results, errors.Join(failures...)
+	}
+	entries, err := os.ReadDir(instancesDir)
+	if err != nil {
+		record(RootConfigRefresh{Instance: "instances", Err: err})
+		return results, errors.Join(failures...)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.Type()&os.ModeSymlink != 0 {
+			record(RootConfigRefresh{Instance: name, Skipped: "symlink"})
+			continue
+		}
+		if instance.IsDefault(name) || instance.Validate(name) != nil {
+			record(RootConfigRefresh{Instance: name, Skipped: "not a valid instance name"})
+			continue
+		}
+		if !entry.IsDir() {
+			record(RootConfigRefresh{Instance: name, Skipped: "not a directory"})
+			continue
+		}
+		location := rootConfigLocation{
+			path:      filepath.Join(instancesDir, name, filepath.Base(instance.For(name).HelperConfig)),
+			trustRoot: trustRoot,
+			instance:  name,
+		}
+		changed, err := refreshRootConfigBuildID(location, buildID, expectedOwnerUID, lookup)
+		record(RootConfigRefresh{Instance: name, Changed: changed, Err: err})
+	}
+	return results, errors.Join(failures...)
 }
 
 func refreshRootConfigBuildID(location rootConfigLocation, buildID string, expectedOwnerUID uint32, lookup func(string) (*user.User, error)) (bool, error) {

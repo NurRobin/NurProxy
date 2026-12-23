@@ -2,11 +2,11 @@ package main
 
 import (
 	"errors"
-	"os"
-	"path/filepath"
-	"reflect"
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/NurRobin/NurProxy/internal/agent/helper"
 )
 
 func TestValidateRootHelperInvocation(t *testing.T) {
@@ -65,91 +65,73 @@ func TestValidateHelperRefreshInvocation(t *testing.T) {
 	}
 }
 
-// TestRefreshRootHelperBuildIDsCoversEveryInstance: an upgrade replaces the
-// one binary all instances run, so every helper is re-pinned, not only the
-// default instance's; one failure does not stop the others. A broken named
-// instance is a warning, never the error: postinstall (set -e) and the
-// self-update rollback act on the error and must not trip over it.
-func TestRefreshRootHelperBuildIDsCoversEveryInstance(t *testing.T) {
-	var calls []string
-	refresh := func(name, buildID string) (bool, error) {
+func TestRunHelperRefreshBuildReportsEveryInstance(t *testing.T) {
+	failure := errors.New("instance gamma: root configuration is not trusted")
+	refresh := func(buildID string) ([]helper.RootConfigRefresh, error) {
+		if buildID != "dev-new" {
+			t.Fatalf("refresh got build %q", buildID)
+		}
+		return []helper.RootConfigRefresh{
+			{Instance: "default", Changed: true},
+			{Instance: "alpha", Changed: true},
+			{Instance: "gamma", Err: failure},
+			{Instance: "zeta", Skipped: "symlink"},
+			{Instance: "beta"},
+		}, failure
+	}
+	var lines []string
+	logf := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	err := runHelperRefreshBuild(refresh, "dev-new", logf)
+	if !errors.Is(err, failure) {
+		t.Fatalf("refresh error = %v, want the instance failure so the exit code is non-zero", err)
+	}
+	log := strings.Join(lines, "\n")
+	for _, want := range []string{"instance default", "instance alpha", "instance gamma", `"zeta": symlink`} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("log %q lacks %q", log, want)
+		}
+	}
+	if strings.Contains(log, "beta") {
+		t.Fatalf("unchanged instance logged: %q", log)
+	}
+
+	lines = nil
+	ok := func(string) ([]helper.RootConfigRefresh, error) {
+		return []helper.RootConfigRefresh{{Instance: "default"}}, nil
+	}
+	if err := runHelperRefreshBuild(ok, "dev-new", logf); err != nil || len(lines) != 0 {
+		t.Fatalf("clean refresh = %v, log %q", err, lines)
+	}
+}
+
+// TestSelfUpdateRefreshBuildIDOnlyDefaultIsFatal: a self-update re-pins every
+// instance, but only the default helper's failure rolls the update back; a
+// broken named instance is logged.
+func TestSelfUpdateRefreshBuildIDOnlyDefaultIsFatal(t *testing.T) {
+	named := errors.New("instance gamma: root configuration is not trusted")
+	var lines []string
+	logf := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	refresh := func(buildID string) ([]helper.RootConfigRefresh, error) {
 		if buildID != "v2" {
-			t.Fatalf("buildID = %q", buildID)
+			t.Fatalf("refresh got build %q", buildID)
 		}
-		calls = append(calls, name)
-		if name == "broken" {
-			return false, errors.New("untrusted")
-		}
-		return name != "current", nil
+		return []helper.RootConfigRefresh{
+			{Instance: "default", Changed: true},
+			{Instance: "gamma", Err: named},
+		}, named
 	}
-	list := func() ([]string, error) { return []string{"edge2", "current", "broken"}, nil }
-	refreshed, warnings, err := refreshRootHelperBuildIDs("v2", list, refresh)
-	if !reflect.DeepEqual(calls, []string{"default", "edge2", "current", "broken"}) {
-		t.Fatalf("refreshed instances = %v", calls)
+	if err := selfUpdateRefreshBuildID(refresh, "v2", logf); err != nil {
+		t.Fatalf("named failure = %v, want nil", err)
 	}
-	if !reflect.DeepEqual(refreshed, []string{"default", "edge2"}) {
-		t.Fatalf("changed = %v", refreshed)
-	}
-	if err != nil {
-		t.Fatalf("err = %v, want nil: only the default instance's failure is fatal", err)
-	}
-	if len(warnings) != 1 || !strings.Contains(warnings[0].Error(), "broken") {
-		t.Fatalf("warnings = %v, want the broken instance named", warnings)
-	}
-}
-
-// TestRefreshRootHelperBuildIDsDefaultFailureIsFatal: the default helper is
-// the one the error reports; named instances are still re-pinned, and a failed
-// listing of them is only a warning.
-func TestRefreshRootHelperBuildIDsDefaultFailureIsFatal(t *testing.T) {
-	var calls []string
-	refresh := func(name, _ string) (bool, error) {
-		calls = append(calls, name)
-		if name == "default" {
-			return false, errors.New("untrusted")
-		}
-		return true, nil
-	}
-	refreshed, warnings, err := refreshRootHelperBuildIDs("v2", func() ([]string, error) { return []string{"edge2"}, nil }, refresh)
-	if err == nil || !strings.Contains(err.Error(), "default") {
-		t.Fatalf("err = %v, want the default instance's failure", err)
-	}
-	if len(warnings) != 0 || !reflect.DeepEqual(refreshed, []string{"edge2"}) || !reflect.DeepEqual(calls, []string{"default", "edge2"}) {
-		t.Fatalf("refreshed = %v, warnings = %v, calls = %v", refreshed, warnings, calls)
+	if log := strings.Join(lines, "\n"); !strings.Contains(log, "instance gamma") || !strings.Contains(log, "instance default") {
+		t.Fatalf("log %q lacks the instances", log)
 	}
 
-	refresh = func(string, string) (bool, error) { return false, nil }
-	_, warnings, err = refreshRootHelperBuildIDs("v2", func() ([]string, error) { return nil, errors.New("eacces") }, refresh)
-	if err != nil || len(warnings) != 1 || !strings.Contains(warnings[0].Error(), "list helper instances") {
-		t.Fatalf("listing failure: err = %v, warnings = %v", err, warnings)
+	defFailure := errors.New("instance default: untrusted")
+	refresh = func(string) ([]helper.RootConfigRefresh, error) {
+		return []helper.RootConfigRefresh{{Instance: "default", Err: defFailure}, {Instance: "edge2", Changed: true}}, defFailure
 	}
-}
-
-func TestConfiguredHelperInstancesListsValidDirectories(t *testing.T) {
-	if helperInstancesDir != "/etc/nurproxy-agent/instances" {
-		t.Fatalf("helperInstancesDir = %s", helperInstancesDir)
-	}
-	dir := t.TempDir()
-	old := helperInstancesDir
-	helperInstancesDir = dir
-	t.Cleanup(func() { helperInstancesDir = old })
-	for _, sub := range []string{"edge2", "work", "Bad", "default", "helper"} {
-		if err := os.Mkdir(filepath.Join(dir, sub), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(dir, "notes"), nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(dir, "edge2"), filepath.Join(dir, "alias")); err != nil {
-		t.Fatal(err)
-	}
-	names, err := configuredHelperInstances()
-	if err != nil || !reflect.DeepEqual(names, []string{"edge2", "work"}) {
-		t.Fatalf("instances = %v, %v", names, err)
-	}
-	helperInstancesDir = filepath.Join(dir, "missing")
-	if names, err := configuredHelperInstances(); err != nil || names != nil {
-		t.Fatalf("missing dir: %v, %v", names, err)
+	if err := selfUpdateRefreshBuildID(refresh, "v2", logf); !errors.Is(err, defFailure) {
+		t.Fatalf("default failure = %v, want it returned", err)
 	}
 }
