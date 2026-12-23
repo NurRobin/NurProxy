@@ -1,18 +1,106 @@
 #!/bin/sh
 set -e
 
-agent_was_active=0
-if command -v systemctl >/dev/null 2>&1; then
+# active_instance_units PATTERN prints the active units of named instances
+# that match PATTERN (for example 'nurproxy-agent@*.service'), one per line.
+# Only names an instance can have are printed.
+active_instance_units() {
+  systemctl list-units --plain --no-legend --state=active "$1" 2>/dev/null | awk '{print $1}' | while read -r unit; do
+    case "$unit" in
+      nurproxy-agent@*.service | nurproxy-agent-helper@*.service | nurproxy-agent-helper@*.socket)
+        instance_name=${unit#*@}
+        instance_name=${instance_name%.*}
+        case "$instance_name" in
+          '' | *[!a-z0-9-]*) ;;
+          *) printf '%s\n' "$unit" ;;
+        esac
+        ;;
+    esac
+  done
+}
+
+# stop_agent_units stops the default agent and every named instance's agent
+# and root helper before the upgrade touches their configuration. It remembers
+# which agents and helper sockets were running in agent_was_active,
+# active_instance_agents and active_instance_sockets, so
+# refresh_and_start_units brings exactly those back.
+stop_agent_units() {
+  agent_was_active=0
+  active_instance_agents=$(active_instance_units 'nurproxy-agent@*.service')
+  active_instance_sockets=$(active_instance_units 'nurproxy-agent-helper@*.socket')
   if systemctl is-active --quiet nurproxy-agent.service; then
     agent_was_active=1
     systemctl stop nurproxy-agent.service
   fi
+  for unit in $active_instance_agents; do
+    systemctl stop "$unit"
+  done
   if systemctl is-active --quiet nurproxy-agent-helper.service; then
     systemctl stop nurproxy-agent-helper.service
   fi
+  for unit in $(active_instance_units 'nurproxy-agent-helper@*.service'); do
+    systemctl stop "$unit"
+  done
   if systemctl is-active --quiet nurproxy-agent-helper.socket; then
     systemctl stop nurproxy-agent-helper.socket
   fi
+  for unit in $active_instance_sockets; do
+    systemctl stop "$unit"
+  done
+}
+
+# secure_instance_roots DIR makes every instance directory directly in DIR
+# (/var/lib/nurproxy-agent/instances) owned by root and writable only by root.
+# The root helper keeps its store, certificates and staging directly in it;
+# an agent that could write there could swap them. The agent gets only the
+# state/ directory below. Entries that are not real directories are reported
+# and left alone; the root helper refuses such an instance.
+secure_instance_roots() {
+  for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
+      continue
+    fi
+    if [ -L "$entry" ] || [ ! -d "$entry" ]; then
+      echo "NurProxy leaves non-directory instance entry alone: $entry" >&2
+      continue
+    fi
+    chown root:root "$entry"
+    chmod go-w "$entry"
+  done
+}
+
+# refresh_and_start_units re-pins every root helper to the new build, then
+# starts the units stop_agent_units stopped. A failed refresh (one broken
+# instance is enough) or a failed start does not keep the other units down;
+# it sets units_failed, and the script exits non-zero at the end.
+refresh_and_start_units() {
+  units_failed=0
+  if ! "$agent_binary" helper-refresh-build; then
+    echo "NurProxy root helper build refresh failed; the lines above name the instance." >&2
+    units_failed=1
+  fi
+  systemctl daemon-reload
+  # A request between the binary swap and helper-refresh-build can start the
+  # new helper against the old build ID a few times; clear that before start.
+  systemctl reset-failed nurproxy-agent-helper.service nurproxy-agent-helper.socket 2>/dev/null || true
+  systemctl reset-failed 'nurproxy-agent-helper@*.service' 'nurproxy-agent-helper@*.socket' 'nurproxy-agent@*.service' 2>/dev/null || true
+  systemctl enable --now nurproxy-agent-helper.socket
+  for unit in $active_instance_sockets; do
+    systemctl start "$unit" || units_failed=1
+  done
+  if [ "$agent_was_active" -eq 1 ]; then
+    systemctl start nurproxy-agent.service || units_failed=1
+  fi
+  for unit in $active_instance_agents; do
+    systemctl start "$unit" || units_failed=1
+  done
+}
+
+agent_binary=/usr/bin/nurproxy-agent
+agent_was_active=0
+units_failed=0
+if command -v systemctl >/dev/null 2>&1; then
+  stop_agent_units
 fi
 
 if ! getent group nurproxy >/dev/null 2>&1; then
@@ -78,6 +166,9 @@ install -d -o root -g root -m 0700 /var/lib/nurproxy-agent/helper
 install -d -o root -g root -m 0700 /var/lib/nurproxy-agent/certs
 find /var/lib/nurproxy-agent/helper /var/lib/nurproxy-agent/certs -xdev -exec chown -h root:root {} +
 
+install -d -o root -g root -m 0755 /var/lib/nurproxy-agent/instances
+secure_instance_roots /var/lib/nurproxy-agent/instances
+
 install -d -o root -g root -m 0755 /etc/nurproxy-agent
 if [ -e /etc/nurproxy-agent/agent.env ]; then
   chown root:nurproxy /etc/nurproxy-agent/agent.env
@@ -85,16 +176,7 @@ if [ -e /etc/nurproxy-agent/agent.env ]; then
 fi
 
 if command -v systemctl >/dev/null 2>&1; then
-
-  /usr/bin/nurproxy-agent helper-refresh-build
-  systemctl daemon-reload
-  # A request between the binary swap and helper-refresh-build can start the
-  # new helper against the old build ID a few times; clear that before start.
-  systemctl reset-failed nurproxy-agent-helper.service nurproxy-agent-helper.socket 2>/dev/null || true
-  systemctl enable --now nurproxy-agent-helper.socket
-  if [ "$agent_was_active" -eq 1 ]; then
-    systemctl start nurproxy-agent.service
-  fi
+  refresh_and_start_units
 fi
 
 # package_upgrade reads the postinst arguments: deb passes "configure
@@ -154,3 +236,8 @@ print_completion_message() {
 
 installed_version=$(/usr/bin/nurproxy-agent -version 2>/dev/null | awk '{print $2}') || installed_version=
 print_completion_message /etc/nurproxy-agent/agent.env "$installed_version" "$agent_was_active" "$@"
+
+if [ "$units_failed" -eq 1 ]; then
+  echo "NurProxy agent upgrade finished with errors (see above); the units that could start were started." >&2
+  exit 1
+fi
