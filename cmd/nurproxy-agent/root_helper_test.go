@@ -1,6 +1,13 @@
 package main
 
-import "testing"
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/NurRobin/NurProxy/internal/agent/helper"
+)
 
 func TestValidateRootHelperInvocation(t *testing.T) {
 	for _, test := range []struct {
@@ -55,5 +62,44 @@ func TestValidateHelperRefreshInvocation(t *testing.T) {
 		if err := validateHelperRefreshInvocation(test.args, test.uid, test.build); err == nil {
 			t.Fatalf("unsafe helper refresh accepted: %+v", test)
 		}
+	}
+}
+
+func TestRunHelperRefreshBuildReportsEveryInstance(t *testing.T) {
+	failure := errors.New("instance gamma: root configuration is not trusted")
+	refresh := func(buildID string) ([]helper.RootConfigRefresh, error) {
+		if buildID != "dev-new" {
+			t.Fatalf("refresh got build %q", buildID)
+		}
+		return []helper.RootConfigRefresh{
+			{Instance: "default", Changed: true},
+			{Instance: "alpha", Changed: true},
+			{Instance: "gamma", Err: failure},
+			{Instance: "zeta", Skipped: "symlink"},
+			{Instance: "beta"},
+		}, failure
+	}
+	var lines []string
+	logf := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	err := runHelperRefreshBuild(refresh, "dev-new", logf)
+	if !errors.Is(err, failure) {
+		t.Fatalf("refresh error = %v, want the instance failure so the exit code is non-zero", err)
+	}
+	log := strings.Join(lines, "\n")
+	for _, want := range []string{"instance default", "instance alpha", "instance gamma", `"zeta": symlink`} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("log %q lacks %q", log, want)
+		}
+	}
+	if strings.Contains(log, "beta") {
+		t.Fatalf("unchanged instance logged: %q", log)
+	}
+
+	lines = nil
+	ok := func(string) ([]helper.RootConfigRefresh, error) {
+		return []helper.RootConfigRefresh{{Instance: "default"}}, nil
+	}
+	if err := runHelperRefreshBuild(ok, "dev-new", logf); err != nil || len(lines) != 0 {
+		t.Fatalf("clean refresh = %v, log %q", err, lines)
 	}
 }

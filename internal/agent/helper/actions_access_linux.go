@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/NurRobin/NurProxy/internal/agent/instance"
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
 	"github.com/NurRobin/NurProxy/internal/shared/recoverymodel"
 	"github.com/NurRobin/NurProxy/internal/shared/recoverypolicy"
@@ -31,16 +32,31 @@ type managedAccessHost interface {
 
 type managedAccessAction struct {
 	backend  string
+	path     string
 	agentGID uint32
 	journal  *Journal
 	host     managedAccessHost
 }
 
-func newManagedAccessAction(backend string, agentGID uint32, journal *Journal, host managedAccessHost) (*managedAccessAction, error) {
-	if (backend != "nginx" && backend != "apache" && backend != "caddy") || agentGID == 0 || journal == nil || host == nil {
+// managedAccessPathFor is the exclusive helper staging directory of the
+// instance name, the only directory the access action may repair.
+func managedAccessPathFor(name string) (string, error) {
+	if err := instance.Validate(name); err != nil {
+		return "", fmt.Errorf("invalid helper instance: %w", err)
+	}
+	return instance.For(name).HelperStagingDir, nil
+}
+
+// managedAccessTrustRoot is the highest directory whose ownership is checked
+// above a staging directory; a named instance's staging sits two levels
+// below it, under instances/NAME.
+var managedAccessTrustRoot = instance.For(instance.Default).Root
+
+func newManagedAccessAction(backend, path string, agentGID uint32, journal *Journal, host managedAccessHost) (*managedAccessAction, error) {
+	if (backend != "nginx" && backend != "apache" && backend != "caddy") || validatePrivatePath(path) != nil || agentGID == 0 || journal == nil || host == nil {
 		return nil, fmt.Errorf("managed access action is not safely configured")
 	}
-	return &managedAccessAction{backend: backend, agentGID: agentGID, journal: journal, host: host}, nil
+	return &managedAccessAction{backend: backend, path: path, agentGID: agentGID, journal: journal, host: host}, nil
 }
 
 func (a *managedAccessAction) Plan(_ context.Context, request helperprotocol.PlanActionRequest) (PlanMaterial, error) {
@@ -58,7 +74,7 @@ func (a *managedAccessAction) Plan(_ context.Context, request helperprotocol.Pla
 	return PlanMaterial{
 		Steps: []helperprotocol.PlanStep{
 			{Kind: "snapshot", Summary: "Snapshot owner, group and mode of the exclusive helper staging directory"},
-			{Kind: "permissions", Summary: "Restore root:nurproxy 0770 on the exclusive helper staging directory"},
+			{Kind: "permissions", Summary: "Restore root ownership, the agent group and mode 0770 on the exclusive helper staging directory"},
 			{Kind: "post_validate", Summary: "Verify no shared backend directory permissions changed"},
 		},
 		ExecutionPlanHash: digest,
@@ -109,7 +125,7 @@ func (a *managedAccessAction) Execute(_ context.Context, operationID string, pla
 		return ActionResult{Mutated: true}, err
 	}
 	post, err := a.host.Inspect()
-	if err != nil || post.Path != agentHelperStageDir || !post.Exists || !post.Directory || post.UID != 0 || post.GID != a.agentGID || post.Mode != 0o770 {
+	if err != nil || post.Path != a.path || !post.Exists || !post.Directory || post.UID != 0 || post.GID != a.agentGID || post.Mode != 0o770 {
 		return ActionResult{Mutated: true}, fmt.Errorf("exclusive staging access postcondition could not be proven")
 	}
 	return ActionResult{Mutated: true, Validated: true, SanitizedResult: "Exclusive helper staging permissions restored"}, nil
@@ -121,7 +137,7 @@ func (a *managedAccessAction) Rollback(_ context.Context, operationID string, _ 
 		return err
 	}
 	current, err := a.host.Inspect()
-	if err != nil || current.Path != agentHelperStageDir || current.UID != 0 || current.GID != a.agentGID || current.Mode != 0o770 {
+	if err != nil || current.Path != a.path || current.UID != 0 || current.GID != a.agentGID || current.Mode != 0o770 {
 		return fmt.Errorf("managed access rollback target changed")
 	}
 	return a.host.Restore(snapshot)
@@ -132,7 +148,7 @@ func (a *managedAccessAction) inspectRepairable() (managedAccessFacts, error) {
 	if err != nil {
 		return managedAccessFacts{}, err
 	}
-	if facts.Path != agentHelperStageDir || !facts.Exists || !facts.Directory {
+	if facts.Path != a.path || !facts.Exists || !facts.Directory {
 		return managedAccessFacts{}, fmt.Errorf("managed access target is not the exclusive helper staging directory")
 	}
 	if facts.UID == 0 && facts.GID == a.agentGID && facts.Mode == 0o770 {
@@ -147,21 +163,23 @@ func (a *managedAccessAction) loadSnapshot(operationID string, prepared Prepared
 		return managedAccessFacts{}, err
 	}
 	snapshot, err := helperprotocol.Decode[managedAccessFacts](payload)
-	if err != nil || snapshot.Path != agentHelperStageDir || !snapshot.Exists || !snapshot.Directory {
+	if err != nil || snapshot.Path != a.path || !snapshot.Exists || !snapshot.Directory {
 		return managedAccessFacts{}, fmt.Errorf("managed access snapshot is invalid")
 	}
 	return snapshot, nil
 }
 
-type systemManagedAccessHost struct{}
+type systemManagedAccessHost struct {
+	path string
+}
 
-func (systemManagedAccessHost) Inspect() (managedAccessFacts, error) {
-	facts := managedAccessFacts{Path: agentHelperStageDir}
-	parent := filepath.Dir(agentHelperStageDir)
-	if err := validateTrustedDirectory(parent, 0); err != nil {
+func (h systemManagedAccessHost) Inspect() (managedAccessFacts, error) {
+	facts := managedAccessFacts{Path: h.path}
+	parent := filepath.Dir(h.path)
+	if err := validateTrustedAncestors(parent, managedAccessTrustRoot, 0); err != nil {
 		return facts, fmt.Errorf("managed staging parent is not root controlled: %w", err)
 	}
-	info, err := os.Lstat(agentHelperStageDir)
+	info, err := os.Lstat(h.path)
 	if err != nil {
 		return facts, err
 	}
@@ -174,31 +192,31 @@ func (systemManagedAccessHost) Inspect() (managedAccessFacts, error) {
 	return facts, nil
 }
 
-func (systemManagedAccessHost) Repair(uid, gid uint32, mode uint32) error {
+func (h systemManagedAccessHost) Repair(uid, gid uint32, mode uint32) error {
 	if uid != 0 || gid == 0 || mode != 0o770 {
 		return fmt.Errorf("managed access repair arguments are invalid")
 	}
-	if _, err := (systemManagedAccessHost{}).Inspect(); err != nil {
+	if _, err := h.Inspect(); err != nil {
 		return err
 	}
-	if err := os.Chown(agentHelperStageDir, int(uid), int(gid)); err != nil {
+	if err := os.Chown(h.path, int(uid), int(gid)); err != nil {
 		return err
 	}
-	if err := os.Chmod(agentHelperStageDir, os.FileMode(mode)); err != nil {
+	if err := os.Chmod(h.path, os.FileMode(mode)); err != nil {
 		return err
 	}
-	return syncDirectory(filepath.Dir(agentHelperStageDir))
+	return syncDirectory(filepath.Dir(h.path))
 }
 
-func (systemManagedAccessHost) Restore(snapshot managedAccessFacts) error {
-	if snapshot.Path != agentHelperStageDir || !snapshot.Exists || !snapshot.Directory {
+func (h systemManagedAccessHost) Restore(snapshot managedAccessFacts) error {
+	if snapshot.Path != h.path || !snapshot.Exists || !snapshot.Directory {
 		return fmt.Errorf("managed access restore snapshot is invalid")
 	}
-	if err := os.Chown(agentHelperStageDir, int(snapshot.UID), int(snapshot.GID)); err != nil {
+	if err := os.Chown(h.path, int(snapshot.UID), int(snapshot.GID)); err != nil {
 		return err
 	}
-	if err := os.Chmod(agentHelperStageDir, os.FileMode(snapshot.Mode)); err != nil {
+	if err := os.Chmod(h.path, os.FileMode(snapshot.Mode)); err != nil {
 		return err
 	}
-	return syncDirectory(filepath.Dir(agentHelperStageDir))
+	return syncDirectory(filepath.Dir(h.path))
 }

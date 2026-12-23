@@ -34,6 +34,12 @@ func TestCompiledRootActionsExposeOnlyPinnedProxyServiceMutations(t *testing.T) 
 		actions[helperprotocol.ActionRepairManagedPathAccess] == nil || len(actions) != 6 {
 		t.Fatalf("unexpected compiled actions: %v", actions)
 	}
+	if sandbox := actions[helperprotocol.ActionRepairAgentSandboxPaths].(*agentSandboxAction); sandbox.target.unit != "nurproxy-agent.service" {
+		t.Fatalf("default sandbox unit = %q", sandbox.target.unit)
+	}
+	if access := actions[helperprotocol.ActionRepairManagedPathAccess].(*managedAccessAction); access.path != "/var/lib/nurproxy-agent/helper-staging" {
+		t.Fatalf("default access path = %q", access.path)
+	}
 	if _, ok := actions[helperprotocol.ActionApplyManagedProxyState]; ok {
 		t.Fatal("ordinary apply was exposed through the hard-action engine")
 	}
@@ -59,12 +65,27 @@ func TestCompiledRootActionsNamedInstanceOmitsHostWideActions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if actions[helperprotocol.ActionValidateReloadProxy] == nil || len(actions) != 1 {
-		t.Fatalf("named helper compiled %v, want only %s", actions, helperprotocol.ActionValidateReloadProxy)
+	if actions[helperprotocol.ActionValidateReloadProxy] == nil || len(actions) != 3 {
+		t.Fatalf("named helper compiled %v, want reload, sandbox and access", actions)
+	}
+	sandbox, ok := actions[helperprotocol.ActionRepairAgentSandboxPaths].(*agentSandboxAction)
+	if !ok || sandbox.target.unit != "nurproxy-agent@dwl.service" ||
+		sandbox.target.dropIn != "/etc/systemd/system/nurproxy-agent@dwl.service.d/50-nurproxy-recovery-paths.conf" {
+		t.Fatalf("named sandbox action = %#v", actions[helperprotocol.ActionRepairAgentSandboxPaths])
+	}
+	if host, ok := sandbox.host.(systemAgentSandboxHost); !ok || host.target.unit != sandbox.target.unit {
+		t.Fatalf("named sandbox host = %#v", sandbox.host)
+	}
+	access, ok := actions[helperprotocol.ActionRepairManagedPathAccess].(*managedAccessAction)
+	if !ok || access.path != "/var/lib/nurproxy-agent/instances/dwl/helper-staging" {
+		t.Fatalf("named access action = %#v", actions[helperprotocol.ActionRepairManagedPathAccess])
+	}
+	if host, ok := access.host.(systemManagedAccessHost); !ok || host.path != access.path {
+		t.Fatalf("named access host = %#v", access.host)
 	}
 	for _, action := range []helperprotocol.Action{
 		helperprotocol.ActionStartProxy, helperprotocol.ActionRestartProxy, helperprotocol.ActionInstallSupportedPackage,
-		helperprotocol.ActionOpenProxyFirewallPorts, helperprotocol.ActionRepairAgentSandboxPaths, helperprotocol.ActionRepairManagedPathAccess,
+		helperprotocol.ActionOpenProxyFirewallPorts,
 	} {
 		if _, ok := actions[action]; ok {
 			t.Fatalf("named helper registered host-wide action %s", action)
