@@ -24,7 +24,7 @@ import (
 func TestDiskCertScanner_excludesOwnCerts(t *testing.T) {
 	dataDir := t.TempDir()
 	s, configRefs := diskCertScanner(&agentconfig.Config{DataDir: dataDir})
-	if !configRefs || !slices.Contains(s.Exclude, dataDir) || !slices.Contains(s.Exclude, helperCertificateDir) {
+	if !configRefs || !slices.Contains(s.Exclude, dataDir) || !slices.Contains(s.Exclude, "/var/lib/nurproxy-agent/certs") {
 		t.Fatalf("scanner = %+v (configRefs %v), want the data dir and the helper cert dir excluded", s, configRefs)
 	}
 
@@ -54,5 +54,21 @@ func TestDiskCertScanner_excludesOwnCerts(t *testing.T) {
 	s.Refs = []certdiscover.Pair{{CertPath: crt, KeyPath: keyPath, Source: certdiscover.SourceNginx}}
 	if got := s.Scan(); len(got) != 0 {
 		t.Fatalf("own wildcard copy reported as a candidate: %+v", got)
+	}
+}
+
+// TestDiskCertScanner_excludesInstanceCerts: a named instance's vhosts
+// reference the certificates its own root helper installed under
+// /var/lib/nurproxy-agent/instances/NAME/certs; those are excluded, not the
+// default instance's.
+func TestDiskCertScanner_excludesInstanceCerts(t *testing.T) {
+	dataDir := t.TempDir()
+	s, _ := diskCertScanner(&agentconfig.Config{DataDir: dataDir, Instance: "edge2"})
+	want := "/var/lib/nurproxy-agent/instances/edge2/certs"
+	if !slices.Contains(s.Exclude, want) || !slices.Contains(s.Exclude, dataDir) {
+		t.Fatalf("Exclude = %v, want %s and the data dir", s.Exclude, want)
+	}
+	if slices.Contains(s.Exclude, "/var/lib/nurproxy-agent/certs") {
+		t.Fatalf("Exclude = %v names the default instance's cert dir", s.Exclude)
 	}
 }

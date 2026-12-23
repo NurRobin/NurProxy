@@ -559,3 +559,117 @@ func TestNewEngineValidatesAgainstBoundInstance(t *testing.T) {
 		t.Fatal("engine accepted a configuration bound to another instance")
 	}
 }
+
+// TestValidateInstanceRuntimeRootRequiresTrustedAncestors (KN-6118): a named
+// helper's store, staging and certificate dirs sit directly in
+// instances/NAME. If that dir or an ancestor up to /var/lib/nurproxy-agent is
+// writable by anyone but its owner, the agent could swap them; the helper
+// refuses to start.
+func TestValidateInstanceRuntimeRootRequiresTrustedAncestors(t *testing.T) {
+	current, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid64, err := strconv.ParseUint(current.Uid, 10, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := uint32(uid64)
+	base := t.TempDir()
+	instances := filepath.Join(base, "instances")
+	root := filepath.Join(instances, "edge2")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{base, instances, root} {
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := validateInstanceRuntimeRoot("edge2", base, owner); err != nil {
+		t.Fatalf("trusted layout refused: %v", err)
+	}
+	if err := validateInstanceRuntimeRoot("", base, owner); err != nil {
+		t.Fatalf("default instance: %v", err)
+	}
+	if err := validateInstanceRuntimeRoot("other", base, owner); err == nil {
+		t.Fatal("missing instance dir accepted")
+	}
+	if err := validateInstanceRuntimeRoot("edge2", base, owner+1); err == nil {
+		t.Fatal("instance dir owned by another user accepted")
+	}
+	if err := validateInstanceRuntimeRoot("../x", base, owner); err == nil {
+		t.Fatal("invalid name accepted")
+	}
+	for _, dir := range []string{root, instances, base} {
+		if err := os.Chmod(dir, 0o775); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateInstanceRuntimeRoot("edge2", base, owner); err == nil {
+			t.Fatalf("group-writable %s accepted", dir)
+		}
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A symlinked instance dir is refused too.
+	target := filepath.Join(base, "elsewhere")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(instances, "edge3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateInstanceRuntimeRoot("edge3", base, owner); err == nil {
+		t.Fatal("symlinked instance dir accepted")
+	}
+}
+
+// TestOpenHelperStateRefusesUntrustedInstanceFirst guards where the KN-6118
+// check sits: a group-writable instance directory stops the helper before it
+// creates the attestation key or the journal in it, not after.
+func TestOpenHelperStateRefusesUntrustedInstanceFirst(t *testing.T) {
+	current, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid64, err := strconv.ParseUint(current.Uid, 10, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := uint32(uid64)
+	base := t.TempDir()
+	root := filepath.Join(base, "instances", "edge2")
+	store := filepath.Join(root, "helper")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{base, filepath.Dir(root), root} {
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := RootConfig{AttestationPrivateKeyFile: filepath.Join(root, "attestation.key"), StoreDir: store}
+	validate := func(name string) error { return validateInstanceRuntimeRoot(name, base, owner) }
+
+	if err := os.Chmod(root, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := openHelperState("edge2", config, owner, validate); err == nil || !strings.Contains(err.Error(), "not trusted") {
+		t.Fatalf("group-writable instance dir: err = %v, want the trust check to refuse it", err)
+	}
+	for _, path := range []string{config.AttestationPrivateKeyFile, store} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s was created before the instance dir was checked (err = %v)", path, err)
+		}
+	}
+
+	// The same layout, trusted, gets its key and journal.
+	if err := os.Chmod(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	key, journal, err := openHelperState("edge2", config, owner, validate)
+	if err != nil || len(key) != ed25519.PrivateKeySize || journal == nil {
+		t.Fatalf("trusted instance dir: key %d bytes, journal %v, err %v", len(key), journal, err)
+	}
+}

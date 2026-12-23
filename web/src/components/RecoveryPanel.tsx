@@ -4,7 +4,7 @@ import { ChevronRight, CircleCheck, TriangleAlert } from 'lucide-react';
 import type { Agent, HardRecoveryPlan, RecoveryDiagnostic, RecoveryHelperStatus, RecoveryOperation } from '../lib/types';
 import { api } from '../lib/api';
 import { formatDateTime, formatRelativeTime } from '../lib/utils';
-import { diagnosticBreaker, diagnosticHostPath, diagnosticLocation, diagnosticResolutionLabelKey, diagnosticStateLabelKey, hardPlanAvailability, helperBootstrapCommand, helperEnrollmentNeeded, newestHardPlan, openDiagnostics, parseHelperHello, recoveryErrorCode, recoveryHistory, RecoveryHistoryCardSummary, recoveryOperationTerminal, recoveryPollMs, repairAvailability, type RecoveryErrorKind } from '../lib/recovery-ui';
+import { diagnosticBreaker, diagnosticHostPath, diagnosticLocation, diagnosticResolutionLabelKey, diagnosticStateLabelKey, hardPlanAvailability, hardRepairHostWide, helperBootstrapCommand, helperEnrollmentNeeded, newestHardPlan, openDiagnostics, parseHelperHello, recoveryErrorCode, recoveryHistory, RecoveryHistoryCardSummary, recoveryOperationTerminal, recoveryPollMs, repairAvailability, type RecoveryErrorKind } from '../lib/recovery-ui';
 import { usePolling } from '../lib/usePolling';
 import { agentOrchestratorUrl } from '../lib/install';
 import { useAgentUrl } from '../lib/useAgentUrl';
@@ -217,7 +217,7 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
   // The helper pins an existing nginx or apache; for anything else it has nothing to do.
   const helperKind = agent.proxy_mode === 'existing' && (agent.proxy_detection?.kind === 'nginx' || agent.proxy_detection?.kind === 'apache')
     ? agent.proxy_detection.kind : undefined;
-  const helperNeeded = helperEnrollmentNeeded(activeDiagnostics);
+  const helperNeeded = helperEnrollmentNeeded(activeDiagnostics, agent);
   // Open findings by weight, counted the way the agent list counts them (error and critical are problems).
   const problemCount = activeDiagnostics.filter((d) => d.severity === 'error' || d.severity === 'critical').length;
   const warningCount = activeDiagnostics.length - problemCount;
@@ -239,10 +239,15 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
     const hardPlan = newestHardPlan(hardPlans, diagnostic.id);
     const hardAvailability = hardPlanAvailability(diagnostic, hardPlan);
     const resolutionLabelKey = diagnosticResolutionLabelKey(diagnostic);
-    // manualOnly: NurProxy has no action for this finding (not its file, or a
-    // privileged change without a helper plan); the operator fixes it on the host.
+    // A named instance's helper only reloads the shared proxy; host-wide
+    // privileged fixes (package, firewall, starting the proxy, unit and path
+    // repairs) are not registered there.
+    const hostWide = hardRepairHostWide(agent, diagnostic);
+    // manualOnly: NurProxy has no action for this finding (not its file, a
+    // host-wide change a named instance cannot make, or a privileged change
+    // without a helper plan); the operator fixes it on the host.
     const manualOnly = diagnostic.hard_change
-      ? !hardPlan && (!diagnostic.repair_eligible || !helperStatus?.enrolled)
+      ? hostWide || (!hardPlan && (!diagnostic.repair_eligible || !helperStatus?.enrolled))
       : diagnostic.ownership !== 'nurproxy' || !diagnostic.proposed_action;
     const repairOffered = !manualOnly && (diagnostic.hard_change || !!diagnostic.proposed_action);
     const hostPath = diagnosticHostPath(diagnostic);
@@ -309,6 +314,7 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
         {isActive && manualOnly && (!serviceCommand || hostPath || evidenceLine) && (
           <div className="mt-3 rounded-md border border-border bg-surface px-3 py-2 text-xs text-fg-muted">
             {!serviceCommand && <p>{t('recovery.manualFix')}</p>}
+            {hostWide && <p className="mt-1">{t('recovery.instanceHostWide', { instance: agent.instance })}</p>}
             {hostPath && (
               <p className="mt-1">
                 {t('recovery.onHost')} <code className="break-all font-mono text-fg">{hostPath}</code>
@@ -324,7 +330,7 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
           <p className="mt-3 text-xs text-fg-muted">{t(`recovery.reasons.${availability.reason}`)}</p>
         )}
 
-        {diagnostic.hard_change && hardPlan && (
+        {diagnostic.hard_change && hardPlan && !hostWide && (
           <div className="mt-3 rounded border border-warning-border bg-warning-soft p-3 text-xs">
             <p className="font-semibold text-warning-fg">{t(`recovery.hardActions.${hardPlan.action}`)}</p>
             <p className="mt-1 text-fg-muted">{t('recovery.hardTarget')}: <code>{hardPlan.logical_target}</code> · {t('recovery.rollback')}: {hardPlan.rollback_coverage}</p>
@@ -468,7 +474,7 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
               ) : (
                 <div className="mt-3 space-y-3">
                   <CommandBlock
-                    text={helperBootstrapCommand(agentOrchestratorUrl(agentUrl, window.location.origin), helperKind)}
+                    text={helperBootstrapCommand(agentOrchestratorUrl(agentUrl, window.location.origin), helperKind, agent.instance)}
                     label={t('recovery.helperBootstrapLabel')}
                     explanation={t('recovery.helperEnrollmentBody')}
                   />

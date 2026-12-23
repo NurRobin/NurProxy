@@ -103,3 +103,35 @@ func TestRunHelperRefreshBuildReportsEveryInstance(t *testing.T) {
 		t.Fatalf("clean refresh = %v, log %q", err, lines)
 	}
 }
+
+// TestSelfUpdateRefreshBuildIDOnlyDefaultIsFatal: a self-update re-pins every
+// instance, but only the default helper's failure rolls the update back; a
+// broken named instance is logged.
+func TestSelfUpdateRefreshBuildIDOnlyDefaultIsFatal(t *testing.T) {
+	named := errors.New("instance gamma: root configuration is not trusted")
+	var lines []string
+	logf := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	refresh := func(buildID string) ([]helper.RootConfigRefresh, error) {
+		if buildID != "v2" {
+			t.Fatalf("refresh got build %q", buildID)
+		}
+		return []helper.RootConfigRefresh{
+			{Instance: "default", Changed: true},
+			{Instance: "gamma", Err: named},
+		}, named
+	}
+	if err := selfUpdateRefreshBuildID(refresh, "v2", logf); err != nil {
+		t.Fatalf("named failure = %v, want nil", err)
+	}
+	if log := strings.Join(lines, "\n"); !strings.Contains(log, "instance gamma") || !strings.Contains(log, "instance default") {
+		t.Fatalf("log %q lacks the instances", log)
+	}
+
+	defFailure := errors.New("instance default: untrusted")
+	refresh = func(string) ([]helper.RootConfigRefresh, error) {
+		return []helper.RootConfigRefresh{{Instance: "default", Err: defFailure}, {Instance: "edge2", Changed: true}}, defFailure
+	}
+	if err := selfUpdateRefreshBuildID(refresh, "v2", logf); !errors.Is(err, defFailure) {
+		t.Fatalf("default failure = %v, want it returned", err)
+	}
+}

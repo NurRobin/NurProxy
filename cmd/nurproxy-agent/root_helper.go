@@ -78,6 +78,11 @@ func cmdHelperRefreshBuild(args []string) {
 // though the other instances were refreshed.
 func runHelperRefreshBuild(refresh func(string) ([]helper.RootConfigRefresh, error), buildID string, logf func(string, ...any)) error {
 	results, err := refresh(buildID)
+	logRootHelperRefresh(results, logf)
+	return err
+}
+
+func logRootHelperRefresh(results []helper.RootConfigRefresh, logf func(string, ...any)) {
 	for _, result := range results {
 		switch {
 		case result.Err != nil:
@@ -88,5 +93,19 @@ func runHelperRefreshBuild(refresh func(string) ([]helper.RootConfigRefresh, err
 			logf("Root helper build identity refreshed for instance %s", result.Instance)
 		}
 	}
-	return err
+}
+
+// selfUpdateRefreshBuildID re-pins every root helper on the host after a
+// self-update, since all instances run the one binary. Only the default
+// instance's failure is returned: it rolls the update back, while a stale or
+// broken named instance is logged and left for helper-refresh-build.
+func selfUpdateRefreshBuildID(refresh func(string) ([]helper.RootConfigRefresh, error), buildID string, logf func(string, ...any)) error {
+	results, _ := refresh(buildID)
+	logRootHelperRefresh(results, logf)
+	for _, result := range results {
+		if result.Instance == instance.Default && result.Err != nil {
+			return result.Err
+		}
+	}
+	return nil
 }

@@ -1,5 +1,5 @@
 import { createElement } from 'react';
-import type { Agent, HardRecoveryPlan, RecoveryDiagnostic, RecoveryOperation } from './types';
+import type { Agent, HardRecoveryAction, HardRecoveryPlan, RecoveryDiagnostic, RecoveryOperation } from './types';
 import type { RecoveryBreaker } from './types';
 
 export interface RepairAvailability {
@@ -171,14 +171,77 @@ export function parseHelperHello(text: string): HelperHelloParse {
   return { ok: true, value };
 }
 
+// Mirrors internal/agent/instance: 1 to 32 lowercase letters, digits and
+// inner dashes; "helper" is reserved and "default" is the unnamed instance.
+const INSTANCE_NAME = /^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$/;
+
+/**
+ * namedInstance returns the agent's instance name when it is a valid named
+ * instance, else undefined (the default instance, or a name that does not
+ * pass the agent's own validation).
+ */
+export function namedInstance(name: string | undefined): string | undefined {
+  if (!name || name === 'default' || name === 'helper' || !INSTANCE_NAME.test(name)) return undefined;
+  return name;
+}
+
+// One shell word: plain values as they are, anything else single-quoted.
+function shellWord(value: string): string {
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value)) return value;
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
 /**
  * The root-only command that creates the helper on the agent host and prints
  * the signed Hello to paste back. The helper pins one existing proxy, nginx or
- * apache; anything else leaves a placeholder the operator has to fill in.
+ * apache; anything else leaves a placeholder the operator has to fill in. A
+ * named instance gets --instance; the name comes from the agent, so only a
+ * valid one is added, and quoted as one shell word.
  */
-export function helperBootstrapCommand(orchestratorUrl: string, proxyKind?: string): string {
+export function helperBootstrapCommand(orchestratorUrl: string, proxyKind?: string, instance?: string): string {
   const kind = proxyKind === 'nginx' || proxyKind === 'apache' ? proxyKind : '<nginx|apache>';
-  return `sudo nurproxy-agent helper-bootstrap --orchestrator ${orchestratorUrl.trim()} --proxy-kind ${kind}`;
+  const name = namedInstance(instance);
+  const instanceFlag = name ? ` --instance ${shellWord(name)}` : '';
+  return `sudo nurproxy-agent helper-bootstrap --orchestrator ${orchestratorUrl.trim()} --proxy-kind ${kind}${instanceFlag}`;
+}
+
+/**
+ * The privileged action the helper would plan for a diagnostic, mirroring
+ * recoverypolicy.HardActionForDiagnostic; undefined when there is none.
+ */
+export function hardActionForDiagnostic(diagnostic: Pick<RecoveryDiagnostic, 'code' | 'repair_scope'>): HardRecoveryAction | undefined {
+  const scope = diagnostic.repair_scope;
+  switch (diagnostic.code) {
+    case 'systemd_sandbox_denied': return scope === 'agent_sandbox' ? 'repair_agent_sandbox_paths' : undefined;
+    case 'permission_denied': return scope === 'exclusive_managed_directory' ? 'repair_managed_path_access' : undefined;
+    case 'proxy_reload_failed': return scope === 'detected_proxy_service' ? 'validate_reload_proxy' : undefined;
+    case 'proxy_not_running': return scope === 'detected_proxy_service' ? 'start_proxy' : undefined;
+    case 'proxy_binary_missing': return scope === 'supported_package' ? 'install_supported_proxy_package' : undefined;
+    case 'unknown_proxy_error': return scope === 'local_firewall' ? 'open_proxy_firewall_ports' : undefined;
+    default: return undefined;
+  }
+}
+
+/**
+ * The privileged actions a named instance's helper offers (internal/agent/helper
+ * namedInstanceProxyActions plus addInstanceRootActions): reloading the shared
+ * proxy and repairing its own agent unit's sandbox and staging directory.
+ */
+const NAMED_INSTANCE_HARD_ACTIONS: readonly HardRecoveryAction[] = [
+  'validate_reload_proxy',
+  'repair_agent_sandbox_paths',
+  'repair_managed_path_access',
+];
+
+/**
+ * hardRepairHostWide reports whether a privileged fix is out of reach for a
+ * named instance: installing packages, the firewall and starting or restarting
+ * the proxy act on the whole host and stay with the default instance's helper.
+ */
+export function hardRepairHostWide(agent: Pick<Agent, 'instance'>, diagnostic: Pick<RecoveryDiagnostic, 'code' | 'repair_scope' | 'hard_change'>): boolean {
+  if (!diagnostic.hard_change || !namedInstance(agent.instance)) return false;
+  const action = hardActionForDiagnostic(diagnostic);
+  return !action || !NAMED_INSTANCE_HARD_ACTIONS.includes(action);
 }
 
 // File names of the logs a built-in agent writes under its data dir (see
@@ -302,8 +365,8 @@ export function diagnosticHostPath(diagnostic: RecoveryDiagnostic): string | nul
  * helperEnrollmentNeeded: the root helper only matters for privileged changes,
  * so the enrollment card is offered when an open finding needs one.
  */
-export function helperEnrollmentNeeded(activeDiagnostics: RecoveryDiagnostic[]): boolean {
-  return activeDiagnostics.some((d) => d.hard_change && d.repair_eligible);
+export function helperEnrollmentNeeded(activeDiagnostics: RecoveryDiagnostic[], agent: Pick<Agent, 'instance'> = {}): boolean {
+  return activeDiagnostics.some((d) => d.hard_change && d.repair_eligible && !hardRepairHostWide(agent, d));
 }
 
 /** resolveAgentRef finds an agent by id, name or hostname (case-insensitive). */

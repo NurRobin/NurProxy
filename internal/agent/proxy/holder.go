@@ -64,6 +64,16 @@ type Holder struct {
 	// so a custom engine's native command (e.g. "haproxy -c") clears the guard
 	// while network-supplied overrides stay limited to the built-in allow-list.
 	allowedCmds []string
+	// instance is the agent's instance name ("" for the default instance). The
+	// permission remediation names that instance's group and sudoers file.
+	instance string
+}
+
+// WithInstance records the agent's instance name and returns the receiver for
+// chaining. "" is the default instance.
+func (h *Holder) WithInstance(name string) *Holder {
+	h.instance = name
+	return h
 }
 
 // WithAllowedCommands records the local operator's extra cmdguard allow-list
@@ -708,7 +718,7 @@ func (h *Holder) probeExisting(ctx context.Context, backend string, env runtimee
 	opts := permcheck.RemediationOptions{
 		Backend:    backend,
 		User:       env.User,
-		Group:      "nurproxy",
+		Instance:   h.instance,
 		RunAsRoot:  env.IsRoot,
 		InitSystem: env.Init,
 		UnitName:   env.Unit,

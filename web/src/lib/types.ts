@@ -98,6 +98,7 @@ export interface RemediationStep {
 export interface Remediation {
   steps?: RemediationStep[];
   sudoers_line?: string;
+  sudoers_file?: string;
 }
 
 /**
@@ -238,6 +239,8 @@ export interface Agent {
    * instead of assuming built-in. Defaults to 'built-in'.
    */
   proxy_mode?: 'built-in' | 'existing';
+  /** The agent's instance name when several agents share one host; absent for the default instance. */
+  instance?: string;
   last_error?: string;
   dns_error?: string;
   proxy_detection?: ProxyDetection;

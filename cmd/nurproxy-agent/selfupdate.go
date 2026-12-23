@@ -56,9 +56,10 @@ func cmdSelfUpdateApply(args []string) {
 	applier := &selfupdate.Applier{
 		DataDir: filepath.Clean(*dataDir), BinaryPath: exe, CurrentVersion: version, Trust: trust,
 		GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, Service: service,
+		// Every instance on the host runs this binary: re-pin each helper. Only
+		// the default helper's failure aborts (and rolls back) the update.
 		RefreshBuildID: func(buildID string) error {
-			_, err := helper.RefreshRootConfigBuildID(helper.DefaultRootConfigPath, buildID)
-			return err
+			return selfUpdateRefreshBuildID(helper.RefreshAllRootConfigBuildIDs, buildID, log.Printf)
 		},
 	}
 	res, err := applier.Run(ctx)

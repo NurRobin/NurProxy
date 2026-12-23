@@ -51,6 +51,7 @@ type reconfigureResult struct {
 type remediationPayload struct {
 	Steps       []remediationStepPayload `json:"steps"`
 	SudoersLine string                   `json:"sudoers_line"`
+	SudoersFile string                   `json:"sudoers_file"`
 }
 
 type remediationStepPayload struct {
@@ -216,7 +217,7 @@ func runApply(dataDir, orchestratorFlag string, apiPortFlag int, code string) er
 		ackResult = "saved to agent.yaml; live reconfigure failed: " + err.Error()
 	} else {
 		// Step 6: print the human result + any remediation.
-		printReconfigureResult(res)
+		fmt.Print(formatReconfigureResult(res))
 		ackOK = res.OK
 		if res.OK && res.Remediation == nil {
 			ackResult = "applied; permissions OK"
@@ -333,33 +334,50 @@ func reconfigureLocal(ctx context.Context, apiPort int, token string, p setProxy
 	return res, true, nil
 }
 
-// printReconfigureResult prints the human-readable outcome of a hot-switch: the
-// message and, if permissions are missing, the copy-paste remediation (§19 hard
-// requirement).
-func printReconfigureResult(res reconfigureResult) {
+// formatReconfigureResult renders the human-readable outcome of a hot-switch:
+// the message and, if permissions are missing, the copy-paste remediation (§19
+// hard requirement).
+func formatReconfigureResult(res reconfigureResult) string {
+	var b strings.Builder
+	line := func(format string, args ...any) {
+		_, _ = fmt.Fprintf(&b, format, args...) // a strings.Builder never fails
+		b.WriteByte('\n')
+	}
 	if res.Message != "" {
-		fmt.Println(res.Message)
+		line("%s", res.Message)
 	}
 	if res.Remediation == nil {
-		return
+		return b.String()
 	}
-	fmt.Println()
-	fmt.Println("To grant the agent the required permissions, run:")
+	line("")
+	line("To grant the agent the required permissions, run:")
 	for _, step := range res.Remediation.Steps {
-		fmt.Println()
+		line("")
 		if step.Title != "" {
-			fmt.Printf("  %s\n", step.Title)
+			line("  %s", step.Title)
 		}
 		for _, cmd := range step.Commands {
-			fmt.Printf("    %s\n", cmd)
+			line("    %s", cmd)
 		}
 	}
 	if res.Remediation.SudoersLine != "" {
-		fmt.Println()
-		fmt.Println("  Scoped sudoers line (/etc/sudoers.d/nurproxy-agent):")
-		fmt.Printf("    echo '%s' | sudo tee /etc/sudoers.d/nurproxy-agent && sudo visudo -c\n", res.Remediation.SudoersLine)
+		// A named instance has its own drop-in; writing its line into the default
+		// file would replace the default agent's grant. The install itself is in
+		// the steps above (visudo-checked), so only the line and its file are shown.
+		// An agent too old to send the file only knows the default one.
+		file := res.Remediation.SudoersFile
+		if file == "" {
+			file = defaultSudoersFile
+		}
+		line("")
+		line("  Scoped sudoers line (%s):", file)
+		line("    %s", res.Remediation.SudoersLine)
 	}
+	return b.String()
 }
+
+// defaultSudoersFile is the default instance's sudoers drop-in.
+const defaultSudoersFile = "/etc/sudoers.d/nurproxy-agent"
 
 // readDataFile reads and trims a single-line file (token, agent-id) from the
 // data dir. A missing file is an error for the token/id (the host isn't adopted).

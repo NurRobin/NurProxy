@@ -748,6 +748,7 @@
     "helperBootstrapLabel": "Run on the agent host",
     "code": "Code",
     "manualFix": "NurProxy doesn't fix this automatically.",
+    "instanceHostWide": "This agent is instance {{instance}}. Its root helper reloads the shared proxy and repairs only its own service and paths; changes for the whole host are made by the default instance or on the host.",
     "onHost": "On the host:",
     "technicalDetails": "Technical details",
     "helperOptional": "Root helper not set up. Only needed for fixes that need root.",
