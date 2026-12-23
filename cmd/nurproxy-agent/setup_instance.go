@@ -32,10 +32,15 @@ const (
 	instanceAPIPortLast  = 8879
 )
 
-// instanceSharedGroup is the supplementary group every instance user gets,
-// so it can reach the shared, root-owned runtime directories (the config-dir
-// lock directory) the package hands to group nurproxy.
-const instanceSharedGroup = "nurproxy"
+// instanceLocksGroup is the one supplementary group every instance user gets:
+// it owns only the shared config-dir lock directory (root:nurproxy-locks
+// 1770), which the default agent and every instance use together.
+const instanceLocksGroup = "nurproxy-locks"
+
+// defaultAgentGroup is the default agent's group. It opens the default
+// agent's agent.env, its helper-staging directory and its root helper's
+// socket, so an instance user must never be a member of it.
+const defaultAgentGroup = "nurproxy"
 
 // instanceIncludeMarker marks the line setup adds in front of the include
 // directive it writes into the proxy's main configuration.
@@ -151,15 +156,25 @@ func (s *instanceSetup) apply() error {
 	if err := s.ensureDirs(paths, layout, uid, gid); err != nil {
 		return err
 	}
-	if err := s.ensureInclude(layout); err != nil {
+	includeChanged, err := s.ensureInclude(layout)
+	if err != nil {
 		return err
 	}
 	env := instanceEnv(s.Orchestrator, s.FQDN, s.Name, port, layout, s.ProxyEnv)
-	if err := s.ensureEnvFile(paths.EnvFile, install.RenderEnv(env), gid); err != nil {
+	envChanged, err := s.ensureEnvFile(paths.EnvFile, install.RenderEnv(env), gid)
+	if err != nil {
 		return err
 	}
 	if err := s.Run("systemctl", "daemon-reload"); err != nil {
 		return err
+	}
+	// enable --now leaves a running agent alone, so a changed agent.env or
+	// include only takes effect through a restart; try-restart does nothing
+	// when the unit is not running yet.
+	if includeChanged || envChanged {
+		if err := s.Run("systemctl", "try-restart", paths.AgentUnit); err != nil {
+			return err
+		}
 	}
 	if err := s.Run("systemctl", "enable", "--now", paths.AgentUnit); err != nil {
 		return err
@@ -278,11 +293,12 @@ func (s *instanceSetup) takenAPIPorts() map[int]string {
 	return taken
 }
 
-// ensureAccounts creates the groups nurproxy and nurproxy-NAME and the system
-// user nurproxy-NAME (supplementary group nurproxy) when they are missing,
-// and returns the user's uid and its group's gid.
+// ensureAccounts creates the groups nurproxy-locks and nurproxy-NAME and the
+// system user nurproxy-NAME (supplementary group nurproxy-locks) when they are
+// missing, takes an existing instance user out of the default agent's group
+// nurproxy, and returns the user's uid and its group's gid.
 func (s *instanceSetup) ensureAccounts(agentUser, home string) (int, int, error) {
-	for _, group := range []string{instanceSharedGroup, agentUser} {
+	for _, group := range []string{instanceLocksGroup, agentUser} {
 		_, ok, err := s.Accounts.Group(group)
 		if err != nil {
 			return 0, 0, err
@@ -300,25 +316,56 @@ func (s *instanceSetup) ensureAccounts(agentUser, home string) (int, int, error)
 	if _, _, ok, err := s.Accounts.User(agentUser); err != nil {
 		return 0, 0, err
 	} else if !ok {
-		if err := s.Run("useradd", "--system", "--gid", agentUser, "--groups", instanceSharedGroup,
+		if err := s.Run("useradd", "--system", "--gid", agentUser, "--groups", instanceLocksGroup,
 			"--home-dir", home, "--no-create-home", "--shell", s.Nologin, agentUser); err != nil {
 			return 0, 0, err
 		}
-	} else if member, err := s.Accounts.InGroup(agentUser, instanceSharedGroup); err != nil {
+	} else if member, err := s.Accounts.InGroup(agentUser, instanceLocksGroup); err != nil {
 		return 0, 0, err
 	} else if !member {
-		if err := s.Run("usermod", "--append", "--groups", instanceSharedGroup, agentUser); err != nil {
+		if err := s.Run("usermod", "--append", "--groups", instanceLocksGroup, agentUser); err != nil {
 			return 0, 0, err
 		}
 	}
-	uid, _, ok, err := s.Accounts.User(agentUser)
+	uid, primary, ok, err := s.Accounts.User(agentUser)
 	if err != nil || !ok {
 		return 0, 0, fmt.Errorf("user %s is missing after useradd: %v", agentUser, err)
 	}
 	if uid == s.RootUID {
 		return 0, 0, fmt.Errorf("user %s is root; refusing to run an instance as root", agentUser)
 	}
+	if err := s.leaveDefaultGroup(agentUser, primary); err != nil {
+		return 0, 0, err
+	}
 	return uid, gid, nil
+}
+
+// leaveDefaultGroup makes sure the instance user is not in the default
+// agent's group: a supplementary membership is removed, a primary one refuses
+// the setup, because changing a user's primary group is not setup's call.
+func (s *instanceSetup) leaveDefaultGroup(agentUser string, primary int) error {
+	defaultGID, ok, err := s.Accounts.Group(defaultAgentGroup)
+	if err != nil || !ok {
+		return err
+	}
+	if primary == defaultGID {
+		return fmt.Errorf("user %s has %s as its primary group, which opens the default agent's files; "+
+			"change it to %s (usermod --gid %s %s) and run setup again", agentUser, defaultAgentGroup, agentUser, agentUser, agentUser)
+	}
+	member, err := s.Accounts.InGroup(agentUser, defaultAgentGroup)
+	if err != nil || !member {
+		return err
+	}
+	if err := s.Run("gpasswd", "--delete", agentUser, defaultAgentGroup); err != nil {
+		return err
+	}
+	if member, err := s.Accounts.InGroup(agentUser, defaultAgentGroup); err != nil {
+		return err
+	} else if member {
+		return fmt.Errorf("user %s is still in group %s after gpasswd; remove it by hand", agentUser, defaultAgentGroup)
+	}
+	s.printf("• removed %s from group %s\n", agentUser, defaultAgentGroup)
+	return nil
 }
 
 // setupDir is one directory setup --instance owns.
@@ -326,35 +373,56 @@ type setupDir struct {
 	path     string
 	mode     os.FileMode
 	uid, gid int
+	// agent is the access the instance's agent needs; an existing directory
+	// that is narrower than mode must still grant it.
+	agent agentAccess
 }
+
+// agentAccess is what the instance's agent has to be able to do in a
+// directory.
+type agentAccess int
+
+const (
+	// agentNone: the agent never enters the directory itself.
+	agentNone agentAccess = iota
+	// agentTraverse: the agent passes through it to reach its state.
+	agentTraverse
+	// agentOwnerRWX: the agent owns it and reads and writes in it.
+	agentOwnerRWX
+	// agentGroupRWX: the agent's group reads and writes in it.
+	agentGroupRWX
+)
 
 // instanceDirs are the directories of the instance, parents first. Every
 // directory above state/ stays root-owned and closed to group writes, so
 // neither the agent nor another instance can swap the root helper's
 // directories (KN-6118) or root-helper.json's ancestors.
 func (s *instanceSetup) instanceDirs(paths instance.Paths, layout proxyLayout, uid, gid int) []setupDir {
-	root := func(p string, mode os.FileMode) setupDir { return setupDir{p, mode, s.RootUID, s.RootGID} }
+	root := func(p string, mode os.FileMode, agent agentAccess) setupDir {
+		return setupDir{p, mode, s.RootUID, s.RootGID, agent}
+	}
 	dirs := []setupDir{
-		root("/etc/nurproxy-agent", 0o755),
-		root(filepath.Dir(filepath.Dir(paths.EnvFile)), 0o755),
-		root(filepath.Dir(paths.EnvFile), 0o755),
-		root(instance.For("").Root, 0o755),
-		root(filepath.Dir(paths.Root), 0o755),
-		root(paths.Root, 0o755),
-		{paths.DataDir, 0o700, uid, gid},
-		{paths.HelperStagingDir, 0o770, s.RootUID, gid},
-		root(paths.HelperStoreDir, 0o700),
-		root(paths.CertDir, 0o700),
+		root("/etc/nurproxy-agent", 0o755, agentNone),
+		root(filepath.Dir(filepath.Dir(paths.EnvFile)), 0o755, agentNone),
+		root(filepath.Dir(paths.EnvFile), 0o755, agentNone),
+		root(instance.For("").Root, 0o755, agentTraverse),
+		root(filepath.Dir(paths.Root), 0o755, agentTraverse),
+		root(paths.Root, 0o755, agentTraverse),
+		{paths.DataDir, 0o700, uid, gid, agentOwnerRWX},
+		{paths.HelperStagingDir, 0o770, s.RootUID, gid, agentGroupRWX},
+		root(paths.HelperStoreDir, 0o700, agentNone),
+		root(paths.CertDir, 0o700, agentNone),
 	}
 	for _, d := range layout.includeDirs {
-		dirs = append(dirs, root(d, 0o755))
+		dirs = append(dirs, root(d, 0o755, agentNone))
 	}
 	return dirs
 }
 
 // ensureDirs creates each missing directory with its owner and mode. An
-// existing one must be a real directory with that owner and no wider mode;
-// setup does not take over a directory someone else prepared differently.
+// existing one must be a real directory with that owner and no wider mode,
+// and still let the agent in where it has to go; setup does not take over a
+// directory someone else prepared differently.
 func (s *instanceSetup) ensureDirs(paths instance.Paths, layout proxyLayout, uid, gid int) error {
 	for _, d := range s.instanceDirs(paths, layout, uid, gid) {
 		p := s.path(d.path)
@@ -382,58 +450,79 @@ func (s *instanceSetup) ensureDirs(paths instance.Paths, layout proxyLayout, uid
 		if err != nil {
 			return err
 		}
-		if ouid != d.uid || info.Mode().Perm()&^d.mode != 0 || (d.mode&0o020 != 0 && ogid != d.gid) {
+		mode := info.Mode().Perm()
+		if ouid != d.uid || mode&^d.mode != 0 || (d.mode&0o020 != 0 && ogid != d.gid) {
 			return fmt.Errorf("%s exists with owner %d:%d mode %o; setup expects %d:%d mode %o or narrower",
-				d.path, ouid, ogid, info.Mode().Perm(), d.uid, d.gid, d.mode)
+				d.path, ouid, ogid, mode, d.uid, d.gid, d.mode)
+		}
+		if !agentCanUse(d.agent, mode, ogid, gid) {
+			return fmt.Errorf("%s exists with owner %d:%d mode %o, which locks out the instance's agent (user %d, group %d); "+
+				"setup expects %d:%d mode %o", d.path, ouid, ogid, mode, uid, gid, d.uid, d.gid, d.mode)
 		}
 	}
 	return nil
 }
 
+// agentCanUse reports whether a directory with mode and group ogid (its
+// owner already checked) grants the agent, whose group is gid, the access it
+// needs.
+func agentCanUse(access agentAccess, mode os.FileMode, ogid, gid int) bool {
+	switch access {
+	case agentTraverse:
+		return mode&0o001 != 0 || (ogid == gid && mode&0o010 != 0)
+	case agentOwnerRWX:
+		return mode&0o700 == 0o700
+	case agentGroupRWX:
+		return ogid == gid && mode&0o070 == 0o070
+	}
+	return true
+}
+
 // ensureInclude adds the include directive for the instance's directory to
 // the proxy's main configuration when none is there yet: after a backup, as a
 // marked line, followed by the proxy's config test. A failed test restores
-// the original file.
-func (s *instanceSetup) ensureInclude(layout proxyLayout) error {
+// the original file. It reports whether the main configuration now has
+// a new include.
+func (s *instanceSetup) ensureInclude(layout proxyLayout) (bool, error) {
 	main := s.path(layout.mainConfig)
 	info, err := os.Lstat(main)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", layout.mainConfig)
+		return false, fmt.Errorf("%s is not a regular file", layout.mainConfig)
 	}
 	original, err := os.ReadFile(main)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if includesDir(original, layout.includeDir()) {
-		return nil
+		return false, nil
 	}
 	updated, err := addIncludeLine(original, layout, s.Name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	uid, gid, err := s.Owners.Owner(main)
 	if err != nil {
-		return err
+		return false, err
 	}
 	backup := main + ".nurproxy-" + s.Name + ".bak"
 	if err := s.writeFileAtomic(backup, original, info.Mode().Perm(), uid, gid); err != nil {
-		return fmt.Errorf("backing up %s: %w", layout.mainConfig, err)
+		return false, fmt.Errorf("backing up %s: %w", layout.mainConfig, err)
 	}
 	if err := s.writeFileAtomic(main, updated, info.Mode().Perm(), uid, gid); err != nil {
-		return fmt.Errorf("updating %s: %w", layout.mainConfig, err)
+		return false, fmt.Errorf("updating %s: %w", layout.mainConfig, err)
 	}
 	s.printf("• %s includes %s (backup %s)\n", layout.mainConfig, layout.includeDir(), strings.TrimPrefix(backup, filepath.Clean(s.Root)))
 	if testErr := s.Run(layout.test[0], layout.test[1:]...); testErr != nil {
 		if err := s.writeFileAtomic(main, original, info.Mode().Perm(), uid, gid); err != nil {
-			return fmt.Errorf("%s rejected the new include (%v) and restoring %s failed: %w; the original is in %s",
+			return false, fmt.Errorf("%s rejected the new include (%v) and restoring %s failed: %w; the original is in %s",
 				strings.Join(layout.test, " "), testErr, layout.mainConfig, err, backup)
 		}
-		return fmt.Errorf("%s rejected the new include, %s is restored: %w", strings.Join(layout.test, " "), layout.mainConfig, testErr)
+		return false, fmt.Errorf("%s rejected the new include, %s is restored: %w", strings.Join(layout.test, " "), layout.mainConfig, testErr)
 	}
-	return nil
+	return true, nil
 }
 
 // includeDirectiveRe matches an nginx include or an Apache Include /
@@ -463,7 +552,9 @@ func includesDir(config []byte, dir string) bool {
 var nginxHTTPBlockRe = regexp.MustCompile(`^\s*http\s*\{\s*(#.*)?$`)
 
 // addIncludeLine returns config with the marker and include directive added:
-// for nginx as the first lines of the http block, for Apache at the end.
+// for nginx as the last lines of the http block, after the operator's own
+// includes and server blocks, so the first server on a listen address (nginx's
+// implicit default server) stays the operator's; for Apache at the end.
 func addIncludeLine(config []byte, layout proxyLayout, name string) ([]byte, error) {
 	marker := instanceIncludeMarker + name
 	if layout.kind != "nginx" {
@@ -471,57 +562,102 @@ func addIncludeLine(config []byte, layout proxyLayout, name string) ([]byte, err
 		out = append(out, []byte("\n\n"+marker+"\n"+layout.directive+"\n")...)
 		return out, nil
 	}
+	byHand := fmt.Errorf("cannot find a single 'http {' block closed by a line of its own in %s; add '%s' at the end of the http block by hand and run setup again",
+		layout.mainConfig, layout.directive)
 	lines := strings.Split(string(config), "\n")
-	at := -1
+	open := -1
 	for i, line := range lines {
 		if nginxHTTPBlockRe.MatchString(line) {
-			if at >= 0 {
-				at = -2
-				break
+			if open >= 0 {
+				return nil, byHand
 			}
-			at = i
+			open = i
 		}
 	}
-	if at < 0 {
-		return nil, fmt.Errorf("cannot find a single 'http {' line in %s; add '%s' inside the http block by hand and run setup again",
-			layout.mainConfig, layout.directive)
+	if open < 0 {
+		return nil, byHand
 	}
-	indent := "    "
+	closing := nginxBlockEnd(lines, open)
+	if closing < 0 || strings.TrimSpace(stripNginxComment(lines[closing])) != "}" {
+		return nil, byHand
+	}
+	httpIndent := lines[open][:len(lines[open])-len(strings.TrimLeft(lines[open], " \t"))]
+	indent := httpIndent + "    "
 	added := []string{indent + marker, indent + layout.directive}
-	lines = slices.Insert(lines, at+1, added...)
+	lines = slices.Insert(lines, closing, added...)
 	return []byte(strings.Join(lines, "\n")), nil
 }
 
+// nginxBlockEnd returns the index of the line whose brace closes the block
+// opened on lines[open], or -1. Braces in comments and quoted strings do not
+// count.
+func nginxBlockEnd(lines []string, open int) int {
+	depth := 0
+	for i := open; i < len(lines); i++ {
+		var quote rune
+	chars:
+		for _, c := range lines[i] {
+			switch {
+			case quote != 0:
+				if c == quote {
+					quote = 0
+				}
+			case c == '#':
+				break chars
+			case c == '"' || c == '\'':
+				quote = c
+			case c == '{':
+				depth++
+			case c == '}':
+				depth--
+				if depth == 0 {
+					return i
+				}
+			}
+		}
+	}
+	return -1
+}
+
+// stripNginxComment drops a trailing # comment from an nginx line.
+func stripNginxComment(line string) string {
+	if i := strings.Index(line, "#"); i >= 0 {
+		return line[:i]
+	}
+	return line
+}
+
 // ensureEnvFile writes the instance's agent.env (root:nurproxy-NAME 0640)
-// unless it already has exactly this content, owner and mode.
-func (s *instanceSetup) ensureEnvFile(envFile, content string, gid int) error {
+// unless it already has exactly this content, owner and mode, and reports
+// whether it wrote it.
+func (s *instanceSetup) ensureEnvFile(envFile, content string, gid int) (bool, error) {
 	p := s.path(envFile)
 	info, err := os.Lstat(p)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 	case err != nil:
-		return err
+		return false, err
 	case !info.Mode().IsRegular():
-		return fmt.Errorf("%s is not a regular file", envFile)
+		return false, fmt.Errorf("%s is not a regular file", envFile)
 	default:
 		warnDroppedProxy(s.Out, p, s.ProxyEnv)
 		old, err := os.ReadFile(p)
 		if err != nil {
-			return err
+			return false, err
 		}
 		uid, ogid, err := s.Owners.Owner(p)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if string(old) == content && uid == s.RootUID && ogid == gid && info.Mode().Perm() == 0o640 {
-			return nil
+			return false, nil
 		}
 	}
 	if err := s.writeFileAtomic(p, []byte(content), 0o640, s.RootUID, gid); err != nil {
-		return fmt.Errorf("writing %s: %w", envFile, err)
+		return false, fmt.Errorf("writing %s: %w", envFile, err)
 	}
 	s.printf("• env file %s\n", envFile)
-	return nil
+	return true, nil
 }
 
 // writeFileAtomic replaces path with data through a temp file in the same
