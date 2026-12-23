@@ -521,9 +521,11 @@ func (h *Holder) Reconfigure(ctx context.Context, req ReconfigureRequest, deps R
 	h.reconfMu.Lock()
 	defer h.reconfMu.Unlock()
 	res := h.reconfigure(ctx, req, deps)
-	// A switch that went through ends a refusal recorded at startup. A lock on
-	// the agent's own dir that someone else holds stays visible instead.
-	if res.OK {
+	// A switch that went through ends a refusal recorded at startup, even when
+	// its permission probe failed: the agent then manages the new dir. A lock
+	// on the agent's own dir that someone else holds stays visible instead,
+	// past the SetError("") of a later successful apply.
+	if res.Swapped {
 		if r, ok := deps.Health.(proxyRefusalSetter); ok {
 			r.SetProxyRefusal(res.lockWarning)
 		}
@@ -532,7 +534,7 @@ func (h *Holder) Reconfigure(ctx context.Context, req ReconfigureRequest, deps R
 }
 
 // proxyRefusalSetter is the optional part of the agent's health.State that
-// keeps a refused startup switch visible until a reconfigure succeeds.
+// keeps a refused startup switch visible until a reconfigure swaps the backend.
 type proxyRefusalSetter interface {
 	SetProxyRefusal(msg string)
 }
@@ -733,7 +735,7 @@ func (h *Holder) reconfigureExisting(ctx context.Context, req ReconfigureRequest
 	if deps.Health != nil {
 		deps.Health.SetError(msg)
 	}
-	return ReconfigureResult{OK: false, Swapped: true, Message: msg, Remediation: rem}
+	return ReconfigureResult{OK: false, Swapped: true, Message: msg, Remediation: rem, lockWarning: lockWarning}
 }
 
 // ProbePermissions runs the §12 permission self-test against the CURRENT backend

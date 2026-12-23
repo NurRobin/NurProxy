@@ -23,7 +23,7 @@ type State struct {
 	// proxyRefusal is a refused existing-mode switch at startup: the agent
 	// then manages no proxy at all, while the paths that later report a
 	// healthy proxy (SetError("")) cannot know that. It stays until a later
-	// reconfigure succeeds and clears it.
+	// reconfigure swaps the backend and clears it.
 	proxyRefusal string
 	diagnostics  []recoverymodel.Diagnostic
 }
@@ -67,7 +67,8 @@ func (s *State) SetStartupError(msg string) {
 // SetProxyRefusal records that the existing-mode switch at startup was
 // refused, so the agent manages no proxy. Like a startup error it is reported
 // whenever no other error is active; unlike one it is cleared (with "") by the
-// next successful reconfigure.
+// next reconfigure that swaps the backend, even one whose permission probe
+// failed.
 func (s *State) SetProxyRefusal(msg string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

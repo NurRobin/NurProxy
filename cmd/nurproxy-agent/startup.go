@@ -547,7 +547,8 @@ func (a *agentRun) startProxy(ctx context.Context) {
 // reportStartupReconfigure logs the startup switch into existing mode. A
 // refused switch leaves the Holder on the dormant bundled Caddy, which
 // manages nothing, so its message must outlast the SetError("") a later
-// route apply on that Caddy sends: it is kept until a reconfigure succeeds.
+// route apply on that Caddy sends: it is kept until a reconfigure swaps the
+// backend.
 // A switch that went through but whose permission probe failed is no
 // refusal: the agent runs in existing mode, and the probe's health message
 // is refreshed by the heartbeat's own probe.
