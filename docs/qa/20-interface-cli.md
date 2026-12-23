@@ -200,8 +200,13 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
 - **Access:** `nurproxy agent list`. REST: `GET /api/v1/agents`.
 - **Steps:** `./nurproxy agent list` ; `-json`
 - **Pass:** table `ID  NAME  FQDN  STATUS  VERSION  PROXY` (`cli_commands.go:168`).
-  STATUS is `pending`/`adopted` (`models.go:12-13`); VERSION empty → `-`; PROXY is
-  `yes`/`no` for `CaddyRunning`. `-json` → `[]models.Agent`.
+  STATUS is `pending`/`adopted` (`models.go:12-13`); VERSION empty → `-`. PROXY
+  follows the proxy mode (`agentProxyState`): a built-in agent (or one that has not
+  reported a mode yet) shows `built-in (running)`/`built-in (stopped)` from
+  `CaddyRunning`; an existing-mode agent shows the detected kind (`nginx`,
+  `apache`, …, or `existing` when nothing was detected) plus its permission
+  self-test: `(ok)`, `(cannot reload)`, `(cannot write config)` or
+  `(not checked)`. `-json` → `[]models.Agent`.
 - **Coverage:** D
 - **Pitfalls:** there is **no `agent get` / `GET /agents/{id}`** in the API (it 405s,
   RELEASE-QA §2.1) — use `list` and filter, or `agent status`.
@@ -209,15 +214,19 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
 ### `agent status <id>`
 
 - **Must:** shows the live status detail for one agent.
-- **Access:** `nurproxy agent status <id>`. REST: `GET /api/v1/agents/{id}/status`
-  (`cli_commands.go:173`, server route `server.go:167`).
-- **Steps:** `./nurproxy agent status <agent-id>`
-- **Pass:** prints pretty-printed JSON of the status response (`prettyJSON`,
-  `cli_commands.go:177`); `-json` prints the same raw body. Missing positional →
-  `error: missing agent id`.
+- **Access:** `nurproxy agent status <id|name|fqdn>`. REST: reads
+  `GET /api/v1/agents` and picks the agent out (`GET /api/v1/agents/{id}/status`
+  is the agent's own endpoint and needs the agent token).
+- **Steps:** `./nurproxy agent status <agent-id>` ; `-json`
+- **Pass:** key/value block (`formatAgentStatus`): ID, Name, FQDN, Status, Last
+  seen, Public IP, Version, Proxy mode, `Proxy`, Last error. `Proxy` carries the
+  same value as the PROXY column of `agent list` (there is no `Proxy running`
+  line any more). `-json` → the `models.Agent`. Unknown reference →
+  `error: no agent with id, name or FQDN "<ref>"`; an ambiguous name asks for
+  the id.
 - **Coverage:** D
-- **Pitfalls:** note this is the one "list-shaped" command that always emits JSON
-  (there is no table form) — `-json` only strips the indentation/trailing whitespace.
+- **Pitfalls:** for an existing-mode agent `Proxy` reports the host proxy and its
+  permission self-test, not `CaddyRunning` (which is always false there).
 
 ### `agent adopt <id>`
 

@@ -257,7 +257,7 @@ func formatAgentStatus(a models.Agent) string {
 		{"Public IP", dash(a.PublicIP)},
 		{"Version", dash(a.Version)},
 		{"Proxy mode", dash(string(a.ProxyMode))},
-		{"Proxy running", boolStr(a.CaddyRunning)},
+		{"Proxy", agentProxyState(a)},
 		{"Last error", dash(a.LastError)},
 	}
 	var b strings.Builder
@@ -265,6 +265,39 @@ func formatAgentStatus(a models.Agent) string {
 		fmt.Fprintf(&b, "%-14s %s\n", r[0]+":", r[1])
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// agentListRow is one row of `agent list`, matching its column headers.
+func agentListRow(a models.Agent) []string {
+	return []string{a.ID, a.Name, a.FQDN, string(a.Status), dash(a.Version), agentProxyState(a)}
+}
+
+// agentProxyState says what the agent's proxy is doing, the way the dashboard
+// reads it (web/src/lib/status.ts): CaddyRunning describes only the built-in
+// Caddy, so an existing-mode agent is judged by the detected host proxy and
+// its permission self-test instead.
+func agentProxyState(a models.Agent) string {
+	if a.ProxyMode != "existing" {
+		if a.CaddyRunning {
+			return "built-in (running)"
+		}
+		return "built-in (stopped)"
+	}
+	kind := "existing"
+	if a.ProxyDetection != nil && a.ProxyDetection.Kind != "" {
+		kind = a.ProxyDetection.Kind
+	}
+	p := a.ProxyPermissions
+	switch {
+	case p == nil || !p.Checked:
+		return kind + " (not checked)"
+	case !p.CanReload:
+		return kind + " (cannot reload)"
+	case !p.CanWrite:
+		return kind + " (cannot write config)"
+	default:
+		return kind + " (ok)"
+	}
 }
 
 // --- zone ----------------------------------------------------------------
@@ -335,7 +368,7 @@ func cmdAgent(args []string) {
 		}
 		rows := make([][]string, len(agents))
 		for i, a := range agents {
-			rows[i] = []string{a.ID, a.Name, a.FQDN, string(a.Status), dash(a.Version), boolStr(a.CaddyRunning)}
+			rows[i] = agentListRow(a)
 		}
 		printTable([]string{"ID", "NAME", "FQDN", "STATUS", "VERSION", "PROXY"}, rows)
 

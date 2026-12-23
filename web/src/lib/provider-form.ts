@@ -104,3 +104,47 @@ export function parseZoneNames(text: string): ZoneParse {
   }
   return { zones, invalid };
 }
+
+/** The calls addProviderWithZones makes, so it can run without a server. */
+export interface ProviderZoneCalls {
+  createProvider: (data: { type: string; name: string; config: unknown }) => Promise<{ id: string; name: string }>;
+  createZonesBatch: (data: { provider_id: string; zones: Array<{ external_id: string; name: string }> }) => Promise<unknown>;
+  deleteProvider: (id: string) => Promise<unknown>;
+}
+
+/** A provider an earlier attempt stored whose zones then failed. */
+export type PendingProvider = { id: string; name: string; key: string };
+
+/**
+ * Stores a new provider and its zones. The zones can still be refused after
+ * the provider is stored (a manual zone's write test, for example while a new
+ * PowerDNS zone is not served yet), so a failed zone request removes the
+ * provider again: a retry or a closed dialog never leaves a provider without
+ * zones that holds the secret. Only when that removal fails is the provider
+ * kept in `pending.current`, and a retry with the same type and config reuses
+ * it instead of storing another one.
+ */
+export async function addProviderWithZones(
+  calls: ProviderZoneCalls,
+  pending: { current: PendingProvider | null },
+  req: { type: string; name: string; config: Record<string, string>; zones: Array<{ external_id: string; name: string }> },
+): Promise<{ id: string; name: string }> {
+  const key = JSON.stringify({ type: req.type, config: req.config });
+  let provider = pending.current?.key === key ? pending.current : null;
+  if (!provider) {
+    const created = await calls.createProvider({ type: req.type, name: req.name, config: req.config });
+    provider = { id: created.id, name: created.name, key };
+  }
+  pending.current = null;
+  try {
+    await calls.createZonesBatch({ provider_id: provider.id, zones: req.zones });
+  } catch (err) {
+    try {
+      await calls.deleteProvider(provider.id);
+    } catch {
+      pending.current = provider;
+    }
+    throw err;
+  }
+  return { id: provider.id, name: provider.name };
+}

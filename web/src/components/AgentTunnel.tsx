@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useState } from 'react';
+import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { ExternalLink } from 'lucide-react';
@@ -169,17 +169,27 @@ export function AgentTunnelPanel({ agent }: { agent: Agent }) {
   const [missing, setMissing] = useState(false);
   const [failed, setFailed] = useState(false);
 
+  // The agent the panel shows now. A request started for an earlier agent may
+  // answer after the switch; its result is dropped instead of shown here.
+  const current = useRef(agent.id);
   const load = useCallback(async () => {
+    const id = agent.id;
     try {
-      setTun(await api.getAgentTunnel(agent.id));
+      const next = await api.getAgentTunnel(id);
+      if (current.current !== id) return;
+      setTun(next);
       setMissing(false);
       setFailed(false);
     } catch (err) {
+      if (current.current !== id) return;
       if (err instanceof ApiError && err.status === 404) setMissing(true);
       else setFailed(true);
     }
   }, [agent.id]);
-  useEffect(() => { setTun(null); setMissing(false); setFailed(false); }, [agent.id]);
+  useEffect(() => {
+    current.current = agent.id;
+    setTun(null); setMissing(false); setFailed(false);
+  }, [agent.id]);
   usePolling(load, 10000, { topics: ['agent'] });
 
   const view = tun ? tunnelStatusView(tun) : null;
