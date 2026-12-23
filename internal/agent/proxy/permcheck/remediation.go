@@ -110,9 +110,13 @@ type RemediationStep struct {
 type Remediation struct {
 	// Steps are the ordered remediation steps; empty when nothing is needed.
 	Steps []RemediationStep
-	// SudoersLine is the exact content of /etc/sudoers.d/nurproxy-agent, or empty
-	// when no test/reload command was supplied.
+	// SudoersLine is the exact content of the sudoers drop-in, or empty when no
+	// test/reload command was supplied.
 	SudoersLine string
+	// SudoersFile is the drop-in SudoersLine belongs in: /etc/sudoers.d/nurproxy-agent
+	// for the default instance, /etc/sudoers.d/nurproxy-agent-NAME for a named one.
+	// Set whenever SudoersLine is.
+	SudoersFile string
 }
 
 // BuildRemediation assembles the least-privilege operator commands to grant the
@@ -191,6 +195,7 @@ func BuildRemediation(opts RemediationOptions) Remediation {
 	if len(cmdList) > 0 && user != "" {
 		line := fmt.Sprintf("%s ALL=(root) NOPASSWD: %s", user, strings.Join(cmdList, ", "))
 		rem.SudoersLine = line
+		rem.SudoersFile = sudoersFile
 
 		title := "Allow the agent to test + reload the proxy (scoped sudoers, NOPASSWD for exactly these commands)"
 		// The line goes to a temp file and is installed only after visudo

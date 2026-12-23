@@ -624,3 +624,52 @@ func TestValidateInstanceRuntimeRootRequiresTrustedAncestors(t *testing.T) {
 		t.Fatal("symlinked instance dir accepted")
 	}
 }
+
+// TestOpenHelperStateRefusesUntrustedInstanceFirst guards where the KN-6118
+// check sits: a group-writable instance directory stops the helper before it
+// creates the attestation key or the journal in it, not after.
+func TestOpenHelperStateRefusesUntrustedInstanceFirst(t *testing.T) {
+	current, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid64, err := strconv.ParseUint(current.Uid, 10, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := uint32(uid64)
+	base := t.TempDir()
+	root := filepath.Join(base, "instances", "edge2")
+	store := filepath.Join(root, "helper")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{base, filepath.Dir(root), root} {
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := RootConfig{AttestationPrivateKeyFile: filepath.Join(root, "attestation.key"), StoreDir: store}
+	validate := func(name string) error { return validateInstanceRuntimeRoot(name, base, owner) }
+
+	if err := os.Chmod(root, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := openHelperState("edge2", config, owner, validate); err == nil || !strings.Contains(err.Error(), "not trusted") {
+		t.Fatalf("group-writable instance dir: err = %v, want the trust check to refuse it", err)
+	}
+	for _, path := range []string{config.AttestationPrivateKeyFile, store} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s was created before the instance dir was checked (err = %v)", path, err)
+		}
+	}
+
+	// The same layout, trusted, gets its key and journal.
+	if err := os.Chmod(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	key, journal, err := openHelperState("edge2", config, owner, validate)
+	if err != nil || len(key) != ed25519.PrivateKeySize || journal == nil {
+		t.Fatalf("trusted instance dir: key %d bytes, journal %v, err %v", len(key), journal, err)
+	}
+}

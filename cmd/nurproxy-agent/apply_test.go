@@ -163,3 +163,33 @@ func postReconfigure(t *testing.T, url string) (reconfigureResult, bool, error) 
 	}
 	return res, true, nil
 }
+
+// TestFormatReconfigureResult_sudoersFile: the sudoers hint names the drop-in the
+// agent reported, so a named instance's line is never pointed at the default
+// instance's file (which would replace the default agent's grant). An agent that
+// sends no file gets the default one, and no hint ever installs unchecked.
+func TestFormatReconfigureResult_sudoersFile(t *testing.T) {
+	const line = "nurproxy-edge2 ALL=(root) NOPASSWD: /usr/sbin/nginx -t"
+	for _, tt := range []struct {
+		name, file, want string
+	}{
+		{"named instance", "/etc/sudoers.d/nurproxy-agent-edge2", "/etc/sudoers.d/nurproxy-agent-edge2"},
+		{"older agent without file", "", "/etc/sudoers.d/nurproxy-agent"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			out := formatReconfigureResult(reconfigureResult{
+				Message:     "permissions missing",
+				Remediation: &remediationPayload{SudoersLine: line, SudoersFile: tt.file},
+			})
+			if !strings.Contains(out, "Scoped sudoers line ("+tt.want+"):") || !strings.Contains(out, line) {
+				t.Errorf("hint does not name %s:\n%s", tt.want, out)
+			}
+			if tt.file != "" && strings.Contains(out, "/etc/sudoers.d/nurproxy-agent:") {
+				t.Errorf("named instance pointed at the default drop-in:\n%s", out)
+			}
+			if strings.Contains(out, "sudo tee") {
+				t.Errorf("hint installs the line without visudo checking it first:\n%s", out)
+			}
+		})
+	}
+}

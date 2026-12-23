@@ -36,16 +36,9 @@ func RunRootHelper(ctx context.Context, buildID, name string) error {
 	if err != nil {
 		return err
 	}
-	if err := ValidateInstanceRuntimeRoot(name); err != nil {
+	key, journal, err := openHelperState(name, config, 0, ValidateInstanceRuntimeRoot)
+	if err != nil {
 		return err
-	}
-	key, err := LoadOrCreateAttestationKey(config.AttestationPrivateKeyFile)
-	if err != nil {
-		return fmt.Errorf("load helper attestation key: %w", err)
-	}
-	journal, err := NewJournal(config.StoreDir, 0)
-	if err != nil {
-		return fmt.Errorf("open helper journal: %w", err)
 	}
 	if err := journal.Recover(); err != nil {
 		return fmt.Errorf("recover helper journal: %w", err)

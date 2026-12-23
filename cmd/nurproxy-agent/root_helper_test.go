@@ -67,7 +67,9 @@ func TestValidateHelperRefreshInvocation(t *testing.T) {
 
 // TestRefreshRootHelperBuildIDsCoversEveryInstance: an upgrade replaces the
 // one binary all instances run, so every helper is re-pinned, not only the
-// default instance's; one failure does not stop the others.
+// default instance's; one failure does not stop the others. A broken named
+// instance is a warning, never the error: postinstall (set -e) and the
+// self-update rollback act on the error and must not trip over it.
 func TestRefreshRootHelperBuildIDsCoversEveryInstance(t *testing.T) {
 	var calls []string
 	refresh := func(name, buildID string) (bool, error) {
@@ -81,15 +83,45 @@ func TestRefreshRootHelperBuildIDsCoversEveryInstance(t *testing.T) {
 		return name != "current", nil
 	}
 	list := func() ([]string, error) { return []string{"edge2", "current", "broken"}, nil }
-	refreshed, err := refreshRootHelperBuildIDs("v2", list, refresh)
+	refreshed, warnings, err := refreshRootHelperBuildIDs("v2", list, refresh)
 	if !reflect.DeepEqual(calls, []string{"default", "edge2", "current", "broken"}) {
 		t.Fatalf("refreshed instances = %v", calls)
 	}
 	if !reflect.DeepEqual(refreshed, []string{"default", "edge2"}) {
 		t.Fatalf("changed = %v", refreshed)
 	}
-	if err == nil || !strings.Contains(err.Error(), "broken") {
-		t.Fatalf("err = %v, want the broken instance named", err)
+	if err != nil {
+		t.Fatalf("err = %v, want nil: only the default instance's failure is fatal", err)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0].Error(), "broken") {
+		t.Fatalf("warnings = %v, want the broken instance named", warnings)
+	}
+}
+
+// TestRefreshRootHelperBuildIDsDefaultFailureIsFatal: the default helper is
+// the one the error reports; named instances are still re-pinned, and a failed
+// listing of them is only a warning.
+func TestRefreshRootHelperBuildIDsDefaultFailureIsFatal(t *testing.T) {
+	var calls []string
+	refresh := func(name, _ string) (bool, error) {
+		calls = append(calls, name)
+		if name == "default" {
+			return false, errors.New("untrusted")
+		}
+		return true, nil
+	}
+	refreshed, warnings, err := refreshRootHelperBuildIDs("v2", func() ([]string, error) { return []string{"edge2"}, nil }, refresh)
+	if err == nil || !strings.Contains(err.Error(), "default") {
+		t.Fatalf("err = %v, want the default instance's failure", err)
+	}
+	if len(warnings) != 0 || !reflect.DeepEqual(refreshed, []string{"edge2"}) || !reflect.DeepEqual(calls, []string{"default", "edge2"}) {
+		t.Fatalf("refreshed = %v, warnings = %v, calls = %v", refreshed, warnings, calls)
+	}
+
+	refresh = func(string, string) (bool, error) { return false, nil }
+	_, warnings, err = refreshRootHelperBuildIDs("v2", func() ([]string, error) { return nil, errors.New("eacces") }, refresh)
+	if err != nil || len(warnings) != 1 || !strings.Contains(warnings[0].Error(), "list helper instances") {
+		t.Fatalf("listing failure: err = %v, warnings = %v", err, warnings)
 	}
 }
 

@@ -98,6 +98,7 @@ export interface RemediationStep {
 export interface Remediation {
   steps?: RemediationStep[];
   sudoers_line?: string;
+  sudoers_file?: string;
 }
 
 /**

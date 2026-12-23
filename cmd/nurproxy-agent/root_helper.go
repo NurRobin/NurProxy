@@ -68,7 +68,7 @@ func cmdHelperRefreshBuild(args []string) {
 	if err := validateHelperRefreshInvocation(args, os.Geteuid(), version); err != nil {
 		log.Fatalf("Root helper build refresh refused: %v", err)
 	}
-	refreshed, err := refreshRootHelperBuildIDs(version, configuredHelperInstances, helper.RefreshRootConfigBuildIDFor)
+	refreshed, err := refreshAllRootHelperBuildIDs(version)
 	for _, name := range refreshed {
 		log.Printf("Root helper build identity refreshed (instance %s)", name)
 	}
@@ -106,24 +106,41 @@ func configuredHelperInstances() ([]string, error) {
 // refreshRootHelperBuildIDs re-pins every root helper on this host to buildID:
 // the default instance's and each named instance's. The instances share the
 // one agent binary, so after an upgrade a helper left on the old build would
-// refuse its agent. It tries every instance and returns the ones it changed
-// along with all errors.
-func refreshRootHelperBuildIDs(buildID string, list func() ([]string, error), refresh func(name, buildID string) (bool, error)) ([]string, error) {
-	names, listErr := list()
-	var refreshed []string
-	var errs []error
-	if listErr != nil {
-		errs = append(errs, fmt.Errorf("list helper instances: %w", listErr))
+// refuse its agent. It tries every instance and returns the ones it changed.
+//
+// Only the default instance's failure is returned as err. A named instance's
+// failure (or a failed listing of them) comes back in warnings: one stale or
+// broken /etc/nurproxy-agent/instances/NAME must not abort the package
+// postinstall or roll back a self-update whose default helper re-pinned fine.
+func refreshRootHelperBuildIDs(buildID string, list func() ([]string, error), refresh func(name, buildID string) (bool, error)) (refreshed []string, warnings []error, err error) {
+	if changed, defErr := refresh(instance.Default, buildID); defErr != nil {
+		err = fmt.Errorf("instance %s: %w", instance.Default, defErr)
+	} else if changed {
+		refreshed = append(refreshed, instance.Default)
 	}
-	for _, name := range append([]string{instance.Default}, names...) {
-		changed, err := refresh(name, buildID)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("instance %s: %w", name, err))
+	names, listErr := list()
+	if listErr != nil {
+		warnings = append(warnings, fmt.Errorf("list helper instances: %w", listErr))
+	}
+	for _, name := range names {
+		changed, nameErr := refresh(name, buildID)
+		if nameErr != nil {
+			warnings = append(warnings, fmt.Errorf("instance %s: %w", name, nameErr))
 			continue
 		}
 		if changed {
 			refreshed = append(refreshed, name)
 		}
 	}
-	return refreshed, errors.Join(errs...)
+	return refreshed, warnings, err
+}
+
+// refreshAllRootHelperBuildIDs is refreshRootHelperBuildIDs for this host's
+// configured instances; named-instance failures are logged, not returned.
+func refreshAllRootHelperBuildIDs(buildID string) ([]string, error) {
+	refreshed, warnings, err := refreshRootHelperBuildIDs(buildID, configuredHelperInstances, helper.RefreshRootConfigBuildIDFor)
+	for _, w := range warnings {
+		log.Printf("WARNING: root helper build refresh skipped a named instance: %v", w)
+	}
+	return refreshed, err
 }

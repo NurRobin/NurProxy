@@ -347,7 +347,11 @@ func TestBuildRemediation_namedInstance(t *testing.T) {
 	} {
 		opts := base
 		opts.Instance = tt.instance
-		cmds := allCommands(BuildRemediation(opts))
+		rem := BuildRemediation(opts)
+		if rem.SudoersFile != tt.sudoers {
+			t.Errorf("instance %q: SudoersFile = %q, want %q", tt.instance, rem.SudoersFile, tt.sudoers)
+		}
+		cmds := allCommands(rem)
 		for _, want := range []string{
 			"sudo groupadd -f " + tt.group + "\n",
 			"sudo usermod -aG " + tt.group + " nurproxy-edge2",

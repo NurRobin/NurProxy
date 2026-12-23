@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/NurRobin/NurProxy/internal/agent/instance"
@@ -276,5 +277,37 @@ func TestEnsureRootDirectoryRefusesUntrustedExisting(t *testing.T) {
 	}
 	if err := ensureRootDirectory(link, 0o755, 0); err == nil {
 		t.Fatal("symlink accepted")
+	}
+}
+
+// TestPrepareHelperBootstrapInstanceRootChecksRuntimeRoot guards the KN-6118
+// call in bootstrap: an instance directory the trust check refuses stops it,
+// after the config dirs are prepared and before anything else runs. The real
+// check is wired in, and refuses an instance directory that does not exist.
+func TestPrepareHelperBootstrapInstanceRootChecksRuntimeRoot(t *testing.T) {
+	oldEnsure, oldValidate := ensureHelperConfigDir, validateHelperInstanceRuntimeRoot
+	t.Cleanup(func() { ensureHelperConfigDir, validateHelperInstanceRuntimeRoot = oldEnsure, oldValidate })
+	var ensured []string
+	ensureHelperConfigDir = func(path string, _ os.FileMode, _ uint32) error {
+		ensured = append(ensured, path)
+		return nil
+	}
+
+	validateHelperInstanceRuntimeRoot = func(name string) error {
+		if name != "edge2" {
+			t.Fatalf("validated %q", name)
+		}
+		return errors.New("instance directory is not trusted: group-writable")
+	}
+	if err := prepareHelperBootstrapInstanceRoot("edge2"); err == nil || !strings.Contains(err.Error(), "not trusted") {
+		t.Fatalf("err = %v, want the runtime root refusal", err)
+	}
+	if !reflect.DeepEqual(ensured, helperConfigDirs("edge2")) {
+		t.Fatalf("config dirs prepared = %v", ensured)
+	}
+
+	validateHelperInstanceRuntimeRoot = oldValidate
+	if err := prepareHelperBootstrapInstanceRoot("p25-seam-missing"); err == nil {
+		t.Fatal("missing instance directory under /var/lib/nurproxy-agent accepted")
 	}
 }

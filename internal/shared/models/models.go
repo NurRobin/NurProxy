@@ -277,8 +277,10 @@ type RuntimeEnv struct {
 type Remediation struct {
 	// Steps are the ordered fix steps (group/ownership, then scoped sudoers).
 	Steps []RemediationStep `json:"steps,omitempty"`
-	// SudoersLine is the exact /etc/sudoers.d/nurproxy-agent content, or empty.
+	// SudoersLine is the exact sudoers drop-in content, or empty.
 	SudoersLine string `json:"sudoers_line,omitempty"`
+	// SudoersFile is the drop-in SudoersLine belongs in (per agent instance).
+	SudoersFile string `json:"sudoers_file,omitempty"`
 }
 
 // RemediationStep is one ordered fix step: a human title plus copy-paste commands.

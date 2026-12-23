@@ -347,12 +347,19 @@ func helperConfigDirs(name string) []string {
 // the unprivileged agent could write (KN-6118).
 func prepareHelperBootstrapInstanceRoot(name string) error {
 	for _, dir := range helperConfigDirs(name) {
-		if err := ensureRootDirectory(dir, 0o755, 0); err != nil {
+		if err := ensureHelperConfigDir(dir, 0o755, 0); err != nil {
 			return err
 		}
 	}
-	return helper.ValidateInstanceRuntimeRoot(name)
+	return validateHelperInstanceRuntimeRoot(name)
 }
+
+// ensureHelperConfigDir and validateHelperInstanceRuntimeRoot are swapped in
+// tests, which cannot create root-owned directories.
+var (
+	ensureHelperConfigDir             = ensureRootDirectory
+	validateHelperInstanceRuntimeRoot = helper.ValidateInstanceRuntimeRoot
+)
 
 // prepareHelperBootstrapInstanceDirs creates a named instance's helper store
 // and certificate directory (root, 0700) and its staging directory (root and

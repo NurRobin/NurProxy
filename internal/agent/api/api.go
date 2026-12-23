@@ -410,6 +410,7 @@ type reconfigureResponse struct {
 type remediationResponse struct {
 	Steps       []remediationStep `json:"steps"`
 	SudoersLine string            `json:"sudoers_line,omitempty"`
+	SudoersFile string            `json:"sudoers_file,omitempty"`
 }
 
 type remediationStep struct {
@@ -452,7 +453,7 @@ func (s *Server) handleReconfigure(w http.ResponseWriter, r *http.Request) {
 
 	resp := reconfigureResponse{OK: result.OK, Message: result.Message}
 	if result.Remediation != nil {
-		rr := &remediationResponse{SudoersLine: result.Remediation.SudoersLine}
+		rr := &remediationResponse{SudoersLine: result.Remediation.SudoersLine, SudoersFile: result.Remediation.SudoersFile}
 		for _, st := range result.Remediation.Steps {
 			rr.Steps = append(rr.Steps, remediationStep{Title: st.Title, Commands: st.Commands})
 		}

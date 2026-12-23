@@ -388,7 +388,7 @@ func toProxyPermissions(res permcheck.Result, rem *permcheck.Remediation, dirs [
 		RuntimeEnv:  toRuntimeEnv(env),
 	}
 	if rem != nil {
-		mr := &models.Remediation{SudoersLine: rem.SudoersLine}
+		mr := &models.Remediation{SudoersLine: rem.SudoersLine, SudoersFile: rem.SudoersFile}
 		for _, s := range rem.Steps {
 			mr.Steps = append(mr.Steps, models.RemediationStep{Title: s.Title, Commands: s.Commands})
 		}
