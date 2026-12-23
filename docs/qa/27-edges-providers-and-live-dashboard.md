@@ -1,5 +1,5 @@
 # Tunnel edges, new DNS providers, error pages, reachability, offline start, live dashboard, listen addresses, agent instances
-> **Scope:** the capabilities added after 0.6.0 that the other files of this book do not cover yet: Cloudflare Tunnel edges, the RFC 2136 / Hetzner / deSEC DNS providers, custom error pages (global and per domain), the outside reachability check, the agent's offline start, the dashboard's live event stream, `NP_LISTEN`, and named agent instances (first step, REQ-879).
+> **Scope:** the capabilities added after 0.6.0 that the other files of this book do not cover yet: Cloudflare Tunnel edges, the RFC 2136 / Hetzner / deSEC DNS providers, custom error pages (global and per domain), the outside reachability check, the agent's offline start, the dashboard's live event stream, `NP_LISTEN`, and named agent instances.
 > **Code:** `internal/tunnel/`, `internal/agent/tunnel/`, `internal/orchestrator/api/{agents_tunnel,tunnels}.go`; `internal/provider/{rfc2136,hetzner,desec}/`; `internal/shared/errorpage/`, `internal/shared/proxymodel/errorpage.go`, `internal/orchestrator/api/{errorpage,domain_errorpage}.go`, `internal/orchestrator/reconciler/errorpage_budget.go`, `internal/agent/proxy/errorpage.go`; `internal/agent/reachprobe/`, `internal/orchestrator/api/agents_reach.go`; `cmd/nurproxy-agent/startup.go` (offline start); `internal/orchestrator/api/events.go`, `internal/orchestrator/eventhub/`; `cmd/nurproxy/listen.go`; `internal/agent/instance/`, `internal/agent/config/config.go`, `internal/agent/proxy/holder.go`.
 > **Coverage legend:** D = coverable dry, R = needs a real run.
 
@@ -22,7 +22,7 @@
 - [ ] Offline start from `<data-dir>/state/last-applied.bin`, `agent_served_offline`.
 - [ ] Dashboard live stream `GET /api/v1/events` (SSE), stream limits, fallback to polling.
 - [ ] `NP_LISTEN` / `-listen`, `NP_LISTEN_WAIT`.
-- [ ] Named agent instances `NP_INSTANCE` (first step).
+- [ ] Named agent instances `NP_INSTANCE`, `setup --instance`.
 
 ## Tests
 
@@ -125,18 +125,18 @@
 - **Coverage:** D (unit tests `cmd/nurproxy/listen_test.go`), R (VPN timing).
 - **Pitfalls:** `192.0.2.10` is a documentation address and never on a host, which is what the test needs. A hostname is resolved once at start. See `wiki/security.md` ("Listen address").
 
-### Named agent instances (first step, REQ-879)
-- **Must:** `NP_INSTANCE` (or `--instance`, `instance` in `agent.yaml`) names an agent among others on one host: 1 to 32 lowercase letters, digits and inner dashes; `default` or empty is the unnamed agent and nothing changes. A named instance looks for upstreams and certificates only in its own config dir (not `/etc/nginx/conf.d`, the main config, certbot or acme.sh). In existing mode it needs its own `NP_PROXY_CONFIG_DIR` (start refused otherwise, naming e.g. `/etc/nginx/nurproxy-<name>/conf.d`) and refuses a switch from the dashboard to another directory.
+### Named agent instances
+- **Must:** `NP_INSTANCE` (or `--instance`) names an agent among others on one host: 1 to 32 lowercase letters, digits and inner dashes; `default` or empty is the unnamed agent and nothing changes. A named instance looks for upstreams and certificates only in its own config dir (not `/etc/nginx/conf.d`, the main config, certbot or acme.sh). In existing mode it needs its own `NP_PROXY_CONFIG_DIR` (start refused otherwise, naming e.g. `/etc/nginx/nurproxy-<name>/conf.d`) and refuses a switch from the dashboard to another directory.
 - **Steps (dry):**
   ```bash
   NP_DRY_RUN=true NP_INSTANCE=Bad_Name ./nurproxy-agent -orchestrator $NP_API_URL -fqdn i1.sandbox.test; echo $?    # invalid instance name
   NP_INSTANCE=second NP_PROXY_MODE=existing ./nurproxy-agent -orchestrator $NP_API_URL -fqdn i2.sandbox.test -data-dir /tmp/np-i2; echo $?   # needs its own proxy_config_dir
   ```
   The unit tests in `internal/agent/config` and `internal/agent/proxy` (holder) cover the refused directory switch.
-- **Steps (real, R):** two agents on one nginx host, each with its own `NP_PROXY_CONFIG_DIR`, `NP_API_PORT`, service unit and user (see `wiki/existing-proxies.md`); each orchestrator sees only its own vhosts; a dashboard switch to the other agent's directory is refused with `reconfigure rejected: this agent instance only manages …`.
+- **Steps (real, R):** on a packaged nginx host with a default agent, `sudo nurproxy-agent setup --instance work --orchestrator <second orchestrator> --fqdn <name>`, approve, `sudo nurproxy-agent helper-bootstrap --instance work ...` and enroll the Hello (see `wiki/agent-instances.md`); each orchestrator sees only its own vhosts; a dashboard switch to the other agent's directory is refused with `reconfigure rejected: this agent instance only manages …`.
 - **Pass:** as described; the unnamed agent on the same host behaves as before.
 - **Coverage:** D (config validation), R (shared nginx).
-- **Pitfalls:** this is the first step only: the second agent's unit, user and sudo rule are set up by hand, and the root helper serves only the first agent. `nginx -t` checks the whole host, so a broken file of one operator blocks the other's changes.
+- **Pitfalls:** a named instance cannot write its include directory until its root helper is enrolled. `nginx -t` checks the whole host, so a broken file of one operator blocks the other's changes.
 
 ## Acceptance checklist
 

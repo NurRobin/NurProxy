@@ -34,6 +34,8 @@ curl -v https://your-dashboard-url/api/v1/health
 ```
 
 - A JSON health response → the URL is good; re-run the agent installer with it.
+  For a named instance, run `sudo nurproxy-agent setup --instance <name>
+  --orchestrator <url> --fqdn <fqdn>` again instead (see [Agent instances](agent-instances)).
 - Connection refused / timeout → wrong address or a firewall is blocking it.
 
 ## Checklist
@@ -43,8 +45,9 @@ curl -v https://your-dashboard-url/api/v1/health
 - If you used a hostname, its DNS resolves on the edge server.
 - Check the agent's logs for the exact connection error:
   `sudo journalctl -u nurproxy-agent -n 50 --no-pager` (or
-  `<data-dir>/logs/nurproxy-agent.log`). Once the agent is connected, the same log
-  opens from **Agent log** on its page.
+  `<data-dir>/logs/nurproxy-agent.log`); for a named instance
+  `sudo journalctl -u nurproxy-agent@<name> -n 50 --no-pager`. Once the agent
+  is connected, the same log opens from **Agent log** on its page.
 
 Once the agent can reach the orchestrator, it registers within a few seconds and
 appears under **Agents** for approval.

@@ -76,6 +76,7 @@ Self-update refuses, and says so on the agent page, when:
 | AUR (`nurproxy-agent-bin`) | same | your AUR helper |
 | Homebrew | same | `brew upgrade nurproxy-agent` |
 | Any binary in `/usr/bin` | that directory belongs to the package manager | the package manager |
+| Named agent instance (`nurproxy-agent@NAME`) | it always runs the package's `/usr/bin/nurproxy-agent` | the package manager ([Agent instances](agent-instances#updates)) |
 | Docker / Podman / Kubernetes | the container image is the unit of deployment | pull the new tag, recreate the container |
 | Development builds (`dev`) | no release version to compare against | a release build |
 | No systemd, launchd or OpenRC | nothing could restart the agent | a manual upgrade |

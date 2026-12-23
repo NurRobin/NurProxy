@@ -8,6 +8,10 @@ configuration and tells agents what to do.
 **Agent** — the NurProxy daemon on an edge server. It runs Caddy and applies the
 config the orchestrator sends. See [Agents](agents).
 
+**Agent instance** — a second agent on a host that already runs one, with its
+own name, user, orchestrator and root helper, sharing the host's nginx or
+Apache (`nurproxy-agent@<name>`). See [Agent instances](agent-instances).
+
 **Edge server** — the machine that actually receives and serves public traffic,
 where an agent runs.
 

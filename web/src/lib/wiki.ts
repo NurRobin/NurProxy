@@ -42,6 +42,7 @@ export const TOPICS: Topic[] = [
   { slug: 'server-discovery', title: 'Server discovery (Proxmox)', group: 'operations', blurb: 'Import VMs and containers from Proxmox VE as servers.' },
   { slug: 'existing-proxies', title: 'Managing existing proxies', group: 'operations', blurb: 'Built-in vs Existing, and the apply-code flow.' },
   { slug: 'existing-proxy-permissions', title: 'Existing-mode permissions', group: 'operations', blurb: 'Least-privilege grants for nginx/Apache, no blanket sudo.' },
+  { slug: 'agent-instances', title: 'Agent instances', group: 'operations', blurb: 'A second agent with its own orchestrator on a shared nginx or Apache.' },
   { slug: 'config', title: 'Config, history and drift', group: 'operations', blurb: 'Versions, manual configs, host changes and restores.' },
   { slug: 'activity', title: 'Activity', group: 'operations', blurb: 'What happened, filtered to problems or one object.' },
   { slug: 'notifications', title: 'Notifications', group: 'operations', blurb: 'Alerts to a webhook, ntfy, Discord or Slack.' },

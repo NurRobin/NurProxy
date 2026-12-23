@@ -220,13 +220,23 @@ runs only while the viewer is open and travels over the agent's own outbound
 connection. An offline agent cannot be tailed; use the `journalctl` command the
 offline notice shows.
 
+## Several agents on one host
+
+One edge server can run more than one agent, for example when a private
+orchestrator and a company orchestrator share the host's nginx or Apache. The
+second agent is a named instance, set up with
+`sudo nurproxy-agent setup --instance <name>` and run as
+`nurproxy-agent@<name>`. Each orchestrator sees only its own agent. See
+[Agent instances](agent-instances).
+
 ## Version and upgrades
 
 The agent reports its version on every heartbeat. When it is older than the
 orchestrator it is marked **outdated**, and you can upgrade it from its detail
 page or upgrade all outdated agents in one rollout. This needs a one-time
 `sudo nurproxy-agent self-update-enable` on the host and is refused for package,
-Homebrew and container installs. See [Agent upgrades](agent-upgrades).
+Homebrew and container installs, and for named instances, which the package
+manager upgrades. See [Agent upgrades](agent-upgrades).
 
 ## Servers (upstreams)
 
@@ -244,6 +254,10 @@ remove the service from the host:
 ```bash
 sudo nurproxy-agent uninstall --purge
 ```
+
+`uninstall` only knows the default agent. For a named instance
+(`nurproxy-agent@<name>`) follow [Removing an
+instance](agent-instances#removing-an-instance) instead.
 
 ## Troubleshooting
 
