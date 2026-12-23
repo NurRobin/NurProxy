@@ -93,6 +93,8 @@ func TestMigration46And47(t *testing.T) {
 		`CREATE TABLE notifiers (id TEXT PRIMARY KEY, type TEXT NOT NULL)`,
 		`ALTER TABLE discovery_sources DROP COLUMN last_result_at`,
 		`ALTER TABLE agents DROP COLUMN anchor_families`, // migration 49
+		`ALTER TABLE agents DROP COLUMN cert_dir`,        // migration 53
+		`ALTER TABLE agents DROP COLUMN instance`,        // migration 53
 		`INSERT INTO discovery_sources (id, type, name, config, last_run_at, last_error, last_result) VALUES
 			('ok', 'proxmox', 'ok', '', '2026-11-01T10:00:00Z', '', '{"candidates":[]}'),
 			('failed', 'proxmox', 'failed', '', '2026-11-02T10:00:00Z', 'connection refused', '{"candidates":[]}'),

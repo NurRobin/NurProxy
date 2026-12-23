@@ -16,6 +16,7 @@ import (
 	"github.com/NurRobin/NurProxy/internal/agent/certdiscover"
 	agentconfig "github.com/NurRobin/NurProxy/internal/agent/config"
 	"github.com/NurRobin/NurProxy/internal/agent/helperclient"
+	"github.com/NurRobin/NurProxy/internal/agent/instance"
 	"github.com/NurRobin/NurProxy/internal/agent/proxy"
 	_ "github.com/NurRobin/NurProxy/internal/agent/proxy/apache" // registers the apache backend in the proxy registry
 	caddybackend "github.com/NurRobin/NurProxy/internal/agent/proxy/caddy"
@@ -263,6 +264,27 @@ func identityLeftBehind(dataDir, oldDefault, instanceName string) string {
 
 func helperManagedApplyEnabled(env runtimeenv.Env) bool {
 	return env.OS == "linux" && !env.IsRoot
+}
+
+// effectiveCertDir is the directory the live proxy loads pushed certificates
+// from: the root helper's certificate directory when an existing proxy is
+// actually applied through a verified helper (helperActive), else the agent's
+// own cert store (certDir). Until the helper is verified, or when it never
+// runs (dry-run), the file backend installs into certDir.
+func effectiveCertDir(mode string, helperActive bool, certDir string) string {
+	if helperActive && mode == "existing" {
+		return helperCertificateDir
+	}
+	return certDir
+}
+
+// reportedInstance is the instance name the heartbeat reports: "" for the
+// default instance, however it was spelled.
+func reportedInstance(name string) string {
+	if instance.IsDefault(name) {
+		return ""
+	}
+	return name
 }
 
 func recoveryRootsForBackend(info proxy.Info, dataDir string) []string {

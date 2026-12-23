@@ -676,6 +676,13 @@ func (a *agentRun) wire(ctx context.Context) {
 	// reflects a hot-switch (or this persisted-existing startup) instead of
 	// assuming built-in.
 	hb.SetModeFn(holder.Mode)
+	// Report where the live proxy loads pushed certificates from, and which
+	// instance this agent is, so the dashboard shows the real cert paths.
+	certDir := a.certDir
+	hb.SetCertDirFn(func() string {
+		return effectiveCertDir(holder.Mode(), streamClient.ManagedApplyActive(), certDir)
+	})
+	hb.SetInstance(reportedInstance(cfg.Instance))
 	// Report the §12 permission self-test each beat (existing mode only),
 	// structured: which grant is missing (config-dir write / service reload) and
 	// the targeted remediation. A failing probe re-runs every beat, so granting

@@ -28,6 +28,10 @@ type HeartbeatUpdate struct {
 	RecoveryCapability            *recoverymodel.Capability
 	Version                       string // "" keeps the stored version
 	SelfUpdate                    *models.SelfUpdateStatus
+	// CertDir and Instance are stored as reported, already validated by the
+	// caller: an agent that stops sending them (a downgrade) clears them, so
+	// the defaults apply again.
+	CertDir, Instance string
 }
 
 // ErrInvalidRecoveryCapability rejects a heartbeat whose recovery capability
@@ -125,6 +129,14 @@ func (d *DB) ApplyHeartbeat(prev *models.Agent, u HeartbeatUpdate) (*models.Agen
 	if u.Version != "" && u.Version != prev.Version {
 		set("version", u.Version)
 		next.Version = u.Version
+	}
+	if u.CertDir != prev.CertDir {
+		set("cert_dir", u.CertDir)
+		next.CertDir = u.CertDir
+	}
+	if u.Instance != prev.Instance {
+		set("instance", u.Instance)
+		next.Instance = u.Instance
 	}
 	if prev.Status == models.AgentStatusOffline {
 		set("status", string(models.AgentStatusAdopted))
