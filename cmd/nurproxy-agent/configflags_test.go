@@ -169,22 +169,27 @@ func TestInvalidPortEnvIsAnError(t *testing.T) {
 
 func TestIdentityLeftBehind(t *testing.T) {
 	oldDir, newDir := t.TempDir(), t.TempDir()
-	if msg := identityLeftBehind(newDir, oldDir); msg != "" {
+	if msg := identityLeftBehind(newDir, oldDir, ""); msg != "" {
 		t.Fatalf("no identity anywhere: %q", msg)
 	}
 	if err := os.WriteFile(filepath.Join(oldDir, "agent-id"), []byte("id"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if msg := identityLeftBehind(newDir, oldDir); msg == "" {
+	if msg := identityLeftBehind(newDir, oldDir, ""); msg == "" {
 		t.Fatal("identity only in the old default dir: want a warning")
 	}
-	if msg := identityLeftBehind(oldDir, oldDir); msg != "" {
+	// The old default is the default instance's; a named instance must not be
+	// told to move there (Load refuses that dir for it).
+	if msg := identityLeftBehind(newDir, oldDir, "dwl"); msg != "" {
+		t.Fatalf("named instance pointed at the default's identity: %q", msg)
+	}
+	if msg := identityLeftBehind(oldDir, oldDir, ""); msg != "" {
 		t.Fatalf("running from the old default dir: %q", msg)
 	}
 	if err := os.WriteFile(filepath.Join(newDir, "agent-id"), []byte("id"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if msg := identityLeftBehind(newDir, oldDir); msg != "" {
+	if msg := identityLeftBehind(newDir, oldDir, ""); msg != "" {
 		t.Fatalf("identity in the dir in use: %q", msg)
 	}
 }

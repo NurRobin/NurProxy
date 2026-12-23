@@ -92,6 +92,7 @@ func (p *Provider) Info() tunnel.Info {
 			{Key: "account_id", Label: "Account ID", Required: true, Help: "Shown on the account's overview page in the Cloudflare dashboard", Placeholder: "0123456789abcdef0123456789abcdef"},
 			{Key: "api_token", Label: "API token", Secret: true, Required: true, Help: "A token of its own, not the DNS token: it can create and delete tunnels"},
 		},
+		AccountFields: []string{"account_id"},
 		Permissions: []string{
 			permTunnel,
 			permZoneRead,

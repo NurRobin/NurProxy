@@ -575,3 +575,84 @@ func TestLoadNamedInstanceNeedsOwnConfigDir(t *testing.T) {
 		t.Fatalf("default instance: %+v %v", cfg, err)
 	}
 }
+
+// A named instance keeps its own data dir (and so its own identity, token and
+// agent.yaml) unless the operator names one, and never the default
+// instance's. The default instance is unchanged (AC-879.1).
+func TestLoadInstanceDataDir(t *testing.T) {
+	const fqdn = "edge.example.com"
+	tests := []struct {
+		name    string
+		flags   Flags
+		env     map[string]string
+		yaml    string // written to the dry-run data dir
+		want    string // "dry" means the relocated dry-run dir
+		wantErr string
+	}{
+		{name: "default instance keeps the default", want: "/var/lib/nurproxy-agent"},
+		{name: "default by name keeps the default", flags: Flags{Instance: "default"}, want: "/var/lib/nurproxy-agent"},
+		{name: "named by flag", flags: Flags{Instance: "dwl"}, want: "/var/lib/nurproxy-agent/instances/dwl/state"},
+		{name: "named by env", env: map[string]string{"NP_INSTANCE": "dwl"}, want: "/var/lib/nurproxy-agent/instances/dwl/state"},
+		{name: "flag beats env", flags: Flags{Instance: "a"}, env: map[string]string{"NP_INSTANCE": "dwl"}, want: "/var/lib/nurproxy-agent/instances/a/state"},
+		{name: "explicit own dir", flags: Flags{Instance: "dwl", DataDir: "/srv/dwl"}, want: "/srv/dwl"},
+		{name: "explicit default root", flags: Flags{Instance: "dwl", DataDir: "/var/lib/nurproxy-agent"}, wantErr: "/var/lib/nurproxy-agent/instances/dwl/state"},
+		{name: "explicit default state", env: map[string]string{"NP_INSTANCE": "dwl", "NP_DATA_DIR": "/var/lib/nurproxy-agent/state/"}, wantErr: "/var/lib/nurproxy-agent/instances/dwl/state"},
+		{name: "dry-run relocation kept", flags: Flags{Instance: "dwl", DryRun: true}, want: "dry"},
+		{name: "dry-run explicit default root", flags: Flags{Instance: "dwl", DryRun: true, DataDir: "/var/lib/nurproxy-agent"}, wantErr: "/var/lib/nurproxy-agent/instances/dwl/state"},
+		{name: "dry-run named in yaml", flags: Flags{DryRun: true}, yaml: "instance: dwl\n", want: "dry"},
+		{name: "yaml names default state", flags: Flags{Instance: "dwl", DryRun: true}, yaml: "data_dir: /var/lib/nurproxy-agent/state\n", wantErr: "/var/lib/nurproxy-agent/instances/dwl/state"},
+		{name: "yaml names own dir", flags: Flags{Instance: "dwl", DryRun: true}, yaml: "data_dir: /srv/dwl\n", want: "/srv/dwl"},
+		{name: "default instance may name default", flags: Flags{DataDir: "/var/lib/nurproxy-agent/state"}, want: "/var/lib/nurproxy-agent/state"},
+		{name: "reserved name", flags: Flags{Instance: "helper"}, wantErr: "reserved"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TMPDIR", t.TempDir())
+			for _, k := range []string{"NP_INSTANCE", "NP_DATA_DIR", "NP_DRY_RUN"} {
+				t.Setenv(k, tc.env[k])
+			}
+			dry := dryRunDataDir(fqdn)
+			if tc.yaml != "" {
+				if err := os.MkdirAll(dry, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dry, "agent.yaml"), []byte(tc.yaml), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f := tc.flags
+			f.Orchestrator, f.FQDN = "http://orch:8080", fqdn
+			cfg, err := Load(f)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Load = %+v, %v; want error containing %q", cfg, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			want := tc.want
+			if want == "dry" {
+				want = dry
+			}
+			if cfg.DataDir != want {
+				t.Fatalf("DataDir = %s, want %s", cfg.DataDir, want)
+			}
+		})
+	}
+}
+
+func TestInstanceConfigDirHint(t *testing.T) {
+	for _, tc := range []struct{ typ, want, notWant string }{
+		{"nginx", "/etc/nginx/nurproxy-dwl/conf.d", "apache2"},
+		{"apache", "/etc/httpd/nurproxy-dwl/conf.d", "/etc/nginx"},
+		{"", "/etc/apache2/nurproxy-dwl", ""},
+		{"", "/etc/nginx/nurproxy-dwl/conf.d", ""},
+	} {
+		got := instanceConfigDirHint("dwl", tc.typ)
+		if !strings.Contains(got, tc.want) || (tc.notWant != "" && strings.Contains(got, tc.notWant)) {
+			t.Errorf("hint(%q) = %q, want %q without %q", tc.typ, got, tc.want, tc.notWant)
+		}
+	}
+}

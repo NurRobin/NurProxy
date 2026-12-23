@@ -95,6 +95,9 @@ func (s *Server) handleEditArtifactContent(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusNotFound, "artifact not found")
 		return
 	}
+	if refuseArtifactWithoutDomain(w, art) {
+		return
+	}
 
 	var body struct {
 		Content string `json:"content"`

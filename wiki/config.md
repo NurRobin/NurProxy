@@ -29,7 +29,9 @@ nothing to that route until you decide:
 - **Overwrite**: the live version is pushed again and replaces the host's edit.
 
 Keeping needs the changed content. The built-in Caddy reports only a checksum;
-until the agent sends the content, only Overwrite is possible.
+until the agent sends the content, only Overwrite is possible. A config
+without a domain is never pushed, so it cannot be overwritten; wait for the
+content and keep it.
 
 With **Overwrite host changes automatically** on an agent, its host edits are
 replaced right away instead of waiting for you.
@@ -127,11 +129,11 @@ and `nurproxy auth reset-password` for a lost password.
 | GET | `/api/v1/artifacts` | Every config. Filters: `agent_id`, `domain_id`, `source`, `apply_state`, `drifted=true`. |
 | GET | `/api/v1/artifacts/{id}` | One config with its live content and, while drifted, `drift_content`. |
 | GET | `/api/v1/artifacts/{id}/versions` | The history, newest first. |
-| POST | `/api/v1/artifacts/{id}/rollback` | `{"version": n}` restores a version as a new manual one. A version equal to the config in effect is refused with `409` and `reason: "already_current"`; nothing changes then. |
+| POST | `/api/v1/artifacts/{id}/rollback` | `{"version": n}` restores a version as a new manual one. A version equal to the config in effect is refused with `409` and `reason: "already_current"`; nothing changes then. A config without a domain is refused with `409` and `reason: "no_domain"`; nothing changes then. |
 | POST | `/api/v1/artifacts/{id}/accept` | Keeps the host change (`409` while only a checksum arrived). |
-| POST | `/api/v1/artifacts/{id}/reject` | Overwrites the host change with the live version. |
-| POST | `/api/v1/artifacts/bulk` | `{"action": "accept"\|"reject", "agent_id"?, "ids"?}` for several drifted configs. |
-| PUT | `/api/v1/artifacts/{id}/content` | Raw edit; the config turns manual. |
+| POST | `/api/v1/artifacts/{id}/reject` | Overwrites the host change with the live version. A config without a domain is refused with `409` and `reason: "no_domain"`; nothing changes then. |
+| POST | `/api/v1/artifacts/bulk` | `{"action": "accept"\|"reject", "agent_id"?, "ids"?}` for several drifted configs. `reject` skips configs without a domain and counts them in `skipped` and `skipped_no_domain`. |
+| PUT | `/api/v1/artifacts/{id}/content` | Raw edit; the config turns manual. A config without a domain is refused with `409` and `reason: "no_domain"`; nothing changes then. |
 | POST | `/api/v1/artifacts/{id}/reset-to-model` | Generate from the domain's settings again; `?dry=1` previews the content. |
 | GET | `/api/v1/settings` | Stored settings (secrets only as `is_set`). |
 | PUT | `/api/v1/settings/{key}` | `{"value": "..."}`; only keys on the allow-list, each validated. |
