@@ -1,6 +1,8 @@
 package api
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -70,6 +72,11 @@ func (s *Server) handleCreateZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := s.checkManualZone(r.Context(), prov, req.Name); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	z := &models.Zone{
 		ID:         uuid.New().String(),
 		ProviderID: req.ProviderID,
@@ -126,6 +133,17 @@ func (s *Server) handleCreateZonesBatch(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list zones")
 		return
+	}
+	// Every new zone passes its write test before any is stored, so a
+	// refused one does not leave the others half added.
+	for _, zr := range req.Zones {
+		if findExistingZone(existing, req.ProviderID, zr.ExternalID, zr.Name) != nil {
+			continue
+		}
+		if err := s.checkManualZone(r.Context(), prov, zr.Name); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 
 	// ProviderID/ProviderName are set only when an existing zone belongs to
@@ -190,6 +208,43 @@ func manualZone(providerType, externalID, name string) (string, string, error) {
 		return "", "", fmt.Errorf("invalid zone name %q: %w", name, err)
 	}
 	return zone, zone, nil
+}
+
+// refusedHint follows a write test the server answered with REFUSED.
+// PowerDNS gives every TSIG problem that answer, and serves a zone created
+// moments ago only after its zone cache is refreshed.
+const refusedHint = "The server refused the update: check the TSIG key name, secret and algorithm and that the key may update this zone. " +
+	"On PowerDNS a newly created zone is only served after the zone cache refresh (zone-cache-refresh-interval, 300 seconds by default); wait and try again."
+
+// checkManualZone proves that NurProxy may write to a zone the operator typed
+// in: for a provider that cannot list its zones, the name alone says nothing
+// about whether the zone exists on the server or the key may change it. The
+// provider's own validation runs with the zone set, which writes and removes
+// a test record (RFC 2136: _nurproxy-check). It goes through
+// checkProviderConfig, so DNS dry-run keeps it offline. Zones of providers
+// that list their zones are not checked here.
+func (s *Server) checkManualZone(ctx context.Context, prov *models.Provider, zone string) error {
+	p, err := provider.Get(prov.Type)
+	if err != nil || p.Info().ListsZones {
+		return nil
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(prov.Config), &cfg); err != nil || cfg == nil {
+		cfg = map[string]any{}
+	}
+	cfg["zone_id"] = zone
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("zone %s: %w", zone, err)
+	}
+	if err := s.checkProviderConfig(ctx, p, raw); err != nil {
+		msg := fmt.Sprintf("zone %s: the test write failed: %v", zone, err)
+		if strings.Contains(err.Error(), "REFUSED") {
+			msg += ". " + refusedHint
+		}
+		return errors.New(msg)
+	}
+	return nil
 }
 
 // findExistingZone returns the zone a create request would duplicate: one with
