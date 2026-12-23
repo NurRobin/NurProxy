@@ -268,9 +268,11 @@ func helperManagedApplyEnabled(env runtimeenv.Env) bool {
 
 // effectiveCertDir is the directory the live proxy loads pushed certificates
 // from: the root helper's certificate directory when an existing proxy is
-// applied through the helper, else the agent's own cert store (certDir).
-func effectiveCertDir(mode string, helperManaged bool, certDir string) string {
-	if helperManaged && mode == "existing" {
+// actually applied through a verified helper (helperActive), else the agent's
+// own cert store (certDir). Until the helper is verified, or when it never
+// runs (dry-run), the file backend installs into certDir.
+func effectiveCertDir(mode string, helperActive bool, certDir string) string {
+	if helperActive && mode == "existing" {
 		return helperCertificateDir
 	}
 	return certDir

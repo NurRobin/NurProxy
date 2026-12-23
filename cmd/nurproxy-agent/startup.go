@@ -678,8 +678,10 @@ func (a *agentRun) wire(ctx context.Context) {
 	hb.SetModeFn(holder.Mode)
 	// Report where the live proxy loads pushed certificates from, and which
 	// instance this agent is, so the dashboard shows the real cert paths.
-	helperManaged, certDir := a.reconfigureDeps.HelperManagedApply, a.certDir
-	hb.SetCertDirFn(func() string { return effectiveCertDir(holder.Mode(), helperManaged, certDir) })
+	certDir := a.certDir
+	hb.SetCertDirFn(func() string {
+		return effectiveCertDir(holder.Mode(), streamClient.ManagedApplyActive(), certDir)
+	})
 	hb.SetInstance(reportedInstance(cfg.Instance))
 	// Report the §12 permission self-test each beat (existing mode only),
 	// structured: which grant is missing (config-dir write / service reload) and
