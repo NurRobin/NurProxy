@@ -262,3 +262,68 @@ func TestHealthReportsTunnelDryRun(t *testing.T) {
 		t.Fatalf("health = %s", w.Body.String())
 	}
 }
+
+// TestTunnelProviderAccountChangeInUse: the account of a tunnel access that
+// carries agent tunnels cannot change (its tunnels live in the old account
+// and could no longer be reached or deleted); a token change in the same
+// account can, and a free access can move to another account.
+func TestTunnelProviderAccountChangeInUse(t *testing.T) {
+	srv, database := testServer(t)
+	srv.SetTunnelDryRun(true)
+	h := srv.Handler()
+	cookie := setupAdmin(t, h)
+	const otherAccount = "fedcba9876543210fedcba9876543210"
+
+	w := doRequest(t, h, http.MethodPost, "/api/v1/tunnel-providers", map[string]any{
+		"type": "cloudflare", "name": "CF", "config": tunnelConfig(tunnelTestSecret),
+	}, cookie)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	var c struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &c)
+	if err := database.CreateAgent(&models.Agent{ID: "a1", Name: "A", FQDN: "a.example.com", DNSMode: models.DNSModeTunnel}); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.UpsertAgentTunnel(&models.AgentTunnel{AgentID: "a1", TunnelProviderID: c.ID, ExternalID: "tun-1", Token: "connector-token-not-real"}); err != nil {
+		t.Fatal(err)
+	}
+
+	w = doRequest(t, h, http.MethodPut, "/api/v1/tunnel-providers/"+c.ID, map[string]any{
+		"config": map[string]string{"account_id": otherAccount, "api_token": ""},
+	}, cookie)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"field":"account_id"`) {
+		t.Fatalf("account change in use: %d %s", w.Code, w.Body.String())
+	}
+	if stored, _ := database.GetTunnelProvider(c.ID); !strings.Contains(stored.Config, tunnelTestAccount) {
+		t.Fatalf("account changed anyway: %s", stored.Config)
+	}
+
+	// Same account, new token: allowed. Blanks around the account do not
+	// count as a change.
+	w = doRequest(t, h, http.MethodPut, "/api/v1/tunnel-providers/"+c.ID, map[string]any{
+		"config": map[string]string{"account_id": " " + tunnelTestAccount + " ", "api_token": "rotated-token"},
+	}, cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("token change: %d %s", w.Code, w.Body.String())
+	}
+	if stored, _ := database.GetTunnelProvider(c.ID); !strings.Contains(stored.Config, "rotated-token") {
+		t.Fatalf("token not replaced: %s", stored.Config)
+	}
+
+	// Without tunnels the account may change.
+	if err := database.DeleteAgentTunnel("a1"); err != nil {
+		t.Fatal(err)
+	}
+	w = doRequest(t, h, http.MethodPut, "/api/v1/tunnel-providers/"+c.ID, map[string]any{
+		"config": map[string]string{"account_id": otherAccount, "api_token": ""},
+	}, cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("account change when free: %d %s", w.Code, w.Body.String())
+	}
+	if stored, _ := database.GetTunnelProvider(c.ID); !strings.Contains(stored.Config, otherAccount) {
+		t.Fatalf("account not changed: %s", stored.Config)
+	}
+}

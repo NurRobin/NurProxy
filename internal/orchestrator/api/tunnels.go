@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -244,6 +245,21 @@ func (s *Server) handleUpdateTunnelProvider(w http.ResponseWriter, r *http.Reque
 			writeTunnelConfigError(w, err)
 			return
 		}
+		if field := changedAccountField(tp.Info(), json.RawMessage(existing.Config), cfg); field != "" {
+			counts, err := s.db.CountAgentTunnelsByProvider()
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "failed to count tunnels")
+				return
+			}
+			if counts[id] > 0 {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error": "the account of a tunnel access that carries agent tunnels cannot change: those tunnels live in the old account. Switch the agents off tunnel mode first, or add a second tunnel access for the other account",
+					"code":  "tunnel_provider_account_in_use",
+					"field": field,
+				})
+				return
+			}
+		}
 		if err := s.checkTunnelConfig(r.Context(), tp, cfg); err != nil {
 			writeTunnelConfigError(w, err)
 			return
@@ -259,6 +275,21 @@ func (s *Server) handleUpdateTunnelProvider(w http.ResponseWriter, r *http.Reque
 		s.audit(r, "tunnel_provider", id, "update", strings.Join(changes, ", "))
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"message": "tunnel provider updated"})
+}
+
+// changedAccountField returns the first of info's account fields whose value
+// differs between the stored and the next config, "" when none does.
+// Surrounding blanks do not count as a change.
+func changedAccountField(info tunnel.Info, stored, next json.RawMessage) string {
+	var a, b map[string]any
+	_ = json.Unmarshal(stored, &a)
+	_ = json.Unmarshal(next, &b)
+	for _, key := range info.AccountFields {
+		if strings.TrimSpace(fmt.Sprint(a[key])) != strings.TrimSpace(fmt.Sprint(b[key])) {
+			return key
+		}
+	}
+	return ""
 }
 
 // DELETE /api/v1/tunnel-providers/{id} — refused with 409 while agent
