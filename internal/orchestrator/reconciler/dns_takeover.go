@@ -173,6 +173,15 @@ func (r *Reconciler) resolveTakeover(ctx context.Context, domID int64, apply boo
 		if sErr != nil {
 			return nil, fmt.Errorf("reading the apex records of domain %d: %w", domID, sErr)
 		}
+		// A static agent's record keeps the address it holds here too: a
+		// takeover for the other family must not move it (updateApexAddress).
+		for i := range want {
+			for j := range stored {
+				if stored[j].Type == want[i].recordType {
+					want[i].ip, _ = heldApexAddress(agent, want[i], &stored[j])
+				}
+			}
+		}
 		clash, cErr := r.anchorClash(dom, fqdn, apexRecordIDs(stored, existing))
 		if cErr != nil {
 			return nil, fmt.Errorf("checking the agent anchors at %s: %w", fqdn, cErr)

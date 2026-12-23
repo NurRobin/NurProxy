@@ -544,6 +544,44 @@ func TestApexTakeoverKeepsHeldFamily(t *testing.T) {
 	}
 }
 
+// TestApexTakeoverHoldsReportedAddress: a takeover that resolves a conflict in
+// one family does not move the other one to an address a static agent merely
+// reports.
+func TestApexTakeoverHoldsReportedAddress(t *testing.T) {
+	d := testDB(t)
+	fake, dom, agent := setupApex(t, d)
+	r := New(d, newMockAgentClient(), time.Minute)
+	ctx := context.Background()
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+
+	updateAgent(t, d, agent.ID, func(a *models.Agent) { a.PublicIP6 = "2001:db8::66" })
+	if _, err := fake.CreateRecord(ctx, apexFakeConfig, provider.Record{Type: "A", Name: apexZone, Content: "198.51.100.7"}); err != nil {
+		t.Fatal(err)
+	}
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+
+	plan, err := r.PreviewDomainDNSTakeover(ctx, dom.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Delete) != 1 || plan.Delete[0].Content != "198.51.100.7" {
+		t.Fatalf("plan deletes %+v, want only the foreign A", plan.Delete)
+	}
+	if _, err := r.TakeoverDomainDNS(ctx, dom.ID, []string{plan.Delete[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	if got := apexContents(t, fake, "AAAA"); !slices.Equal(got, []string{apexIP6}) {
+		t.Fatalf("AAAA after the takeover = %v, want the held %s", got, apexIP6)
+	}
+	if st := storedApex(t, d, dom.ID)["AAAA"]; st.Content != apexIP6 || st.AgentID != agent.ID {
+		t.Fatalf("stored AAAA = %+v, want the held address", st)
+	}
+	if got := apexContents(t, fake, "A"); !slices.Equal(got, []string{apexIP4}) {
+		t.Fatalf("A after the takeover = %v, want %s", got, apexIP4)
+	}
+}
+
 // TestApexStaticNoAddressReleasesDeselectedFamily: a static agent without
 // any wanted address keeps a record that only lacks its address, but loses
 // the one of a family the operator took out of its anchor.
