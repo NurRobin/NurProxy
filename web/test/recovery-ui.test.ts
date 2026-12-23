@@ -223,7 +223,7 @@ test('helperBootstrapCommand adds --instance only for a valid named instance', (
   }
   // The name comes from the agent: anything that is not a valid instance name
   // never reaches the root command, quoted or not.
-  for (const evil of ['x; rm -rf /', '$(id)', "a'b", 'Edge2', '-x', 'helper', '../etc', 'a'.repeat(33), 'edge2\n--proxy-kind apache']) {
+  for (const evil of ['x; rm -rf /', '$(id)', "a'b", 'Edge2', '-x', 'helper', 'locks', '../etc', 'a'.repeat(33), 'edge2\n--proxy-kind apache']) {
     assert.equal(namedInstance(evil), undefined, evil);
     assert.equal(helperBootstrapCommand('https://np.example.com', 'nginx', evil), base, evil);
   }
