@@ -17,6 +17,7 @@ import (
 type coordinatorBackend struct {
 	mu            sync.Mutex
 	candidates    []proxy.RecoveryCandidate
+	inspectErr    error
 	executeErr    error
 	validateErr   error
 	validateQueue []error
@@ -29,6 +30,9 @@ type coordinatorBackend struct {
 
 func (b *coordinatorBackend) Info() proxy.Info { return proxy.Info{Kind: proxy.KindNginx} }
 func (b *coordinatorBackend) InspectRecovery(context.Context, proxy.RecoveryDesired) ([]proxy.RecoveryCandidate, error) {
+	if b.inspectErr != nil {
+		return nil, b.inspectErr
+	}
 	return append([]proxy.RecoveryCandidate(nil), b.candidates...), nil
 }
 func (b *coordinatorBackend) ExecuteRecovery(_ context.Context, _ proxy.RecoveryCandidate, _ map[string]proxy.CertBundle) error {
@@ -377,5 +381,74 @@ func TestCoordinatorRestartKeepsRollbackFailedDiagnosticLatched(t *testing.T) {
 	}
 	if active := c.ActiveDiagnostics(); len(active) != 1 || active[0].ID != report.DiagnosticID {
 		t.Fatalf("latched diagnostics=%+v", active)
+	}
+}
+
+func lastReport(t *testing.T, reporter *collectingReporter) (proxymodel.RecoveryReport, int) {
+	t.Helper()
+	reporter.mu.Lock()
+	defer reporter.mu.Unlock()
+	if len(reporter.reports) == 0 {
+		t.Fatal("no report was emitted")
+	}
+	return reporter.reports[len(reporter.reports)-1], len(reporter.reports)
+}
+
+func snapshotIDs(report proxymodel.RecoveryReport) []string {
+	ids := make([]string, 0, len(report.Diagnostics))
+	for _, diagnostic := range report.Diagnostics {
+		ids = append(ids, diagnostic.ID)
+	}
+	return ids
+}
+
+func TestCoordinatorApplySucceededDropsApplyErrorsAndKeepsInspectedDiagnoses(t *testing.T) {
+	c, _, reporter, _, _ := newCoordinatorFixture(t)
+	inspected, err := c.Inspect(context.Background())
+	if err != nil || len(inspected) != 1 {
+		t.Fatalf("inspect = %v, %v", inspected, err)
+	}
+	observed := c.Observe(context.Background(), errors.New("open /etc/nginx/sites-available/nurproxy-app.conf.nurproxy-tmp: read-only file system"))
+	if active := c.ActiveDiagnostics(); len(active) != 2 {
+		t.Fatalf("active before success = %v", active)
+	}
+	c.ApplySucceeded()
+	active := c.ActiveDiagnostics()
+	if len(active) != 1 || active[0].ID != inspected[0].ID {
+		t.Fatalf("active after success = %v, want only %s (apply error %s dropped)", active, inspected[0].ID, observed.ID)
+	}
+	last, _ := lastReport(t, reporter)
+	if ids := snapshotIDs(last); last.Diagnostics == nil || len(ids) != 1 || ids[0] != inspected[0].ID {
+		t.Fatalf("snapshot after success = %v", ids)
+	}
+}
+
+func TestCoordinatorApplySucceededReportsOnceAfterRestart(t *testing.T) {
+	reporter := &collectingReporter{}
+	c := NewCoordinator("agent-1", &coordinatorBackend{}, nil, nil, reporter, nil, nil)
+	c.ApplySucceeded()
+	last, count := lastReport(t, reporter)
+	if count != 1 || last.Diagnostics == nil || len(last.Diagnostics) != 0 {
+		t.Fatalf("first success after start = %d report(s), last %#v; want one empty snapshot", count, last)
+	}
+	c.ApplySucceeded()
+	if _, count := lastReport(t, reporter); count != 1 {
+		t.Fatalf("an unchanged success sent %d report(s), want no repeat", count)
+	}
+}
+
+func TestCoordinatorReconcileSucceededFallsBackWhenInspectionFails(t *testing.T) {
+	c, backend, reporter, _, _ := newCoordinatorFixture(t)
+	c.Observe(context.Background(), errors.New("nginx reload failed"))
+	backend.inspectErr = errors.New("open /etc/nginx/nurproxy-certs: permission denied")
+	if err := c.ReconcileSucceeded(context.Background()); err == nil {
+		t.Fatal("inspection error was swallowed")
+	}
+	if active := c.ActiveDiagnostics(); len(active) != 0 {
+		t.Fatalf("apply error survived a successful apply: %v", active)
+	}
+	last, _ := lastReport(t, reporter)
+	if last.Diagnostics == nil || len(last.Diagnostics) != 0 {
+		t.Fatalf("snapshot after success = %#v, want empty", last)
 	}
 }

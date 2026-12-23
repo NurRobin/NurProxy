@@ -44,10 +44,18 @@ type Coordinator struct {
 	policyKnown bool
 	privileged  bool
 	diagnostics map[string]recoverymodel.Diagnostic
-	candidates  map[string]proxy.RecoveryCandidate
-	operations  map[string]recoverymodel.OperationReport
-	sequence    uint64
-	lastNow     time.Time
+	// applyDerived holds the IDs of diagnostics that Observe classified from an
+	// apply error and that no inspection has seen since. A later apply that
+	// succeeds in full clears them.
+	applyDerived map[string]struct{}
+	// snapshotSent records whether a diagnostic snapshot went out since start.
+	// The orchestrator still holds what the previous process reported, and only
+	// a snapshot resolves it.
+	snapshotSent bool
+	candidates   map[string]proxy.RecoveryCandidate
+	operations   map[string]recoverymodel.OperationReport
+	sequence     uint64
+	lastNow      time.Time
 	// certSeen holds the cert hosts whose bundle has been on disk at least once.
 	// certPendingSince records when a host first showed up without its bundle.
 	// Together they tell a first install still in flight apart from a bundle
@@ -80,7 +88,7 @@ func NewCoordinator(agentID string, backend CoordinatorBackend, store *SnapshotS
 	if breaker == nil {
 		breaker = NewBreaker()
 	}
-	return &Coordinator{agentID: agentID, backend: backend, store: store, breaker: breaker, reporter: reporter, guard: guard, clock: clock, diagnostics: make(map[string]recoverymodel.Diagnostic), certSeen: make(map[string]struct{}), certPendingSince: make(map[string]time.Time), candidates: make(map[string]proxy.RecoveryCandidate), operations: make(map[string]recoverymodel.OperationReport)}
+	return &Coordinator{agentID: agentID, backend: backend, store: store, breaker: breaker, reporter: reporter, guard: guard, clock: clock, diagnostics: make(map[string]recoverymodel.Diagnostic), applyDerived: make(map[string]struct{}), certSeen: make(map[string]struct{}), certPendingSince: make(map[string]time.Time), candidates: make(map[string]proxy.RecoveryCandidate), operations: make(map[string]recoverymodel.OperationReport)}
 }
 
 func (c *Coordinator) SetDesired(desired func() DesiredState) {
@@ -125,11 +133,47 @@ func (c *Coordinator) ActiveDiagnostics() []recoverymodel.Diagnostic {
 	return out
 }
 
+// ReconcileSucceeded re-inspects the backend after an apply that went live in
+// full and reports the resulting snapshot. When the inspection fails, the
+// diagnostics the apply has disproved are dropped and reported as in
+// ApplySucceeded, so a stale apply error never outlives a working apply.
 func (c *Coordinator) ReconcileSucceeded(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_, err := c.inspectLocked(ctx)
-	return err
+	if _, err := c.inspectLocked(ctx); err != nil {
+		c.clearApplyDerivedLocked()
+		return err
+	}
+	return nil
+}
+
+// ApplySucceeded records that a desired-state apply went live in full without
+// inspecting the backend (the managed path, whose files belong to the root
+// helper). It drops every diagnostic classified from an earlier apply error,
+// except one whose repair failed to roll back, and reports the snapshot when
+// that changed anything or when none was sent since the agent started.
+func (c *Coordinator) ApplySucceeded() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.clearApplyDerivedLocked()
+}
+
+func (c *Coordinator) clearApplyDerivedLocked() {
+	changed := false
+	for id := range c.applyDerived {
+		if c.rollbackFailedDiagnostic(id) {
+			continue
+		}
+		delete(c.applyDerived, id)
+		if _, ok := c.diagnostics[id]; ok {
+			delete(c.diagnostics, id)
+			delete(c.candidates, id)
+			changed = true
+		}
+	}
+	if changed || !c.snapshotSent {
+		c.emitDiagnosticSnapshot()
+	}
 }
 
 func (c *Coordinator) Capability() recoverymodel.Capability {
@@ -167,6 +211,7 @@ func (c *Coordinator) Observe(_ context.Context, err error) recoverymodel.Diagno
 		}
 	}
 	c.recordDiagnostic(diagnostic, candidate)
+	c.applyDerived[diagnostic.ID] = struct{}{}
 	return diagnostic
 }
 
@@ -218,6 +263,7 @@ func (c *Coordinator) inspectLocked(ctx context.Context) ([]recoverymodel.Diagno
 			}
 		}
 		c.recordDiagnostic(diagnostic, candidate)
+		delete(c.applyDerived, diagnostic.ID)
 		seen[diagnostic.ID] = struct{}{}
 		diagnostics = append(diagnostics, diagnostic)
 	}
@@ -227,6 +273,7 @@ func (c *Coordinator) inspectLocked(ctx context.Context) ([]recoverymodel.Diagno
 		}
 		delete(c.diagnostics, id)
 		delete(c.candidates, id)
+		delete(c.applyDerived, id)
 	}
 	c.emitDiagnosticSnapshot()
 	return diagnostics, nil
@@ -543,6 +590,7 @@ func (c *Coordinator) repairLocked(ctx context.Context, diagnostic recoverymodel
 	c.operations[opID] = report
 	delete(c.diagnostics, diagnostic.ID)
 	delete(c.candidates, diagnostic.ID)
+	delete(c.applyDerived, diagnostic.ID)
 	_ = c.breaker.Record(key, report.State, at, source == recoverymodel.RequestSourceUser)
 	c.emitOperation(report)
 	_ = c.store.Prune(at)
@@ -683,6 +731,7 @@ func (c *Coordinator) emitDiagnosticSnapshot() {
 	if c.reporter == nil && c.onDiagnostics == nil {
 		return
 	}
+	c.snapshotSent = true
 	diagnostics := make([]recoverymodel.Diagnostic, 0, len(c.diagnostics))
 	for _, diagnostic := range c.diagnostics {
 		diagnostics = append(diagnostics, diagnostic)
