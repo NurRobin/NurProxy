@@ -1,7 +1,7 @@
 //go:build integration
 
 // Integration tests for the apache backend against a REAL Apache httpd binary
-// running in Docker (httpd:alpine), per the testing strategy in
+// running in Docker (httpd:2.4-alpine), per the testing strategy in
 // EXTERNAL_PROXIES_DESIGN.md §14 and docs/ENGINEERING.md. They are guarded by the
 // `integration` build tag and run with:
 //
@@ -19,7 +19,7 @@
 // The image's stock httpd.conf is overridden with a minimal one that loads
 // mod_proxy + the modules our rendered vhosts rely on and Includes the
 // bind-mounted conf.d directory the Backend manages. We use the RHEL-style flat
-// conf.d layout in-container (httpd:alpine is not Debian's a2ensite world); the
+// conf.d layout in-container (httpd:2.4-alpine is not Debian's a2ensite world); the
 // Debian sites-enabled symlink path is covered by the unit tests.
 //
 // If Docker is unavailable, every test in this file is skipped (t.Skip) so the
@@ -44,7 +44,7 @@ import (
 )
 
 // apacheImage is the real Apache the integration tests validate against (§14).
-const apacheImage = "httpd:alpine"
+const apacheImage = "httpd:2.4-alpine"
 
 // mainHTTPDConfTemplate is a minimal httpd.conf that loads the modules our
 // rendered vhosts use (proxy, rewrite, headers, authn/authz, ssl, wstunnel) and
@@ -120,7 +120,7 @@ type apacheFixture struct {
 }
 
 // startApache builds the fixture: it creates a host conf.d temp dir, writes a
-// main httpd.conf that Includes it, starts an httpd:alpine container with
+// main httpd.conf that Includes it, starts an httpd:2.4-alpine container with
 // everything bind-mounted, waits for httpd to be ready, and returns a Backend
 // rooted at the host conf.d dir using a docker-exec Runner.
 func startApache(t *testing.T) *apacheFixture {
