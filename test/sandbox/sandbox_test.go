@@ -459,10 +459,16 @@ func TestSandboxEndToEnd(t *testing.T) {
 		t.Fatalf("domain without proxied got realip directives: err=%v", err)
 	}
 
+	// Maintenance (REQ-775) on the app domain replaces its error page with
+	// the maintenance page and adds the geo block, so the real nginx below
+	// also checks those.
+	disableMaintenance := enableExistingNginxMaintenance(t, api, agentID, domain.ID, appPath, proxyConfigDir)
+
 	// The agent's nginx is a fixture that accepts anything; a real nginx must
-	// accept the rendered vhosts too, with their real cert and error page
-	// paths (#96).
+	// accept the rendered vhosts too, with their real cert, error page and
+	// maintenance page paths (#96).
 	validateNginxVhosts(t, proxyConfigDir, agentDataDir)
+	disableMaintenance()
 
 	api.put("/api/v1/settings/error-page", map[string]any{"enabled": false, "mode": "builtin"}, nil)
 	waitFor(t, 75*time.Second, func() bool {

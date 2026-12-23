@@ -192,3 +192,63 @@ func truncate(s string, n int) string {
 	}
 	return s[:n]
 }
+
+// enableExistingNginxMaintenance puts a domain of the existing-mode nginx
+// agent in maintenance (REQ-775) and waits for its vhost at vhostPath: the
+// standard maintenance page as a file in the page subdirectory of
+// configDir, served in the error page's place with Retry-After, the geo
+// block that lets allowed only through, and the 503 in every location. The
+// caller runs `nginx -t` over the result and calls the returned function to
+// switch maintenance off again, which waits until the vhost proxies again.
+func enableExistingNginxMaintenance(t *testing.T, api *apiClient, agentID string, domainID int, vhostPath, configDir string) func() {
+	t.Helper()
+	waitFor(t, 30*time.Second, func() bool {
+		var agents []struct {
+			ID   string `json:"id"`
+			Caps struct {
+				Maintenance bool `json:"maintenance"`
+			} `json:"proxy_capabilities"`
+		}
+		api.get("/api/v1/agents", &agents)
+		for _, a := range agents {
+			if a.ID == agentID {
+				return a.Caps.Maintenance
+			}
+		}
+		return false
+	})
+	until := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	maintPath := fmt.Sprintf("/api/v1/domains/%d/maintenance", domainID)
+	api.put(maintPath, map[string]any{"enabled": true, "until": until.Format(time.RFC3339), "allow": []string{"203.0.113.7"}}, nil)
+
+	page := errorpage.DefaultMaintenance()
+	pageFile := filepath.Join(configDir, proxy.ExistingErrorPageDirName, proxymodel.ErrorPageFileName(proxymodel.ErrorPageDigest(page)))
+	want := []string{
+		"geo $nurproxy_maintenance_",
+		"    203.0.113.7/32 0;\n",
+		"            return 503;\n",
+		"error_page 502 503 504 " + proxymodel.ErrorPageURI + ";",
+		"alias " + pageFile + ";",
+		fmt.Sprintf("add_header Retry-After %q always;", proxymodel.RetryAfterValue(until)),
+	}
+	waitFor(t, 75*time.Second, func() bool {
+		content := fileContent(vhostPath)
+		for _, w := range want {
+			if !strings.Contains(content, w) {
+				return false
+			}
+		}
+		return fileContent(pageFile) == page
+	})
+	if content := fileContent(vhostPath); strings.Contains(content, "<html") {
+		t.Fatalf("vhost inlines the maintenance page:\n%s", content)
+	}
+	return func() {
+		t.Helper()
+		api.put(maintPath, map[string]any{"enabled": false}, nil)
+		waitFor(t, 75*time.Second, func() bool {
+			content := fileContent(vhostPath)
+			return content != "" && !strings.Contains(content, "return 503;") && !strings.Contains(content, "geo $")
+		})
+	}
+}

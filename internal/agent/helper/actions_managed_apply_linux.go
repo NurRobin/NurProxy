@@ -381,13 +381,23 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 			}
 			pagePath, pageHTML = filepath.Join(errorPageDir, proxymodel.ErrorPageFileName(route.ErrorPage.Digest)), html
 		}
+		// A route in maintenance serves its maintenance page in the error
+		// page's place, from the same directory.
+		maintenancePath, maintenanceHTML := "", ""
+		if m := route.Maintenance; m != nil && !route.IsRaw() {
+			html, ok := errorPages[m.PageDigest]
+			if !ok {
+				return managedCompilation{}, fmt.Errorf("managed route refers to a maintenance page the intent does not carry")
+			}
+			maintenancePath, maintenanceHTML = filepath.Join(errorPageDir, proxymodel.ErrorPageFileName(m.PageDigest)), html
+		}
 		available := filepath.Join(a.layout.AvailableDir, managedFileName(a.target.Kind, route.Host))
 		var content string
 		preserve := false
 		if route.IsRaw() {
 			content, preserve, err = a.admitRawRoute(route, available, certPath, keyPath, authPath)
 		} else {
-			content, err = a.renderRoute(route, certPath, keyPath, authPath, pagePath)
+			content, err = a.renderRoute(route, certPath, keyPath, authPath, pagePath, maintenancePath)
 		}
 		if err != nil {
 			return managedCompilation{}, err
@@ -408,7 +418,7 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 		}
 		if !preserve && !route.IsRaw() && route.BasicAuth != nil {
 			legacyAuthPath := strings.TrimSuffix(available, ".conf") + ".htpasswd"
-			legacyContent, legacyErr := a.renderRoute(route, certPath, keyPath, legacyAuthPath, pagePath)
+			legacyContent, legacyErr := a.renderRoute(route, certPath, keyPath, legacyAuthPath, pagePath, maintenancePath)
 			if legacyErr != nil {
 				return managedCompilation{}, legacyErr
 			}
@@ -458,10 +468,12 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 		// showing the same page shares one file, so the compilation (and the
 		// rollback snapshot) carries each page once, however many routes use
 		// it.
-		if pagePath != "" && bytes.Contains(compiledContent, []byte(pagePath)) {
-			usedPages[pagePath] = struct{}{}
-			if !compilation.hasTarget(pagePath) {
-				compilation.Files = append(compilation.Files, compiledFile(pagePath, []byte(pageHTML), 0o644, "errorpage"))
+		for _, page := range []struct{ path, html string }{{pagePath, pageHTML}, {maintenancePath, maintenanceHTML}} {
+			if page.path != "" && bytes.Contains(compiledContent, []byte(page.path)) {
+				usedPages[page.path] = struct{}{}
+				if !compilation.hasTarget(page.path) {
+					compilation.Files = append(compilation.Files, compiledFile(page.path, []byte(page.html), 0o644, "errorpage"))
+				}
 			}
 		}
 		if a.layout.EnabledDir != "" {
@@ -632,12 +644,15 @@ func (a *managedApplyAction) admitRawRoute(route proxymodel.Route, available, ce
 			if route.BasicAuth != nil {
 				structured := route
 				structured.Raw = proxymodel.RawConfig{}
-				legacyRender, err := a.renderRoute(structured, certPath, keyPath, legacy, "")
+				// The renderer never applies maintenance to a raw config, so
+				// neither does its structured stand-in.
+				structured.Maintenance = nil
+				legacyRender, err := a.renderRoute(structured, certPath, keyPath, legacy, "", "")
 				if err != nil {
 					return "", false, err
 				}
 				if proxy.StampManagedArtifact(content) == proxy.StampManagedArtifact(legacyRender) {
-					current, err := a.renderRoute(structured, certPath, keyPath, authPath, "")
+					current, err := a.renderRoute(structured, certPath, keyPath, authPath, "", "")
 					return current, false, err
 				}
 			}
@@ -704,10 +719,13 @@ func (a *managedApplyAction) loadStagedCertificates(intent helperprotocol.ApplyI
 	return byHost, nil
 }
 
-func (a *managedApplyAction) renderRoute(route proxymodel.Route, certPath, keyPath, authPath, pagePath string) (string, error) {
+// renderRoute renders a structured route with the helper-owned files: pagePath
+// is the route's error page and maintenancePath, for a route in maintenance,
+// the page served in its place.
+func (a *managedApplyAction) renderRoute(route proxymodel.Route, certPath, keyPath, authPath, pagePath, maintenancePath string) (string, error) {
 	switch a.target.Kind {
 	case "nginx":
-		result, err := nginxgen.Render(nginxgen.Input{Route: route, NginxVersion: a.layout.ProxyVersion, CertPath: certPath, KeyPath: keyPath, AuthFile: authPath, ErrorPagePath: pagePath})
+		result, err := nginxgen.Render(nginxgen.Input{Route: route, NginxVersion: a.layout.ProxyVersion, CertPath: certPath, KeyPath: keyPath, AuthFile: authPath, ErrorPagePath: pagePath, MaintenancePagePath: maintenancePath})
 		if err != nil {
 			return "", refuseLocally("cannot render the nginx config for %s: %v", route.Host, err)
 		}
@@ -722,12 +740,12 @@ func (a *managedApplyAction) renderRoute(route proxymodel.Route, certPath, keyPa
 		content.WriteString(result.Server)
 		// The rendered file must stay inside the same directive allowlists as
 		// a raw config, so a renderer defect can never become a root write.
-		if err := nginxparse.ValidateRendered(content.String(), nginxparse.ManagedPolicy{Host: route.Host, CertPath: certPath, KeyPath: keyPath, AuthPath: authPath, ErrorPagePath: pagePath}); err != nil {
+		if err := nginxparse.ValidateRendered(content.String(), nginxparse.ManagedPolicy{Host: route.Host, CertPath: certPath, KeyPath: keyPath, AuthPath: authPath, ErrorPagePath: pagePath, MaintenancePagePath: maintenancePath}); err != nil {
 			return "", refuseLocally("rendered nginx config for %s failed the managed policy: %v", route.Host, err)
 		}
 		return content.String(), nil
 	case "apache":
-		result, err := apachegen.Render(apachegen.Input{Route: route, CertPath: certPath, KeyPath: keyPath, AuthFile: authPath, ErrorPagePath: pagePath})
+		result, err := apachegen.Render(apachegen.Input{Route: route, CertPath: certPath, KeyPath: keyPath, AuthFile: authPath, ErrorPagePath: pagePath, MaintenancePagePath: maintenancePath})
 		if err != nil {
 			return "", refuseLocally("cannot render the apache config for %s: %v", route.Host, err)
 		}
@@ -742,7 +760,7 @@ func (a *managedApplyAction) renderRoute(route proxymodel.Route, certPath, keyPa
 		content.WriteString(result.VHost)
 		// Same allowlist as a raw config, so a renderer defect can never
 		// become a root write.
-		if err := apacheparse.ValidateManaged(content.String(), apacheparse.ManagedPolicy{Host: route.Host, CertPath: certPath, KeyPath: keyPath, AuthPath: authPath, ErrorPagePath: pagePath}); err != nil {
+		if err := apacheparse.ValidateManaged(content.String(), apacheparse.ManagedPolicy{Host: route.Host, CertPath: certPath, KeyPath: keyPath, AuthPath: authPath, ErrorPagePath: pagePath, MaintenancePagePath: maintenancePath}); err != nil {
 			return "", refuseLocally("rendered apache config for %s failed the managed policy: %v", route.Host, err)
 		}
 		return content.String(), nil

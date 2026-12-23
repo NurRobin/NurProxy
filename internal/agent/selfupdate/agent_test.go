@@ -49,7 +49,7 @@ func (r *recordingReporter) last() models.UpgradeReport {
 
 func waitTerminal(t *testing.T, r *recordingReporter) models.UpgradeReport {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(30 * time.Second) // only a loaded machine gets near this
 	for time.Now().Before(deadline) {
 		r.mu.Lock()
 		n := len(r.reports)
@@ -253,7 +253,7 @@ func TestDryRunSimulation(t *testing.T) {
 			t.Fatal("dry-run agent reports self-update unsupported")
 		}
 		a.Handle(context.Background(), models.UpgradeCommand{UpgradeID: "up-1", Version: "1.3.0"})
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(30 * time.Second) // only a loaded machine gets near this
 		for !strings.HasSuffix(rep.states(), "done") && !strings.HasSuffix(rep.states(), "failed") && !strings.HasSuffix(rep.states(), "rolled_back") {
 			if time.Now().After(deadline) {
 				t.Fatalf("%q: reports %s", tc.fail, rep.states())

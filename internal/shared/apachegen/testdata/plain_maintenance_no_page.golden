@@ -1,0 +1,16 @@
+----
+<VirtualHost *:80>
+    ServerName app.example.com
+
+    RewriteEngine On
+    RewriteCond expr "! -R '10.1.0.0/16'"
+    RewriteCond expr "! -R '203.0.113.7'"
+    RewriteCond expr "! -R '2001:db8::/32'"
+    RewriteRule ^ - [R=503]
+
+    RequestHeader set X-Forwarded-Proto http
+    ProxyPreserveHost On
+
+    ProxyPass / http://10.0.0.4:8080/
+    ProxyPassReverse / http://10.0.0.4:8080/
+</VirtualHost>
