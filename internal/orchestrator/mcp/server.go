@@ -288,6 +288,12 @@ var tools = func() map[string]tool {
 			},
 		},
 		{
+			name:        "set_domain_maintenance",
+			description: "Switch a domain's maintenance mode on or off. While on, agents that support it answer every request with 503 and the maintenance page (Retry-After names the end time, if any); clients in allow still reach the backend. At the end time the reconciler switches it off. Fields left out keep their value. Returns the stored mode.",
+			inputSchema: `{"type":"object","properties":{"id":{"type":"integer"},"enabled":{"type":"boolean"},"until":{"type":["string","null"],"description":"End time, RFC 3339 (e.g. 2026-12-24T18:00:00Z), in the future; null removes it."},"allow":{"type":"array","items":{"type":"string"},"maxItems":512,"description":"IP addresses or CIDR ranges that still reach the backend; replaces the list."},"html":{"type":["string","null"],"description":"The domain's own maintenance page (static HTML, at most 64 KiB); null goes back to the standard page."}},"required":["id"],"additionalProperties":false}`,
+			run:         dbTool(toolSetDomainMaintenance),
+		},
+		{
 			name:        "delete_domain",
 			description: "Delete a domain by id (marks it for teardown of its DNS record and route).",
 			inputSchema: `{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false}`,
@@ -704,6 +710,41 @@ func toolDeleteDomain(d *db.DB, args json.RawMessage) (any, error) {
 		return map[string]any{"id": in.ID, "status": "deleting", "warnings": []string{"standby route deletions could not be stored yet: " + standbyErr.Error()}}, nil
 	}
 	return map[string]any{"id": in.ID, "status": "deleting"}, nil
+}
+
+// toolSetDomainMaintenance stores a domain's maintenance mode through the
+// same checks as the REST API. The agents get it on the next reconcile cycle.
+func toolSetDomainMaintenance(d *db.DB, args json.RawMessage) (any, error) {
+	var in struct {
+		ID int64 `json:"id"`
+		models.MaintenanceUpdate
+	}
+	if err := json.Unmarshal(args, &in); err != nil {
+		return nil, fmt.Errorf("invalid arguments: %w", err)
+	}
+	if in.ID == 0 {
+		return nil, fmt.Errorf("id is required")
+	}
+	change, err := d.UpdateDomainMaintenance(in.ID, in.MaintenanceUpdate, time.Now())
+	var fe *models.MaintenanceFieldError
+	switch {
+	case err == nil:
+	case errors.As(err, &fe):
+		return nil, fmt.Errorf("%s: %s", fe.Field, fe.Message)
+	case errors.Is(err, db.ErrDomainNotFound):
+		return nil, fmt.Errorf("domain not found")
+	default:
+		return nil, err
+	}
+	dom, err := d.GetDomain(in.ID)
+	if err != nil {
+		return nil, fmt.Errorf("domain not found")
+	}
+	if change.Changed() {
+		auditMCP(d, "domain", fmt.Sprintf("%d", in.ID), "maintenance_set",
+			dom.Subdomain+": "+db.DescribeMaintenance(change.Before, change.PageBefore)+" → "+db.DescribeMaintenance(change.After, change.PageAfter))
+	}
+	return map[string]any{"id": in.ID, "maintenance": dom.Maintenance, "active": dom.Maintenance.Active(time.Now()), "own_page": change.PageAfter != nil}, nil
 }
 
 // auditMCP records a mutation made through the MCP channel.

@@ -121,8 +121,9 @@ type IntentSet struct {
 	CertKeep           []string                   `json:"cert_keep,omitempty"`
 	CertificateExports *certmodel.ExportInventory `json:"certificate_exports,omitempty"`
 	// ErrorPages carries each custom error page an intent's Route.ErrorPage
-	// refers to, once per push however many routes share it. Empty for agents
-	// without the error page capability.
+	// refers to, and each maintenance page a Route.Maintenance names, once per
+	// push however many routes share it. Empty for agents without the error
+	// page capability.
 	ErrorPages []ErrorPage `json:"error_pages,omitempty"`
 }
 

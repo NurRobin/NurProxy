@@ -1020,6 +1020,25 @@ func cmdDomain(args []string) {
 		c, _, id := parseClient("domain failover", rest, "domain id", nil)
 		printFailover(c, id)
 
+	case "maintenance":
+		var mf maintenanceFlags
+		c, fs, id := parseClient("domain maintenance", rest, "domain id", mf.register)
+		body, err := mf.body(fs, time.Now())
+		if err != nil {
+			fatalf("domain maintenance: %v", err)
+		}
+		path := "/api/v1/domains/" + id + "/maintenance"
+		var raw []byte
+		if len(body) == 0 {
+			raw, err = c.get(path)
+		} else {
+			raw, err = c.do(http.MethodPut, path, body)
+		}
+		if err != nil {
+			fatalf("%v", err)
+		}
+		c.emit(raw, maintenanceText(raw))
+
 	case "route":
 		cmdDomainRoute(rest)
 
@@ -1027,8 +1046,125 @@ func cmdDomain(args []string) {
 		usage("domain", "list", "get <id>", "add", "update <id>", "delete <id>", "dns-takeover [--dry-run] <id>", "set-cert <id> --cert FILE --key-file FILE [--keep]",
 			"route list <id>", "route add <id> --path P --server S --port N [--match prefix|exact]", "route remove <id> --path P [--match prefix|exact]",
 			"backups <id> [--set srv-a,srv-b | --clear]", "failover <id>",
+			"maintenance <id> [--on | --off] [--until TIME | --for DURATION | --no-end] [--allow IP,CIDR | --allow none] [--page-file FILE | --standard-page]",
 			"cert-candidates <id>", "adopt-cert <id> [--fingerprint FP [--from-agent ID]]", "issue-cert <id>")
 	}
+}
+
+// maintenanceFlags are the flags of `domain maintenance`.
+type maintenanceFlags struct {
+	on, off, noEnd, standardPage bool
+	until, allow, pageFile       string
+	forDur                       time.Duration
+}
+
+func (m *maintenanceFlags) register(fs *flag.FlagSet) {
+	fs.BoolVar(&m.on, "on", false, "Switch maintenance on: 503 with the maintenance page for everyone not allowed")
+	fs.BoolVar(&m.off, "off", false, "Switch maintenance off")
+	fs.StringVar(&m.until, "until", "", "End time, RFC 3339 (e.g. 2026-12-24T18:00:00Z); maintenance switches off then and Retry-After names it")
+	fs.DurationVar(&m.forDur, "for", 0, "End time as a duration from now (e.g. 2h)")
+	fs.BoolVar(&m.noEnd, "no-end", false, "Remove the end time")
+	fs.StringVar(&m.allow, "allow", "", "Comma-separated IPs or CIDR ranges that still reach the backend (replaces the list; \"none\" empties it)")
+	fs.StringVar(&m.pageFile, "page-file", "", "HTML file with the domain's own maintenance page")
+	fs.BoolVar(&m.standardPage, "standard-page", false, "Remove the own page; the domain shows the standard maintenance page")
+}
+
+// body is the PUT body for the flags given; empty when only the state is
+// asked for.
+func (m *maintenanceFlags) body(fs *flag.FlagSet, now time.Time) (map[string]any, error) {
+	given := func(name string) bool { return flagSet(fs, name) }
+	exclusive := func(names ...string) error {
+		var set []string
+		for _, n := range names {
+			if given(n) {
+				set = append(set, "--"+n)
+			}
+		}
+		if len(set) > 1 {
+			return fmt.Errorf("use only one of %s", strings.Join(set, ", "))
+		}
+		return nil
+	}
+	for _, group := range [][]string{{"on", "off"}, {"until", "for", "no-end"}, {"page-file", "standard-page"}} {
+		if err := exclusive(group...); err != nil {
+			return nil, err
+		}
+	}
+	body := map[string]any{}
+	if given("on") {
+		body["enabled"] = m.on
+	}
+	if given("off") {
+		body["enabled"] = !m.off
+	}
+	switch {
+	case given("until"):
+		body["until"] = m.until
+	case given("for"):
+		if m.forDur <= 0 {
+			return nil, fmt.Errorf("--for must be a positive duration like 2h")
+		}
+		body["until"] = now.Add(m.forDur).UTC().Truncate(time.Second).Format(time.RFC3339)
+	case given("no-end") && m.noEnd:
+		body["until"] = nil
+	}
+	if given("allow") {
+		allow := splitCSV(m.allow)
+		if len(allow) == 1 && strings.EqualFold(allow[0], "none") {
+			allow = []string{}
+		}
+		if allow == nil {
+			allow = []string{}
+		}
+		body["allow"] = allow
+	}
+	switch {
+	case given("page-file"):
+		body["html"] = string(readFileArg(m.pageFile))
+	case given("standard-page") && m.standardPage:
+		body["html"] = nil
+	}
+	return body, nil
+}
+
+// maintenanceText is the human summary of a GET/PUT .../maintenance answer.
+func maintenanceText(raw []byte) string {
+	var v struct {
+		Enabled           bool               `json:"enabled"`
+		Active            bool               `json:"active"`
+		Until             *time.Time         `json:"until"`
+		Allow             []string           `json:"allow"`
+		Page              struct{ Set bool } `json:"page"`
+		UnsupportedAgents []string           `json:"unsupported_agents"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return prettyJSON(raw)
+	}
+	state := "off"
+	switch {
+	case v.Active:
+		state = "on"
+	case v.Enabled:
+		state = "on, end time reached (switching off)"
+	}
+	lines := []string{"maintenance: " + state}
+	if v.Until != nil {
+		lines = append(lines, "until:       "+v.Until.Local().Format("2006-01-02 15:04:05 MST"))
+	}
+	allow := "none"
+	if len(v.Allow) > 0 {
+		allow = strings.Join(v.Allow, ", ")
+	}
+	lines = append(lines, "allowed:     "+allow)
+	page := "standard"
+	if v.Page.Set {
+		page = "own"
+	}
+	lines = append(lines, "page:        "+page)
+	if len(v.UnsupportedAgents) > 0 {
+		lines = append(lines, "warning: these agents cannot serve maintenance and keep proxying the domain: "+strings.Join(v.UnsupportedAgents, ", "))
+	}
+	return strings.Join(lines, "\n")
 }
 
 // certCandidateRow mirrors one entry of GET /api/v1/domains/{id}/certificate/candidates.

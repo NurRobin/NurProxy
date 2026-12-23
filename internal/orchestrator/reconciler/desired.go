@@ -9,6 +9,7 @@ import (
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/shared/caddygen"
+	"github.com/NurRobin/NurProxy/internal/shared/errorpage"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 )
@@ -62,6 +63,11 @@ func buildDesired(agent *models.Agent, snap *db.AgentPushSnapshot, now time.Time
 	}
 	backend := backendForAgent(agent)
 	pages := newErrorPageBudget(snap)
+	maintenance := ServesMaintenance(agent)
+	if maintenance && anyInMaintenance(sources, now) {
+		// Reserved like the global page, so it always fits as the fallback.
+		pages.charge(errorpage.DefaultMaintenancePage())
+	}
 
 	for _, src := range sources {
 		dom := src.domain
@@ -163,6 +169,11 @@ func buildDesired(agent *models.Agent, snap *db.AgentPushSnapshot, now time.Time
 				intent.ErrorPage = &proxymodel.ErrorPageRef{Digest: page.Digest}
 			}
 		}
+		// An agent that cannot render maintenance keeps proxying the domain;
+		// the API names such agents.
+		if !intent.IsRaw() && maintenance && dom.Maintenance.Active(now) {
+			intent.Maintenance = maintenanceIntent(dom.Maintenance, pages.pickMaintenance(dom, fqdn))
+		}
 
 		// route (Caddy JSON) feeds only the inbound same-host fallback; the stream
 		// path uses intent. A raw intent for a file backend can't render to Caddy
@@ -216,6 +227,37 @@ func buildDesired(agent *models.Agent, snap *db.AgentPushSnapshot, now time.Time
 // whole apply over an unknown field.
 func ServesErrorPages(agent *models.Agent) bool {
 	return agent != nil && agent.ProxyCapabilities != nil && agent.ProxyCapabilities.ErrorPage
+}
+
+// ServesMaintenance reports whether agent announced that it renders
+// Route.Maintenance. Any other agent never gets it, nor its page: its root
+// helper decodes strictly and would refuse the whole apply over an unknown
+// field. The page travels in IntentSet.ErrorPages, so the agent must serve
+// error pages too.
+func ServesMaintenance(agent *models.Agent) bool {
+	return ServesErrorPages(agent) && agent.ProxyCapabilities.Maintenance
+}
+
+// maintenanceIntent is the Route.Maintenance of a domain in maintenance m
+// that shows page.
+func maintenanceIntent(m models.DomainMaintenance, page proxymodel.ErrorPage) *proxymodel.Maintenance {
+	out := &proxymodel.Maintenance{PageDigest: page.Digest}
+	if m.Until != nil {
+		out.RetryAfter = proxymodel.RetryAfterValue(*m.Until)
+	}
+	if len(m.Allow) > 0 {
+		out.Allow = append([]string(nil), m.Allow...)
+	}
+	return out
+}
+
+func anyInMaintenance(sources []desiredSource, now time.Time) bool {
+	for _, src := range sources {
+		if src.domain.Maintenance.Active(now) {
+			return true
+		}
+	}
+	return false
 }
 
 // applyDesiredWrites stores what buildDesired found out of date. Failures are
@@ -328,7 +370,8 @@ func (r *Reconciler) intentSet(agent *models.Agent, snap *db.AgentPushSnapshot, 
 	return assembleIntentSet(agent, desired, keepExtra, needs, keep, bundles, errorPagesOf(desired, snap))
 }
 
-// errorPagesOf returns the error pages desired routes refer to, for callers
+// errorPagesOf returns the error and maintenance pages desired routes refer
+// to, for callers
 // that only kept the routes of a desiredBuild.
 func errorPagesOf(desired map[string]desiredRoute, snap *db.AgentPushSnapshot) []proxymodel.ErrorPage {
 	if snap == nil {
@@ -336,14 +379,21 @@ func errorPagesOf(desired map[string]desiredRoute, snap *db.AgentPushSnapshot) [
 	}
 	seen := map[string]bool{}
 	var out []proxymodel.ErrorPage
-	for _, d := range desired {
-		ref := d.intent.ErrorPage
-		if ref == nil || seen[ref.Digest] {
-			continue
+	add := func(digest string) {
+		if seen[digest] {
+			return
 		}
-		seen[ref.Digest] = true
-		if p, ok := snap.ErrorPageByDigest(ref.Digest); ok {
+		seen[digest] = true
+		if p, ok := snap.ErrorPageByDigest(digest); ok {
 			out = append(out, p)
+		}
+	}
+	for _, d := range desired {
+		if ref := d.intent.ErrorPage; ref != nil {
+			add(ref.Digest)
+		}
+		if m := d.intent.Maintenance; m != nil {
+			add(m.PageDigest)
 		}
 	}
 	sortErrorPages(out)

@@ -92,9 +92,13 @@ func TestMigration46And47(t *testing.T) {
 		`DELETE FROM schema_version WHERE version > 45`,
 		`CREATE TABLE notifiers (id TEXT PRIMARY KEY, type TEXT NOT NULL)`,
 		`ALTER TABLE discovery_sources DROP COLUMN last_result_at`,
-		`ALTER TABLE agents DROP COLUMN anchor_families`, // migration 49
-		`ALTER TABLE agents DROP COLUMN cert_dir`,        // migration 53
-		`ALTER TABLE agents DROP COLUMN instance`,        // migration 53
+		`ALTER TABLE agents DROP COLUMN anchor_families`,      // migration 49
+		`ALTER TABLE agents DROP COLUMN cert_dir`,             // migration 53
+		`ALTER TABLE agents DROP COLUMN instance`,             // migration 53
+		`ALTER TABLE domains DROP COLUMN maintenance_enabled`, // migration 54
+		`ALTER TABLE domains DROP COLUMN maintenance_until`,   // migration 54
+		`ALTER TABLE domains DROP COLUMN maintenance_allow`,   // migration 54
+		`DROP TABLE domain_maintenance_pages`,                 // migration 54
 		`INSERT INTO discovery_sources (id, type, name, config, last_run_at, last_error, last_result) VALUES
 			('ok', 'proxmox', 'ok', '', '2026-11-01T10:00:00Z', '', '{"candidates":[]}'),
 			('failed', 'proxmox', 'failed', '', '2026-11-02T10:00:00Z', 'connection refused', '{"candidates":[]}'),

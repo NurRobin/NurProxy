@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/shared/caddygen"
+	"github.com/NurRobin/NurProxy/internal/shared/errorpage"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 )
@@ -39,17 +40,27 @@ type AgentPushSnapshot struct {
 	// DomainErrorPages holds the own error pages of Domains and Standby, by
 	// domain id. A domain's own page replaces the global one.
 	DomainErrorPages map[int64]proxymodel.ErrorPage
+	// DomainMaintenancePages holds the own maintenance pages of Domains and
+	// Standby, by domain id. Without one a domain in maintenance shows
+	// errorpage.DefaultMaintenancePage.
+	DomainMaintenancePages map[int64]proxymodel.ErrorPage
 }
 
-// ErrorPageByDigest returns the global or domain page with digest.
+// ErrorPageByDigest returns the global error page, a domain's own error or
+// maintenance page, or the standard maintenance page with digest.
 func (s *AgentPushSnapshot) ErrorPageByDigest(digest string) (proxymodel.ErrorPage, bool) {
 	if s.ErrorPage != nil && s.ErrorPage.Digest == digest {
 		return *s.ErrorPage, true
 	}
-	for _, p := range s.DomainErrorPages {
-		if p.Digest == digest {
-			return p, true
+	for _, pages := range []map[int64]proxymodel.ErrorPage{s.DomainErrorPages, s.DomainMaintenancePages} {
+		for _, p := range pages {
+			if p.Digest == digest {
+				return p, true
+			}
 		}
+	}
+	if p := errorpage.DefaultMaintenancePage(); p.Digest == digest {
+		return p, true
 	}
 	return proxymodel.ErrorPage{}, false
 }
@@ -157,12 +168,32 @@ func (d *DB) LoadAgentPushSnapshot(agentID string) (*AgentPushSnapshot, error) {
 	if snap.DomainErrorPages, err = d.domainErrorPagesByID(domainIDs); err != nil {
 		return nil, err
 	}
+	if snap.DomainMaintenancePages, err = d.domainPagesByID(maintenancePagesTable, maintenanceDomainIDs(snap)); err != nil {
+		return nil, err
+	}
 	if snap.ErrorPage, err = d.GlobalErrorPage(); err != nil {
 		// A broken setting must not stop the push: serve without the page.
 		log.Printf("db: global error page setting is unreadable, pushing without it: %v", err)
 		snap.ErrorPage = nil
 	}
 	return snap, nil
+}
+
+// maintenanceDomainIDs lists the domains of snap that are switched to
+// maintenance; only their maintenance pages can be pushed.
+func maintenanceDomainIDs(snap *AgentPushSnapshot) []int64 {
+	var ids []int64
+	for i := range snap.Domains {
+		if snap.Domains[i].Maintenance.Enabled {
+			ids = append(ids, snap.Domains[i].ID)
+		}
+	}
+	for i := range snap.Standby {
+		if snap.Standby[i].Domain.Maintenance.Enabled {
+			ids = append(ids, snap.Standby[i].Domain.ID)
+		}
+	}
+	return ids
 }
 
 // LoadCertBundles reads the certificates stored under hosts with their keys

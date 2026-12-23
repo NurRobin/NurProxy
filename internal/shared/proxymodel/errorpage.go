@@ -109,7 +109,7 @@ func ValidateErrorPages(pages []ErrorPage, intents []RouteIntent) error {
 }
 
 // validateErrorPages checks every page of an IntentSet, the total size and
-// that each route's ErrorPage refers to a page in the set.
+// that each route's ErrorPage and Maintenance page refer to a page in the set.
 func validateErrorPages(pages []ErrorPage, intents []RouteIntent) error {
 	seen := make(map[string]struct{}, len(pages))
 	total := 0
@@ -127,15 +127,21 @@ func validateErrorPages(pages []ErrorPage, intents []RouteIntent) error {
 		}
 	}
 	for _, intent := range intents {
-		ref := intent.Route.ErrorPage
-		if ref == nil {
-			continue
+		if ref := intent.Route.ErrorPage; ref != nil {
+			if err := ref.Validate(); err != nil {
+				return fmt.Errorf("route %s: %w", intent.Route.Host, err)
+			}
+			if _, ok := seen[ref.Digest]; !ok {
+				return fmt.Errorf("route %s refers to error page %s, which the push does not carry", intent.Route.Host, ref.Digest)
+			}
 		}
-		if err := ref.Validate(); err != nil {
-			return fmt.Errorf("route %s: %w", intent.Route.Host, err)
-		}
-		if _, ok := seen[ref.Digest]; !ok {
-			return fmt.Errorf("route %s refers to error page %s, which the push does not carry", intent.Route.Host, ref.Digest)
+		if m := intent.Route.Maintenance; m != nil {
+			if err := m.Validate(); err != nil {
+				return fmt.Errorf("route %s: %w", intent.Route.Host, err)
+			}
+			if _, ok := seen[m.PageDigest]; !ok {
+				return fmt.Errorf("route %s refers to maintenance page %s, which the push does not carry", intent.Route.Host, m.PageDigest)
+			}
 		}
 	}
 	return nil
