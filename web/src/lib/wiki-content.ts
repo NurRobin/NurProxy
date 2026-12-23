@@ -26,6 +26,7 @@ import notifications from '../../../wiki/notifications.md?raw';
 import backup from '../../../wiki/backup.md?raw';
 import certificates from '../../../wiki/certificates.md?raw';
 import errorPages from '../../../wiki/error-pages.md?raw';
+import maintenanceDoc from '../../../wiki/maintenance.md?raw';
 import activityDoc from '../../../wiki/activity.md?raw';
 
 /** Markdown source by topic slug. */
@@ -42,6 +43,7 @@ export const WIKI_CONTENT: Record<string, string> = {
   'domains': domainsDoc,
   'certificates': certificates,
   'error-pages': errorPages,
+  'maintenance': maintenanceDoc,
   'dns-modes': dnsModes,
   'failover': failoverDoc,
   'agent-upgrades': agentUpgrades,
