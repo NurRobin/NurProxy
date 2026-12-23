@@ -18,6 +18,7 @@ import (
 	"github.com/NurRobin/NurProxy/internal/agent/ddns"
 	"github.com/NurRobin/NurProxy/internal/shared/auth"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
+	"github.com/NurRobin/NurProxy/internal/shared/proxyenv"
 	"github.com/google/uuid"
 )
 
@@ -585,13 +586,17 @@ var detectPublicIPv4Services = []string{
 	"https://icanhazip.com",
 }
 
+// ipDetectClient queries the public IP services, never through a proxy (see
+// ddns.ipDetectClient: a proxy would make the agent report its egress IP).
+var ipDetectClient = proxyenv.DirectClient(5 * time.Second)
+
 // detectPublicIPSimple is a minimal IPv4 detection for the registration request.
 // The full implementation lives in the ddns package. Every candidate is validated
 // as a public IPv4 address before it is accepted: a detection service can return
 // an error page, garbage, a private/loopback address or the wrong family, and any
 // of those would otherwise be published verbatim as A-record content.
 func detectPublicIPSimple(ctx context.Context) (string, error) {
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := ipDetectClient
 
 	for _, svc := range detectPublicIPv4Services {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, svc, nil)

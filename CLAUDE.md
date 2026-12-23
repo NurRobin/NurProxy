@@ -191,7 +191,8 @@ these run on every push/PR.
   non-standard ports; nginx/apache existing-mode reload and serving are not
   exercised (the existing-mode agent's nginx is a fixture, only `nginx -t` is
   real), and Apache output is not validated by the sandbox (the
-  `-tags=integration` tests cover it against `httpd:alpine`).
+  `-tags=integration` tests cover it against `httpd:2.4-alpine`; they run in
+  the separate Integration workflow, `.github/workflows/integration.yml`).
 
 ## Conventions
 - Go 1.26+, standard library preferred

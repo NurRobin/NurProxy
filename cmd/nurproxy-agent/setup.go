@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,11 +17,15 @@ import (
 	"github.com/NurRobin/NurProxy/internal/agent/caddy"
 	"github.com/NurRobin/NurProxy/internal/agent/recoverycontrol"
 	"github.com/NurRobin/NurProxy/internal/shared/install"
+	"github.com/NurRobin/NurProxy/internal/shared/proxyenv"
 )
 
 // agentEnvFile is the EnvironmentFile the packaged unit reads (NP_ORCHESTRATOR,
 // NP_FQDN). `setup` writes it and starts the service.
 const agentEnvFile = "/etc/nurproxy-agent/agent.env"
+
+// proxyFlagUsage documents --proxy on install and setup.
+const proxyFlagUsage = "Outbound HTTP(S) proxy URL for the service (sets HTTPS_PROXY, HTTP_PROXY and NO_PROXY=localhost,127.0.0.1,::1); - reads it from stdin"
 
 // cmdSetup handles `nurproxy-agent setup`: a guided, one-shot configure for the
 // two values the agent needs (orchestrator URL + FQDN), then it starts the
@@ -32,8 +37,17 @@ func cmdSetup(args []string) {
 	dataDir := fs.String("data-dir", "/var/lib/nurproxy-agent/state", "Data directory")
 	user := fs.String("user", "nurproxy", "System user to run the service as")
 	bin := fs.String("bin", selfPath(), "Path to the nurproxy-agent binary the service runs")
+	proxy := fs.String("proxy", "", proxyFlagUsage)
 	_ = fs.Parse(args)
 
+	proxyURL, err := install.ReadProxyFlag(*proxy, os.Stdin)
+	if err != nil {
+		log.Fatalf("setup: --proxy: %v", err)
+	}
+	proxyEnv, err := install.ProxyEnv(proxyURL)
+	if err != nil {
+		log.Fatalf("setup: --proxy: %v", err)
+	}
 	if os.Geteuid() != 0 {
 		log.Fatalf("setup must run as root (try: sudo %s setup)", filepath.Base(os.Args[0]))
 	}
@@ -51,15 +65,22 @@ func cmdSetup(args []string) {
 		log.Fatalf("setup needs both an orchestrator URL and an FQDN")
 	}
 
-	checkReachable(orch)
+	checkReachable(orch, proxyEnv)
 	caddy.SetConfiguredBinary(envFileValue(agentEnvFile, "NP_CADDY_BINARY"))
 	reportBuiltinCaddy(os.Stdout, builtinCaddyFacts(context.Background()))
 
-	env := map[string]string{"NP_ORCHESTRATOR": orch, "NP_FQDN": fq}
+	env := setupEnv(orch, fq, proxyEnv)
+	warnDroppedProxy(os.Stdout, agentEnvFile, proxyEnv)
 
-	if unitInstalled() {
+	if unit := installedUnitPath(); unit != "" {
 		// A package already laid down the EnvironmentFile-based unit — just fill
-		// in the config and start it (don't write a second unit).
+		// in the config and start it (don't write a second unit). A unit from
+		// `nurproxy-agent install` without --proxy reads no env file, so a proxy
+		// written there would silently do nothing.
+		if len(proxyEnv) > 0 && !unitReadsEnvFile(unit, agentEnvFile) {
+			log.Fatalf("setup: %s does not read %s, so --proxy would have no effect; "+
+				"re-run `nurproxy-agent install --orchestrator <URL> --fqdn <FQDN> --proxy <URL>` to rewrite the unit", unit, agentEnvFile)
+		}
 		if err := install.WriteEnvFile(agentEnvFile, env, os.Stdout); err != nil {
 			log.Fatalf("setup failed: %v", err)
 		}
@@ -88,6 +109,16 @@ func cmdSetup(args []string) {
 	printApproveHint(os.Stdout)
 }
 
+// setupEnv is the content setup writes to agentEnvFile: the two answers plus
+// the proxy variables from --proxy, if any.
+func setupEnv(orchestrator, fqdn string, proxyEnv map[string]string) map[string]string {
+	env := map[string]string{"NP_ORCHESTRATOR": orchestrator, "NP_FQDN": fqdn}
+	for k, v := range proxyEnv {
+		env[k] = v
+	}
+	return env
+}
+
 // prompt reads a trimmed line from in after printing label.
 func prompt(in *bufio.Reader, label string) string {
 	fmt.Printf("%s: ", label)
@@ -97,9 +128,32 @@ func prompt(in *bufio.Reader, label string) string {
 
 // checkReachable does a best-effort HTTP probe of the orchestrator FROM THIS
 // host — the single most common setup mistake is an address only reachable from
-// the browser. Any HTTP response counts as reachable; failure only warns.
-func checkReachable(rawURL string) bool {
-	return probeOrchestrator(os.Stdout, &http.Client{Timeout: 5 * time.Second}, rawURL)
+// the browser. Any HTTP response counts as reachable; failure only warns. With
+// --proxy the probe goes through that proxy, as the service will.
+func checkReachable(rawURL string, proxyEnv map[string]string) bool {
+	return probeOrchestrator(os.Stdout, probeClient(proxyEnv), rawURL)
+}
+
+// probeClient is the HTTP client for checkReachable. Without proxyEnv it uses
+// the default transport (and thus the caller's own proxy environment); with it,
+// requests go through proxyEnv's HTTPS_PROXY except to loopback hosts, matching
+// the NO_PROXY written next to it.
+func probeClient(proxyEnv map[string]string) *http.Client {
+	client := &http.Client{Timeout: 5 * time.Second}
+	proxyURL, err := url.Parse(proxyEnv["HTTPS_PROXY"])
+	if proxyEnv["HTTPS_PROXY"] == "" || err != nil {
+		return client
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		switch req.URL.Hostname() {
+		case "localhost", "127.0.0.1", "::1":
+			return nil, nil
+		}
+		return proxyURL, nil
+	}
+	client.Transport = tr
+	return client
 }
 
 // probeOrchestrator is checkReachable with the output and client injectable.
@@ -124,19 +178,87 @@ func printApproveHint(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Open the dashboard and approve (adopt) it to finish.")
 }
 
-// unitInstalled reports whether a nurproxy-agent service unit already exists
-// (e.g. from the .deb/.rpm), so setup can configure it instead of writing one.
-func unitInstalled() bool {
-	for _, p := range []string{
-		"/usr/lib/systemd/system/nurproxy-agent.service",
-		"/lib/systemd/system/nurproxy-agent.service",
-		"/etc/systemd/system/nurproxy-agent.service",
-	} {
+// packagedUnitPaths are where the .deb/.rpm put the agent unit.
+var packagedUnitPaths = []string{
+	"/usr/lib/systemd/system/nurproxy-agent.service",
+	"/lib/systemd/system/nurproxy-agent.service",
+}
+
+// unitSearchPaths are the agent unit locations in systemd's precedence order:
+// a unit in /etc/systemd/system (from `nurproxy-agent install` or setup)
+// shadows the packaged one, so it is the one that runs.
+var unitSearchPaths = []string{
+	"/etc/systemd/system/nurproxy-agent.service",
+	packagedUnitPaths[0],
+	packagedUnitPaths[1],
+}
+
+// installedUnitPath returns the path of the nurproxy-agent service unit systemd
+// loads (from the .deb/.rpm, or written by an earlier install/setup), or ""
+// when there is none, so setup can configure it instead of writing one.
+func installedUnitPath() string {
+	return firstExisting(unitSearchPaths)
+}
+
+// firstExisting returns the first of paths that exists, or "".
+func firstExisting(paths []string) string {
+	for _, p := range paths {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+// packagedUnitInstalled reports whether a package owns the agent unit (and with
+// it agentEnvFile, a conffile there).
+func packagedUnitInstalled() bool {
+	for _, p := range packagedUnitPaths {
 		if _, err := os.Stat(p); err == nil {
 			return true
 		}
 	}
 	return false
+}
+
+// unitReadsEnvFile reports whether the unit file at unitPath has an
+// EnvironmentFile= line (optionally "-"-prefixed) naming envFile.
+func unitReadsEnvFile(unitPath, envFile string) bool {
+	data, err := os.ReadFile(unitPath)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		v, ok := strings.CutPrefix(strings.TrimSpace(line), "EnvironmentFile=")
+		if ok && strings.TrimPrefix(strings.TrimSpace(v), "-") == envFile {
+			return true
+		}
+	}
+	return false
+}
+
+// warnDroppedProxy tells the user when setup without --proxy is about to
+// rewrite an env file that holds proxy variables: the file is replaced as a
+// whole, so the proxy would otherwise disappear without a word.
+func warnDroppedProxy(w io.Writer, envFile string, proxyEnv map[string]string) {
+	if len(proxyEnv) > 0 {
+		return
+	}
+	data, err := os.ReadFile(envFile)
+	if err != nil {
+		return
+	}
+	var keys []string
+	for _, line := range strings.Split(string(data), "\n") {
+		name, _, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok && proxyenv.IsProxyVar(name) {
+			keys = append(keys, name)
+		}
+	}
+	if len(keys) > 0 {
+		_, _ = fmt.Fprintf(w, "! %s sets %s; setup without --proxy removes them. Pass --proxy <URL> to keep a proxy.\n",
+			envFile, strings.Join(keys, ", "))
+	}
 }
 
 // envFileValue returns the last value of key in a KEY=value env file, or ""

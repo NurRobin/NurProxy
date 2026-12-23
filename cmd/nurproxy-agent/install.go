@@ -15,14 +15,17 @@ import (
 
 // agentService builds the agent's install.Service. Agent config is written as
 // agent.yaml in the data dir (not env) to sidestep the data-dir flag/env
-// precedence and to use the agent's native config file.
-func agentService(bin, dataDir string, cfg agentconfig.Config, user string) (install.Service, error) {
+// precedence and to use the agent's native config file. proxyEnv (from
+// install.ProxyEnv) is the one exception: proxy variables are process
+// environment, so with --proxy the unit gets agentEnvFile holding them. Without
+// it the unit has no EnvironmentFile, exactly as before.
+func agentService(bin, dataDir string, cfg agentconfig.Config, user string, proxyEnv map[string]string) (install.Service, error) {
 	cfg.DataDir = dataDir
 	data, err := yaml.Marshal(cfg)
 	if err != nil {
 		return install.Service{}, fmt.Errorf("rendering agent.yaml: %w", err)
 	}
-	return install.Service{
+	svc := install.Service{
 		Name:         "nurproxy-agent",
 		Description:  "NurProxy agent",
 		BinaryPath:   bin,
@@ -33,7 +36,12 @@ func agentService(bin, dataDir string, cfg agentconfig.Config, user string) (ins
 		ConfigFile:   filepath.Join(dataDir, "agent.yaml"),
 		ConfigData:   string(data),
 		Capabilities: install.AgentCapabilities,
-	}, nil
+	}
+	if len(proxyEnv) > 0 {
+		svc.EnvFile = agentEnvFile
+		svc.Env = proxyEnv
+	}
+	return svc, nil
 }
 
 // cmdInstall handles `nurproxy-agent install`.
@@ -46,13 +54,22 @@ func cmdInstall(args []string) {
 	caddyPort := fs.Int("caddy-admin-port", 2019, "Caddy admin API port (localhost)")
 	user := fs.String("user", "nurproxy", "System user to run the service as")
 	bin := fs.String("bin", selfPath(), "Path to the nurproxy-agent binary the service runs")
+	proxy := fs.String("proxy", "", proxyFlagUsage)
 	_ = fs.Parse(args)
 
 	if *orchestrator == "" || *fqdnFlag == "" {
 		log.Fatalf("install requires --orchestrator and --fqdn")
 	}
+	proxyURL, err := install.ReadProxyFlag(*proxy, os.Stdin)
+	if err != nil {
+		log.Fatalf("install: --proxy: %v", err)
+	}
+	proxyEnv, err := install.ProxyEnv(proxyURL)
+	if err != nil {
+		log.Fatalf("install: --proxy: %v", err)
+	}
 
-	checkReachable(*orchestrator)
+	checkReachable(*orchestrator, proxyEnv)
 
 	cfg := agentconfig.Config{
 		OrchestratorURL: *orchestrator,
@@ -60,7 +77,7 @@ func cmdInstall(args []string) {
 		APIPort:         *apiPort,
 		CaddyAdminPort:  *caddyPort,
 	}
-	svc, err := agentService(*bin, *dataDir, cfg, *user)
+	svc, err := agentService(*bin, *dataDir, cfg, *user, proxyEnv)
 	if err != nil {
 		log.Fatalf("install failed: %v", err)
 	}
@@ -82,10 +99,21 @@ func cmdUninstall(args []string) {
 		fmt.Println("aborted")
 		return
 	}
-	svc := install.Service{Name: "nurproxy-agent", DataDir: *dataDir, ConfigFile: filepath.Join(*dataDir, "agent.yaml")}
+	svc := uninstallService(*dataDir, packagedUnitInstalled())
 	if err := install.Uninstall(svc, *purge, os.Stdout); err != nil {
 		log.Fatalf("uninstall failed: %v", err)
 	}
+}
+
+// uninstallService is the Service uninstall removes. agentEnvFile (written by
+// setup, or by install --proxy, and then holding the proxy URL with any
+// credentials) goes with --purge too, unless a package owns it as a conffile.
+func uninstallService(dataDir string, packaged bool) install.Service {
+	svc := install.Service{Name: "nurproxy-agent", DataDir: dataDir, ConfigFile: filepath.Join(dataDir, "agent.yaml")}
+	if !packaged {
+		svc.EnvFile = agentEnvFile
+	}
+	return svc
 }
 
 func selfPath() string {

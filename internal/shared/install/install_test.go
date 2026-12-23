@@ -1,6 +1,7 @@
 package install
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,5 +170,136 @@ func TestRenderEnvSortedAndFormatted(t *testing.T) {
 func TestUnitPath(t *testing.T) {
 	if p := (Service{Name: "nurproxy"}).UnitPath(); p != "/etc/systemd/system/nurproxy.service" {
 		t.Errorf("UnitPath = %q", p)
+	}
+}
+
+func TestReadProxyFlag(t *testing.T) {
+	const secret = "http://user:hidden@proxy.example.com:3128"
+	in := strings.NewReader(secret + "\nnext answer\n")
+	if got, err := ReadProxyFlag("-", in); err != nil || got != secret {
+		t.Fatalf("from stdin = %q, %v", got, err)
+	}
+	if rest, _ := io.ReadAll(in); string(rest) != "next answer\n" {
+		t.Errorf("rest of stdin = %q, want it left for prompts", rest)
+	}
+	if got, err := ReadProxyFlag("-", strings.NewReader(secret)); err != nil || got != secret {
+		t.Errorf("without newline = %q, %v", got, err)
+	}
+	if got, err := ReadProxyFlag("", in); err != nil || got != "" {
+		t.Errorf("no flag = %q, %v", got, err)
+	}
+	if got, err := ReadProxyFlag(secret, in); err != nil || got != secret {
+		t.Errorf("plain value = %q, %v", got, err)
+	}
+	for _, bad := range []string{"", "\n", strings.Repeat("a", 5000)} {
+		if _, err := ReadProxyFlag("-", strings.NewReader(bad)); err == nil {
+			t.Errorf("stdin of %d bytes accepted, want an error", len(bad))
+		}
+	}
+}
+
+func TestProxyEnv(t *testing.T) {
+	got, err := ProxyEnv("  http://user:p%40ss@proxy.example.com:3128 ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"HTTPS_PROXY": "http://user:p%40ss@proxy.example.com:3128",
+		"HTTP_PROXY":  "http://user:p%40ss@proxy.example.com:3128",
+		"NO_PROXY":    "localhost,127.0.0.1,::1",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ProxyEnv = %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	for _, ok := range []string{"https://proxy.example.com", "socks5://10.0.0.1:1080", "socks5h://proxy:1080"} {
+		if _, err := ProxyEnv(ok); err != nil {
+			t.Errorf("ProxyEnv(%q) rejected: %v", ok, err)
+		}
+	}
+	if env, err := ProxyEnv(""); env != nil || err != nil {
+		t.Errorf("ProxyEnv(\"\") = %v, %v; want nil, nil", env, err)
+	}
+}
+
+func TestProxyEnvRejectsUnsafeOrMalformed(t *testing.T) {
+	for _, raw := range []string{
+		"proxy.example.com:3128",            // no scheme
+		"ftp://proxy.example.com",           // wrong scheme
+		"http://",                           // no host
+		"http://proxy.example.com\nX=1",     // would inject a second env line
+		"http://proxy example.com",          // whitespace
+		"http://u:pa$$@proxy.example.com",   // $ is expanded by OpenRC's export
+		"http://u:\"x@proxy.example.com",    // quote breaks env-file quoting
+		"http://u:pa`id`@proxy.example.com", // command substitution
+		"http://[::1",                       // unparsable
+	} {
+		if _, err := ProxyEnv(raw); err == nil {
+			t.Errorf("ProxyEnv(%q) accepted", raw)
+		}
+	}
+}
+
+func TestProxyEnvErrorHidesPassword(t *testing.T) {
+	_, err := ProxyEnv("http://user:secretpw@[::1")
+	if err == nil {
+		t.Fatal("accepted unparsable URL")
+	}
+	if strings.Contains(err.Error(), "secretpw") {
+		t.Errorf("error leaks the password: %v", err)
+	}
+}
+
+func TestRenderEnvWithProxy(t *testing.T) {
+	env, err := ProxyEnv("http://proxy.example.com:3128")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env["NP_PORT"] = "8080"
+	got := RenderEnv(env)
+	want := "HTTPS_PROXY=http://proxy.example.com:3128\nHTTP_PROXY=http://proxy.example.com:3128\nNO_PROXY=localhost,127.0.0.1,::1\nNP_PORT=8080\n"
+	if got != want {
+		t.Errorf("RenderEnv = %q, want %q", got, want)
+	}
+}
+
+// TestCheckEnvExposure guards that a credentialed --proxy is only accepted
+// where it lands in a root-only file: systemd's 0640 EnvironmentFile. OpenRC,
+// rc.d and launchd write the environment into world-readable files.
+func TestCheckEnvExposure(t *testing.T) {
+	withCreds, err := ProxyEnv("http://user:pw@proxy.example.com:3128")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := ProxyEnv("http://proxy.example.com:3128")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		manager string
+		env     map[string]string
+		wantErr bool
+	}{
+		{"systemd", withCreds, false},
+		{"none", withCreds, false},
+		{"openrc", withCreds, true},
+		{"rc.d", withCreds, true},
+		{"launchd", withCreds, true},
+		{"openrc", plain, false},
+		{"rc.d", plain, false},
+		{"launchd", plain, false},
+		{"openrc", map[string]string{"NP_PORT": "8080"}, false},
+	} {
+		err := checkEnvExposure(tc.manager, Service{Name: "x", Env: tc.env})
+		if (err != nil) != tc.wantErr {
+			t.Errorf("checkEnvExposure(%s, %v) = %v, wantErr %v", tc.manager, tc.env, err, tc.wantErr)
+		}
+		if err != nil && strings.Contains(err.Error(), "pw") {
+			t.Errorf("error leaks the password: %v", err)
+		}
 	}
 }

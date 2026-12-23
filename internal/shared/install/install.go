@@ -11,8 +11,10 @@ package install
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -239,6 +241,84 @@ func RenderUnit(s Service) string {
 	w("WantedBy=multi-user.target\n")
 
 	return b.String()
+}
+
+// ProxyNoProxy is the NO_PROXY value written next to a --proxy setting, so
+// loopback traffic (Caddy admin API, local health checks) never takes the proxy.
+const ProxyNoProxy = "localhost,127.0.0.1,::1"
+
+// ReadProxyFlag returns the proxy URL for a --proxy flag value. "-" reads it as
+// one line from stdin, so a URL with a password stays out of the process list.
+// It reads byte by byte to leave the rest of stdin to later prompts.
+func ReadProxyFlag(value string, stdin io.Reader) (string, error) {
+	if value != "-" {
+		return value, nil
+	}
+	const maxLen = 4096
+	var line []byte
+	buf := make([]byte, 1)
+	for len(line) <= maxLen {
+		n, err := stdin.Read(buf)
+		if n == 1 {
+			if buf[0] == '\n' {
+				break
+			}
+			line = append(line, buf[0])
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", fmt.Errorf("reading the proxy URL from stdin: %w", err)
+		}
+	}
+	if len(line) > maxLen {
+		return "", errors.New("the proxy URL on stdin is too long")
+	}
+	raw := strings.TrimSpace(string(line))
+	if raw == "" {
+		return "", errors.New("no proxy URL on stdin")
+	}
+	return raw, nil
+}
+
+// ProxyEnv validates an outbound proxy URL given with --proxy and returns the
+// environment the service needs to use it: HTTPS_PROXY, HTTP_PROXY and
+// NO_PROXY. Go's default HTTP transport reads these variables. An empty raw
+// value returns nil, so callers can merge the result unconditionally.
+func ProxyEnv(raw string) (map[string]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	for _, r := range raw {
+		if r < 0x21 || r == 0x7f || strings.ContainsRune("\"'\\$`", r) {
+			return nil, errors.New("proxy URL contains whitespace, a control character or one of \" ' \\ $ ` (percent-encode them in the user name or password)")
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		// url.Error repeats the input, which may carry a password.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		return nil, fmt.Errorf("proxy URL is invalid: %w", err)
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, errors.New("proxy URL needs a scheme of http, https, socks5 or socks5h (e.g. http://proxy.example.com:3128)")
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("proxy URL has no host")
+	}
+	return map[string]string{
+		"HTTPS_PROXY": raw,
+		"HTTP_PROXY":  raw,
+		"NO_PROXY":    ProxyNoProxy,
+	}, nil
 }
 
 // RenderEnv renders an EnvironmentFile body with keys sorted for stable output.
