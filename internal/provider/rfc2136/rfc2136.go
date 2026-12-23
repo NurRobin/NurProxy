@@ -40,6 +40,9 @@ const (
 	// checkLabel is the name ValidateConfig writes and removes again when it
 	// knows the zone.
 	checkLabel = "_nurproxy-check"
+	// checkCleanupTimeout bounds the removal of the check record after its
+	// write failed.
+	checkCleanupTimeout = 5 * time.Second
 	// txtChunk is the longest character-string a TXT record holds.
 	txtChunk = 255
 )
@@ -253,6 +256,14 @@ func (p *Provider) ValidateConfig(ctx context.Context, raw json.RawMessage) erro
 	add := c.update()
 	add.Insert([]dns.RR{dns.Copy(rr)})
 	if _, err := p.exchange(ctx, c, add, kindUpdate); err != nil {
+		// Without an answer the server may still have written the record
+		// (a lost reply, a timeout), so try to remove it before giving up.
+		// A refused write left nothing behind and refuses this one too.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), checkCleanupTimeout)
+		defer cancel()
+		del := c.update()
+		del.Remove([]dns.RR{dns.Copy(rr)})
+		_, _ = p.exchange(cleanup, c, del, kindUpdate)
 		return err
 	}
 	del := c.update()

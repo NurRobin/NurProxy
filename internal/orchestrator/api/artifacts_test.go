@@ -106,7 +106,7 @@ func TestArtifacts_Reject_clearsDriftKeepsAccepted(t *testing.T) {
 	srv, _ := testServer(t)
 	h := srv.Handler()
 	cookie := setupAdmin(t, h)
-	seedArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
+	seedDomainArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
 	if err := srv.db.MarkConfigArtifactDrifted("dom-1"); err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestArtifacts_Rollback(t *testing.T) {
 	srv, _ := testServer(t)
 	h := srv.Handler()
 	cookie := setupAdmin(t, h)
-	seedArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
+	seedDomainArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
 	if _, err := srv.db.AppendConfigArtifactVersion("dom-1", `{"handle":["v2"]}`, models.ArtifactSourceManual, "op", "edit"); err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestArtifacts_Rollback_identicalVersionRefused(t *testing.T) {
 			srv, _ := testServer(t)
 			h := srv.Handler()
 			cookie := setupAdmin(t, h)
-			seedArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
+			seedDomainArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
 			if tc.v2 != "" {
 				if _, err := srv.db.AppendConfigArtifactVersion("dom-1", tc.v2, models.ArtifactSourceGenerated, "op", "apply"); err != nil {
 					t.Fatal(err)
@@ -205,7 +205,7 @@ func TestArtifacts_BulkReject(t *testing.T) {
 	h := srv.Handler()
 	cookie := setupAdmin(t, h)
 	for _, id := range []string{"dom-1", "dom-2", "dom-3", "dom-4"} {
-		seedArtifact(t, srv, "agent-1", id, `{"handle":[]}`)
+		seedDomainArtifact(t, srv, "agent-1", id, `{"handle":[]}`)
 		if err := srv.db.MarkConfigArtifactDrifted(id); err != nil {
 			t.Fatal(err)
 		}

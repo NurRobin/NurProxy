@@ -58,6 +58,10 @@ type Provider struct {
 	retryWait time.Duration
 
 	warnOnce sync.Once
+
+	mu sync.Mutex
+	// nameLocks serialize read-modify-write per "zone|name" (see lockName).
+	nameLocks map[string]*sync.Mutex
 }
 
 // New returns a provider that talks to baseURL ("" for the real API).
@@ -270,6 +274,27 @@ func (p *Provider) locate(ctx context.Context, raw json.RawMessage, fqdn, typ st
 	return target{cfg: cfg, zone: zone, name: rel, typ: strings.ToUpper(typ)}, nil
 }
 
+// lockName serializes the writes to one name. patch reads an RRSet and
+// writes the whole value list back with set_records, so a value added or
+// removed in between (the TXT values of a wildcard and its apex, written at
+// once) would be undone. The lock covers every type at the name, because
+// CreateRecord's CNAME check looks at all of them.
+func (p *Provider) lockName(t target) func() {
+	key := t.zone + "|" + t.name
+	p.mu.Lock()
+	if p.nameLocks == nil {
+		p.nameLocks = map[string]*sync.Mutex{}
+	}
+	l, ok := p.nameLocks[key]
+	if !ok {
+		l = &sync.Mutex{}
+		p.nameLocks[key] = l
+	}
+	p.mu.Unlock()
+	l.Lock()
+	return l.Unlock
+}
+
 func supportedType(typ string) error {
 	switch strings.ToUpper(typ) {
 	case "A", "AAAA", "CNAME", "TXT":
@@ -451,6 +476,8 @@ func (p *Provider) CreateRecord(ctx context.Context, raw json.RawMessage, record
 	}
 	value := toAPI(t.typ, record.Content)
 	id := rrset.ID{Type: t.typ, Name: t.fqdn(), Content: record.Content}.String()
+	unlock := p.lockName(t)
+	defer unlock()
 
 	// Check the name first: a CNAME may not share its name with anything,
 	// and the TTL of an existing set must not be contradicted.
@@ -541,6 +568,8 @@ func (p *Provider) patch(ctx context.Context, raw json.RawMessage, recordID stri
 	if err != nil {
 		return err
 	}
+	unlock := p.lockName(t)
+	defer unlock()
 	set, err := p.getRRSet(ctx, t)
 	if err != nil {
 		return fmt.Errorf("hetzner: update %s %s: %w", t.typ, t.fqdn(), err)
@@ -593,6 +622,8 @@ func (p *Provider) DeleteRecord(ctx context.Context, raw json.RawMessage, record
 	if err != nil {
 		return err
 	}
+	unlock := p.lockName(t)
+	defer unlock()
 	set, err := p.getRRSet(ctx, t)
 	if err != nil {
 		return fmt.Errorf("hetzner: delete %s %s: %w", t.typ, t.fqdn(), err)

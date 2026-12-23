@@ -87,6 +87,11 @@ type Info struct {
 	Permissions  []string               `json:"permissions"`
 	SetupURL     string                 `json:"setup_url,omitempty"`
 	HelpPage     string                 `json:"help_page,omitempty"`
+	// AccountFields are the config keys that name the account the tunnels
+	// live in. Tunnels created under one account cannot be reached or
+	// deleted under another, so such a field cannot change while the access
+	// carries tunnels; the token (any other field) can.
+	AccountFields []string `json:"account_fields,omitempty"`
 }
 
 // FormInfo returns info as a provider.ProviderInfo carrying only the form

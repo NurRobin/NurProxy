@@ -385,6 +385,8 @@ func main() {
 	// Opt-in MCP endpoint (off by default; 404s unless mcp_enabled=true). Mounted
 	// at the root so it lives outside the dashboard's /api/ surface.
 	mcpHandler := mcp.New(database, version)
+	// The domain tools run the REST API's tunnel check (dry-run aware).
+	mcpHandler.SetDomainChecker(srv)
 	mux.Handle("/mcp", mcpHandler)
 	mux.Handle("/mcp/", mcpHandler)
 

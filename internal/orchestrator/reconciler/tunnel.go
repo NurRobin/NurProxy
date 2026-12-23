@@ -149,7 +149,7 @@ func (r *Reconciler) removeLeftTunnels(ctx context.Context) error {
 		if aErr != nil || agent.DNSMode == models.DNSModeTunnel {
 			continue
 		}
-		if rErr := r.RemoveAgentTunnel(ctx, rows[i].AgentID); rErr != nil {
+		if rErr := r.removeLeftAgentTunnel(ctx, rows[i].AgentID); rErr != nil {
 			log.Printf("reconciler: removing the tunnel of agent %s: %v", rows[i].AgentID, rErr)
 		}
 	}
@@ -420,14 +420,44 @@ func (r *Reconciler) forgetTunnelRoutes(agentID string) {
 }
 
 // RemoveAgentTunnel deletes the agent's tunnel at the provider, then its
-// row, and tells the agent to stop its connector. It is used when the agent
-// leaves tunnel mode and before the agent is deleted. A tunnel that is
-// already gone at the provider counts as deleted. On failure the row stays
-// with status error and the error is returned.
+// row, and tells the agent to stop its connector, whatever the agent's DNS
+// mode. It is used before the agent is deleted. A tunnel that is already
+// gone at the provider counts as deleted. On failure the row stays with
+// status error and the error is returned.
 func (r *Reconciler) RemoveAgentTunnel(ctx context.Context, agentID string) error {
 	lk := r.agentTunnelLock(agentID)
 	lk.Lock()
 	defer lk.Unlock()
+	return r.removeAgentTunnelLocked(ctx, agentID, false)
+}
+
+// removeLeftAgentTunnel is RemoveAgentTunnel for an agent that left tunnel
+// mode. Under the tunnel lock it reads the agent again and keeps the tunnel
+// when the agent is a tunnel edge once more: a re-entry with the same tunnel
+// access keeps the row, and deleting it then would leave a tunnel edge
+// without a tunnel that no pass creates again. A re-entry while the tunnel
+// is being deleted at the provider (it does not take the lock) is caught
+// when the row is released: the row is then reset to pending, and the next
+// tunnel pass creates a new tunnel.
+func (r *Reconciler) removeLeftAgentTunnel(ctx context.Context, agentID string) error {
+	lk := r.agentTunnelLock(agentID)
+	lk.Lock()
+	defer lk.Unlock()
+	agent, err := r.db.GetAgent(agentID)
+	if err != nil {
+		return err
+	}
+	if agent.DNSMode == models.DNSModeTunnel {
+		return nil
+	}
+	return r.removeAgentTunnelLocked(ctx, agentID, true)
+}
+
+// removeAgentTunnelLocked does the work of RemoveAgentTunnel. Callers hold
+// the agent's tunnel lock. With left set the row is released
+// (db.ReleaseAgentTunnel) instead of deleted, so an agent that became a
+// tunnel edge again meanwhile keeps a row to get a new tunnel from.
+func (r *Reconciler) removeAgentTunnelLocked(ctx context.Context, agentID string, left bool) error {
 	row, err := r.db.GetAgentTunnel(agentID)
 	if errors.Is(err, db.ErrAgentTunnelNotFound) {
 		return nil
@@ -456,7 +486,15 @@ func (r *Reconciler) RemoveAgentTunnel(ctx context.Context, agentID string) erro
 		}
 		r.audit("agent", agentID, "tunnel_deleted", fmt.Sprintf("tunnel %s deleted at %s; its connector token no longer works", row.ExternalID, ta.access.Name))
 	}
-	if err := r.db.DeleteAgentTunnel(agentID); err != nil && !errors.Is(err, db.ErrAgentTunnelNotFound) {
+	if left {
+		kept, err := r.db.ReleaseAgentTunnel(agentID)
+		if err != nil && !errors.Is(err, db.ErrAgentTunnelNotFound) {
+			return err
+		}
+		if kept {
+			r.audit("agent", agentID, "tunnel_reset", "the agent became a tunnel edge again while its tunnel was deleted; a new tunnel is created")
+		}
+	} else if err := r.db.DeleteAgentTunnel(agentID); err != nil && !errors.Is(err, db.ErrAgentTunnelNotFound) {
 		return err
 	}
 	r.forgetTunnelRoutes(agentID)
@@ -488,7 +526,7 @@ func (r *Reconciler) TunnelModeLeft(agentID string) {
 	defer cancel()
 	r.reconcileAgentDNSByID(ctx, agentID)
 	r.reconcileAgentDomainsDNS(ctx, agentID)
-	if err := r.RemoveAgentTunnel(ctx, agentID); err != nil {
+	if err := r.removeLeftAgentTunnel(ctx, agentID); err != nil {
 		log.Printf("reconciler: removing the tunnel of agent %s, retrying next cycle: %v", agentID, err)
 	}
 	if err := r.PushAgentRoutes(agentID); err != nil {
@@ -547,6 +585,13 @@ func (r *Reconciler) tunnelDNSTarget(t *dnsTarget) (tunnelDNS, error) {
 	agent := t.agent
 	if agent.DNSMode != models.DNSModeTunnel {
 		return tunnelDNS{}, nil
+	}
+	// The routes leave such a domain out (tunnelRoutes); a CNAME on the
+	// tunnel would send its visitors to a hostname the tunnel does not serve.
+	if t.dom != nil {
+		if code, reason := TunnelRouteRefusal(t.dom); code != "" {
+			return tunnelDNS{}, fmt.Errorf("the tunnel of agent %s does not route this domain (%s): %s", agent.Name, code, reason)
+		}
 	}
 	row, err := r.db.GetAgentTunnel(agent.ID)
 	if err != nil {
