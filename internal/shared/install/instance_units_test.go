@@ -415,7 +415,7 @@ func TestAgentPostinstallSecuresInstanceRoots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantChown := "root " + filepath.Join(base, "grp") + "\nroot " + filepath.Join(base, "open") + "\nroot " + filepath.Join(base, "work") + "\n"
+	wantChown := "-h root " + filepath.Join(base, "grp") + "\n-h root " + filepath.Join(base, "open") + "\n-h root " + filepath.Join(base, "work") + "\n"
 	if string(chowned) != wantChown {
 		t.Errorf("chown calls:\n%s\nwant:\n%s", chowned, wantChown)
 	}
@@ -463,5 +463,68 @@ func TestAgentPreremoveDisablesInstanceUnits(t *testing.T) {
 		if code != 0 || len(calls) != 0 {
 			t.Errorf("preremove %s must leave units alone: exit %d, calls %v\n%s", arg, code, calls, out)
 		}
+	}
+}
+
+// Old layouts let the agent user own /var/lib/nurproxy-agent. A link it left
+// there must stop the upgrade before root changes anything behind it.
+func TestAgentPostinstallRefusesLinkedDirectories(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh on PATH")
+	}
+	defs := shellFunctions(t, "postinstall-agent.sh", "refuse_linked_dirs", "secure_instance_roots")
+	run := func(snippet, dir string) (string, error) {
+		out, err := exec.Command(sh, "-ec", defs+snippet, "postinst", dir).CombinedOutput()
+		return string(out), err
+	}
+	names := []string{"state", "helper", "helper-staging", "certs", "auth", "errorpages", "instances"}
+
+	clean := t.TempDir()
+	if out, err := run(`refuse_linked_dirs "$1"`, clean); err != nil {
+		t.Fatalf("empty directory refused: %v\n%s", err, out)
+	}
+	for _, name := range names {
+		if err := os.Mkdir(filepath.Join(clean, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := run(`refuse_linked_dirs "$1"`, clean); err != nil {
+		t.Fatalf("real directories refused: %v\n%s", err, out)
+	}
+
+	for _, name := range names {
+		for kind, plant := range map[string]func(path string) error{
+			"link":          func(path string) error { return os.Symlink(t.TempDir(), path) },
+			"dangling link": func(path string) error { return os.Symlink("/nonexistent/target", path) },
+			"file":          func(path string) error { return os.WriteFile(path, nil, 0o644) },
+		} {
+			dir := t.TempDir()
+			if err := plant(filepath.Join(dir, name)); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := run(`refuse_linked_dirs "$1"`, dir); err == nil || !strings.Contains(out, filepath.Join(dir, name)) {
+				t.Errorf("%s as %s: err = %v, output %q; want a refusal naming it", name, kind, err, out)
+			}
+		}
+	}
+
+	link := filepath.Join(t.TempDir(), "instances")
+	if err := os.Symlink(clean, link); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run(`secure_instance_roots "$1"`, link); err == nil {
+		t.Errorf("secure_instance_roots followed a link: %s", out)
+	}
+
+	script, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", "packaging", "postinstall-agent.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owned := strings.Index(string(script), "\ninstall -d -o root -g root -m 0755 /var/lib/nurproxy-agent\n")
+	check := strings.Index(string(script), "\nrefuse_linked_dirs /var/lib/nurproxy-agent\n")
+	stop := strings.Index(string(script), "\n  stop_agent_units\n")
+	if owned < 0 || check < owned || stop < check {
+		t.Errorf("order in postinstall: own=%d check=%d stop=%d, want own < check < stop", owned, check, stop)
 	}
 }

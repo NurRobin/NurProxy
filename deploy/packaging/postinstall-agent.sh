@@ -49,6 +49,20 @@ stop_agent_units() {
   done
 }
 
+# refuse_linked_dirs DIR fails when one of the directories this script creates
+# or chowns directly in DIR is a symlink or not a directory. Old layouts let the
+# agent user own DIR, so it could have planted a link that makes root change
+# owner and mode of its target. DIR must be writable only by root by now.
+refuse_linked_dirs() {
+  for name in state helper helper-staging certs auth errorpages instances; do
+    path="$1/$name"
+    if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
+      echo "NurProxy refuses $path: it must be a real directory (use a bind mount to move it elsewhere)" >&2
+      return 1
+    fi
+  done
+}
+
 # secure_instance_roots DIR makes every instance directory directly in DIR
 # (/var/lib/nurproxy-agent/instances) owned by root and writable only by root.
 # The group stays: an operator may give the instance's group traverse rights
@@ -58,6 +72,10 @@ stop_agent_units() {
 # state/ directory below. Entries that are not real directories are reported
 # and left alone; the root helper refuses such an instance.
 secure_instance_roots() {
+  if [ -L "$1" ] || [ ! -d "$1" ]; then
+    echo "NurProxy refuses $1: it must be a real directory" >&2
+    return 1
+  fi
   for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
     if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
       continue
@@ -66,7 +84,7 @@ secure_instance_roots() {
       echo "NurProxy leaves non-directory instance entry alone: $entry" >&2
       continue
     fi
-    chown root "$entry"
+    chown -h root "$entry"
     chmod go-w "$entry"
   done
 }
@@ -101,6 +119,12 @@ refresh_and_start_units() {
 agent_binary=/usr/bin/nurproxy-agent
 agent_was_active=0
 units_failed=0
+
+# Checked before any unit is stopped, so a refused upgrade leaves the agent
+# running. Root takes the directory first; after that nobody can swap entries.
+install -d -o root -g root -m 0755 /var/lib/nurproxy-agent
+refuse_linked_dirs /var/lib/nurproxy-agent
+
 if command -v systemctl >/dev/null 2>&1; then
   stop_agent_units
 fi
@@ -142,7 +166,6 @@ disable_legacy_dropin /etc/systemd/system/nurproxy-agent.service.d/10-cap-chown.
 disable_legacy_dropin /etc/systemd/system/nurproxy-agent.service.d/10-nurproxy-writepaths.conf 50aaeffd8375da927c66d2e9d22af9e5ee834ffb12b18f8db6125d27da4437de
 disable_legacy_dropin /etc/systemd/system/nurproxy-agent.service.d/20-nurproxy-caps.conf c39e4fa9d6b5f78b4a6e33d616e72acb9b4c8299377ad7f36f40a81359edc87a
 
-install -d -o root -g root -m 0755 /var/lib/nurproxy-agent
 install -d -o nurproxy -g nurproxy -m 0700 /var/lib/nurproxy-agent/state
 
 for entry in /var/lib/nurproxy-agent/* /var/lib/nurproxy-agent/.[!.]* /var/lib/nurproxy-agent/..?*; do
