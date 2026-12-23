@@ -138,22 +138,26 @@ var AgentCapabilities = []string{"CAP_NET_BIND_SERVICE"}
 // Service describes a NurProxy service to install. The same descriptor is
 // consumed by every Manager; fields without meaning on a given OS are ignored.
 type Service struct {
-	Name         string            // unit base name, e.g. "nurproxy" -> nurproxy.service
-	Description  string            // human-readable description
-	BinaryPath   string            // absolute path to the executable
-	Args         []string          // extra ExecStart arguments
-	User         string            // service user (e.g. "root")
-	Group        string            // optional primary service group (systemd)
-	DataDir      string            // data directory (made ReadWritePaths)
-	WritePaths   []string          // extra ReadWritePaths to punch through ProtectSystem=strict (e.g. proxy config/log/cache trees); prefix an entry with "-" to ignore it when absent
-	AfterUnits   []string          // additional systemd ordering dependencies
-	WantsUnits   []string          // additional weak systemd dependencies
-	EnvFile      string            // optional EnvironmentFile path (systemd)
-	Env          map[string]string // environment variables for the service
-	ConfigFile   string            // optional extra config file to write (e.g. agent.yaml)
-	ConfigData   string            // contents of ConfigFile
-	Capabilities []string          // ambient capabilities, e.g. CAP_NET_BIND_SERVICE (systemd-only)
-	PrivateData  bool              // owner-only data dir (orchestrator); agent defaults retain service-user layout
+	Name        string            // unit base name, e.g. "nurproxy" -> nurproxy.service
+	Description string            // human-readable description
+	BinaryPath  string            // absolute path to the executable
+	Args        []string          // extra ExecStart arguments
+	User        string            // service user (e.g. "root")
+	Group       string            // optional primary service group (systemd)
+	DataDir     string            // data directory (made ReadWritePaths)
+	WritePaths  []string          // extra ReadWritePaths to punch through ProtectSystem=strict (e.g. proxy config/log/cache trees); prefix an entry with "-" to ignore it when absent
+	AfterUnits  []string          // additional systemd ordering dependencies
+	WantsUnits  []string          // additional weak systemd dependencies
+	EnvFile     string            // optional EnvironmentFile path (systemd)
+	Env         map[string]string // environment variables for the service
+	// UnitEnvironment are Environment= assignments written into the systemd
+	// unit itself (not the EnvironmentFile), e.g. "NP_INSTANCE=%i" in a
+	// template unit. Other service managers ignore them.
+	UnitEnvironment []string
+	ConfigFile      string   // optional extra config file to write (e.g. agent.yaml)
+	ConfigData      string   // contents of ConfigFile
+	Capabilities    []string // ambient capabilities, e.g. CAP_NET_BIND_SERVICE (systemd-only)
+	PrivateData     bool     // owner-only data dir (orchestrator); agent defaults retain service-user layout
 }
 
 // fprintf writes progress to the caller's writer; output errors are non-fatal.
@@ -205,6 +209,9 @@ func RenderUnit(s Service) string {
 	}
 	if s.EnvFile != "" {
 		w("EnvironmentFile=%s\n", s.EnvFile)
+	}
+	for _, assignment := range s.UnitEnvironment {
+		w("Environment=%s\n", assignment)
 	}
 	execStart := s.BinaryPath
 	if len(s.Args) > 0 {

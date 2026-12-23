@@ -92,13 +92,16 @@ func TestAgentPostinstallCreatesUnprivilegedBoundaryBeforeRestart(t *testing.T) 
 		t.Fatal(err)
 	}
 	script := string(payload)
+	// The systemctl calls live in shell functions defined at the top
+	// (instance_units_test.go runs them); the main flow calls them in order.
 	ordered := []string{
+		"\n  stop_agent_units\nfi\n",
 		"useradd --system",
 		"disable_legacy_dropin /etc/systemd/system/nurproxy-agent.service.d/10-cap-chown.conf 71c1b1e52be6db3695cae1bdd93d4099b5f6ef47ef8334e4d1b333729ff2e9e7",
 		"install -d -o root -g nurproxy -m 0770 /var/lib/nurproxy-agent/helper-staging",
 		"install -d -o root -g root -m 0700 /var/lib/nurproxy-agent/helper",
-		"systemctl enable --now nurproxy-agent-helper.socket",
-		"systemctl start nurproxy-agent.service",
+		"install -d -o root -g root -m 0755 /var/lib/nurproxy-agent/instances\nsecure_instance_roots /var/lib/nurproxy-agent/instances\n",
+		"\n  refresh_and_start_units\nfi\n",
 	}
 	last := -1
 	for _, needle := range ordered {

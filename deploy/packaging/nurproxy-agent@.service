@@ -1,0 +1,28 @@
+[Unit]
+Description=NurProxy agent (instance %i)
+After=network-online.target nurproxy-agent-helper@%i.socket
+Wants=network-online.target nurproxy-agent-helper@%i.socket
+
+[Service]
+Type=simple
+User=nurproxy-%i
+Group=nurproxy-%i
+EnvironmentFile=/etc/nurproxy-agent/instances/%i/agent.env
+Environment=NP_INSTANCE=%i
+ExecStart=/usr/bin/nurproxy-agent --instance %i --data-dir /var/lib/nurproxy-agent/instances/%i/state
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ReadWritePaths=/var/lib/nurproxy-agent/instances/%i/state
+ReadWritePaths=-/var/lib/nurproxy-agent/instances/%i/helper-staging
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
