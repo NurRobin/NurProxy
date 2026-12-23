@@ -315,3 +315,58 @@ func TestInstallShMissingAssetReports404(t *testing.T) {
 		t.Errorf("stderr lacks the proxy hint:\n%s", run.stderr)
 	}
 }
+
+func TestInstallShLatestFollowsRenamedRepo(t *testing.T) {
+	// A renamed repository answers its old /releases/latest with a redirect to
+	// the new name's /releases/latest, which then points at the tag.
+	run := runInstallSh(t, []curlRoute{
+		{url: "https://github.com/o/r/releases/latest", code: 301, redirect: "https://github.com/n/r/releases/latest"},
+		{url: "https://github.com/n/r/releases/latest", code: 302, redirect: "https://github.com/n/r/releases/tag/v2.0.0"},
+	}, nil, `resolve_release; echo "TAG=$TAG"`)
+	if run.err != nil {
+		t.Fatalf("resolve failed: %v\n%s%s", run.err, run.stdout, run.stderr)
+	}
+	if !strings.Contains(run.stdout, "TAG=v2.0.0") {
+		t.Errorf("stdout lacks TAG=v2.0.0:\n%s", run.stdout)
+	}
+	noGitHubAPI(t, run.urls)
+}
+
+func TestInstallShLatestRedirectLoopFails(t *testing.T) {
+	run := runInstallSh(t, []curlRoute{
+		{url: "https://github.com/o/r/releases/latest", code: 301, redirect: "https://github.com/o/r/releases/latest"},
+	}, nil, `resolve_release; echo "TAG=$TAG"`)
+	if run.err == nil {
+		t.Fatalf("resolve succeeded on a redirect loop:\n%s", run.stdout)
+	}
+	if !strings.Contains(run.stderr, "could not determine the latest release of o/r") {
+		t.Errorf("stderr lacks the reason:\n%s", run.stderr)
+	}
+	if len(run.urls) > 6 {
+		t.Errorf("followed %d redirects, want a bounded number", len(run.urls))
+	}
+}
+
+func TestInstallShMissingChecksumsExplained(t *testing.T) {
+	sha := "sha256sum"
+	if _, err := exec.LookPath(sha); err != nil {
+		sha = "shasum -a 256"
+	}
+	const asset = "nurproxy_1.2.3_linux_amd64.tar.gz"
+	archive, _ := releaseFixture(t, "nurproxy", asset)
+	base := "https://github.com/o/r/releases/download/v1.2.3/"
+	run := runInstallSh(t, []curlRoute{
+		{url: base + asset, code: 200, body: archive},
+	}, map[string]string{"VERSION": "1.2.3", "INSTALL_DIR": t.TempDir(), "SHA256": sha},
+		`os=linux; arch=amd64; SUDO=""; resolve_release; install_binary nurproxy; echo installed`)
+	if run.err == nil {
+		t.Fatalf("install succeeded without checksums.txt:\n%s", run.stdout)
+	}
+	want := base + "checksums.txt answered HTTP 404 (release v1.2.3 publishes no checksums.txt"
+	if !strings.Contains(run.stderr, want) {
+		t.Errorf("stderr lacks %q:\n%s", want, run.stderr)
+	}
+	if strings.Contains(run.stderr, "wrong --version") {
+		t.Errorf("stderr blames --version for a missing checksums.txt:\n%s", run.stderr)
+	}
+}

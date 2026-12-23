@@ -124,6 +124,7 @@ trap 'rm -rf "$tmp"' EXIT
 # fetch <url> <outfile> [curl-options] — runs curl and, when it fails, says
 # why in plain words (DNS, connection, timeout, TLS, HTTP status) and exits.
 # On success FETCH_REDIRECT holds the Location of an unfollowed redirect.
+# FETCH_NOT_FOUND, when set, replaces the explanation given for an HTTP 404.
 fetch() {
   f_url="$1"; f_out="$2"; shift 2
   f_rc=0
@@ -141,7 +142,7 @@ fetch() {
     35|51|58|60) f_why="TLS handshake or certificate check with ${f_host} failed (curl exit ${f_rc}); a TLS-intercepting proxy or missing CA certificates?" ;;
     22) f_why="${f_url} answered HTTP ${f_code}"
         if [ "$f_code" = "404" ]; then
-          f_why="${f_why} (not found: wrong --version or --repo, or no asset for this platform?)"
+          f_why="${f_why} (${FETCH_NOT_FOUND:-not found: wrong --version or --repo, or no asset for this platform?})"
         fi ;;
     *)  f_why="request to ${f_url} failed (curl exit ${f_rc})" ;;
   esac
@@ -174,6 +175,16 @@ resolve_release() {
     info "looking up the latest release of ${REPO}"
     # github.com answers /releases/latest with a redirect to /releases/tag/<tag>.
     fetch "https://github.com/${REPO}/releases/latest" /dev/null -I
+    # A renamed or transferred repository first redirects to the new
+    # name's /releases/latest; follow a few such hops before parsing.
+    hops=0
+    while [ "$hops" -lt 5 ]; do
+      case "$FETCH_REDIRECT" in
+        https://github.com/*/releases/latest) fetch "$FETCH_REDIRECT" /dev/null -I ;;
+        *) break ;;
+      esac
+      hops=$((hops + 1))
+    done
     case "$FETCH_REDIRECT" in
       */releases/tag/?*) TAG="${FETCH_REDIRECT##*/releases/tag/}" ;;
       *) err "could not determine the latest release of ${REPO} (no release published yet?)" ;;
@@ -189,7 +200,9 @@ resolve_release() {
 # fetch_checksums — downloads the release's checksums.txt into $tmp (once).
 fetch_checksums() {
   [ -f "${tmp}/checksums.txt" ] && return 0
+  FETCH_NOT_FOUND="release ${TAG} publishes no checksums.txt — cannot verify downloads; incomplete or still-uploading release?"
   fetch "${RELEASE_URL}/checksums.txt" "${tmp}/checksums.txt" -L
+  FETCH_NOT_FOUND=""
 }
 
 # verify_checksum <asset-filename> — checks the downloaded asset in $tmp against
