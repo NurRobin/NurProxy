@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/NurRobin/NurProxy/internal/agent/instance"
@@ -95,9 +97,35 @@ type dirLock struct {
 	key string
 	// dir is the resolved config dir, for messages.
 	dir string
-	// foreignOwner names the lock file's owner when that is not this
-	// process's user ("" otherwise): another user created the file first.
-	foreignOwner string
+	// ownerUID is the uid that owns the lock file (-1 when unknown), owner
+	// names it for messages: a uid other than this agent's means another user
+	// created the file first.
+	ownerUID int
+	owner    string
+}
+
+// currentUID is this agent's effective uid. Tests replace it to see a lock
+// file of their own as one created by another user.
+var currentUID = os.Geteuid
+
+// lookupUID resolves a user name to its uid. Tests replace it.
+var lookupUID = func(name string) (int, error) {
+	u, err := user.Lookup(name)
+	if err != nil {
+		return -1, err
+	}
+	return strconv.Atoi(u.Uid)
+}
+
+// foreignLockOwner reports whether l's file was created by a user that is
+// neither this agent nor instance name's own user (nurproxy or
+// nurproxy-NAME), on a dir that belongs to name.
+func foreignLockOwner(l *dirLock, name string) bool {
+	if l == nil || l.ownerUID < 0 || l.ownerUID == currentUID() {
+		return false
+	}
+	uid, err := lookupUID(instanceUser(name))
+	return err != nil || uid != l.ownerUID
 }
 
 func (l *dirLock) release() {

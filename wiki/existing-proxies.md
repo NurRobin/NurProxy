@@ -91,6 +91,12 @@ sudo chgrp nurproxy /etc/nginx/sites-available /etc/nginx/sites-enabled
 sudo chmod g+ws /etc/nginx/sites-available /etc/nginx/sites-enabled
 ```
 
+This is the default agent's group. A named agent instance gets its own group
+`nurproxy-<name>` on its own include directory instead; never add an instance
+user to `nurproxy`, which also opens the default agent's root helper socket
+and `agent.env`. `nurproxy-agent apply` prints the right group for the
+instance it runs as.
+
 The agent only ever writes its own `nurproxy-*.conf` files (plus the matching
 `sites-enabled` symlink on Debian). It never rewrites your hand-written vhosts
 without an explicit **Accept** in the drift-review flow.

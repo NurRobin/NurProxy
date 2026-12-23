@@ -94,9 +94,9 @@ func acquireDirLock(lockDir, configDir string) (*dirLock, error) {
 		}
 		return nil, fmt.Errorf("lock %s: %w", path, err)
 	}
-	l := &dirLock{f: f, key: key, dir: resolved}
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Geteuid() {
-		l.foreignOwner = owner
+	l := &dirLock{f: f, key: key, dir: resolved, ownerUID: -1, owner: owner}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		l.ownerUID = int(st.Uid)
 	}
 	return l, nil
 }

@@ -880,9 +880,10 @@ func (h *Holder) lockConfigDir(lockDir, dir string) (lock *dirLock, note, warnin
 		return nil, "", "", nil
 	}
 	if h.dirLock != nil && h.dirLock.key == key {
-		return h.dirLock, "", "", nil
+		lock = h.dirLock
+	} else {
+		lock, err = acquireDirLock(lockDir, dir)
 	}
-	lock, err = acquireDirLock(lockDir, dir)
 	switch {
 	case errors.Is(err, errDirLockUnavailable):
 		log.Printf("WARNING: reconfigure: %v — cannot guard %s against a second agent on this host", err, dir)
@@ -894,9 +895,9 @@ func (h *Holder) lockConfigDir(lockDir, dir string) (lock *dirLock, note, warnin
 		return nil, " (warning: " + warning + ")", warning, nil
 	case err != nil:
 		return nil, "", "", err
-	case fixed && lock.foreignOwner != "":
-		warning = fmt.Sprintf("the lock file for %s in %s was created by %s, not by %s that owns this dir — another process may be trying to block it",
-			resolved, lockDir, lock.foreignOwner, describeInstance(owner))
+	case fixed && foreignLockOwner(lock, owner):
+		warning = fmt.Sprintf("config dir lock taken by someone else: the lock file for %s in %s was created by %s, not by %s that owns this dir — another process may be trying to block it",
+			resolved, lockDir, lock.owner, describeInstance(owner))
 		log.Printf("WARNING: reconfigure: %s", warning)
 		return lock, " (warning: " + warning + ")", warning, nil
 	}

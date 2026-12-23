@@ -48,6 +48,11 @@ sudo chmod g+s    /etc/nginx/conf.d
 Apache is the same idea on `/etc/apache2/sites-available` +
 `/etc/apache2/sites-enabled` (Debian) or `/etc/httpd/conf.d` (RHEL).
 
+These examples are for the default agent. A named agent instance uses its own
+group `nurproxy-<name>` on its own include directory; never put an instance
+user into the group `nurproxy`, which also opens the default agent's root
+helper socket and `agent.env`.
+
 ## 2. Reload access — a narrowly-scoped sudoers entry
 
 The only privileged action is reloading the service. Grant a `NOPASSWD` sudoers

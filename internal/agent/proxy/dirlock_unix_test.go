@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -397,5 +398,123 @@ func TestDirLockUnreadableLockFileDoesNotBlockEntitledDefaultAgent(t *testing.T)
 	res := switchExisting(d, filepath.Join(etc, "nginx"), def)
 	if !res.OK || d.Mode() != "existing" || !strings.Contains(res.Message, "taken by someone else") {
 		t.Fatalf("default agent must start on its own layout despite an unreadable lock: %+v", res)
+	}
+}
+
+// A free lock file on an instance's own dir that another user created (any
+// member of nurproxy-locks can create it first) is reported as a foreign
+// lock, and keeps being reported on every later reconfigure of that dir. A
+// file the instance's own user created is not, and on a freely chosen dir
+// only flock decides.
+func TestDirLockForeignCreatedLockFileWarnsEntitledInstance(t *testing.T) {
+	etc := instanceLayout(t)
+	lockDir := t.TempDir()
+	dwlDir := filepath.Join(etc, "nginx/nurproxy-dwl/conf.d")
+	me := os.Geteuid()
+	if err := os.WriteFile(lockFileFor(t, lockDir, dwlDir), nil, 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	// The file's owner (me) is neither this agent nor nurproxy-dwl.
+	proxy.SetLockUsersForTest(t, me+1, map[string]int{"nurproxy-dwl": me + 1})
+	named, hs := namedDeps(lockDir, dwlDir)
+	n := proxy.NewHolder(seedBackend{}, "built-in").WithInstance("dwl")
+	for i := 0; i < 2; i++ {
+		res := switchExisting(n, dwlDir, named)
+		if !res.OK || n.Mode() != "existing" {
+			t.Fatalf("reconfigure %d: entitled instance must start: %+v", i, res)
+		}
+		if !strings.Contains(res.Message, "created by") || !strings.Contains(res.Message, "taken by someone else") {
+			t.Fatalf("reconfigure %d: result should report the foreign lock file: %q", i, res.Message)
+		}
+		if msg, _, _ := hs.snapshot(); !strings.Contains(msg, "taken by someone else") {
+			t.Fatalf("reconfigure %d: health should show the foreign lock file: %q", i, msg)
+		}
+	}
+
+	// nurproxy-dwl itself created the file (the agent may run as another
+	// uid, e.g. root on an install.sh host): nothing to report.
+	proxy.SetLockUsersForTest(t, me+1, map[string]int{"nurproxy-dwl": me})
+	named, hs = namedDeps(lockDir, dwlDir)
+	n2 := proxy.NewHolder(seedBackend{}, "built-in").WithInstance("dwl")
+	n.Reconfigure(context.Background(), proxy.ReconfigureRequest{Mode: "built-in"}, named)
+	res := switchExisting(n2, dwlDir, named)
+	if !res.OK || strings.Contains(res.Message, "warning") {
+		t.Fatalf("lock file of the instance's own user must not warn: %+v", res)
+	}
+	if msg, _, _ := hs.snapshot(); msg != "" {
+		t.Fatalf("health = %q, want none", msg)
+	}
+
+	// A freely chosen dir has no rightful owner: a free lock file is just used.
+	free := nginxLayoutTempDir(t)
+	if err := os.WriteFile(lockFileFor(t, lockDir, filepath.Join(free, "sites-available")), nil, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	deps, _ := lockDeps(lockDir)
+	if res := switchExisting(proxy.NewHolder(seedBackend{}, "built-in"), free, deps); !res.OK || strings.Contains(res.Message, "warning") {
+		t.Fatalf("free lock file on a freely chosen dir: %+v", res)
+	}
+}
+
+// The lock file is checked with fstat to be a regular file: a FIFO or a
+// directory planted under its name refuses a freely chosen dir and only
+// warns the rightful owner of an instance dir.
+func TestDirLockNonRegularLockFile(t *testing.T) {
+	plant := map[string]func(path string) error{
+		"fifo": func(path string) error { return syscall.Mkfifo(path, 0o640) },
+		"dir":  func(path string) error { return os.Mkdir(path, 0o750) },
+	}
+	for kind, mk := range plant {
+		t.Run(kind, func(t *testing.T) {
+			lockDir, root := t.TempDir(), nginxLayoutTempDir(t)
+			if err := mk(lockFileFor(t, lockDir, filepath.Join(root, "sites-available"))); err != nil {
+				t.Fatal(err)
+			}
+			deps, _ := lockDeps(lockDir)
+			h := proxy.NewHolder(seedBackend{}, "built-in")
+			res := switchExisting(h, root, deps)
+			if res.OK || !strings.Contains(res.Message, "not a regular file") || h.Mode() != "built-in" {
+				t.Fatalf("%s as lock file must refuse a free dir: %+v", kind, res)
+			}
+
+			etc := instanceLayout(t)
+			dwlDir := filepath.Join(etc, "nginx/nurproxy-dwl/conf.d")
+			if err := mk(lockFileFor(t, lockDir, dwlDir)); err != nil {
+				t.Fatal(err)
+			}
+			named, _ := namedDeps(lockDir, dwlDir)
+			n := proxy.NewHolder(seedBackend{}, "built-in").WithInstance("dwl")
+			res = switchExisting(n, dwlDir, named)
+			if !res.OK || !strings.Contains(res.Message, "not a regular file") || !strings.Contains(res.Message, "taken by someone else") {
+				t.Fatalf("%s as lock file must only warn the rightful instance: %+v", kind, res)
+			}
+		})
+	}
+}
+
+// A lock dir this agent may not even stat (no search right on its parent)
+// is no lock dir: the switch goes ahead with a warning.
+func TestDirLockStatDeniedLockDirOnlyWarns(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the parent's mode")
+	}
+	parent := t.TempDir()
+	lockDir := filepath.Join(parent, "locks")
+	if err := os.Mkdir(lockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+	deps, hs := lockDeps(lockDir)
+	h := proxy.NewHolder(seedBackend{}, "built-in")
+	res := switchExisting(h, nginxLayoutTempDir(t), deps)
+	if !res.OK || h.Mode() != "existing" || !strings.Contains(res.Message, "warning") || !strings.Contains(res.Message, "nurproxy-locks") {
+		t.Fatalf("lock dir that cannot be stat'ed should warn, not refuse: %+v (mode %s)", res, h.Mode())
+	}
+	if msg, _, _ := hs.snapshot(); strings.Contains(msg, "rejected") {
+		t.Fatalf("health = %q", msg)
 	}
 }
