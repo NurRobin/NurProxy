@@ -33,12 +33,15 @@
 #                     used for every download and handed to `<binary> install
 #                     --proxy`, which writes HTTPS_PROXY, HTTP_PROXY and
 #                     NO_PROXY=localhost,127.0.0.1,::1 into the service's
-#                     environment (systemd units)
+#                     environment (systemd units). A URL with a password is
+#                     visible in the process list while this script runs; set
+#                     NP_PROXY in the environment instead.
 #   --no-service      install the binary only, skip service registration
 #   --component <c>   deprecated alias for the positional component
 #   -h, --help        show this help
 #
-# Env overrides: REPO, VERSION, CHANNEL, INSTALL_DIR. A HTTPS_PROXY already in
+# Env overrides: REPO, VERSION, CHANNEL, INSTALL_DIR, NP_PROXY (same as
+# --proxy, which wins when both are given). A HTTPS_PROXY already in
 # the environment is used by curl for the downloads only; pass --proxy to also
 # configure the installed service.
 
@@ -50,7 +53,7 @@ CHANNEL="${CHANNEL:-stable}"
 INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 COMPONENT=""
 NO_SERVICE=0
-PROXY=""
+PROXY="${NP_PROXY:-}"
 
 # PASS holds passthrough service-flags, one per line, so values may contain spaces.
 PASS=""
@@ -89,8 +92,10 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$COMPONENT" ] || COMPONENT="both"
-# The service install gets --proxy too, so the daemon uses the same proxy.
-if [ -n "$PROXY" ]; then append_pass "--proxy"; append_pass "$PROXY"; fi
+# The service install gets --proxy too, so the daemon uses the same proxy. The
+# URL may hold a password: "-" makes the binary read it from stdin, see
+# run_service_install.
+if [ -n "$PROXY" ]; then append_pass "--proxy"; append_pass "-"; fi
 if [ "$COMPONENT" = "binary" ]; then COMPONENT="both"; NO_SERVICE=1; fi
 case "$COMPONENT" in
   orchestrator|agent|both) : ;;
@@ -136,12 +141,14 @@ trap 'rm -rf "$tmp"' EXIT
 # why in plain words (DNS, connection, timeout, TLS, HTTP status) and exits.
 # On success FETCH_REDIRECT holds the Location of an unfollowed redirect.
 # FETCH_NOT_FOUND, when set, replaces the explanation given for an HTTP 404.
-# PROXY, when set (--proxy), is handed to curl with -x.
+# PROXY, when set (--proxy), is handed to curl in the environment, not with -x:
+# it may hold a password, and arguments show up in the process list.
 fetch() {
   f_url="$1"; f_out="$2"; shift 2
-  if [ -n "${PROXY:-}" ]; then set -- -x "$PROXY" "$@"; fi
   f_rc=0
-  f_meta="$(curl -fs --connect-timeout 30 -w '%{http_code} %{redirect_url}' -o "$f_out" "$@" "$f_url")" || f_rc=$?
+  # shellcheck disable=SC2030 # meant for this one curl call only
+  f_meta="$(if [ -n "${PROXY:-}" ]; then export https_proxy="$PROXY" http_proxy="$PROXY"; fi
+    curl -fs --connect-timeout 30 -w '%{http_code} %{redirect_url}' -o "$f_out" "$@" "$f_url")" || f_rc=$?
   f_code="${f_meta%% *}"
   FETCH_REDIRECT=""
   case "$f_meta" in *" "*) FETCH_REDIRECT="${f_meta#* }" ;; esac
@@ -160,6 +167,7 @@ fetch() {
     *)  f_why="request to ${f_url} failed (curl exit ${f_rc})" ;;
   esac
   echo "error: ${f_why}" >&2
+  # shellcheck disable=SC2031 # the caller's own variable
   if [ -n "${PROXY:-}" ]; then
     echo "hint: --proxy is set; check that the proxy is reachable and allows ${f_host}" >&2
   elif [ -n "${HTTPS_PROXY:-}${https_proxy:-}" ]; then
@@ -261,7 +269,11 @@ run_service_install() {
   # shellcheck disable=SC2086
   set -- $PASS
   IFS="$oldifs"
-  $RUNROOT "$bin" install "$@"
+  if [ -n "$PROXY" ]; then
+    printf '%s\n' "$PROXY" | $RUNROOT "$bin" install "$@"
+  else
+    $RUNROOT "$bin" install "$@"
+  fi
 }
 
 # print_next_steps — the closing hint when no service was registered. With

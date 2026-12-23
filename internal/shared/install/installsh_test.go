@@ -17,16 +17,17 @@ import (
 // curlStub stands in for curl: it looks the URL up in $STUB_ROUTES
 // ("<url> <exit> <http_code> <redirect|-> <body|->" per line), copies the body
 // to -o, answers -w with the code and redirect like curl does, logs the URL to
-// $STUB_LOG, logs a -x proxy to $STUB_LOG.proxy and exits with the routed
-// code. Unknown URLs get HTTP 404 (exit 22).
+// $STUB_LOG, all arguments to $STUB_LOG.args and the https_proxy variable to
+// $STUB_LOG.proxy, and exits with the routed code. Unknown URLs get HTTP 404 (exit 22).
 const curlStub = `#!/bin/sh
 out=""; fmt=""; url=""
+echo "$*" >> "$STUB_LOG.args"
+[ -z "${https_proxy:-}" ] || echo "$https_proxy" >> "$STUB_LOG.proxy"
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
     -w) fmt="$2"; shift 2 ;;
     --connect-timeout) shift 2 ;;
-    -x) echo "$2" >> "$STUB_LOG.proxy"; shift 2 ;;
     -*) shift ;;
     *) url="$1"; shift ;;
   esac
@@ -53,7 +54,8 @@ type curlRoute struct {
 type installShRun struct {
 	stdout, stderr string
 	urls           []string
-	proxies        []string // the -x value of each curl call that had one
+	proxies        []string // https_proxy of each curl call that had one
+	args           string   // all curl command lines
 	err            error
 }
 
@@ -122,6 +124,9 @@ info() { echo "==> $*"; }
 	}
 	if log, err := os.ReadFile(logFile + ".proxy"); err == nil {
 		run.proxies = strings.Fields(string(log))
+	}
+	if log, err := os.ReadFile(logFile + ".args"); err == nil {
+		run.args = string(log)
 	}
 	return run
 }
@@ -383,8 +388,10 @@ func TestInstallShMissingChecksumsExplained(t *testing.T) {
 	}
 }
 
+// The proxy URL may hold a password, so curl gets it in the environment and
+// never as an argument.
 func TestInstallShFetchUsesProxy(t *testing.T) {
-	const proxy = "http://proxy.example.test:3128"
+	const proxy = "http://user:hidden@proxy.example.test:3128"
 	run := runInstallSh(t, []curlRoute{
 		{url: "https://github.com/o/r/releases/latest", code: 302, redirect: "https://github.com/o/r/releases/tag/v1.2.3"},
 	}, map[string]string{"PROXY": proxy}, `resolve_release; echo "TAG=$TAG"`)
@@ -392,12 +399,15 @@ func TestInstallShFetchUsesProxy(t *testing.T) {
 		t.Fatalf("resolve failed: %v\n%s%s", run.err, run.stdout, run.stderr)
 	}
 	if len(run.proxies) != len(run.urls) || len(run.urls) == 0 {
-		t.Fatalf("curl calls %v used proxies %v, want -x on every call", run.urls, run.proxies)
+		t.Fatalf("curl calls %v used proxies %v, want the proxy on every call", run.urls, run.proxies)
 	}
 	for _, p := range run.proxies {
 		if p != proxy {
-			t.Errorf("curl -x %q, want %q", p, proxy)
+			t.Errorf("curl proxy = %q, want %q", p, proxy)
 		}
+	}
+	if run.args == "" || strings.Contains(run.args, "proxy.example.test") {
+		t.Errorf("curl arguments missing or naming the proxy:\n%s", run.args)
 	}
 }
 
@@ -414,8 +424,15 @@ func TestInstallShFetchFailureNamesProxyFlag(t *testing.T) {
 
 // TestInstallShProxyReachesServiceInstall runs the whole script for the agent
 // with curl, sudo and uname stubbed, and checks that --proxy is used for the
-// downloads and handed on to "nurproxy-agent install".
+// downloads and handed on to "nurproxy-agent install" on stdin, so a password
+// in it is in no argument list.
 func TestInstallShProxyReachesServiceInstall(t *testing.T) {
+	for _, viaEnv := range []bool{false, true} {
+		t.Run(fmt.Sprintf("viaEnv=%t", viaEnv), func(t *testing.T) { testProxyReachesServiceInstall(t, viaEnv) })
+	}
+}
+
+func testProxyReachesServiceInstall(t *testing.T, viaEnv bool) {
 	sh, err := exec.LookPath("sh")
 	if err != nil {
 		t.Skip("no sh on PATH")
@@ -429,11 +446,11 @@ func TestInstallShProxyReachesServiceInstall(t *testing.T) {
 		t.Skip("no sha256sum or shasum on PATH")
 	}
 	const (
-		proxy = "http://proxy.example.test:3128"
+		proxy = "http://user:hidden@proxy.example.test:3128"
 		asset = "nurproxy-agent_1.2.3_linux_amd64.tar.gz"
 		base  = "https://github.com/o/r/releases/download/v1.2.3/"
 	)
-	archive, sums := releaseFixtureWith(t, "nurproxy-agent", asset, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGS_LOG\"\n")
+	archive, sums := releaseFixtureWith(t, "nurproxy-agent", asset, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGS_LOG\"\ncat > \"$ARGS_LOG.stdin\"\n")
 
 	dir := t.TempDir()
 	binDir := filepath.Join(dir, "bin")
@@ -461,9 +478,13 @@ func TestInstallShProxyReachesServiceInstall(t *testing.T) {
 	logFile := filepath.Join(dir, "log")
 	argsLog := filepath.Join(dir, "args")
 
-	cmd := exec.Command(sh, filepath.Join("..", "..", "..", "scripts", "install.sh"),
+	args := []string{filepath.Join("..", "..", "..", "scripts", "install.sh"),
 		"agent", "--version", "1.2.3", "--repo", "o/r", "--bin-dir", installDir,
-		"--proxy", proxy, "--orchestrator", "https://np.example.test", "--fqdn", "edge1.example.test")
+		"--orchestrator", "https://np.example.test", "--fqdn", "edge1.example.test"}
+	if !viaEnv {
+		args = append(args, "--proxy", proxy)
+	}
+	cmd := exec.Command(sh, args...)
 	cmd.Env = []string{
 		"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"TMPDIR=" + t.TempDir(),
@@ -471,25 +492,34 @@ func TestInstallShProxyReachesServiceInstall(t *testing.T) {
 		"STUB_LOG=" + logFile,
 		"ARGS_LOG=" + argsLog,
 	}
+	if viaEnv {
+		cmd.Env = append(cmd.Env, "NP_PROXY="+proxy)
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("install.sh failed: %v\n%s", err, out)
 	}
 	proxies, err := os.ReadFile(logFile + ".proxy")
 	if err != nil {
-		t.Fatalf("no curl call used -x: %v\n%s", err, out)
+		t.Fatalf("no curl call used the proxy: %v\n%s", err, out)
 	}
 	urls, _ := os.ReadFile(logFile)
 	if got, want := len(strings.Fields(string(proxies))), len(strings.Fields(string(urls))); got != want || want == 0 {
-		t.Errorf("%d of %d curl calls used -x", got, want)
+		t.Errorf("%d of %d curl calls used the proxy", got, want)
 	}
-	args, err := os.ReadFile(argsLog)
+	gotArgs, err := os.ReadFile(argsLog)
 	if err != nil {
 		t.Fatalf("service install did not run: %v\n%s", err, out)
 	}
-	want := "install\n--orchestrator\nhttps://np.example.test\n--fqdn\nedge1.example.test\n--proxy\n" + proxy + "\n"
-	if string(args) != want {
-		t.Errorf("service install args = %q, want %q", args, want)
+	want := "install\n--orchestrator\nhttps://np.example.test\n--fqdn\nedge1.example.test\n--proxy\n-\n"
+	if string(gotArgs) != want {
+		t.Errorf("service install args = %q, want %q", gotArgs, want)
+	}
+	if stdin, _ := os.ReadFile(argsLog + ".stdin"); string(stdin) != proxy+"\n" {
+		t.Errorf("service install stdin = %q, want the proxy URL", stdin)
+	}
+	if curlArgs, _ := os.ReadFile(logFile + ".args"); len(curlArgs) == 0 || strings.Contains(string(curlArgs), "hidden") {
+		t.Errorf("curl arguments missing or holding the password:\n%s", curlArgs)
 	}
 }
 

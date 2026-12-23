@@ -247,6 +247,42 @@ func RenderUnit(s Service) string {
 // loopback traffic (Caddy admin API, local health checks) never takes the proxy.
 const ProxyNoProxy = "localhost,127.0.0.1,::1"
 
+// ReadProxyFlag returns the proxy URL for a --proxy flag value. "-" reads it as
+// one line from stdin, so a URL with a password stays out of the process list.
+// It reads byte by byte to leave the rest of stdin to later prompts.
+func ReadProxyFlag(value string, stdin io.Reader) (string, error) {
+	if value != "-" {
+		return value, nil
+	}
+	const maxLen = 4096
+	var line []byte
+	buf := make([]byte, 1)
+	for len(line) <= maxLen {
+		n, err := stdin.Read(buf)
+		if n == 1 {
+			if buf[0] == '\n' {
+				break
+			}
+			line = append(line, buf[0])
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", fmt.Errorf("reading the proxy URL from stdin: %w", err)
+		}
+	}
+	if len(line) > maxLen {
+		return "", errors.New("the proxy URL on stdin is too long")
+	}
+	raw := strings.TrimSpace(string(line))
+	if raw == "" {
+		return "", errors.New("no proxy URL on stdin")
+	}
+	return raw, nil
+}
+
 // ProxyEnv validates an outbound proxy URL given with --proxy and returns the
 // environment the service needs to use it: HTTPS_PROXY, HTTP_PROXY and
 // NO_PROXY. Go's default HTTP transport reads these variables. An empty raw

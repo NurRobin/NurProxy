@@ -40,11 +40,15 @@ func cmdInstall(args []string) {
 	dataDir := fs.String("data-dir", "/var/lib/nurproxy", "Data directory")
 	user := fs.String("user", "root", "System user to run the service as")
 	bin := fs.String("bin", selfPath(), "Path to the nurproxy binary the service runs")
-	proxy := fs.String("proxy", "", "Outbound HTTP(S) proxy URL for the service (sets HTTPS_PROXY, HTTP_PROXY and NO_PROXY=localhost,127.0.0.1,::1)")
+	proxy := fs.String("proxy", "", "Outbound HTTP(S) proxy URL for the service (sets HTTPS_PROXY, HTTP_PROXY and NO_PROXY=localhost,127.0.0.1,::1); - reads it from stdin")
 	if _, err := parseArgs(fs, args, ""); err != nil {
 		fatalf("install: %v", err)
 	}
-	proxyEnv, err := install.ProxyEnv(*proxy)
+	proxyURL, err := install.ReadProxyFlag(*proxy, os.Stdin)
+	if err != nil {
+		fatalf("install: --proxy: %v", err)
+	}
+	proxyEnv, err := install.ProxyEnv(proxyURL)
 	if err != nil {
 		fatalf("install: --proxy: %v", err)
 	}

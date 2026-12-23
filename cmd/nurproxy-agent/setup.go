@@ -25,7 +25,7 @@ import (
 const agentEnvFile = "/etc/nurproxy-agent/agent.env"
 
 // proxyFlagUsage documents --proxy on install and setup.
-const proxyFlagUsage = "Outbound HTTP(S) proxy URL for the service (sets HTTPS_PROXY, HTTP_PROXY and NO_PROXY=localhost,127.0.0.1,::1)"
+const proxyFlagUsage = "Outbound HTTP(S) proxy URL for the service (sets HTTPS_PROXY, HTTP_PROXY and NO_PROXY=localhost,127.0.0.1,::1); - reads it from stdin"
 
 // cmdSetup handles `nurproxy-agent setup`: a guided, one-shot configure for the
 // two values the agent needs (orchestrator URL + FQDN), then it starts the
@@ -40,7 +40,11 @@ func cmdSetup(args []string) {
 	proxy := fs.String("proxy", "", proxyFlagUsage)
 	_ = fs.Parse(args)
 
-	proxyEnv, err := install.ProxyEnv(*proxy)
+	proxyURL, err := install.ReadProxyFlag(*proxy, os.Stdin)
+	if err != nil {
+		log.Fatalf("setup: --proxy: %v", err)
+	}
+	proxyEnv, err := install.ProxyEnv(proxyURL)
 	if err != nil {
 		log.Fatalf("setup: --proxy: %v", err)
 	}

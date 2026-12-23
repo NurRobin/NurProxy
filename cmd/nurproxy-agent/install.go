@@ -60,7 +60,11 @@ func cmdInstall(args []string) {
 	if *orchestrator == "" || *fqdnFlag == "" {
 		log.Fatalf("install requires --orchestrator and --fqdn")
 	}
-	proxyEnv, err := install.ProxyEnv(*proxy)
+	proxyURL, err := install.ReadProxyFlag(*proxy, os.Stdin)
+	if err != nil {
+		log.Fatalf("install: --proxy: %v", err)
+	}
+	proxyEnv, err := install.ProxyEnv(proxyURL)
 	if err != nil {
 		log.Fatalf("install: --proxy: %v", err)
 	}

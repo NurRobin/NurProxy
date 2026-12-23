@@ -1,6 +1,7 @@
 package install
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,6 +170,31 @@ func TestRenderEnvSortedAndFormatted(t *testing.T) {
 func TestUnitPath(t *testing.T) {
 	if p := (Service{Name: "nurproxy"}).UnitPath(); p != "/etc/systemd/system/nurproxy.service" {
 		t.Errorf("UnitPath = %q", p)
+	}
+}
+
+func TestReadProxyFlag(t *testing.T) {
+	const secret = "http://user:hidden@proxy.example.com:3128"
+	in := strings.NewReader(secret + "\nnext answer\n")
+	if got, err := ReadProxyFlag("-", in); err != nil || got != secret {
+		t.Fatalf("from stdin = %q, %v", got, err)
+	}
+	if rest, _ := io.ReadAll(in); string(rest) != "next answer\n" {
+		t.Errorf("rest of stdin = %q, want it left for prompts", rest)
+	}
+	if got, err := ReadProxyFlag("-", strings.NewReader(secret)); err != nil || got != secret {
+		t.Errorf("without newline = %q, %v", got, err)
+	}
+	if got, err := ReadProxyFlag("", in); err != nil || got != "" {
+		t.Errorf("no flag = %q, %v", got, err)
+	}
+	if got, err := ReadProxyFlag(secret, in); err != nil || got != secret {
+		t.Errorf("plain value = %q, %v", got, err)
+	}
+	for _, bad := range []string{"", "\n", strings.Repeat("a", 5000)} {
+		if _, err := ReadProxyFlag("-", strings.NewReader(bad)); err == nil {
+			t.Errorf("stdin of %d bytes accepted, want an error", len(bad))
+		}
 	}
 }
 
