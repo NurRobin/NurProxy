@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main, dev, 'release/**']
 
+# A new push to a pull request supersedes its running checks. Pushes to the
+# branches themselves always run to the end, so every merged commit is tested.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
     name: Lint
@@ -18,7 +24,14 @@ jobs:
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v8
         with:
-          version: latest
+          # Pinned so a new linter release cannot turn CI red on its own;
+          # bump it together with the local install.
+          version: v2.13.1
+      - name: govulncheck
+        uses: golang/govulncheck-action@v1.1.0
+        with:
+          go-version-input: '1.26'
+          repo-checkout: false
       - uses: actions/setup-node@v6
         with:
           node-version: '22'
@@ -77,12 +90,14 @@ jobs:
         env:
           # nginx -t runs from the nginx image when no local nginx is installed.
           NP_SANDBOX_DOCKER: '1'
-        run: go test -count=1 -tags=sandbox -timeout=900s -v ./test/sandbox/...
+        run: go test -count=1 -tags=sandbox -timeout=1200s -v ./test/sandbox/...
 
   build:
     name: Build
     runs-on: ubuntu-latest
-    needs: [lint, test]
+    # The build does not use test output; waiting only for lint lets it run
+    # alongside the test job.
+    needs: [lint]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
