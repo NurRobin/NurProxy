@@ -53,24 +53,59 @@ const badAddressMax = 64
 // badAddressLogEvery is how often a refused address of one agent is logged.
 const badAddressLogEvery = 10 * time.Minute
 
+// badAddressSharedEvery is how often a refused address of a registration or
+// a pending agent is logged, for all of them together.
+const badAddressSharedEvery = time.Minute
+
 // badAddressLog keeps the log of refused addresses quiet: per adopted agent
 // it remembers when one was last logged, whatever the value, so an agent that
 // keeps reporting changing junk logs once per badAddressLogEvery. Nothing is
-// remembered for a registration or a pending agent, which anyone can create;
-// forget drops an agent's entry when it is rejected or deleted.
-type badAddressLog struct{ last sync.Map }
+// remembered per agent for a registration or a pending agent, which anyone
+// can create: those share one timestamp and log once per
+// badAddressSharedEvery between them, so a flood of them costs neither memory
+// nor log lines. forget drops an agent's entry when it is rejected or
+// deleted; entries past their interval, such as one of an agent deleted by a
+// cascade, are pruned whenever a new one is stored.
+type badAddressLog struct {
+	last sync.Map
+
+	mu     sync.Mutex
+	shared time.Time
+}
 
 func (l *badAddressLog) note(agent, family, raw string, remember bool, now time.Time) {
 	if remember {
 		if prev, seen := l.last.Load(agent); seen && now.Sub(prev.(time.Time)) < badAddressLogEvery {
 			return
 		}
+		l.prune(now)
 		l.last.Store(agent, now)
+	} else {
+		l.mu.Lock()
+		quiet := !l.shared.IsZero() && now.Sub(l.shared) < badAddressSharedEvery
+		if !quiet {
+			l.shared = now
+		}
+		l.mu.Unlock()
+		if quiet {
+			return
+		}
 	}
 	if len(raw) > badAddressMax {
 		raw = raw[:badAddressMax] + "..."
 	}
 	log.Printf("agent %s reported %q as its public %s address, which is not a unicast address of that family; ignoring it", agent, raw, family)
+}
+
+// prune drops the entries whose interval is over: they no longer hold a log
+// line back, and the agent may be gone.
+func (l *badAddressLog) prune(now time.Time) {
+	l.last.Range(func(k, v any) bool {
+		if now.Sub(v.(time.Time)) >= badAddressLogEvery {
+			l.last.Delete(k)
+		}
+		return true
+	})
 }
 
 func (l *badAddressLog) forget(agent string) {

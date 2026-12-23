@@ -2,8 +2,10 @@ package api
 
 import (
 	"bytes"
+	"fmt"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -245,11 +247,47 @@ func TestBadAddressLog(t *testing.T) {
 	if _, kept := l.last.Load("agent-1"); kept {
 		t.Fatal("forget kept the entry")
 	}
+
+	// An entry past its interval, like one of an agent a cascade deleted,
+	// goes when another is stored.
+	l.note("agent-gone", "IPv4", "e", true, now)
+	l.note("agent-2", "IPv4", "f", true, now.Add(badAddressLogEvery))
+	if _, kept := l.last.Load("agent-gone"); kept {
+		t.Fatal("an expired entry was not pruned")
+	}
+}
+
+// TestBadAddressLogShared: refused addresses of registrations and pending
+// agents, which keep no entry each, share one interval, so changing values
+// from many of them log at most once per badAddressSharedEvery.
+func TestBadAddressLogShared(t *testing.T) {
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	var l badAddressLog
+	now := time.Now()
+	count := func() int { return strings.Count(out.String(), " reported ") }
+	for i := range 1000 {
+		l.note(fmt.Sprintf("agent-p%d", i%7), "IPv4", fmt.Sprintf("junk-%d", i), false, now.Add(time.Duration(i)*time.Millisecond))
+	}
+	if n := count(); n != 1 {
+		t.Fatalf("logged %d times within the interval, want 1", n)
+	}
+	l.note("agent-p1", "IPv6", "junk", false, now.Add(badAddressSharedEvery+time.Second))
+	if n := count(); n != 2 {
+		t.Fatalf("logged %d times after the interval, want 2", n)
+	}
+	n := 0
+	l.last.Range(func(any, any) bool { n++; return true })
+	if n != 0 {
+		t.Fatalf("%d per-agent entries for pending agents, want none", n)
+	}
 }
 
 // TestBadAddressEntries: register and a pending agent's heartbeat keep no
-// entry, an adopted agent's heartbeat does, and rejecting an agent drops
-// its entry.
+// entry, an adopted agent's heartbeat does, and rejecting or deleting an
+// agent drops its entry.
 func TestBadAddressEntries(t *testing.T) {
 	registerLimiter.Reset("192.0.2.1")
 	srv, database := testServer(t)
@@ -274,6 +312,19 @@ func TestBadAddressEntries(t *testing.T) {
 		t.Fatal("no entry for the adopted agent's refused address")
 	}
 
+	// The pending agent's heartbeat with junk keeps no entry either.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/agent-junk/heartbeat", strings.NewReader(`{"public_ip":"not-an-address"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer secret-token")
+	hw := httptest.NewRecorder()
+	h.ServeHTTP(hw, req)
+	if hw.Code != http.StatusOK {
+		t.Fatalf("pending heartbeat = %d: %s", hw.Code, hw.Body.String())
+	}
+	if _, kept := srv.badAddresses.last.Load("agent-junk"); kept {
+		t.Fatal("the pending agent's heartbeat left an entry")
+	}
+
 	srv.badAddresses.last.Store("agent-junk", time.Now())
 	if w := doRequest(t, h, http.MethodPut, "/api/v1/agents/agent-junk/reject", nil, cookie); w.Code != http.StatusOK {
 		t.Fatalf("reject = %d: %s", w.Code, w.Body.String())
@@ -283,5 +334,17 @@ func TestBadAddressEntries(t *testing.T) {
 	}
 	if _, err := database.GetAgent("agent-junk"); err == nil {
 		t.Fatal("agent-junk still there after reject")
+	}
+
+	// Deleting an agent drops its entry.
+	if err := database.CreateAgent(&models.Agent{ID: "agent-del", Name: "del", FQDN: "edge7.example.com", Status: models.AgentStatusAdopted}); err != nil {
+		t.Fatal(err)
+	}
+	srv.badAddresses.last.Store("agent-del", time.Now())
+	if w := doRequest(t, h, http.MethodDelete, "/api/v1/agents/agent-del", nil, cookie); w.Code != http.StatusOK {
+		t.Fatalf("delete = %d: %s", w.Code, w.Body.String())
+	}
+	if _, kept := srv.badAddresses.last.Load("agent-del"); kept {
+		t.Fatal("deleting the agent kept its entry")
 	}
 }

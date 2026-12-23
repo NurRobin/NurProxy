@@ -469,3 +469,103 @@ func TestApexStaticFamilyGoneKeepsRecord(t *testing.T) {
 		t.Fatalf("stored = %+v, want only A", st)
 	}
 }
+
+// TestApexStaticHeldRecordRecreatedWithHeldAddress: a static agent's record
+// held at its stored address that disappears from the apex comes back with
+// that address, not with the new one the agent reports.
+func TestApexStaticHeldRecordRecreatedWithHeldAddress(t *testing.T) {
+	d := testDB(t)
+	fake, dom, agent := setupApex(t, d)
+	r := New(d, newMockAgentClient(), time.Minute)
+	ctx := context.Background()
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+
+	updateAgent(t, d, agent.ID, func(a *models.Agent) { a.PublicIP6 = "2001:db8::66" })
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	if got := apexContents(t, fake, "AAAA"); !slices.Equal(got, []string{apexIP6}) {
+		t.Fatalf("AAAA = %v, want it held", got)
+	}
+	if err := fake.DeleteRecord(ctx, apexFakeConfig, storedApex(t, d, dom.ID)["AAAA"].RecordID); err != nil {
+		t.Fatal(err)
+	}
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	if got := apexContents(t, fake, "AAAA"); !slices.Equal(got, []string{apexIP6}) {
+		t.Fatalf("AAAA = %v, the record must come back with the held address", got)
+	}
+	if st := storedApex(t, d, dom.ID)["AAAA"]; st.Content != apexIP6 || st.AgentID != agent.ID || !st.Managed {
+		t.Fatalf("stored AAAA = %+v, want the held address", st)
+	}
+	if msg := domainDNSError(t, d, dom.ID); msg != "" {
+		t.Fatalf("dns_error = %q", msg)
+	}
+}
+
+// TestApexTakeoverKeepsHeldFamily: a takeover leaves the domain's own record
+// of a family a static agent merely stopped reporting, with its row, so a
+// new address reported later still does not move it.
+func TestApexTakeoverKeepsHeldFamily(t *testing.T) {
+	d := testDB(t)
+	fake, dom, agent := setupApex(t, d)
+	r := New(d, newMockAgentClient(), time.Minute)
+	ctx := context.Background()
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	before := storedApex(t, d, dom.ID)["AAAA"]
+
+	updateAgent(t, d, agent.ID, func(a *models.Agent) { a.PublicIP6 = "" })
+	if _, err := fake.CreateRecord(ctx, apexFakeConfig, provider.Record{Type: "A", Name: apexZone, Content: "198.51.100.7"}); err != nil {
+		t.Fatal(err)
+	}
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	if msg := domainDNSError(t, d, dom.ID); !strings.Contains(msg, "198.51.100.7") {
+		t.Fatalf("dns_error = %q, want the conflict", msg)
+	}
+
+	plan, err := r.PreviewDomainDNSTakeover(ctx, dom.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Delete) != 1 || plan.Delete[0].Content != "198.51.100.7" {
+		t.Fatalf("plan deletes %+v, want only the foreign A", plan.Delete)
+	}
+	if _, err := r.TakeoverDomainDNS(ctx, dom.ID, []string{plan.Delete[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	if got := apexContents(t, fake, "AAAA"); !slices.Equal(got, []string{apexIP6}) {
+		t.Fatalf("AAAA after the takeover = %v, want it kept", got)
+	}
+	if st := storedApex(t, d, dom.ID)["AAAA"]; st != before {
+		t.Fatalf("stored AAAA = %+v, want it unchanged (%+v)", st, before)
+	}
+
+	updateAgent(t, d, agent.ID, func(a *models.Agent) { a.PublicIP6 = "2001:db8::66" })
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	if got := apexContents(t, fake, "AAAA"); !slices.Equal(got, []string{apexIP6}) {
+		t.Fatalf("AAAA = %v, a new address must not move it", got)
+	}
+}
+
+// TestApexStaticNoAddressReleasesDeselectedFamily: a static agent without
+// any wanted address keeps a record that only lacks its address, but loses
+// the one of a family the operator took out of its anchor.
+func TestApexStaticNoAddressReleasesDeselectedFamily(t *testing.T) {
+	d := testDB(t)
+	fake, dom, agent := setupApex(t, d)
+	r := New(d, newMockAgentClient(), time.Minute)
+	ctx := context.Background()
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+
+	updateAgent(t, d, agent.ID, func(a *models.Agent) { a.PublicIP = ""; a.AnchorFamilies = models.AnchorFamiliesV4 })
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	if got := apexContents(t, fake, "AAAA"); len(got) != 0 {
+		t.Fatalf("AAAA = %v, a deselected family must be released", got)
+	}
+	if got := apexContents(t, fake, "A"); !slices.Equal(got, []string{apexIP4}) {
+		t.Fatalf("A = %v, want it kept while its address is missing", got)
+	}
+	if st := storedApex(t, d, dom.ID); len(st) != 1 || st["A"].Content != apexIP4 {
+		t.Fatalf("stored = %+v, want only A", st)
+	}
+	if msg := domainDNSError(t, d, dom.ID); !strings.Contains(msg, "no known public address") {
+		t.Fatalf("dns_error = %q", msg)
+	}
+}

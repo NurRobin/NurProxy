@@ -84,12 +84,14 @@ func (r *Reconciler) reconcileApexAddresses(ctx context.Context, dom *models.Dom
 		// times; a failed lookup or a restart never clears it. Then, as with
 		// the anchor (releaseAnchorFamily), a DDNS agent's records are
 		// released rather than left pointing at an address that may be
-		// someone else's by now. A static agent's records stay as they are.
-		if agent.DNSMode == models.DNSModeDDNS {
-			for i := range stored {
-				if !r.releaseApexRecord(ctx, dom, fqdn, stored[i], "agent "+agent.Name+" reports no address any more", p, cfg) {
-					return
-				}
+		// someone else's by now. A static agent keeps a record that only
+		// lacks a reported address, but not one of a family the operator
+		// deselected or one holding another agent's address
+		// (apexReleaseReason).
+		for i := range stored {
+			why, release := apexReleaseReason(agent, &stored[i])
+			if release && !r.releaseApexRecord(ctx, dom, fqdn, stored[i], why, p, cfg) {
+				return
 			}
 		}
 		r.failDomainDNS(dom, noApexAddressMessage(fqdn, agent), "")
@@ -230,7 +232,12 @@ func (r *Reconciler) ensureApexAddress(ctx context.Context, dom *models.Domain, 
 		}
 		// The stored record is gone, or its id changed: providers that keep
 		// record sets put the value into the id. Resolve by name below; a
-		// record with the address takes the stored ownership over.
+		// record with the address takes the stored ownership over. A static
+		// agent's record is looked for, or created again, with the address it
+		// holds, not a newly reported one (updateApexAddress).
+		if ip, held := heldApexAddress(agent, w, mine); held {
+			w.ip = ip
+		}
 		log.Printf("reconciler: %s record %s of domain %d not found at %s, resolving by name", w.recordType, mine.RecordID, dom.ID, fqdn)
 	}
 
@@ -331,10 +338,8 @@ func (r *Reconciler) storeApexAddress(dom *models.Domain, fqdn string, w apexAdd
 func (r *Reconciler) updateApexAddress(ctx context.Context, dom *models.Domain, fqdn string, agent *models.Agent, w apexAddress, ttl int, mine *models.DomainApexRecord, rec *provider.Record, p provider.Provider, cfg json.RawMessage) bool {
 	key := apexKey{dom.ID, w.recordType}
 	ref := fmt.Sprintf("%d", dom.ID)
-	target := w.ip
-	held := agent.DNSMode != models.DNSModeDDNS && mine.AgentID == agent.ID && mine.Content != "" && !sameRecordContent(mine.Content, w.ip)
+	target, held := heldApexAddress(agent, w, mine)
 	if held {
-		target = mine.Content
 		if prev, seen := r.apexHeld.Swap(key, w.ip); !seen || prev.(string) != w.ip {
 			r.auditDNS("domain", ref, "dns_address_held", fmt.Sprintf("agent %s reports %s, %s %s keeps %s: only an agent in DDNS mode moves the record to a new address", agent.Name, w.ip, w.recordType, fqdn, target))
 		}
@@ -383,6 +388,17 @@ func (r *Reconciler) updateApexAddress(ctx context.Context, dom *models.Domain, 
 		return r.storeApexAddress(dom, fqdn, apexAddress{w.recordType, target}, m.ID, mine.Managed, false, agent.ID)
 	}
 	return true
+}
+
+// heldApexAddress returns the address the family's record should hold for
+// agent: the one stored with it when the record was written for this agent
+// and the agent is not in DDNS mode (held true, when it differs from the
+// reported w.ip), otherwise w.ip.
+func heldApexAddress(agent *models.Agent, w apexAddress, mine *models.DomainApexRecord) (string, bool) {
+	if mine != nil && agent.DNSMode != models.DNSModeDDNS && mine.AgentID == agent.ID && mine.Content != "" && !sameRecordContent(mine.Content, w.ip) {
+		return mine.Content, true
+	}
+	return w.ip, false
 }
 
 // apexKey names one family's record of one domain.
@@ -566,12 +582,13 @@ func (r *Reconciler) reconcileAgentApexDomains(ctx context.Context, agentID stri
 
 // apexTakeoverPlan works out a takeover of the apex for address records:
 // only the A, AAAA and CNAME records that differ from the wanted addresses
-// are deleted. Everything else at the apex (SOA, NS, MX, TXT and so on) can
-// stand next to address records and stays.
-func apexTakeoverPlan(domainID int64, fqdn string, want []apexAddress, existing []provider.Record) *models.DNSTakeoverPlan {
+// are deleted, except the domain's own records in keep (apexTakeoverKeep).
+// Everything else at the apex (SOA, NS, MX, TXT and so on) can stand next to
+// address records and stays.
+func apexTakeoverPlan(domainID int64, fqdn string, want []apexAddress, keep []string, existing []provider.Record) *models.DNSTakeoverPlan {
 	plan := &models.DNSTakeoverPlan{DomainID: domainID, FQDN: fqdn, Target: apexAddressList(want), Address: true, Delete: []models.DNSRecordInfo{}}
 	matched := 0
-	for _, rec := range apexTakeoverDeletes(want, existing) {
+	for _, rec := range apexTakeoverDeletes(want, keep, existing) {
 		plan.Delete = append(plan.Delete, recordInfo(rec))
 	}
 	for _, w := range want {
@@ -592,12 +609,14 @@ func apexTakeoverPlan(domainID int64, fqdn string, want []apexAddress, existing 
 
 // apexTakeoverDeletes returns the records at the apex a takeover deletes:
 // every CNAME, and every A/AAAA record that is not the one wanted for its
-// family (a second record with the wanted address included).
-func apexTakeoverDeletes(want []apexAddress, existing []provider.Record) []provider.Record {
+// family (a second record with the wanted address included), leaving out the
+// records whose ids are in keep.
+func apexTakeoverDeletes(want []apexAddress, keep []string, existing []provider.Record) []provider.Record {
 	var out []provider.Record
 	kept := map[string]bool{}
 	for _, rec := range existing {
 		switch {
+		case slices.Contains(keep, rec.ID):
 		case strings.EqualFold(rec.Type, "CNAME"):
 			out = append(out, rec)
 		case isAddressType(rec.Type):
@@ -622,7 +641,7 @@ func apexTakeoverDeletes(want []apexAddress, existing []provider.Record) []provi
 func (r *Reconciler) takeoverApexAddresses(ctx context.Context, t *takeoverTarget) error {
 	dom, plan := t.dom, t.plan
 	ref := fmt.Sprintf("%d", dom.ID)
-	deletes := apexTakeoverDeletes(t.addresses, t.existing)
+	deletes := apexTakeoverDeletes(t.addresses, t.keep, t.existing)
 	for i := range deletes {
 		if dErr := t.provider.DeleteRecord(ctx, t.config, deletes[i].ID); dErr != nil && !errors.Is(dErr, provider.ErrRecordNotFound) {
 			if i == 0 {
@@ -665,6 +684,25 @@ func (r *Reconciler) takeoverApexAddresses(ctx context.Context, t *takeoverTarge
 		r.auditDNS("domain", ref, "dns_takeover", fmt.Sprintf("took over DNS for %s: replaced %s with address records -> %s", plan.FQDN, describeRecords(deletes), plan.Target))
 	}
 	return nil
+}
+
+// apexTakeoverKeep returns the ids of the domain's stored records a takeover
+// leaves alone: those of a family agent has no wanted address for that the
+// DNS pass keeps too (apexReleaseReason), such as a static agent's record
+// whose address is merely not reported at the moment. Deleting it would
+// leave the row behind and let the record come back with whatever address
+// the agent reports next.
+func apexTakeoverKeep(agent *models.Agent, want []apexAddress, stored []models.DomainApexRecord) []string {
+	var keep []string
+	for i := range stored {
+		if slices.ContainsFunc(want, func(w apexAddress) bool { return w.recordType == stored[i].Type }) {
+			continue
+		}
+		if _, release := apexReleaseReason(agent, &stored[i]); !release {
+			keep = append(keep, stored[i].RecordID)
+		}
+	}
+	return keep
 }
 
 // anchorClash returns why records of dom at fqdn must be left alone because

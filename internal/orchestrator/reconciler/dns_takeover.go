@@ -80,6 +80,9 @@ type takeoverTarget struct {
 	addresses      []apexAddress
 	ttl            int
 	addressAgentID string
+	// keep are the ids of the domain's own address records the takeover
+	// leaves in place (apexTakeoverKeep).
+	keep []string
 }
 
 // resolveTakeover loads the domain, its zone's provider and the records at its
@@ -178,8 +181,9 @@ func (r *Reconciler) resolveTakeover(ctx context.Context, domID int64, apply boo
 			return nil, fmt.Errorf("%w: %s", ErrDNSTakeoverRefused, anchorClashMessage(fqdn, clash))
 		}
 		ttl := dnsProvider.Info().ClampTTL(apexTTL(agent, t.failover))
+		keep := apexTakeoverKeep(agent, want, stored)
 		return &takeoverTarget{dom: dom, agentID: srv.AgentID, provider: dnsProvider, config: provConfig, existing: existing,
-			plan: apexTakeoverPlan(dom.ID, fqdn, want, existing), addresses: want, ttl: ttl, addressAgentID: agent.ID}, nil
+			plan: apexTakeoverPlan(dom.ID, fqdn, want, keep, existing), addresses: want, ttl: ttl, addressAgentID: agent.ID, keep: keep}, nil
 	}
 
 	plan := &models.DNSTakeoverPlan{DomainID: dom.ID, FQDN: fqdn, Target: target, Delete: []models.DNSRecordInfo{}}
