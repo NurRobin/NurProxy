@@ -73,6 +73,9 @@ type agentRun struct {
 	env             runtimeenv.Env
 	reconfigureDeps proxy.ReconfigureDeps
 	apiServer       *api.Server
+	// reconfigured sends a beat after a hot-switch over the local API; its
+	// kick is bound in wire, once the heartbeat exists.
+	reconfigured *kickingReconfigurer
 
 	streamClient        *stream.Client
 	updater             *selfupdate.Agent
@@ -86,6 +89,9 @@ type agentRun struct {
 	prober              *backendprobe.Prober
 	supervisor          *proxywatch.Supervisor
 	tunnel              *tunnel.Manager
+	// tunnelRunnable is false when this agent cannot run a tunnel connector
+	// (no cloudflared): a stored assignment is then dropped, not restored.
+	tunnelRunnable bool
 
 	revokeOnce sync.Once
 	// onlineMu orders startOnline (from the background adoption after an
@@ -480,7 +486,8 @@ func (a *agentRun) startProxy(ctx context.Context) {
 			return b
 		},
 	}
-	apiServer.SetReconfigurer(holder, a.reconfigureDeps)
+	a.reconfigured = &kickingReconfigurer{inner: holder}
+	apiServer.SetReconfigurer(a.reconfigured, a.reconfigureDeps)
 	if err := apiServer.Start(ctx); err != nil {
 		// Non-fatal: the stream to the orchestrator works without the local
 		// API, but `nurproxy-agent apply` and the inbound fallback do not.
@@ -750,6 +757,11 @@ func (a *agentRun) wire(ctx context.Context) {
 		OnChange: hb.Kick,
 	}
 	hb.SetProxyRetryFn(a.supervisor.Status)
+	// A live backend switch (POST /admin/reconfigure) changes the mode, the
+	// capabilities and the permission report: send them at once.
+	if a.reconfigured != nil {
+		a.reconfigured.bind(hb.Kick)
+	}
 	streamClient.WithProxyRestart(a.supervisor.RestartNow)
 
 	// Tunnel edge: run the connector the orchestrator assigns over the stream
@@ -766,6 +778,7 @@ func (a *agentRun) wire(ctx context.Context) {
 			a.dropStoredTunnel()
 		}
 		runner, ok := tunnelRunner(cfg)
+		a.tunnelRunnable = ok
 		a.tunnel = tunnel.NewManager(runner, store)
 		if cfg.DryRun {
 			a.tunnel.PollInterval, a.tunnel.FirstBackoff, a.tunnel.MaxBackoff, a.tunnel.StartGrace = dryRunTunnelPoll, dryRunTunnelBackoff, dryRunTunnelMaxBackoff, dryRunTunnelGrace
@@ -848,12 +861,40 @@ func (a *agentRun) restoreTunnel() {
 	}
 	st, err := a.tunnelStore.LoadTunnel()
 	switch {
+	case err == nil && !a.tunnelRunnable:
+		// Restoring would only retry a connector that cannot start, and the
+		// orchestrator sends no withdrawal to an agent without the feature.
+		log.Printf("WARNING: dropping the stored tunnel assignment (tunnel %s): this agent cannot run a tunnel connector", st.Assignment.TunnelID)
+		a.dropStoredTunnel()
 	case err == nil:
 		a.tunnel.Restore(st.Assignment)
 	case errors.Is(err, offline.ErrNoState):
 	default:
 		log.Printf("WARNING: ignoring the stored tunnel assignment %s: %v; waiting for the orchestrator", a.tunnelStore.Path(), err)
 	}
+}
+
+// backendReconfigurer is the hot-switch the local API drives (the Holder).
+type backendReconfigurer interface {
+	Reconfigure(ctx context.Context, req proxy.ReconfigureRequest, deps proxy.ReconfigureDeps) proxy.ReconfigureResult
+}
+
+// kickingReconfigurer runs a hot-switch and then kicks the heartbeat, so the
+// orchestrator sees the new mode without waiting for the next tick. The kick
+// is bound late: the API serves before the heartbeat is built.
+type kickingReconfigurer struct {
+	inner backendReconfigurer
+	kick  atomic.Pointer[func()]
+}
+
+func (k *kickingReconfigurer) bind(kick func()) { k.kick.Store(&kick) }
+
+func (k *kickingReconfigurer) Reconfigure(ctx context.Context, req proxy.ReconfigureRequest, deps proxy.ReconfigureDeps) proxy.ReconfigureResult {
+	res := k.inner.Reconfigure(ctx, req, deps)
+	if kick := k.kick.Load(); kick != nil {
+		(*kick)()
+	}
+	return res
 }
 
 // startOnline starts everything that talks to the orchestrator: the
