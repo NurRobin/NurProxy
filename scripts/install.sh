@@ -29,12 +29,21 @@
 #                     for testing, not for production)
 #   --bin-dir <dir>   install location (default: /usr/local/bin)
 #   --repo <owner/r>  GitHub repo (default: NurRobin/NurProxy)
+#   --proxy <url>     outbound HTTP(S) proxy, e.g. http://proxy.example.com:3128:
+#                     used for every download and handed to `<binary> install
+#                     --proxy`, which writes HTTPS_PROXY, HTTP_PROXY and
+#                     NO_PROXY=localhost,127.0.0.1,::1 into the service's
+#                     environment (systemd units). A URL with a password is
+#                     visible in the process list while this script runs; set
+#                     NP_PROXY in the environment instead.
 #   --no-service      install the binary only, skip service registration
 #   --component <c>   deprecated alias for the positional component
 #   -h, --help        show this help
 #
-# Env overrides: REPO, VERSION, CHANNEL, INSTALL_DIR. Behind a proxy set
-# HTTPS_PROXY; curl uses it for every download.
+# Env overrides: REPO, VERSION, CHANNEL, INSTALL_DIR, NP_PROXY (same as
+# --proxy, which wins when both are given). A HTTPS_PROXY already in
+# the environment is used by curl for the downloads only; pass --proxy to also
+# configure the installed service.
 
 set -eu
 
@@ -44,6 +53,7 @@ CHANNEL="${CHANNEL:-stable}"
 INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 COMPONENT=""
 NO_SERVICE=0
+PROXY="${NP_PROXY:-}"
 
 # PASS holds passthrough service-flags, one per line, so values may contain spaces.
 PASS=""
@@ -72,6 +82,8 @@ while [ $# -gt 0 ]; do
     --channel=*) CHANNEL="${1#*=}"; shift ;;
     --repo)      REPO="${2:-}"; shift 2 ;;
     --repo=*)    REPO="${1#*=}"; shift ;;
+    --proxy)     PROXY="${2:-}"; [ -n "$PROXY" ] || err "--proxy needs a URL"; shift 2 ;;
+    --proxy=*)   PROXY="${1#*=}"; [ -n "$PROXY" ] || err "--proxy needs a URL"; shift ;;
     --no-service) NO_SERVICE=1; shift ;;
     -h|--help)   usage; exit 0 ;;
     --) shift; while [ $# -gt 0 ]; do append_pass "$1"; shift; done ;;
@@ -80,6 +92,10 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$COMPONENT" ] || COMPONENT="both"
+# The service install gets --proxy too, so the daemon uses the same proxy. The
+# URL may hold a password: "-" makes the binary read it from stdin, see
+# run_service_install.
+if [ -n "$PROXY" ]; then append_pass "--proxy"; append_pass "-"; fi
 if [ "$COMPONENT" = "binary" ]; then COMPONENT="both"; NO_SERVICE=1; fi
 case "$COMPONENT" in
   orchestrator|agent|both) : ;;
@@ -125,10 +141,14 @@ trap 'rm -rf "$tmp"' EXIT
 # why in plain words (DNS, connection, timeout, TLS, HTTP status) and exits.
 # On success FETCH_REDIRECT holds the Location of an unfollowed redirect.
 # FETCH_NOT_FOUND, when set, replaces the explanation given for an HTTP 404.
+# PROXY, when set (--proxy), is handed to curl in the environment, not with -x:
+# it may hold a password, and arguments show up in the process list.
 fetch() {
   f_url="$1"; f_out="$2"; shift 2
   f_rc=0
-  f_meta="$(curl -fs --connect-timeout 30 -w '%{http_code} %{redirect_url}' -o "$f_out" "$@" "$f_url")" || f_rc=$?
+  # shellcheck disable=SC2030 # meant for this one curl call only
+  f_meta="$(if [ -n "${PROXY:-}" ]; then export https_proxy="$PROXY" http_proxy="$PROXY"; fi
+    curl -fs --connect-timeout 30 -w '%{http_code} %{redirect_url}' -o "$f_out" "$@" "$f_url")" || f_rc=$?
   f_code="${f_meta%% *}"
   FETCH_REDIRECT=""
   case "$f_meta" in *" "*) FETCH_REDIRECT="${f_meta#* }" ;; esac
@@ -147,10 +167,13 @@ fetch() {
     *)  f_why="request to ${f_url} failed (curl exit ${f_rc})" ;;
   esac
   echo "error: ${f_why}" >&2
-  if [ -n "${HTTPS_PROXY:-}${https_proxy:-}" ]; then
+  # shellcheck disable=SC2031 # the caller's own variable
+  if [ -n "${PROXY:-}" ]; then
+    echo "hint: --proxy is set; check that the proxy is reachable and allows ${f_host}" >&2
+  elif [ -n "${HTTPS_PROXY:-}${https_proxy:-}" ]; then
     echo "hint: HTTPS_PROXY is set; check that the proxy is reachable and allows ${f_host}" >&2
   else
-    echo "hint: behind a proxy? set HTTPS_PROXY=http://<proxy>:<port> (curl honours it) and run again" >&2
+    echo "hint: behind a proxy? run again with --proxy http://<proxy>:<port> (or set HTTPS_PROXY for the downloads only)" >&2
   fi
   exit 1
 }
@@ -246,7 +269,35 @@ run_service_install() {
   # shellcheck disable=SC2086
   set -- $PASS
   IFS="$oldifs"
-  $RUNROOT "$bin" install "$@"
+  if [ -n "$PROXY" ]; then
+    printf '%s\n' "$PROXY" | $RUNROOT "$bin" install "$@"
+  else
+    $RUNROOT "$bin" install "$@"
+  fi
+}
+
+# print_next_steps — the closing hint when no service was registered. With
+# --proxy the suggested commands carry it too, or the services would run
+# without the proxy the downloads needed. A proxy URL with credentials is not
+# echoed back.
+print_next_steps() {
+  ps_proxy=""
+  if [ -n "${PROXY:-}" ]; then
+    case "$PROXY" in
+      *@*) ps_proxy=" --proxy <proxy URL>" ;;
+      *)   ps_proxy=" --proxy ${PROXY}" ;;
+    esac
+  fi
+  ps_orch="sudo ${INSTALL_DIR}/nurproxy install --port 8080${ps_proxy}"
+  ps_agent="sudo ${INSTALL_DIR}/nurproxy-agent install --orchestrator <URL> --fqdn <host.zone>${ps_proxy}"
+  if [ "$COMPONENT" = "both" ]; then
+    echo "  Binaries installed to ${INSTALL_DIR}. Register a service with, e.g.:"
+    echo "    ${ps_orch}"
+    echo "    ${ps_agent}"
+  elif [ "$NO_SERVICE" -eq 1 ] && [ -n "$ps_proxy" ]; then
+    echo "  No service registered (--no-service). Pass --proxy when you register it, e.g.:"
+    if [ "$COMPONENT" = "orchestrator" ]; then echo "    ${ps_orch}"; else echo "    ${ps_agent}"; fi
+  fi
 }
 
 resolve_release
@@ -281,8 +332,4 @@ esac
 
 echo
 info "done."
-if [ "$COMPONENT" = "both" ]; then
-  echo "  Binaries installed to ${INSTALL_DIR}. Register a service with, e.g.:"
-  echo "    sudo ${INSTALL_DIR}/nurproxy install --port 8080"
-  echo "    sudo ${INSTALL_DIR}/nurproxy-agent install --orchestrator <URL> --fqdn <host.zone>"
-fi
+print_next_steps

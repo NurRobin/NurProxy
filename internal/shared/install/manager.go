@@ -3,6 +3,7 @@ package install
 import (
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
@@ -44,7 +45,36 @@ func Detect() Manager {
 }
 
 // Install installs s using the manager detected for this host.
-func Install(s Service, out io.Writer) error { return Detect().Install(s, out) }
+func Install(s Service, out io.Writer) error {
+	m := Detect()
+	if err := checkEnvExposure(m.Name(), s); err != nil {
+		return err
+	}
+	return m.Install(s, out)
+}
+
+// checkEnvExposure refuses a proxy URL with a user name or password in s.Env
+// for managers that would write it somewhere every local user can read: the
+// OpenRC script and rc.d script (0755, and rc.d also puts the environment on
+// daemon(8)'s command line, visible in ps) and the launchd plist (0644). Only
+// systemd keeps Env in a 0640 EnvironmentFile; the no-op manager writes no Env.
+func checkEnvExposure(manager string, s Service) error {
+	switch manager {
+	case "systemd", "none":
+		return nil
+	}
+	for _, k := range sortedKeys(s.Env) {
+		if !strings.EqualFold(k, "HTTPS_PROXY") && !strings.EqualFold(k, "HTTP_PROXY") && !strings.EqualFold(k, "ALL_PROXY") {
+			continue
+		}
+		if u, err := url.Parse(s.Env[k]); err == nil && u.User != nil {
+			return fmt.Errorf("--proxy with a user name or password is only supported with systemd: "+
+				"%s would write it into a file every local user can read; use a proxy without credentials "+
+				"or set %s yourself in a root-only place", manager, k)
+		}
+	}
+	return nil
+}
 
 // Uninstall removes s using the manager detected for this host.
 func Uninstall(s Service, purge bool, out io.Writer) error { return Detect().Uninstall(s, purge, out) }

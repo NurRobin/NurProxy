@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/NurRobin/NurProxy/internal/shared/proxyenv"
 )
 
 // Process manages a Caddy subprocess.
@@ -84,8 +86,7 @@ func (p *Process) Start(ctx context.Context) error {
 		return fmt.Errorf("marshaling initial config: %w", err)
 	}
 
-	p.cmd = exec.CommandContext(ctx, caddyPath, "run", "--config", "-", "--adapter", "")
-	p.cmd.Stdin = bytes.NewReader(configBytes)
+	p.cmd = caddyCommand(ctx, caddyPath, configBytes)
 	if p.logOut != nil {
 		p.cmd.Stdout = p.logOut
 		p.cmd.Stderr = p.logOut
@@ -121,6 +122,26 @@ func (p *Process) Start(ctx context.Context) error {
 	waitAdminReady(p.adminPort, 5*time.Second)
 
 	return nil
+}
+
+// caddyCommand builds the `caddy run` command fed the bootstrap config on stdin.
+// Caddy gets the agent's environment minus the proxy variables: --proxy is for
+// the agent's own outbound calls, but Caddy's reverse_proxy transport reads
+// HTTP(S)_PROXY too and would send every visitor request for a backend
+// through the outbound proxy instead of straight to it. This also applies to
+// Caddy's own ACME client (self-ACME hosts), which therefore connects directly;
+// a log line names the removed variables so a failing self-ACME issuance on an
+// egress-restricted host points at the cause.
+func caddyCommand(ctx context.Context, caddyPath string, config []byte) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, caddyPath, "run", "--config", "-", "--adapter", "")
+	cmd.Stdin = bytes.NewReader(config)
+	environ := os.Environ()
+	if names := proxyenv.Present(environ); len(names) > 0 {
+		log.Printf("Caddy runs without the proxy variables %s: backend traffic and Caddy's own ACME requests connect directly",
+			strings.Join(names, ", "))
+	}
+	cmd.Env = proxyenv.Strip(environ)
+	return cmd
 }
 
 // waitAdminReady blocks until Caddy's admin port accepts a TCP connection or the

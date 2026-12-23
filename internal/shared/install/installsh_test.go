@@ -17,9 +17,12 @@ import (
 // curlStub stands in for curl: it looks the URL up in $STUB_ROUTES
 // ("<url> <exit> <http_code> <redirect|-> <body|->" per line), copies the body
 // to -o, answers -w with the code and redirect like curl does, logs the URL to
-// $STUB_LOG and exits with the routed code. Unknown URLs get HTTP 404 (exit 22).
+// $STUB_LOG, all arguments to $STUB_LOG.args and the https_proxy variable to
+// $STUB_LOG.proxy, and exits with the routed code. Unknown URLs get HTTP 404 (exit 22).
 const curlStub = `#!/bin/sh
 out=""; fmt=""; url=""
+echo "$*" >> "$STUB_LOG.args"
+[ -z "${https_proxy:-}" ] || echo "$https_proxy" >> "$STUB_LOG.proxy"
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
@@ -51,6 +54,8 @@ type curlRoute struct {
 type installShRun struct {
 	stdout, stderr string
 	urls           []string
+	proxies        []string // https_proxy of each curl call that had one
+	args           string   // all curl command lines
 	err            error
 }
 
@@ -116,6 +121,12 @@ info() { echo "==> $*"; }
 	run := installShRun{err: cmd.Run(), stdout: stdout.String(), stderr: stderr.String()}
 	if log, err := os.ReadFile(logFile); err == nil {
 		run.urls = strings.Fields(string(log))
+	}
+	if log, err := os.ReadFile(logFile + ".proxy"); err == nil {
+		run.proxies = strings.Fields(string(log))
+	}
+	if log, err := os.ReadFile(logFile + ".args"); err == nil {
+		run.args = string(log)
 	}
 	return run
 }
@@ -195,11 +206,17 @@ func TestInstallShNightlyResolvesTagThroughAPI(t *testing.T) {
 // matching checksums.txt, and returns their paths.
 func releaseFixture(t *testing.T, comp, asset string) (archive, sums string) {
 	t.Helper()
+	return releaseFixtureWith(t, comp, asset, "#!/bin/sh\necho fake\n")
+}
+
+// releaseFixtureWith is releaseFixture with the binary's script given.
+func releaseFixtureWith(t *testing.T, comp, asset, script string) (archive, sums string) {
+	t.Helper()
 	dir := t.TempDir()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
-	content := []byte("#!/bin/sh\necho fake\n")
+	content := []byte(script)
 	if err := tw.WriteHeader(&tar.Header{Name: comp, Mode: 0o755, Size: int64(len(content))}); err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +305,7 @@ func TestInstallShNamesTheNetworkFailure(t *testing.T) {
 			}
 			hint := tt.hint
 			if hint == "" {
-				hint = "behind a proxy? set HTTPS_PROXY="
+				hint = "behind a proxy? run again with --proxy http://<proxy>:<port>"
 			}
 			if !strings.Contains(run.stderr, hint) {
 				t.Errorf("stderr lacks the proxy hint %q:\n%s", hint, run.stderr)
@@ -368,5 +385,199 @@ func TestInstallShMissingChecksumsExplained(t *testing.T) {
 	}
 	if strings.Contains(run.stderr, "wrong --version") {
 		t.Errorf("stderr blames --version for a missing checksums.txt:\n%s", run.stderr)
+	}
+}
+
+// The proxy URL may hold a password, so curl gets it in the environment and
+// never as an argument.
+func TestInstallShFetchUsesProxy(t *testing.T) {
+	const proxy = "http://user:hidden@proxy.example.test:3128"
+	run := runInstallSh(t, []curlRoute{
+		{url: "https://github.com/o/r/releases/latest", code: 302, redirect: "https://github.com/o/r/releases/tag/v1.2.3"},
+	}, map[string]string{"PROXY": proxy}, `resolve_release; echo "TAG=$TAG"`)
+	if run.err != nil {
+		t.Fatalf("resolve failed: %v\n%s%s", run.err, run.stdout, run.stderr)
+	}
+	if len(run.proxies) != len(run.urls) || len(run.urls) == 0 {
+		t.Fatalf("curl calls %v used proxies %v, want the proxy on every call", run.urls, run.proxies)
+	}
+	for _, p := range run.proxies {
+		if p != proxy {
+			t.Errorf("curl proxy = %q, want %q", p, proxy)
+		}
+	}
+	if run.args == "" || strings.Contains(run.args, "proxy.example.test") {
+		t.Errorf("curl arguments missing or naming the proxy:\n%s", run.args)
+	}
+}
+
+func TestInstallShFetchFailureNamesProxyFlag(t *testing.T) {
+	run := runInstallSh(t, []curlRoute{{url: "https://github.com/o/r/releases/latest", exit: 7}},
+		map[string]string{"PROXY": "http://proxy.example.test:3128"}, `resolve_release`)
+	if run.err == nil {
+		t.Fatal("resolve succeeded")
+	}
+	if !strings.Contains(run.stderr, "hint: --proxy is set") {
+		t.Errorf("stderr lacks the --proxy hint:\n%s", run.stderr)
+	}
+}
+
+// TestInstallShProxyReachesServiceInstall runs the whole script for the agent
+// with curl, sudo and uname stubbed, and checks that --proxy is used for the
+// downloads and handed on to "nurproxy-agent install" on stdin, so a password
+// in it is in no argument list.
+func TestInstallShProxyReachesServiceInstall(t *testing.T) {
+	for _, viaEnv := range []bool{false, true} {
+		t.Run(fmt.Sprintf("viaEnv=%t", viaEnv), func(t *testing.T) { testProxyReachesServiceInstall(t, viaEnv) })
+	}
+}
+
+func testProxyReachesServiceInstall(t *testing.T, viaEnv bool) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh on PATH")
+	}
+	if _, err := exec.LookPath("tar"); err != nil {
+		t.Skip("no tar on PATH")
+	}
+	_, errSum := exec.LookPath("sha256sum")
+	_, errShasum := exec.LookPath("shasum")
+	if errSum != nil && errShasum != nil {
+		t.Skip("no sha256sum or shasum on PATH")
+	}
+	const (
+		proxy = "http://user:hidden@proxy.example.test:3128"
+		asset = "nurproxy-agent_1.2.3_linux_amd64.tar.gz"
+		base  = "https://github.com/o/r/releases/download/v1.2.3/"
+	)
+	archive, sums := releaseFixtureWith(t, "nurproxy-agent", asset, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGS_LOG\"\ncat > \"$ARGS_LOG.stdin\"\n")
+
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	installDir := filepath.Join(dir, "install")
+	for _, d := range []string{binDir, installDir} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stubs := map[string]string{
+		"curl":  curlStub,
+		"sudo":  "#!/bin/sh\nexec \"$@\"\n",
+		"uname": "#!/bin/sh\ncase \"$1\" in -m) echo x86_64 ;; *) echo Linux ;; esac\n",
+	}
+	for name, body := range stubs {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	routes := fmt.Sprintf("%s 0 200 - %s\n%s 0 200 - %s\n", base+asset, archive, base+"checksums.txt", sums)
+	routesFile := filepath.Join(dir, "routes")
+	if err := os.WriteFile(routesFile, []byte(routes), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(dir, "log")
+	argsLog := filepath.Join(dir, "args")
+
+	args := []string{filepath.Join("..", "..", "..", "scripts", "install.sh"),
+		"agent", "--version", "1.2.3", "--repo", "o/r", "--bin-dir", installDir,
+		"--orchestrator", "https://np.example.test", "--fqdn", "edge1.example.test"}
+	if !viaEnv {
+		args = append(args, "--proxy", proxy)
+	}
+	cmd := exec.Command(sh, args...)
+	cmd.Env = []string{
+		"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"TMPDIR=" + t.TempDir(),
+		"STUB_ROUTES=" + routesFile,
+		"STUB_LOG=" + logFile,
+		"ARGS_LOG=" + argsLog,
+	}
+	if viaEnv {
+		cmd.Env = append(cmd.Env, "NP_PROXY="+proxy)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("install.sh failed: %v\n%s", err, out)
+	}
+	proxies, err := os.ReadFile(logFile + ".proxy")
+	if err != nil {
+		t.Fatalf("no curl call used the proxy: %v\n%s", err, out)
+	}
+	urls, _ := os.ReadFile(logFile)
+	if got, want := len(strings.Fields(string(proxies))), len(strings.Fields(string(urls))); got != want || want == 0 {
+		t.Errorf("%d of %d curl calls used the proxy", got, want)
+	}
+	gotArgs, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("service install did not run: %v\n%s", err, out)
+	}
+	want := "install\n--orchestrator\nhttps://np.example.test\n--fqdn\nedge1.example.test\n--proxy\n-\n"
+	if string(gotArgs) != want {
+		t.Errorf("service install args = %q, want %q", gotArgs, want)
+	}
+	if stdin, _ := os.ReadFile(argsLog + ".stdin"); string(stdin) != proxy+"\n" {
+		t.Errorf("service install stdin = %q, want the proxy URL", stdin)
+	}
+	if curlArgs, _ := os.ReadFile(logFile + ".args"); len(curlArgs) == 0 || strings.Contains(string(curlArgs), "hidden") {
+		t.Errorf("curl arguments missing or holding the password:\n%s", curlArgs)
+	}
+}
+
+// TestInstallShNextStepsCarryProxy checks the closing hint: the commands it
+// suggests for registering services carry --proxy when the script got one, and
+// a proxy URL with credentials is not echoed back.
+func TestInstallShNextStepsCarryProxy(t *testing.T) {
+	defs := scriptFunctions(t, filepath.Join("..", "..", "..", "scripts", "install.sh"), "print_next_steps")
+	tests := []struct {
+		name, component, noService, proxy string
+		want, notWant                     []string
+	}{
+		{
+			name: "both without proxy", component: "both", noService: "1",
+			want:    []string{"/opt/bin/nurproxy install --port 8080\n", "--fqdn <host.zone>\n"},
+			notWant: []string{"--proxy"},
+		},
+		{
+			name: "both with proxy", component: "both", noService: "1", proxy: "http://proxy.example.test:3128",
+			want: []string{
+				"/opt/bin/nurproxy install --port 8080 --proxy http://proxy.example.test:3128\n",
+				"/opt/bin/nurproxy-agent install --orchestrator <URL> --fqdn <host.zone> --proxy http://proxy.example.test:3128\n",
+			},
+		},
+		{
+			name: "credentials are not echoed", component: "both", noService: "1", proxy: "http://user:secret@proxy.example.test:3128",
+			want:    []string{"--port 8080 --proxy <proxy URL>\n"},
+			notWant: []string{"secret"},
+		},
+		{
+			name: "agent --no-service with proxy", component: "agent", noService: "1", proxy: "http://proxy.example.test:3128",
+			want:    []string{"--no-service", "/opt/bin/nurproxy-agent install --orchestrator <URL> --fqdn <host.zone> --proxy http://proxy.example.test:3128\n"},
+			notWant: []string{"nurproxy install"},
+		},
+		{
+			name: "orchestrator --no-service with proxy", component: "orchestrator", noService: "1", proxy: "http://proxy.example.test:3128",
+			want: []string{"/opt/bin/nurproxy install --port 8080 --proxy http://proxy.example.test:3128\n"},
+		},
+		{
+			name: "registered service prints nothing", component: "agent", noService: "0", proxy: "http://proxy.example.test:3128",
+			notWant: []string{"install"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			script := fmt.Sprintf("INSTALL_DIR=/opt/bin COMPONENT=%s NO_SERVICE=%s PROXY='%s'\n", tt.component, tt.noService, tt.proxy) +
+				defs + "print_next_steps\n"
+			out := runShell(t, script)
+			for _, w := range tt.want {
+				if !strings.Contains(out, w) {
+					t.Errorf("hint lacks %q:\n%s", w, out)
+				}
+			}
+			for _, nw := range tt.notWant {
+				if strings.Contains(out, nw) {
+					t.Errorf("hint contains %q:\n%s", nw, out)
+				}
+			}
+		})
 	}
 }
