@@ -237,6 +237,15 @@ sudo nurproxy-agent helper-refresh-build    # only if the root helper is in use
 sudo systemctl restart nurproxy-agent
 ```
 
+`helper-refresh-build` rewrites the build identity in
+`/etc/nurproxy-agent/root-helper.json` and in every named instance's
+`/etc/nurproxy-agent/instances/NAME/root-helper.json`. Entries that are
+symlinks or not a valid instance name are skipped with a log line. If one
+instance fails (missing `nurproxy-NAME` user, a directory on the way that is
+not root owned or is group/world writable), the others are still refreshed,
+but the command exits non-zero. The log line `Root helper build refresh failed
+for ...` names the file or instance; fix it and run the command again.
+
 If the host reboots while the applier waits for the new agent (the 3-minute
 window), the automatic rollback doesn't happen; the `.prev` binary is still there
 for the steps above.

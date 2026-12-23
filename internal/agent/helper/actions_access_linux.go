@@ -169,14 +169,26 @@ func (a *managedAccessAction) loadSnapshot(operationID string, prepared Prepared
 	return snapshot, nil
 }
 
+// systemManagedAccessHost repairs the staging directory at path. Every
+// directory from its parent up to trustRoot must be a real directory owned by
+// ownerUID and not group- or world-writable; otherwise the agent could swap
+// the staging directory between Inspect and the path-following chown/chmod.
 type systemManagedAccessHost struct {
-	path string
+	path      string
+	trustRoot string
+	ownerUID  uint32
+}
+
+// newSystemManagedAccessHost is the production host: ancestors must be root
+// owned up to managedAccessTrustRoot.
+func newSystemManagedAccessHost(path string) systemManagedAccessHost {
+	return systemManagedAccessHost{path: path, trustRoot: managedAccessTrustRoot, ownerUID: 0}
 }
 
 func (h systemManagedAccessHost) Inspect() (managedAccessFacts, error) {
 	facts := managedAccessFacts{Path: h.path}
 	parent := filepath.Dir(h.path)
-	if err := validateTrustedAncestors(parent, managedAccessTrustRoot, 0); err != nil {
+	if err := validateTrustedAncestors(parent, h.trustRoot, h.ownerUID); err != nil {
 		return facts, fmt.Errorf("managed staging parent is not root controlled: %w", err)
 	}
 	info, err := os.Lstat(h.path)

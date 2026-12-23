@@ -5,6 +5,7 @@ package helper
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/NurRobin/NurProxy/internal/agent/instance"
@@ -152,4 +153,117 @@ func TestManagedAccessActionNamedInstanceRepairsOnlyItsOwnStaging(t *testing.T) 
 			t.Fatalf("access action accepted staging path %q", path)
 		}
 	}
+}
+
+// TestSystemManagedAccessHostChecksEveryAncestorUpToTrustRoot guards the
+// ancestor check of the access action: a named instance's staging sits under
+// instances/NAME, and if the agent could write to or swap any directory on
+// that way it could redirect the path-following chown/chmod of Repair.
+func TestSystemManagedAccessHostChecksEveryAncestorUpToTrustRoot(t *testing.T) {
+	owner := uint32(os.Getuid())
+	mkdir := func(t *testing.T, path string, mode os.FileMode) {
+		t.Helper()
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tests := []struct {
+		name    string
+		root    bool
+		layout  func(t *testing.T, root string) string
+		wantErr bool
+	}{
+		{name: "default staging directly below trust root", layout: func(t *testing.T, root string) string {
+			staging := filepath.Join(root, "helper-staging")
+			mkdir(t, staging, 0o770)
+			return staging
+		}},
+		{name: "named staging below instances/NAME", layout: func(t *testing.T, root string) string {
+			mkdir(t, filepath.Join(root, "instances"), 0o755)
+			mkdir(t, filepath.Join(root, "instances", "dwl"), 0o755)
+			staging := filepath.Join(root, "instances", "dwl", "helper-staging")
+			mkdir(t, staging, 0o770)
+			return staging
+		}},
+		{name: "group-writable instances directory", wantErr: true, layout: func(t *testing.T, root string) string {
+			mkdir(t, filepath.Join(root, "instances", "dwl", "helper-staging"), 0o770)
+			mkdir(t, filepath.Join(root, "instances", "dwl"), 0o755)
+			mkdir(t, filepath.Join(root, "instances"), 0o775)
+			return filepath.Join(root, "instances", "dwl", "helper-staging")
+		}},
+		{name: "world-writable instance directory", wantErr: true, layout: func(t *testing.T, root string) string {
+			mkdir(t, filepath.Join(root, "instances", "dwl", "helper-staging"), 0o770)
+			mkdir(t, filepath.Join(root, "instances"), 0o755)
+			mkdir(t, filepath.Join(root, "instances", "dwl"), 0o757)
+			return filepath.Join(root, "instances", "dwl", "helper-staging")
+		}},
+		{name: "group-writable trust root", wantErr: true, layout: func(t *testing.T, root string) string {
+			staging := filepath.Join(root, "helper-staging")
+			mkdir(t, staging, 0o770)
+			mkdir(t, root, 0o775)
+			return staging
+		}},
+		{name: "symlinked instance directory", wantErr: true, layout: func(t *testing.T, root string) string {
+			elsewhere := filepath.Join(filepath.Dir(root), "elsewhere")
+			mkdir(t, filepath.Join(elsewhere, "helper-staging"), 0o770)
+			mkdir(t, filepath.Join(root, "instances"), 0o755)
+			if err := os.Symlink(elsewhere, filepath.Join(root, "instances", "dwl")); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Join(root, "instances", "dwl", "helper-staging")
+		}},
+		{name: "staging outside trust root", wantErr: true, layout: func(t *testing.T, root string) string {
+			staging := filepath.Join(filepath.Dir(root), "outside", "helper-staging")
+			mkdir(t, staging, 0o770)
+			return staging
+		}},
+		{name: "instance directory owned by another uid", root: true, wantErr: true, layout: func(t *testing.T, root string) string {
+			mkdir(t, filepath.Join(root, "instances", "dwl", "helper-staging"), 0o770)
+			mkdir(t, filepath.Join(root, "instances"), 0o755)
+			if err := os.Chown(filepath.Join(root, "instances", "dwl"), 65534, 65534); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Join(root, "instances", "dwl", "helper-staging")
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.root && os.Geteuid() != 0 {
+				t.Skip("changing a directory's owner needs root")
+			}
+			base := t.TempDir()
+			root := filepath.Join(base, "nurproxy-agent")
+			mkdir(t, root, 0o755)
+			staging := tt.layout(t, root)
+			host := systemManagedAccessHost{path: staging, trustRoot: root, ownerUID: owner}
+			facts, err := host.Inspect()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("Inspect accepted %s: %#v", staging, facts)
+				}
+				return
+			}
+			if err != nil || !facts.Exists || !facts.Directory || facts.Path != staging || facts.UID != owner {
+				t.Fatalf("Inspect = %#v, %v", facts, err)
+			}
+		})
+	}
+	t.Run("owner other than the expected uid", func(t *testing.T) {
+		base := t.TempDir()
+		root := filepath.Join(base, "nurproxy-agent")
+		mkdir(t, filepath.Join(root, "helper-staging"), 0o770)
+		mkdir(t, root, 0o755)
+		host := systemManagedAccessHost{path: filepath.Join(root, "helper-staging"), trustRoot: root, ownerUID: owner + 1}
+		if _, err := host.Inspect(); err == nil {
+			t.Fatal("Inspect accepted ancestors not owned by the expected uid")
+		}
+	})
+	t.Run("zero value host refuses", func(t *testing.T) {
+		if _, err := (systemManagedAccessHost{path: filepath.Join(t.TempDir(), "helper-staging")}).Inspect(); err == nil {
+			t.Fatal("host without trust root accepted a path")
+		}
+	})
 }

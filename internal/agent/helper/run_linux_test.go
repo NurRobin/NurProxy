@@ -80,7 +80,8 @@ func TestCompiledRootActionsNamedInstanceOmitsHostWideActions(t *testing.T) {
 	if !ok || access.path != "/var/lib/nurproxy-agent/instances/dwl/helper-staging" {
 		t.Fatalf("named access action = %#v", actions[helperprotocol.ActionRepairManagedPathAccess])
 	}
-	if host, ok := access.host.(systemManagedAccessHost); !ok || host.path != access.path {
+	if host, ok := access.host.(systemManagedAccessHost); !ok || host.path != access.path ||
+		host.trustRoot != "/var/lib/nurproxy-agent" || host.ownerUID != 0 {
 		t.Fatalf("named access host = %#v", access.host)
 	}
 	for _, action := range []helperprotocol.Action{

@@ -168,7 +168,7 @@ func addInstanceRootActions(actions map[helperprotocol.Action]ActionHandler, nam
 	if err != nil || agentGID == 0 {
 		return fmt.Errorf("configured agent group identity is invalid")
 	}
-	accessHandler, err := newManagedAccessAction(config.ProxyTarget.Kind, stagingDir, uint32(agentGID), journal, systemManagedAccessHost{path: stagingDir})
+	accessHandler, err := newManagedAccessAction(config.ProxyTarget.Kind, stagingDir, uint32(agentGID), journal, newSystemManagedAccessHost(stagingDir))
 	if err != nil {
 		return err
 	}
