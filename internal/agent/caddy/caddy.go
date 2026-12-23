@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -21,9 +22,12 @@ import (
 type Process struct {
 	adminPort int
 	cmd       *exec.Cmd
-	mu        sync.Mutex
-	mock      bool
-	running   bool
+	// exited is closed once cmd has been reaped; Stop waits for it so the
+	// ports are free before a new Caddy starts.
+	exited  chan struct{}
+	mu      sync.Mutex
+	mock    bool
+	running bool
 	// missing says why no Caddy binary was found at the last Start.
 	missing string
 	// logOut receives Caddy's stdout and stderr. Nil discards them, as exec does.
@@ -94,14 +98,21 @@ func (p *Process) Start(ctx context.Context) error {
 	p.running = true
 	log.Printf("Caddy started (PID %d, admin on localhost:%d)", p.cmd.Process.Pid, p.adminPort)
 
-	// Wait for process in background so we detect exits.
+	// Wait for process in background so we detect exits. Only this process's
+	// exit clears running: after a restart the old one is reaped while its
+	// successor already runs.
+	cmd, exited := p.cmd, make(chan struct{})
+	p.exited = exited
 	go func() {
-		if err := p.cmd.Wait(); err != nil {
+		if err := cmd.Wait(); err != nil {
 			log.Printf("Caddy process exited: %v", err)
 		}
 		p.mu.Lock()
-		p.running = false
+		if p.cmd == cmd {
+			p.running = false
+		}
 		p.mu.Unlock()
+		close(exited)
 	}()
 
 	// Wait for the admin API to accept connections before returning, so the very
@@ -137,15 +148,36 @@ func (p *Process) Stop() error {
 		return nil
 	}
 
-	if p.cmd != nil && p.cmd.Process != nil {
-		if err := p.cmd.Process.Kill(); err != nil {
-			return fmt.Errorf("killing caddy: %w", err)
-		}
+	cmd, exited := p.cmd, p.exited
+	if cmd == nil || cmd.Process == nil {
+		p.running = false
+		return nil
 	}
-
+	select {
+	case <-exited:
+		p.running = false
+		return nil // already gone
+	default:
+	}
+	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return fmt.Errorf("killing caddy: %w", err)
+	}
 	p.running = false
+	// Wait for the reaper without the lock (it takes it): until the process is
+	// gone it still holds the admin port and :80/:443, and a Caddy started
+	// right after would find them taken.
+	p.mu.Unlock()
+	select {
+	case <-exited:
+	case <-time.After(stopWait):
+		log.Printf("Caddy (PID %d) did not exit within %s after kill", cmd.Process.Pid, stopWait)
+	}
+	p.mu.Lock()
 	return nil
 }
+
+// stopWait bounds how long Stop waits for a killed Caddy to be reaped.
+const stopWait = 5 * time.Second
 
 // Running returns whether the Caddy process is alive.
 func (p *Process) Running() bool {
