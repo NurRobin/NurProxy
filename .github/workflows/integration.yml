@@ -1,0 +1,94 @@
+name: Integration
+
+# Runs the tests that ci.yml leaves out because they need Docker or the
+# internet:
+#   - integration: every file tagged `integration` (real nginx, Apache, Caddy,
+#     PowerDNS and BIND in containers; test/clientip; the helper's managed
+#     basic-auth check against a real proxy worker).
+#   - e2e: test/e2e, the in-process orchestrator + agent flows.
+#   - cfips: compares the built-in Cloudflare edge ranges with the lists
+#     Cloudflare publishes. Also runs weekly, because those lists change
+#     without any change in this repository.
+#
+# The integration tests skip themselves when Docker is unusable; the explicit
+# `docker info` step makes sure that never turns this job silently green.
+
+on:
+  push:
+    branches: [dev, 'release/**']
+  pull_request:
+    branches: [main, dev, 'release/**']
+    paths:
+      - '**.go'
+      - '**/testdata/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/integration.yml'
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  integration:
+    name: Integration (Docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          cache: true
+      - name: Check Docker
+        # The helper's basic-auth test needs rootful Docker (identity uid/gid
+        # mapping); the hosted runner's daemon is rootful, so it runs as the
+        # runner user without sudo.
+        run: docker info --format 'server {{.ServerVersion}}, security {{.SecurityOptions}}'
+      - name: Pre-pull test images
+        # Warm-up only, so image pulls do not eat into the tests' own start
+        # timeouts. A test that uses an image missing here still pulls it.
+        run: |
+          set -euo pipefail
+          for image in \
+            nginx:1.29-alpine \
+            httpd:2.4-alpine \
+            caddy:2-alpine \
+            powerdns/pdns-auth-49:4.9.20 \
+            internetsystemsconsortium/bind9:9.20; do
+            docker pull --quiet "$image"
+          done
+      - name: Integration tests
+        run: go test -race -count=1 -timeout=35m -tags=integration ./...
+
+  e2e:
+    name: E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          cache: true
+      - name: E2E tests
+        run: go test -race -count=1 -timeout=15m -tags=e2e -v ./test/e2e/...
+
+  cfips:
+    name: Cloudflare edge ranges
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          cache: true
+      - name: Compare with cloudflare.com/ips-v4 and ips-v6
+        run: go test -count=1 -tags=cfips -run '^TestCloudflareNetworksMatchPublished$' -v ./internal/shared/proxymodel/
