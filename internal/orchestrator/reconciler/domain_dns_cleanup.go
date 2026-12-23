@@ -39,14 +39,40 @@ func (r *Reconciler) runDomainDNSPhases(ctx context.Context) {
 // pass holds the DNS lock, so time spent waiting never expires it.
 const immediateDNSPassTimeout = 2 * time.Minute
 
+// immediateDNSPassRetries and immediateDNSPassRetry bound how long an
+// API-triggered pass keeps trying for the DNS lock before it leaves the
+// domain to the next cycle. Variables so tests can shorten them.
+var (
+	immediateDNSPassRetries = 10
+	immediateDNSPassRetry   = time.Second
+)
+
 // ReconcileDomainDNSNow runs the domain DNS phases for one domain at once. The
 // API calls it after a rename or zone move, so the new name gets its record
-// without waiting up to a full cycle while the old vhost is already gone. When
-// a cycle (or another immediate pass) holds the DNS lock it does nothing: the
-// cycle covers every domain, and the next one picks this domain up anyway.
+// without waiting up to a full cycle while the old vhost is already gone.
+// While another pass holds the DNS lock it tries again every
+// immediateDNSPassRetry: the holder may be the failover timer's pass for
+// another domain, or a cycle that already passed this one, so neither covers
+// it. After immediateDNSPassRetries it leaves the domain to the next cycle.
+// It blocks while it waits; the API runs it in a goroutine.
 func (r *Reconciler) ReconcileDomainDNSNow(domainID int64) {
+	for range immediateDNSPassRetries {
+		if r.reconcileDomainDNSNow(domainID) {
+			return
+		}
+		time.Sleep(immediateDNSPassRetry)
+	}
+	if !r.reconcileDomainDNSNow(domainID) {
+		log.Printf("reconciler: immediate DNS pass for domain %d skipped: DNS lock busy; the next cycle covers it", domainID)
+	}
+}
+
+// reconcileDomainDNSNow is ReconcileDomainDNSNow that reports whether the pass
+// ran (false: the DNS lock was held), for callers that retry instead of
+// leaving the domain to the next cycle (the failover timer).
+func (r *Reconciler) reconcileDomainDNSNow(domainID int64) bool {
 	if !r.dnsMu.TryLock() {
-		return
+		return false
 	}
 	defer r.dnsMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), immediateDNSPassTimeout)
@@ -56,6 +82,7 @@ func (r *Reconciler) ReconcileDomainDNSNow(domainID int64) {
 	if err := r.cleanupDomainDNS(ctx, domainID); err != nil {
 		log.Printf("reconciler: immediate DNS cleanup for domain %d failed: %v", domainID, err)
 	}
+	return true
 }
 
 // snapshotDomainDNSCleanups reads, once per queued record, the proxy state the
