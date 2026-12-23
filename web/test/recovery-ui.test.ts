@@ -25,6 +25,9 @@ import {
   proxyDown,
   diagnosticHostPath,
   helperEnrollmentNeeded,
+  hardActionForDiagnostic,
+  hardRepairHostWide,
+  namedInstance,
   resolveAgentRef,
   agentRef,
   openDiagnostics,
@@ -211,6 +214,41 @@ test('helperBootstrapCommand pins the detected proxy or leaves a placeholder', (
   assert.match(helperBootstrapCommand('https://np.example.com', 'caddy'), /--proxy-kind <nginx\|apache>$/);
 });
 
+test('helperBootstrapCommand adds --instance only for a valid named instance', () => {
+  const base = 'sudo nurproxy-agent helper-bootstrap --orchestrator https://np.example.com --proxy-kind nginx';
+  assert.equal(helperBootstrapCommand('https://np.example.com', 'nginx', 'edge2'), `${base} --instance edge2`);
+  // Empty and the default instance: the command stays exactly as before.
+  for (const name of [undefined, '', 'default']) {
+    assert.equal(helperBootstrapCommand('https://np.example.com', 'nginx', name), base);
+  }
+  // The name comes from the agent: anything that is not a valid instance name
+  // never reaches the root command, quoted or not.
+  for (const evil of ['x; rm -rf /', '$(id)', "a'b", 'Edge2', '-x', 'helper', '../etc', 'a'.repeat(33), 'edge2\n--proxy-kind apache']) {
+    assert.equal(namedInstance(evil), undefined, evil);
+    assert.equal(helperBootstrapCommand('https://np.example.com', 'nginx', evil), base, evil);
+  }
+});
+
+test('hardRepairHostWide hides privileged fixes a named instance helper does not offer', () => {
+  const diag = (code: RecoveryDiagnostic['code'], repair_scope: string) => ({ code, repair_scope, hard_change: true });
+  const named = { instance: 'edge2' };
+  assert.equal(hardActionForDiagnostic(diag('proxy_reload_failed', 'detected_proxy_service')), 'validate_reload_proxy');
+  assert.equal(hardRepairHostWide(named, diag('proxy_reload_failed', 'detected_proxy_service')), false);
+  for (const [code, scope] of [
+    ['proxy_binary_missing', 'supported_package'],
+    ['unknown_proxy_error', 'local_firewall'],
+    ['proxy_not_running', 'detected_proxy_service'],
+    ['systemd_sandbox_denied', 'agent_sandbox'],
+    ['permission_denied', 'exclusive_managed_directory'],
+  ] as const) {
+    assert.equal(hardRepairHostWide(named, diag(code, scope)), true, code);
+    // The default instance keeps every privileged fix.
+    assert.equal(hardRepairHostWide({}, diag(code, scope)), false, code);
+    assert.equal(hardRepairHostWide({ instance: 'default' }, diag(code, scope)), false, code);
+  }
+  assert.equal(hardRepairHostWide(named, { ...diag('proxy_not_running', 'detected_proxy_service'), hard_change: false }), false);
+});
+
 test('agentLogPaths separates the agent log, the bundled Caddy log and host logs', () => {
   const builtIn = agentLogPaths({ proxy_mode: 'built-in', proxy_detection: { installed: false, log_paths: ['/var/log/caddy/access.log', '/var/lib/a/logs/nurproxy-agent.log', '/var/lib/a/logs/caddy.log'] } });
   assert.deepEqual(builtIn, { agent: '/var/lib/a/logs/nurproxy-agent.log', proxy: '/var/lib/a/logs/caddy.log' });
@@ -266,6 +304,12 @@ test('diagnosticHostPath prefers the evidence line, then the first path', () => 
   assert.equal(helperEnrollmentNeeded([d]), false);
   assert.equal(helperEnrollmentNeeded([{ ...d, hard_change: true, repair_eligible: false }]), false);
   assert.equal(helperEnrollmentNeeded([{ ...d, hard_change: true, repair_eligible: true }]), true);
+  // A named instance needs no helper for a fix only the default instance can make.
+  const firewall = { ...d, hard_change: true, repair_eligible: true, code: 'unknown_proxy_error' as const, repair_scope: 'local_firewall' };
+  assert.equal(helperEnrollmentNeeded([firewall], { instance: 'edge2' }), false);
+  assert.equal(helperEnrollmentNeeded([firewall]), true);
+  const reload = { ...firewall, code: 'proxy_reload_failed' as const, repair_scope: 'detected_proxy_service' };
+  assert.equal(helperEnrollmentNeeded([reload], { instance: 'edge2' }), true);
 });
 
 test('resolveAgentRef finds agents by id, name or hostname; agentRef prefers a unique name', () => {
