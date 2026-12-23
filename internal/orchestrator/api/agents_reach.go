@@ -86,6 +86,26 @@ func (rr *reachRunner) init() {
 	}
 }
 
+// skipReach reports whether an agent is not to be checked (gone, not
+// adopted, or a tunnel edge, which has no open ports by design) and, if so,
+// drops its pending confirmation: its next failed check must start the
+// debounce over. The last alert time goes too, except for an agent that is
+// only offline, so an edge flapping between offline and adopted during one
+// outage stays inside the alert's quiet window.
+func (rr *reachRunner) skipReach(agentID string, agent *models.Agent, err error) bool {
+	if err == nil && agent.Status == models.AgentStatusAdopted && agent.DNSMode != models.DNSModeTunnel {
+		return false
+	}
+	rr.mu.Lock()
+	rr.init()
+	delete(rr.confirm, agentID)
+	if err != nil || agent.Status != models.AgentStatusOffline {
+		delete(rr.alerted, agentID)
+	}
+	rr.mu.Unlock()
+	return true
+}
+
 func durationOr(d, def time.Duration) time.Duration {
 	if d > 0 {
 		return d
@@ -349,11 +369,7 @@ func (s *Server) runReachCheck(ctx context.Context, agentID string) {
 		rr.mu.Unlock()
 	}()
 	agent, err := s.db.GetAgent(agentID)
-	if err != nil || agent.Status != models.AgentStatusAdopted {
-		return
-	}
-	// A tunnel edge has no open ports by design.
-	if agent.DNSMode == models.DNSModeTunnel {
+	if rr.skipReach(agentID, agent, err) {
 		return
 	}
 	rows := s.checkAgentReach(ctx, agent)
@@ -361,12 +377,7 @@ func (s *Server) runReachCheck(ctx context.Context, agentID string) {
 	// check ran: that cleared its rows, and this result must not bring them
 	// back or leave a confirmation pending.
 	agent, err = s.db.GetAgent(agentID)
-	if err != nil || agent.Status != models.AgentStatusAdopted || agent.DNSMode == models.DNSModeTunnel {
-		rr.mu.Lock()
-		rr.init()
-		delete(rr.confirm, agentID)
-		delete(rr.alerted, agentID)
-		rr.mu.Unlock()
+	if rr.skipReach(agentID, agent, err) {
 		return
 	}
 	if err := s.db.ReplaceAgentReachability(agentID, rows); err != nil {
