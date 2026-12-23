@@ -47,3 +47,20 @@ test('error page previews use an empty sandbox and never inject HTML', async () 
     assert.ok(!src.includes('dangerouslySetInnerHTML'), `${file}: no HTML injection`);
   }
 });
+
+test('every wiki page, the error page guide included, is listed and bundled', async () => {
+  const { readdir, readFile } = await import('node:fs/promises');
+  const { TOPICS } = await import('../src/lib/wiki.ts');
+  const wikiDir = new URL('../../wiki/', import.meta.url);
+  const pages = (await readdir(wikiDir)).filter((f) => f.endsWith('.md')).map((f) => f.slice(0, -3)).sort();
+  const slugs = TOPICS.map((t) => t.slug);
+  assert.ok(slugs.includes('error-pages'), 'wiki page error-pages is not listed');
+  // wiki-content.ts imports Markdown with ?raw, which only Vite resolves, so read it as text.
+  const content = await readFile(new URL('../src/lib/wiki-content.ts', import.meta.url), 'utf8');
+  for (const page of pages) {
+    assert.ok(slugs.includes(page), `wiki/${page}.md has no entry in TOPICS (wiki.ts)`);
+    assert.ok(content.includes(`/wiki/${page}.md?raw'`), `wiki/${page}.md is not imported in wiki-content.ts`);
+    assert.ok(content.includes(`'${page}':`), `wiki/${page}.md has no key in WIKI_CONTENT`);
+  }
+  assert.equal(new Set(slugs).size, slugs.length, 'a slug is listed twice');
+});

@@ -19,7 +19,10 @@
 - For the brute-force/lockout cases you want a *fresh* limiter: the limiter is per-process in-memory (`internal/shared/ratelimit/ratelimit.go`), so **restart the orchestrator** to clear all lockouts (there is no reset endpoint).
 - First-run setup must be done before login tests:
   ```bash
-  curl -s -X POST localhost:8080/api/v1/auth/setup -d '{"password":"correcthorse"}'
+  # the one-time setup token is in <data-dir>/setup-token and in the orchestrator log
+  curl -s -X POST localhost:8080/api/v1/auth/setup -H 'Content-Type: application/json' \
+    -d "{\"password\":\"correcthorse\",\"setup_token\":\"$(cat <data-dir>/setup-token)\"}"
+  # or, on the orchestrator host: ./nurproxy auth setup --password correcthorse --data-dir <data-dir>
   ```
 
 ## Features covered
@@ -139,7 +142,7 @@
   curl -s -o /dev/null -w "%{http_code}\n" -X POST $base/api/v1/auth/setup \
     --data-binary @/tmp/huge.json
   ```
-- **Pass / observation:** The server accepts and decodes the full body (no `400` due to size; you'll get a normal `200/409/400-for-content` based on handler logic, not a size rejection). This confirms the cap is absent. **Record as a discrepancy.** A `400` may still occur from malformed JSON — distinguish "invalid JSON" (handler-level, `helpers.go:25`) from a true size cap (which does not exist).
+- **Pass / observation:** The server accepts and decodes the full body (no `400` due to size; you'll get a normal `200/403/409/400-for-content` based on handler logic, not a size rejection; before setup a body without `setup_token` answers `403 setup_token_required`). This confirms the cap is absent. **Record as a discrepancy.** A `400` may still occur from malformed JSON — distinguish "invalid JSON" (handler-level, `helpers.go:25`) from a true size cap (which does not exist).
 - **Coverage:** D.
 - **Pitfalls:** Run against the unauthenticated `setup`/`login` endpoints so you don't need a session. Note that a `400 invalid JSON` is NOT evidence of a body cap.
 

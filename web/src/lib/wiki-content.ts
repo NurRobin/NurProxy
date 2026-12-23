@@ -11,8 +11,10 @@ import domainsDoc from '../../../wiki/domains.md?raw';
 import failoverDoc from '../../../wiki/failover.md?raw';
 import agentsDoc from '../../../wiki/agents.md?raw';
 import agentUpgrades from '../../../wiki/agent-upgrades.md?raw';
+import nightlyBuilds from '../../../wiki/nightly-builds.md?raw';
 import existingProxies from '../../../wiki/existing-proxies.md?raw';
 import existingProxyPermissions from '../../../wiki/existing-proxy-permissions.md?raw';
+import configDoc from '../../../wiki/config.md?raw';
 import security from '../../../wiki/security.md?raw';
 import glossary from '../../../wiki/glossary.md?raw';
 import serversDoc from '../../../wiki/servers.md?raw';
@@ -22,6 +24,7 @@ import cli from '../../../wiki/cli.md?raw';
 import notifications from '../../../wiki/notifications.md?raw';
 import backup from '../../../wiki/backup.md?raw';
 import certificates from '../../../wiki/certificates.md?raw';
+import errorPages from '../../../wiki/error-pages.md?raw';
 import activityDoc from '../../../wiki/activity.md?raw';
 
 /** Markdown source by topic slug. */
@@ -36,12 +39,15 @@ export const WIKI_CONTENT: Record<string, string> = {
   'servers': serversDoc,
   'domains': domainsDoc,
   'certificates': certificates,
+  'error-pages': errorPages,
   'dns-modes': dnsModes,
   'failover': failoverDoc,
   'agent-upgrades': agentUpgrades,
+  'nightly-builds': nightlyBuilds,
   'server-discovery': serverDiscovery,
   'existing-proxies': existingProxies,
   'existing-proxy-permissions': existingProxyPermissions,
+  'config': configDoc,
   'activity': activityDoc,
   'notifications': notifications,
   'security': security,

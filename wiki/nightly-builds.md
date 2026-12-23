@@ -6,6 +6,12 @@ you can afford to break, not for production. Every stable channel (the GitHub
 "Latest" release, Docker `:latest`, Homebrew, AUR and the `stable` apt/yum repo)
 stays on the last release.
 
+**Status:** nightlies need the nightly workflow (`.github/workflows/nightly.yml`)
+on `main`, because GitHub runs scheduled and manually started workflows only
+from the default branch. They start with the first release that ships it
+(0.8.0). The `nightly` apt suite and `install.sh --channel nightly` (the
+commands below fetch `install.sh` from `main`) exist from that release on.
+
 ## What a nightly is
 
 Once a night, if `dev` has new commits and CI on them is green, a tag like

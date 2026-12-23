@@ -25,8 +25,10 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
 - For most subcommands you need credentials (admin API key or password). Bootstrap
   with `auth setup` + `apikey create` (see the `auth` and `apikey` tests below), or
   bring the whole seeded stack up with `make dev-sandbox` (its launcher
-  `scripts/dev-sandbox.sh:84-88` runs `auth setup` then `apikey create` and exports
-  `NP_API_URL` / `API_KEY` for you).
+  `scripts/dev-sandbox.sh:197-208` runs `auth setup --data-dir <orch dir>` then
+  `apikey create` and exports `NP_API_URL` / `API_KEY` for you). `auth setup`
+  needs the orchestrator's one-time setup token; on the same host it reads
+  `<data-dir>/setup-token` itself, so pass the instance's `--data-dir`.
 - Convenience for all examples below (point the CLI at the dry instance):
   ```bash
   export NP_API_URL=http://localhost:18081
@@ -459,28 +461,42 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
 
 - **Must:** bootstraps the admin password on a fresh install. Needs **no
   credentials** — it bypasses the normal auth flow via an unauthenticated POST
-  (`postNoAuth`, `cli_commands.go:516-524`). The password comes from the shared
-  `--password` / `NP_API_PASSWORD`.
-- **Access:** `nurproxy auth setup --password <pw>` (or `NP_API_PASSWORD`).
-  REST: `POST /api/v1/auth/setup` body `{"password":"<pw>"}` (unauthenticated).
-- **Steps (on a fresh dry data dir):** `./nurproxy auth setup --password sandbox123`
-- **Pass:** prints `admin password configured — now run: nurproxy apikey create --password <pw>`
-  (`cli_commands.go:500`).
+  (`postNoAuth`, `cli_commands.go:1560`). The password comes from the shared
+  `--password` / `NP_API_PASSWORD`. It sends the one-time **setup token**
+  (`setup_token` in the body) when it finds one, resolved in this order (`cli_commands.go:1484-1497`,
+  `resolveSetupToken`): `--setup-token`, then `NP_SETUP_TOKEN`, then the file
+  `setup-token` in the data dir named by `--data-dir`, then `NP_DATA_DIR`, then `./data`.
+- **Access:** `nurproxy auth setup --password <pw> [--setup-token T | --data-dir DIR]`
+  (or `NP_API_PASSWORD`, `NP_SETUP_TOKEN`). REST: `POST /api/v1/auth/setup` body
+  `{"password":"<pw>","setup_token":"<token>"}` (unauthenticated).
+- **Steps (on a fresh dry data dir):**
+  ```bash
+  ./nurproxy auth setup --password sandbox123                              # from another dir: 403 setup token required
+  ./nurproxy auth setup --password sandbox123 --setup-token AAAA-BBBB-CCCC-DDDD   # 403 wrong setup token
+  ./nurproxy auth setup --password sandbox123 --data-dir /tmp/np-cli-qa    # reads /tmp/np-cli-qa/setup-token
+  ```
+- **Pass:** without a usable token the error names the token file; with it, prints
+  `admin password configured — now run: nurproxy apikey create --password <pw>`
+  (`cli_commands.go:1503`) and `/tmp/np-cli-qa/setup-token` is gone.
 - **Coverage:** D
 - **Pitfalls:** `--password` is **required** here even though it's a global flag —
-  empty → `error: --password (or NP_API_PASSWORD) is required` (`cli_commands.go:493-495`).
-  The **password must be ≥ 8 chars** (`auth.go:59-61`) or the API returns 400. Setup
+  empty → `error: --password (or NP_API_PASSWORD) is required` (`cli_commands.go:1492-1494`).
+  A token file the CLI cannot read (mode 0600, owned by the service user) means
+  running it as that user or with `sudo`, or passing `--setup-token` from the log.
+  The **password must be ≥ 8 chars** (`auth.go:142-145`) or the API returns 400; the
+  token is checked first, so a short password without a token gets 403. Setup
   only works once: a second call on an already-configured install returns **409
-  `admin password already configured`** (`auth.go:43-46`) — surfaces as an `error:` line.
+  `admin password already configured`** (`auth.go:95-99`) — surfaces as an `error:` line.
 
 ### `auth status`
 
 - **Must:** reports authentication state without needing credentials
-  (unauthenticated GET, `postNoAuthGet`, `cli_commands.go:526-533`).
+  (unauthenticated GET, `postNoAuthGet`, `cli_commands.go:1571`).
 - **Access:** `nurproxy auth status`. REST: `GET /api/v1/auth/status`.
 - **Steps:** `./nurproxy auth status`
 - **Pass:** prints pretty JSON `{"setup_required":<bool>,"authenticated":<bool>}`
-  (`auth.go:14-37`). On a fresh install `setup_required:true`; after `auth setup`,
+  (`auth.go:64-89`). On a fresh install `setup_required:true` (plus
+  `setup_token_required:true`); after `auth setup`,
   `false`. (Because the CLI sends no session cookie, `authenticated` is generally
   `false` here.) `-json` emits the same raw body.
 - **Coverage:** D
@@ -516,7 +532,7 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
 - [ ] `make build` produces `./nurproxy`; `nurproxy version` prints the build version.
 - [ ] No-credentials call errors with `no credentials: ...`; key-auth and password-auth both work; `-key` overrides `-password`.
 - [ ] Env fallbacks honored: `NP_API_URL`, `NP_API_KEY`, `NP_API_PASSWORD`.
-- [ ] `auth setup` (≥8-char pw) → `apikey create` → key works; second `setup` → 409.
+- [ ] `auth setup` without a token → 403 naming the token file; with `--data-dir` (or `--setup-token`) and a ≥8-char pw → `apikey create` → key works; second `setup` → 409.
 - [ ] `auth status` → `setup_required:false` after setup; `apikey show` masks the key; `apikey revoke` → `exists:false`.
 - [ ] provider add (`--config` and `--config-file -`) / list / zones / delete round-trip.
 - [ ] zone add / list / delete; zone-delete-with-domains → 409.
