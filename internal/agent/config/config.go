@@ -185,6 +185,17 @@ func Load(f Flags) (*Config, error) {
 	}
 	explicitDataDir := f.DataDir != "" || os.Getenv("NP_DATA_DIR") != ""
 
+	// A named instance (flag or env) keeps its state, and so its agent.yaml,
+	// in its own directory unless the operator names one: sharing the default
+	// instance's dir would share its identity and certificates.
+	earlyInstance := firstNonEmpty(f.Instance, os.Getenv("NP_INSTANCE"))
+	if err := instance.Validate(earlyInstance); err != nil {
+		return nil, err
+	}
+	if !instance.IsDefault(earlyInstance) && !explicitDataDir {
+		dataDir = instance.For(earlyInstance).DataDir
+	}
+
 	// Dry-run ergonomics: the default data dir is a privileged system path
 	// (/var/lib/...). When sandbox mode is requested via flag or env and the
 	// operator did not pin a data dir, relocate to a writable, per-agent temp dir
@@ -209,6 +220,7 @@ func Load(f Flags) (*Config, error) {
 	if fileCfg != nil {
 		mergeFile(&cfg, fileCfg)
 	}
+	fileDataDir := fileCfg != nil && fileCfg.DataDir != ""
 
 	// Layer 2: environment variables over config file.
 	if err := mergeEnv(&cfg); err != nil {
@@ -221,6 +233,10 @@ func Load(f Flags) (*Config, error) {
 	// Pin the resolved data dir: in the relocated dry-run case nothing above
 	// should drag it back to the privileged default.
 	if !explicitDataDir && (cfg.DryRun || f.DryRun) && cfg.DataDir == defaults().DataDir {
+		cfg.DataDir = dataDir
+	}
+	// The same for a named instance's own dir chosen above.
+	if !explicitDataDir && !fileDataDir && !instance.IsDefault(earlyInstance) && cfg.DataDir == defaults().DataDir {
 		cfg.DataDir = dataDir
 	}
 
@@ -255,8 +271,13 @@ func Load(f Flags) (*Config, error) {
 	if instance.IsDefault(cfg.Instance) {
 		cfg.Instance = ""
 	}
+	if cfg.Instance != "" {
+		if err := checkInstanceDataDir(cfg, explicitDataDir || fileDataDir, instance.IsDefault(earlyInstance)); err != nil {
+			return nil, err
+		}
+	}
 	if cfg.Instance != "" && cfg.ProxyMode == ProxyModeExisting && strings.TrimSpace(cfg.ProxyConfigDir) == "" {
-		return nil, fmt.Errorf("agent instance %q in existing mode needs its own proxy_config_dir (NP_PROXY_CONFIG_DIR), e.g. %s", cfg.Instance, instance.For(cfg.Instance).NginxIncludeDir)
+		return nil, fmt.Errorf("agent instance %q in existing mode needs its own proxy_config_dir (NP_PROXY_CONFIG_DIR), e.g. %s", cfg.Instance, instanceConfigDirHint(cfg.Instance, cfg.ProxyType))
 	}
 	if err := validateListenHost(cfg.CaddyListenHost); err != nil {
 		return nil, err
@@ -266,6 +287,36 @@ func Load(f Flags) (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+// checkInstanceDataDir refuses a named instance whose data dir is the
+// default instance's. explicit says the operator set the data dir (flag, env
+// or agent.yaml); namedFromFile says the name came only from agent.yaml, which
+// was then read from the default data dir. Dry-run, which relocates the
+// default dir to a temp dir, never trips either case.
+func checkInstanceDataDir(cfg Config, explicit, namedFromFile bool) error {
+	own := instance.For(cfg.Instance).DataDir
+	dir := filepath.Clean(cfg.DataDir)
+	shared := dir == filepath.Clean(defaults().DataDir) || dir == filepath.Clean(instance.For("").DataDir)
+	if shared && (explicit || namedFromFile) {
+		return fmt.Errorf("agent instance %q cannot use the default instance's data dir %s; use its own, %s (or set NP_INSTANCE / -instance and leave the data dir unset)", cfg.Instance, cfg.DataDir, own)
+	}
+	return nil
+}
+
+// instanceConfigDirHint names the include dir a named instance's existing
+// proxy would use. Without a known proxy type it names both.
+func instanceConfigDirHint(name, proxyType string) string {
+	p := instance.For(name)
+	apache := p.ApacheIncludeDir + " (Debian) or " + p.ApacheIncludeDirRHEL + " (RHEL)"
+	switch strings.ToLower(strings.TrimSpace(proxyType)) {
+	case "nginx":
+		return p.NginxIncludeDir
+	case "apache":
+		return apache
+	default:
+		return p.NginxIncludeDir + " for nginx, " + apache + " for Apache"
+	}
 }
 
 func loadFile(path string) (*Config, error) {

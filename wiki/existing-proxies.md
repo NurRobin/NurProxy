@@ -183,13 +183,29 @@ Two operators can share one nginx or Apache, each with its own agent and
 orchestrator (for example a private one and a company one). Rules:
 
 - **Own config dir per agent.** Point each agent at its own directory with
-  `NP_PROXY_CONFIG_DIR` (for nginx e.g. `/etc/nginx/nurproxy-<name>/conf.d`)
-  and include that directory from `nginx.conf`. An agent only adopts, checks
+  `NP_PROXY_CONFIG_DIR` and include that directory from the main config:
+  for nginx `/etc/nginx/nurproxy-<name>/conf.d` (from `nginx.conf`), for
+  Apache `/etc/apache2/nurproxy-<name>` on Debian/Ubuntu or
+  `/etc/httpd/nurproxy-<name>/conf.d` on RHEL-family systems (with
+  `IncludeOptional` from `apache2.conf` or `httpd.conf`). An agent only adopts, checks
   and removes files in its own directory. Never give two agents the same
   directory: each would take the other's `nurproxy-*.conf` for its own and
   remove the ones its orchestrator does not know.
+- **Own data dir.** The data dir holds the agent's identity, token and
+  `agent.yaml`. A named agent uses `/var/lib/nurproxy-agent/instances/<name>/state`
+  unless `NP_DATA_DIR` (or `data_dir` in its `agent.yaml`) names another one.
+  It refuses to start with the first agent's `/var/lib/nurproxy-agent` or
+  `/var/lib/nurproxy-agent/state`, because two agents sharing them would
+  register as one. Name the instance with `NP_INSTANCE` or `-instance`, not
+  only in `agent.yaml`: the agent looks for `agent.yaml` in the instance's
+  data dir, so a name found only in the first agent's file is refused too.
 - **Own API port.** The local agent API listens on 127.0.0.1:8780 by default;
   give the second agent another one with `NP_API_PORT`.
+- **Own Caddy admin port.** An agent in built-in mode talks to its bundled
+  Caddy on 127.0.0.1:2019. Give a second built-in agent another one with
+  `NP_CADDY_ADMIN_PORT` (and its own `NP_CADDY_HTTP_PORT`/`NP_CADDY_HTTPS_PORT`
+  or `NP_CADDY_LISTEN_HOST`, since only one process can bind :80/:443 on an
+  address). Agents in existing mode do not use it.
 - **Name the second agent** with `NP_INSTANCE=<name>`. A named agent in
   existing mode refuses to start without its own `NP_PROXY_CONFIG_DIR`, and
   refuses a switch to any other directory from the dashboard. It reports
@@ -199,6 +215,20 @@ orchestrator (for example a private one and a company one). Rules:
 - **One configuration check for all.** `nginx -t` checks the whole host
   configuration, so a broken file of one operator also stops the other's
   changes until it is fixed.
+
+For example, the environment of a second agent named `work` next to a
+default agent on a Debian nginx host:
+
+```bash
+NP_INSTANCE=work
+NP_ORCHESTRATOR=https://orchestrator.example.com
+NP_FQDN=edge-work.example.com
+NP_API_PORT=8781
+NP_PROXY_MODE=existing
+NP_PROXY_TYPE=nginx
+NP_PROXY_CONFIG_DIR=/etc/nginx/nurproxy-work/conf.d
+# data dir: /var/lib/nurproxy-agent/instances/work/state (default for the name)
+```
 
 The second agent still needs its own service unit, user and sudo rule, set up
 by hand; the root helper serves only the first agent so far.

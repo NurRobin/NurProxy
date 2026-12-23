@@ -204,7 +204,7 @@ func main() {
 		log.Printf("  Instance:     %s (reports only its own proxy config dir)", cfg.Instance)
 	}
 	log.Printf("  Data dir:     %s", cfg.DataDir)
-	if msg := identityLeftBehind(cfg.DataDir, "/var/lib/nurproxy-agent"); msg != "" {
+	if msg := identityLeftBehind(cfg.DataDir, "/var/lib/nurproxy-agent", cfg.Instance); msg != "" {
 		log.Printf("WARNING: %s", msg)
 	}
 	log.Printf("  API port:     %d", cfg.APIPort)
@@ -245,9 +245,10 @@ func main() {
 // identityLeftBehind warns when the agent's identity sits in the old default
 // data dir but not in the one now in use. NP_DATA_DIR used to be ignored
 // unless -data-dir was passed too, so an agent whose env names another dir
-// would otherwise register as a new one without a hint.
-func identityLeftBehind(dataDir, oldDefault string) string {
-	if filepath.Clean(dataDir) == filepath.Clean(oldDefault) {
+// would otherwise register as a new one without a hint. A named instance
+// never ran from the old default, which belongs to the default instance.
+func identityLeftBehind(dataDir, oldDefault, instanceName string) string {
+	if instanceName != "" || filepath.Clean(dataDir) == filepath.Clean(oldDefault) {
 		return ""
 	}
 	if _, err := os.Stat(filepath.Join(dataDir, "agent-id")); err == nil {
