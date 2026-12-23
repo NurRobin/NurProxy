@@ -258,7 +258,8 @@ The idle period is set in `/etc/nurproxy-agent/root-helper.json`:
 `0` keeps the helper running until it is stopped, as before this change.
 Allowed values are `0` and 10 to 86400; anything else stops the helper from
 starting (the file is strict, like the rest of it). The field survives
-`helper-refresh-build` and agent upgrades. The change applies at the next start
+`helper-refresh-build` and agent upgrades, in the default configuration and in
+each named instance's `instances/NAME/root-helper.json`. The change applies at the next start
 of the helper: `sudo systemctl stop nurproxy-agent-helper.service` and it
 picks up the new value on the next request.
 
