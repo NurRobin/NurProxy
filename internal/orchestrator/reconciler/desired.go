@@ -158,7 +158,7 @@ func buildDesired(agent *models.Agent, snap *db.AgentPushSnapshot, now time.Time
 
 		ApplyAgentClientIP(agent, &intent)
 
-		if !intent.IsRaw() && servesErrorPages(agent) {
+		if !intent.IsRaw() && ServesErrorPages(agent) {
 			if page := pages.pick(dom, fqdn); page != nil {
 				intent.ErrorPage = &proxymodel.ErrorPageRef{Digest: page.Digest}
 			}
@@ -210,11 +210,11 @@ func buildDesired(agent *models.Agent, snap *db.AgentPushSnapshot, now time.Time
 	return b
 }
 
-// servesErrorPages reports whether agent announced that it serves custom
+// ServesErrorPages reports whether agent announced that it serves custom
 // error pages. Any other agent never gets Route.ErrorPage or
 // IntentSet.ErrorPages: its root helper decodes strictly and would refuse the
 // whole apply over an unknown field.
-func servesErrorPages(agent *models.Agent) bool {
+func ServesErrorPages(agent *models.Agent) bool {
 	return agent != nil && agent.ProxyCapabilities != nil && agent.ProxyCapabilities.ErrorPage
 }
 

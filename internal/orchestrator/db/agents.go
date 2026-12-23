@@ -289,6 +289,7 @@ func scanAgent(sc interface {
 		&autoReconcile,
 		&safeAutoRepairOverride, &recoveryCapability,
 		&a.ProxyMode, &permissions,
+		&a.CertDir, &a.Instance,
 		&createdAt, &updatedAt,
 	)
 	if err != nil {
@@ -335,6 +336,7 @@ const agentColumns = `id, name, fqdn, api_url, token_hash, dns_mode,
 	detected_installed, detected_at, detected_capabilities,
 	auto_reconcile_config, safe_auto_repair_override, recovery_capability,
 	proxy_mode, proxy_permissions,
+	cert_dir, instance,
 	created_at, updated_at`
 
 // anchorFamiliesOrDefault stores an unset choice as "both".
@@ -436,6 +438,7 @@ const agentColumnsBrief = `id, name, fqdn, api_url, token_hash, dns_mode,
 	detected_installed, detected_at, detected_capabilities,
 	auto_reconcile_config, safe_auto_repair_override, recovery_capability,
 	proxy_mode, proxy_permissions,
+	cert_dir, instance,
 	created_at, updated_at`
 
 // ListAgentsBrief is ListAgents without the detection lists

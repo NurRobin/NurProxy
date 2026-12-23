@@ -43,9 +43,19 @@ var certPendingGrace = 10 * time.Minute
 // answers "still running"; dry-run and most real orders finish well within it.
 const certRenewWait = 20 * time.Second
 
-// agentCertDir is where an agent with the default data dir installs pushed
-// certificates. A cert-only domain's hand-written proxy config points here.
-const agentCertDir = "/var/lib/nurproxy-agent/certs"
+// defaultAgentCertDir is where the proxy of a default install loads pushed
+// certificates from. It stands in for agents that do not report their own
+// directory (models.Agent.CertDir), which older agents never do.
+const defaultAgentCertDir = "/var/lib/nurproxy-agent/certs"
+
+// agentCertDir is the directory agent's proxy loads pushed certificates from:
+// what the agent reported, else defaultAgentCertDir. agent may be nil.
+func agentCertDir(agent *models.Agent) string {
+	if agent != nil && agent.CertDir != "" {
+		return agent.CertDir
+	}
+	return defaultAgentCertDir
+}
 
 // certificateInfo is one certificate host as the certificate views show it.
 type certificateInfo struct {
@@ -318,10 +328,11 @@ func (s *Server) buildCertificates(snap *certSnapshot) []certificateInfo {
 	for i := range out {
 		for _, id := range out[i].DomainIDs {
 			if dom := snap.domain(id); dom != nil && dom.CertOnly {
-				base := agentCertBase(out[i].Host)
-				out[i].CertPath = agentCertDir + "/" + base + ".crt"
-				out[i].KeyPath = agentCertDir + "/" + base + ".key.plain"
-				out[i].PathAgent = s.servingAgentName(dom.ServerID)
+				agent := s.servingAgent(dom.ServerID)
+				dir, base := agentCertDir(agent), agentCertBase(out[i].Host)
+				out[i].CertPath = dir + "/" + base + ".crt"
+				out[i].KeyPath = dir + "/" + base + ".key.plain"
+				out[i].PathAgent = agentDisplayName(agent)
 				break
 			}
 		}
@@ -331,21 +342,29 @@ func (s *Server) buildCertificates(snap *certSnapshot) []certificateInfo {
 	return out
 }
 
-// servingAgentName is the name of the agent behind serverID, or "" when
-// either is gone.
-func (s *Server) servingAgentName(serverID string) string {
+// servingAgent is the agent behind serverID, or nil when either is gone.
+func (s *Server) servingAgent(serverID string) *models.Agent {
 	srv, err := s.db.GetServer(serverID)
 	if err != nil {
-		return ""
+		return nil
 	}
 	agent, err := s.db.GetAgent(srv.AgentID)
 	if err != nil {
+		return nil
+	}
+	return agent
+}
+
+// agentDisplayName is agent's name, else its FQDN; "" for nil.
+func agentDisplayName(agent *models.Agent) string {
+	switch {
+	case agent == nil:
 		return ""
-	}
-	if agent.Name != "" {
+	case agent.Name != "":
 		return agent.Name
+	default:
+		return agent.FQDN
 	}
-	return agent.FQDN
 }
 
 // agentCertBase is the file name base the agent's cert store uses for host
