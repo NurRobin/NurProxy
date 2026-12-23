@@ -486,8 +486,7 @@ func (a *agentRun) startProxy(ctx context.Context) {
 			return b
 		},
 	}
-	a.reconfigured = &kickingReconfigurer{inner: holder}
-	apiServer.SetReconfigurer(a.reconfigured, a.reconfigureDeps)
+	a.serveReconfigure(func(r backendReconfigurer, deps proxy.ReconfigureDeps) { apiServer.SetReconfigurer(r, deps) }, holder)
 	if err := apiServer.Start(ctx); err != nil {
 		// Non-fatal: the stream to the orchestrator works without the local
 		// API, but `nurproxy-agent apply` and the inbound fallback do not.
@@ -758,10 +757,8 @@ func (a *agentRun) wire(ctx context.Context) {
 	}
 	hb.SetProxyRetryFn(a.supervisor.Status)
 	// A live backend switch (POST /admin/reconfigure) changes the mode, the
-	// capabilities and the permission report: send them at once.
-	if a.reconfigured != nil {
-		a.reconfigured.bind(hb.Kick)
-	}
+	// capabilities and the permission report: probe again and send them at once.
+	a.bindReconfigureKick(hb.Kick, permissions.invalidate, detector.Invalidate)
 	streamClient.WithProxyRestart(a.supervisor.RestartNow)
 
 	// Tunnel edge: run the connector the orchestrator assigns over the stream
@@ -895,6 +892,29 @@ func (k *kickingReconfigurer) Reconfigure(ctx context.Context, req proxy.Reconfi
 		(*kick)()
 	}
 	return res
+}
+
+// serveReconfigure hands the local API (set) the kicking decorator around
+// holder, never holder itself, so a hot-switch reaches the heartbeat.
+func (a *agentRun) serveReconfigure(set func(backendReconfigurer, proxy.ReconfigureDeps), holder backendReconfigurer) {
+	a.reconfigured = &kickingReconfigurer{inner: holder}
+	set(a.reconfigured, a.reconfigureDeps)
+}
+
+// bindReconfigureKick makes a hot-switch drop the cached probe results
+// (a passing permission probe is keyed by mode and backend kind only, so a
+// switch to another config dir or service would reuse the old result) and
+// then send a beat.
+func (a *agentRun) bindReconfigureKick(kick func(), invalidate ...func()) {
+	if a.reconfigured == nil {
+		return
+	}
+	a.reconfigured.bind(func() {
+		for _, inv := range invalidate {
+			inv()
+		}
+		kick()
+	})
 }
 
 // startOnline starts everything that talks to the orchestrator: the

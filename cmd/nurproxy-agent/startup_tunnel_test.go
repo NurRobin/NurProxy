@@ -8,6 +8,7 @@ import (
 
 	"github.com/NurRobin/NurProxy/internal/agent/offline"
 	"github.com/NurRobin/NurProxy/internal/agent/proxy"
+	"github.com/NurRobin/NurProxy/internal/agent/proxy/permcheck"
 	"github.com/NurRobin/NurProxy/internal/agent/tunnel"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
@@ -102,5 +103,44 @@ func TestReconfigureKicksHeartbeat(t *testing.T) {
 	}
 	if inner.calls != 2 {
 		t.Fatalf("inner calls = %d, want 2", inner.calls)
+	}
+}
+
+// The local API must get the decorator, and the bound kick must drop a
+// passing permission probe first: its cache key is mode and backend kind
+// only, so a switch to another config dir of the same kind would otherwise
+// report the old result for up to permissionOKEvery.
+func TestReconfigureWiring(t *testing.T) {
+	var order []string
+	inner := &fakeReconfigurer{order: &order}
+	a := &agentRun{}
+
+	var served backendReconfigurer
+	a.serveReconfigure(func(r backendReconfigurer, _ proxy.ReconfigureDeps) { served = r }, inner)
+	if served == nil || served != backendReconfigurer(a.reconfigured) {
+		t.Fatalf("API got %T, want the kicking decorator", served)
+	}
+
+	permissions := newPermissionCache(permissionOKEvery)
+	probes := 0
+	probe := func() permissionResult {
+		probes++
+		return permissionResult{res: permcheck.Result{CanWrite: true, CanReload: true}, checked: true}
+	}
+	permissions.get("existing\x00nginx", probe)
+
+	detectorInvalidated := false
+	a.bindReconfigureKick(func() { order = append(order, "kick") }, permissions.invalidate, func() { detectorInvalidated = true })
+
+	served.Reconfigure(context.Background(), proxy.ReconfigureRequest{}, proxy.ReconfigureDeps{})
+	if want := []string{"reconfigure", "kick"}; len(order) != 2 || order[0] != want[0] || order[1] != want[1] {
+		t.Fatalf("order = %v, want %v", order, want)
+	}
+	if !detectorInvalidated {
+		t.Error("detection cache not invalidated by the switch")
+	}
+	permissions.get("existing\x00nginx", probe)
+	if probes != 2 {
+		t.Errorf("permission probes = %d, want 2 (the switch must force a fresh probe)", probes)
 	}
 }
