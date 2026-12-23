@@ -80,7 +80,7 @@ directory and whether the binary is newer or older than it.
 ## Database size
 
 The activity log is the largest part of the database. It keeps 90 days by
-default ([Activity](activity.md#how-long-entries-are-kept)); the stored
+default ([Activity](activity#how-long-entries-are-kept)); the stored
 records of root helper applies keep the newest 32 per agent.
 
 Deleted rows leave free space inside the file. The orchestrator gives it back

@@ -51,7 +51,7 @@ export NP_API_KEY=np_ak_...   # paste the key from the previous command
 ```
 
 Setting the first password always needs the one-time
-[setup token](security.md#first-launch-the-setup-token). `auth setup` looks for
+[setup token](security#first-launch-the-setup-token). `auth setup` looks for
 it in this order:
 
 1. `--setup-token <token>`
@@ -246,7 +246,7 @@ API key on every command, hence `--private-key`.)
 ### config
 
 Stored proxy configs, their history and host changes. See
-[Config, history and drift](config.md).
+[Config, history and drift](config).
 
 ```bash
 nurproxy config list [--agent <id|name>] [--drifted]
@@ -318,7 +318,7 @@ nurproxy domain issue-cert <domain-id>      # order now instead of waiting to ad
 `set-cert` uploads your own certificate (`--privkey` is an alias for
 `--key-file`). Let's Encrypt replaces it 30 days before it expires unless you
 add `--keep`; `--keep=false` hands a kept one back to renewal. See
-[Certificates](certificates.md#your-own-certificate).
+[Certificates](certificates#your-own-certificate).
 
 `domain backups` without flags shows the same view as `domain failover`. With
 `--set` it replaces the backup servers (most preferred first, each on its own
@@ -339,7 +339,7 @@ and has no per-domain error level. The orchestrator refuses a setting the
 domain's agent doesn't offer.
 
 Path routes send some request paths to other servers of the same agent (see
-[Domains](domains.md#path-routes) for the matching rules):
+[Domains](domains#path-routes) for the matching rules):
 
 ```bash
 nurproxy domain route list   <domain-id>
@@ -355,7 +355,7 @@ an exact route share the path.
 certificate instead of a per-host one; `--tls-wildcard=false` on `update` turns
 it off again. Only a single label directly below the zone with central TLS can
 use it, and the private key is then shared by every agent serving a wildcard
-domain of the zone. See [Domains](domains.md#zone-wildcard-certificate).
+domain of the zone. See [Domains](domains#zone-wildcard-certificate).
 
 For advanced per-domain proxy options (custom headers, timeouts, basic auth, IP
 allow/block lists, path rewriting), pass a `ProxyConfig` JSON document via

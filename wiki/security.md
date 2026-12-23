@@ -14,7 +14,7 @@ always needs a one-time **setup token**:
   until setup is done, then the file is deleted and the token stops working.
 - The setup form in the dashboard always asks for it, also on `localhost`.
 - On the orchestrator's host, `nurproxy auth setup` reads the token file by
-  itself, so first-run setup there stays one command (see [CLI](cli.md)).
+  itself, so first-run setup there stays one command (see [CLI](cli)).
 
 ```bash
 # Package / systemd install
@@ -207,7 +207,7 @@ off when you don't use it.
   every directory above it are owned by root and not group- or world-writable.
   It writes only to its own root-owned `<data-dir>.selfupdate/` directory and treats
   everything the agent leaves in `self-update/` as hostile input. See
-  [Root/agent boundary](agent-upgrades#rootagent-boundary).
+  [Root/agent boundary](agent-upgrades#root-agent-boundary).
 
 ## Profiling endpoint
 
