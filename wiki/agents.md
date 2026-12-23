@@ -41,6 +41,30 @@ to reach the agent — only the agent needs outbound access to the orchestrator,
 agents work behind NAT and firewalls. Liveness is judged by the agent's heartbeats,
 not by reaching it inbound.
 
+## Orchestrator behind a reverse proxy or VPN
+
+The install command (**Agents → Add agent**) and the recovery helper's
+bootstrap command contain the address the agent connects to
+(`--orchestrator`). By default that is the address your browser has the
+dashboard open at. That is wrong when agents reach the orchestrator another
+way than you do, for example:
+
+- you open the dashboard through a reverse proxy or SSO gateway, while agents
+  connect to the orchestrator's own port (`http://10.0.0.2:8080`);
+- you open it over a VPN or SSH tunnel (`http://localhost:8080`), while agents
+  use a public name;
+- agents sit in another network that only reaches a different name or address.
+
+Set **Settings → Address for agents** to the address the agents should use:
+`http://` or `https://`, a host name or IP and an optional port, no path. Every
+install and bootstrap command is then prefilled with it; you can still change
+it in the panel for a single agent. Leave the field empty to go back to the
+dashboard's address. The setting does not move agents that are already
+installed: their address is in their own config (`orchestrator` in
+`agent.yaml`, or the `--orchestrator` flag).
+
+Through the API: `PUT /api/v1/settings/agent_url` with `{"value": "https://proxy.example.com:8443"}`.
+
 ## Starting without the orchestrator
 
 After every clean apply the agent stores the applied state in

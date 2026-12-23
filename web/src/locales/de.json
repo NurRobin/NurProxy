@@ -1597,6 +1597,15 @@
       "savedOff": "Fehlerseite ausgeschaltet.",
       "loadFailed": "Die Einstellung zur Fehlerseite konnte nicht geladen werden."
     },
+    "agentUrl": {
+      "title": "Adresse für Agents",
+      "description": "Die Orchestrator-Adresse, die in den Installationsbefehlen für Agents und im Bootstrap-Befehl des Recovery-Helfers steht. Setze sie, wenn Agents den Orchestrator anders erreichen als dein Browser, etwa hinter einem Reverse-Proxy, über ein VPN oder durch einen SSH-Tunnel.",
+      "label": "Orchestrator-URL für Agents",
+      "hint": "http:// oder https://, Host und optional Port, kein Pfad. Leer: die Adresse, unter der dieses Dashboard offen ist ({{origin}}). Bereits installierte Agents behalten ihre Adresse.",
+      "invalid": "Gib eine http://- oder https://-Adresse ohne Pfad ein, etwa https://proxy.example.com:8443.",
+      "saved": "Adresse für Agents gespeichert. Neue Installationsbefehle verwenden sie.",
+      "learnMore": "Wann eine eigene Adresse für Agents nötig ist"
+    },
     "auditRetention": {
       "title": "Aktivitätsprotokoll",
       "label": "Einträge aufbewahren",

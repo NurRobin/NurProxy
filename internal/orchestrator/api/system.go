@@ -2,11 +2,13 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/mail"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -390,9 +392,13 @@ var writableSettings = map[string]settingRule{
 	"acme_email":             emailRule,
 	"acme_directory":         optionalURLRule("https"),
 	"webhook_url":            optionalURLRule("http", "https"),
-	"webhook_secret":         maxLenRule(256),
-	"webhook_format":         webhookFormatRule,
-	"webhook_events":         webhookEventsRule,
+	// The orchestrator address agents and the recovery helper connect to,
+	// prefilled into the install and bootstrap commands instead of the
+	// address the dashboard happens to be opened at.
+	agentURLSetting:  agentURLRule,
+	"webhook_secret": maxLenRule(256),
+	"webhook_format": webhookFormatRule,
+	"webhook_events": webhookEventsRule,
 }
 
 // validateSetting checks a PUT /settings/{key} write and returns the value to
@@ -482,6 +488,39 @@ func optionalURLRule(schemes ...string) settingRule {
 		}
 		return v, nil
 	}
+}
+
+// agentURLSetting holds the orchestrator base URL that install and bootstrap
+// commands hand to agents (agent --orchestrator). Empty: the dashboard uses its
+// own origin.
+const agentURLSetting = "agent_url"
+
+// agentURLHost is a host name, IPv4 or bracketed IPv6 address with an
+// optional port: nothing a shell would read as syntax.
+var agentURLHost = regexp.MustCompile(`^[A-Za-z0-9._-]+(:[0-9]+)?$|^\[[0-9A-Fa-f:.]+\](:[0-9]+)?$`)
+
+// agentURLRule accepts an empty value or a bare http(s) origin with an optional
+// port. A path, query, fragment or credentials would end up in every command an
+// agent is installed with and break how the agent builds its API URLs, so they
+// are refused; a lone trailing slash is dropped.
+func agentURLRule(value string) (string, error) {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return "", nil
+	}
+	const msg = "must be an http:// or https:// address without a path, like https://proxy.example.com:8080"
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" {
+		return "", errors.New(msg)
+	}
+	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(v, "#") {
+		return "", errors.New(msg)
+	}
+	// The value goes unquoted into shell commands people paste as root.
+	if !agentURLHost.MatchString(u.Host) {
+		return "", errors.New(msg)
+	}
+	return u.Scheme + "://" + u.Host, nil
 }
 
 func maxLenRule(n int) settingRule {

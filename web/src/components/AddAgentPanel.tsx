@@ -4,10 +4,11 @@ import { api } from '../lib/api';
 import { refreshAttention } from '../lib/attention';
 import type { Agent, Zone } from '../lib/types';
 import {
-  adoptZonePreselection, agentAddresses, agentInstallCommand, agentInstallInvalid, agentInstallPlaceholders, firstLabel, fqdnInZone, fqdnTaken,
+  adoptZonePreselection, agentAddresses, agentInstallCommand, agentOrchestratorUrl, agentInstallInvalid, agentInstallPlaceholders, firstLabel, fqdnInZone, fqdnTaken,
   latestAgent, localHostname, normalizeFqdn, ORCHESTRATOR_URL_PLACEHOLDER,
 } from '../lib/install';
 import { usePolling } from '../lib/usePolling';
+import { useAgentUrl } from '../lib/useAgentUrl';
 import { cn } from '../lib/cn';
 import { formatRelativeTime } from '../lib/utils';
 import Modal from './Modal';
@@ -43,7 +44,16 @@ interface AddAgentBodyProps {
 export function AddAgentBody({ agents, zones, onRefresh, onApprove }: AddAgentBodyProps) {
   const { t } = useTranslation();
   const { openHelp } = useHelp();
+  // Prefilled with Settings → Address for agents once it has loaded, unless
+  // the field was edited meanwhile; without one, the dashboard's own address.
+  const storedAgentUrl = useAgentUrl();
   const [orchestratorUrl, setOrchestratorUrl] = useState(window.location.origin);
+  const [urlEdited, setUrlEdited] = useState(false);
+  const [seenAgentUrl, setSeenAgentUrl] = useState(storedAgentUrl);
+  if (seenAgentUrl !== storedAgentUrl) {
+    setSeenAgentUrl(storedAgentUrl);
+    if (!urlEdited) setOrchestratorUrl(agentOrchestratorUrl(storedAgentUrl, window.location.origin));
+  }
   const [fqdn, setFqdn] = useState('');
   // The wait starts when the command was copied: before that there is nothing
   // the agent could have done.
@@ -89,7 +99,7 @@ export function AddAgentBody({ agents, zones, onRefresh, onApprove }: AddAgentBo
           <Input
             id="add-agent-orch"
             value={orchestratorUrl}
-            onChange={(e) => setOrchestratorUrl(e.target.value)}
+            onChange={(e) => { setOrchestratorUrl(e.target.value); setUrlEdited(true); }}
             className="font-mono placeholder:font-sans"
             placeholder="https://nurproxy.example.com"
             aria-invalid={invalid === 'url' || undefined}
