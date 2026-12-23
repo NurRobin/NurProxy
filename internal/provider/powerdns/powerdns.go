@@ -862,15 +862,28 @@ func (p *Provider) do(ctx context.Context, c *config, method, path string, query
 	return data, nil
 }
 
-// redirectError reports a 3xx answer. Only scheme, host and path of the
-// Location are named, so a query or credentials in it stay out of the error.
+// redirectError reports a 3xx answer. The suggested address is the Location's
+// scheme and host plus the path before /api/v1, so it can be pasted into
+// api_url as is (apiRoot appends /api/v1 again). A query or credentials in the
+// Location stay out of the error.
 func redirectError(resp *http.Response, apiURL string) error {
 	loc, err := resp.Location()
 	if err != nil || loc.Host == "" {
 		return fmt.Errorf("the API at %s answered with a redirect (%d) without a usable Location; set api_url to the address PowerDNS answers on directly", apiURL, resp.StatusCode)
 	}
-	target := (&url.URL{Scheme: loc.Scheme, Host: loc.Host, Path: loc.Path}).String()
+	target := (&url.URL{Scheme: loc.Scheme, Host: loc.Host, Path: apiBasePath(loc.Path)}).String()
 	return fmt.Errorf("the API at %s answered with a redirect (%d) to %s; redirects are not followed, set api_url to that address", apiURL, resp.StatusCode, target)
+}
+
+// apiBasePath returns the part of a redirect path before its /api/v1 segment.
+// A path without that segment does not tell where the API lives, so none is
+// kept.
+func apiBasePath(p string) string {
+	i := strings.Index(p+"/", "/api/v1/")
+	if i < 0 {
+		return ""
+	}
+	return strings.TrimRight(p[:i], "/")
 }
 
 func unwrapURLError(err error) error {

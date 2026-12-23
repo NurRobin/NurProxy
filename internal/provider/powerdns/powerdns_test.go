@@ -535,3 +535,35 @@ func TestRedirectIsNotFollowed(t *testing.T) {
 		return true
 	})
 }
+
+// The address a redirect error suggests must work when pasted into api_url:
+// it ends before /api/v1, so apiRoot does not stack a second API path on it.
+func TestRedirectErrorSuggestsUsableAPIURL(t *testing.T) {
+	cases := []struct{ location, want string }{
+		{"https://ns1.example.test:8081/api/v1/servers/localhost", "https://ns1.example.test:8081"},
+		{"https://ns1.example.test/pdns/api/v1/servers/localhost/zones/example.test.?x=1", "https://ns1.example.test/pdns"},
+		{"https://ns1.example.test/pdns/api/v1", "https://ns1.example.test/pdns"},
+		{"https://ns1.example.test/login", "https://ns1.example.test"},
+		{"https://ns1.example.test/apiv1/x", "https://ns1.example.test"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.location, func(t *testing.T) {
+			resp := &http.Response{
+				StatusCode: http.StatusMovedPermanently,
+				Header:     http.Header{"Location": {tc.location}},
+				Request:    httptest.NewRequest(http.MethodGet, "http://ns1.example.test:8081/api/v1/servers/localhost", nil),
+			}
+			msg := redirectError(resp, "http://ns1.example.test:8081").Error()
+			if !strings.Contains(msg, " to "+tc.want+";") {
+				t.Fatalf("error = %q, want suggested address %q", msg, tc.want)
+			}
+			if strings.Contains(msg, "/servers/") || strings.Contains(msg, "x=1") {
+				t.Errorf("suggestion keeps API path or query: %q", msg)
+			}
+			root, err := apiRoot(tc.want)
+			if err != nil || strings.Count(root, "/api/v1") != 1 {
+				t.Errorf("apiRoot(%q) = %q, %v", tc.want, root, err)
+			}
+		})
+	}
+}
