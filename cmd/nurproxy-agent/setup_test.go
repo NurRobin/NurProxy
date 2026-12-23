@@ -1,8 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -130,5 +133,76 @@ func TestProbeClientUsesGivenProxy(t *testing.T) {
 	}
 	if proxied != "" {
 		t.Errorf("loopback probe went through the proxy: %q", proxied)
+	}
+}
+
+func TestUnitReadsEnvFile(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	cfg := agentconfig.Config{OrchestratorURL: "https://np.example.com", FQDN: "edge1.example.com"}
+	plain, err := agentService("/usr/local/bin/nurproxy-agent", "/var/lib/nurproxy-agent", cfg, "nurproxy", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name, unit string
+		want       bool
+	}{
+		{"install without --proxy", install.RenderUnit(plain), false},
+		{"packaged unit", "[Service]\nEnvironmentFile=" + agentEnvFile + "\nExecStart=/usr/bin/nurproxy-agent\n", true},
+		{"optional env file", "[Service]\nEnvironmentFile=-" + agentEnvFile + "\n", true},
+		{"other env file", "[Service]\nEnvironmentFile=/etc/other.env\n", false},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := write(fmt.Sprintf("unit%d.service", i), tt.unit)
+			if got := unitReadsEnvFile(p, agentEnvFile); got != tt.want {
+				t.Errorf("unitReadsEnvFile = %v, want %v", got, tt.want)
+			}
+		})
+	}
+	if unitReadsEnvFile(filepath.Join(dir, "missing.service"), agentEnvFile) {
+		t.Error("a missing unit reads the env file")
+	}
+}
+
+func TestWarnDroppedProxy(t *testing.T) {
+	envFile := filepath.Join(t.TempDir(), "agent.env")
+	if err := os.WriteFile(envFile, []byte("HTTPS_PROXY=http://proxy.example.com:3128\nHTTP_PROXY=http://proxy.example.com:3128\nNO_PROXY=localhost\nNP_FQDN=edge1.example.com\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	warnDroppedProxy(&out, envFile, nil)
+	if !strings.Contains(out.String(), "HTTPS_PROXY, HTTP_PROXY, NO_PROXY") || !strings.Contains(out.String(), "--proxy") {
+		t.Errorf("no warning about the dropped proxy: %q", out.String())
+	}
+	if strings.Contains(out.String(), "proxy.example.com") {
+		t.Errorf("warning repeats the proxy URL (may carry credentials): %q", out.String())
+	}
+
+	proxyEnv, err := install.ProxyEnv("http://proxy.example.com:3128")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	warnDroppedProxy(&out, envFile, proxyEnv)
+	warnDroppedProxy(&out, filepath.Join(t.TempDir(), "missing.env"), nil)
+	if out.Len() != 0 {
+		t.Errorf("unexpected warning: %q", out.String())
+	}
+}
+
+func TestUninstallServicePurgesEnvFileWithoutPackage(t *testing.T) {
+	if got := uninstallService("/var/lib/nurproxy-agent", false).EnvFile; got != agentEnvFile {
+		t.Errorf("manual install: EnvFile = %q, want %q so --purge removes it", got, agentEnvFile)
+	}
+	if got := uninstallService("/var/lib/nurproxy-agent", true).EnvFile; got != "" {
+		t.Errorf("packaged install: EnvFile = %q, want it left to the package", got)
 	}
 }

@@ -492,3 +492,62 @@ func TestInstallShProxyReachesServiceInstall(t *testing.T) {
 		t.Errorf("service install args = %q, want %q", args, want)
 	}
 }
+
+// TestInstallShNextStepsCarryProxy checks the closing hint: the commands it
+// suggests for registering services carry --proxy when the script got one, and
+// a proxy URL with credentials is not echoed back.
+func TestInstallShNextStepsCarryProxy(t *testing.T) {
+	defs := scriptFunctions(t, filepath.Join("..", "..", "..", "scripts", "install.sh"), "print_next_steps")
+	tests := []struct {
+		name, component, noService, proxy string
+		want, notWant                     []string
+	}{
+		{
+			name: "both without proxy", component: "both", noService: "1",
+			want:    []string{"/opt/bin/nurproxy install --port 8080\n", "--fqdn <host.zone>\n"},
+			notWant: []string{"--proxy"},
+		},
+		{
+			name: "both with proxy", component: "both", noService: "1", proxy: "http://proxy.example.test:3128",
+			want: []string{
+				"/opt/bin/nurproxy install --port 8080 --proxy http://proxy.example.test:3128\n",
+				"/opt/bin/nurproxy-agent install --orchestrator <URL> --fqdn <host.zone> --proxy http://proxy.example.test:3128\n",
+			},
+		},
+		{
+			name: "credentials are not echoed", component: "both", noService: "1", proxy: "http://user:secret@proxy.example.test:3128",
+			want:    []string{"--port 8080 --proxy <proxy URL>\n"},
+			notWant: []string{"secret"},
+		},
+		{
+			name: "agent --no-service with proxy", component: "agent", noService: "1", proxy: "http://proxy.example.test:3128",
+			want:    []string{"--no-service", "/opt/bin/nurproxy-agent install --orchestrator <URL> --fqdn <host.zone> --proxy http://proxy.example.test:3128\n"},
+			notWant: []string{"nurproxy install"},
+		},
+		{
+			name: "orchestrator --no-service with proxy", component: "orchestrator", noService: "1", proxy: "http://proxy.example.test:3128",
+			want: []string{"/opt/bin/nurproxy install --port 8080 --proxy http://proxy.example.test:3128\n"},
+		},
+		{
+			name: "registered service prints nothing", component: "agent", noService: "0", proxy: "http://proxy.example.test:3128",
+			notWant: []string{"install"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			script := fmt.Sprintf("INSTALL_DIR=/opt/bin COMPONENT=%s NO_SERVICE=%s PROXY='%s'\n", tt.component, tt.noService, tt.proxy) +
+				defs + "print_next_steps\n"
+			out := runShell(t, script)
+			for _, w := range tt.want {
+				if !strings.Contains(out, w) {
+					t.Errorf("hint lacks %q:\n%s", w, out)
+				}
+			}
+			for _, nw := range tt.notWant {
+				if strings.Contains(out, nw) {
+					t.Errorf("hint contains %q:\n%s", nw, out)
+				}
+			}
+		})
+	}
+}

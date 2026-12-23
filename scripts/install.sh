@@ -264,6 +264,30 @@ run_service_install() {
   $RUNROOT "$bin" install "$@"
 }
 
+# print_next_steps — the closing hint when no service was registered. With
+# --proxy the suggested commands carry it too, or the services would run
+# without the proxy the downloads needed. A proxy URL with credentials is not
+# echoed back.
+print_next_steps() {
+  ps_proxy=""
+  if [ -n "${PROXY:-}" ]; then
+    case "$PROXY" in
+      *@*) ps_proxy=" --proxy <proxy URL>" ;;
+      *)   ps_proxy=" --proxy ${PROXY}" ;;
+    esac
+  fi
+  ps_orch="sudo ${INSTALL_DIR}/nurproxy install --port 8080${ps_proxy}"
+  ps_agent="sudo ${INSTALL_DIR}/nurproxy-agent install --orchestrator <URL> --fqdn <host.zone>${ps_proxy}"
+  if [ "$COMPONENT" = "both" ]; then
+    echo "  Binaries installed to ${INSTALL_DIR}. Register a service with, e.g.:"
+    echo "    ${ps_orch}"
+    echo "    ${ps_agent}"
+  elif [ "$NO_SERVICE" -eq 1 ] && [ -n "$ps_proxy" ]; then
+    echo "  No service registered (--no-service). Pass --proxy when you register it, e.g.:"
+    if [ "$COMPONENT" = "orchestrator" ]; then echo "    ${ps_orch}"; else echo "    ${ps_agent}"; fi
+  fi
+}
+
 resolve_release
 
 # sudo for writing INSTALL_DIR if we can't ourselves.
@@ -296,8 +320,4 @@ esac
 
 echo
 info "done."
-if [ "$COMPONENT" = "both" ]; then
-  echo "  Binaries installed to ${INSTALL_DIR}. Register a service with, e.g.:"
-  echo "    sudo ${INSTALL_DIR}/nurproxy install --port 8080"
-  echo "    sudo ${INSTALL_DIR}/nurproxy-agent install --orchestrator <URL> --fqdn <host.zone>"
-fi
+print_next_steps

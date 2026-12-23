@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/shared/models"
+	"github.com/NurRobin/NurProxy/internal/shared/proxyenv"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 	"github.com/NurRobin/NurProxy/internal/shared/recoverymodel"
 )
@@ -766,13 +767,19 @@ const (
 	wantIPv6
 )
 
+// ipDetectClient queries the public IP services. It never uses a proxy: through
+// the --proxy set in the service environment the services would see, and the
+// orchestrator would publish, the proxy's egress address instead of the
+// agent's. Without a direct path detection fails and the last known IP stays.
+var ipDetectClient = proxyenv.DirectClient(5 * time.Second)
+
 // detectPublicIPFromServices queries the given services in order and returns the
 // first response that parses as an IP of the requested family. Validating the
 // family guards against a detection service returning garbage, an error page, or
 // the wrong family (e.g. a v4 address from a dual-stack endpoint) — which would
 // otherwise be published verbatim as a DNS record.
 func detectPublicIPFromServices(ctx context.Context, services []string, family ipFamily) (string, error) {
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := ipDetectClient
 
 	for _, svc := range services {
 		if ip := queryIPService(ctx, client, svc, family); ip != "" {

@@ -95,10 +95,21 @@ func cmdUninstall(args []string) {
 		fmt.Println("aborted")
 		return
 	}
-	svc := install.Service{Name: "nurproxy-agent", DataDir: *dataDir, ConfigFile: filepath.Join(*dataDir, "agent.yaml")}
+	svc := uninstallService(*dataDir, packagedUnitInstalled())
 	if err := install.Uninstall(svc, *purge, os.Stdout); err != nil {
 		log.Fatalf("uninstall failed: %v", err)
 	}
+}
+
+// uninstallService is the Service uninstall removes. agentEnvFile (written by
+// setup, or by install --proxy, and then holding the proxy URL with any
+// credentials) goes with --purge too, unless a package owns it as a conffile.
+func uninstallService(dataDir string, packaged bool) install.Service {
+	svc := install.Service{Name: "nurproxy-agent", DataDir: dataDir, ConfigFile: filepath.Join(dataDir, "agent.yaml")}
+	if !packaged {
+		svc.EnvFile = agentEnvFile
+	}
+	return svc
 }
 
 func selfPath() string {

@@ -10,11 +10,14 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/NurRobin/NurProxy/internal/shared/proxyenv"
 )
 
 // Process manages a Caddy subprocess.
@@ -80,8 +83,7 @@ func (p *Process) Start(ctx context.Context) error {
 		return fmt.Errorf("marshaling initial config: %w", err)
 	}
 
-	p.cmd = exec.CommandContext(ctx, caddyPath, "run", "--config", "-", "--adapter", "")
-	p.cmd.Stdin = bytes.NewReader(configBytes)
+	p.cmd = caddyCommand(ctx, caddyPath, configBytes)
 	if p.logOut != nil {
 		p.cmd.Stdout = p.logOut
 		p.cmd.Stderr = p.logOut
@@ -110,6 +112,18 @@ func (p *Process) Start(ctx context.Context) error {
 	waitAdminReady(p.adminPort, 5*time.Second)
 
 	return nil
+}
+
+// caddyCommand builds the `caddy run` command fed the bootstrap config on stdin.
+// Caddy gets the agent's environment minus the proxy variables: --proxy is for
+// the agent's own outbound calls, but Caddy's reverse_proxy transport reads
+// HTTP(S)_PROXY too and would send every visitor request for a backend
+// through the outbound proxy instead of straight to it.
+func caddyCommand(ctx context.Context, caddyPath string, config []byte) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, caddyPath, "run", "--config", "-", "--adapter", "")
+	cmd.Stdin = bytes.NewReader(config)
+	cmd.Env = proxyenv.Strip(os.Environ())
+	return cmd
 }
 
 // waitAdminReady blocks until Caddy's admin port accepts a TCP connection or the

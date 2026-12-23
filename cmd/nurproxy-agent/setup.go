@@ -17,6 +17,7 @@ import (
 	"github.com/NurRobin/NurProxy/internal/agent/caddy"
 	"github.com/NurRobin/NurProxy/internal/agent/recoverycontrol"
 	"github.com/NurRobin/NurProxy/internal/shared/install"
+	"github.com/NurRobin/NurProxy/internal/shared/proxyenv"
 )
 
 // agentEnvFile is the EnvironmentFile the packaged unit reads (NP_ORCHESTRATOR,
@@ -65,10 +66,17 @@ func cmdSetup(args []string) {
 	reportBuiltinCaddy(os.Stdout, builtinCaddyFacts(context.Background()))
 
 	env := setupEnv(orch, fq, proxyEnv)
+	warnDroppedProxy(os.Stdout, agentEnvFile, proxyEnv)
 
-	if unitInstalled() {
+	if unit := installedUnitPath(); unit != "" {
 		// A package already laid down the EnvironmentFile-based unit — just fill
-		// in the config and start it (don't write a second unit).
+		// in the config and start it (don't write a second unit). A unit from
+		// `nurproxy-agent install` without --proxy reads no env file, so a proxy
+		// written there would silently do nothing.
+		if len(proxyEnv) > 0 && !unitReadsEnvFile(unit, agentEnvFile) {
+			log.Fatalf("setup: %s does not read %s, so --proxy would have no effect; "+
+				"re-run `nurproxy-agent install --orchestrator <URL> --fqdn <FQDN> --proxy <URL>` to rewrite the unit", unit, agentEnvFile)
+		}
 		if err := install.WriteEnvFile(agentEnvFile, env, os.Stdout); err != nil {
 			log.Fatalf("setup failed: %v", err)
 		}
@@ -166,19 +174,73 @@ func printApproveHint(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Open the dashboard and approve (adopt) it to finish.")
 }
 
-// unitInstalled reports whether a nurproxy-agent service unit already exists
-// (e.g. from the .deb/.rpm), so setup can configure it instead of writing one.
-func unitInstalled() bool {
-	for _, p := range []string{
-		"/usr/lib/systemd/system/nurproxy-agent.service",
-		"/lib/systemd/system/nurproxy-agent.service",
-		"/etc/systemd/system/nurproxy-agent.service",
-	} {
+// packagedUnitPaths are where the .deb/.rpm put the agent unit.
+var packagedUnitPaths = []string{
+	"/usr/lib/systemd/system/nurproxy-agent.service",
+	"/lib/systemd/system/nurproxy-agent.service",
+}
+
+// installedUnitPath returns the path of an existing nurproxy-agent service unit
+// (from the .deb/.rpm, or written by an earlier install/setup), or "" when there
+// is none, so setup can configure it instead of writing one.
+func installedUnitPath() string {
+	for _, p := range []string{packagedUnitPaths[0], packagedUnitPaths[1], "/etc/systemd/system/nurproxy-agent.service"} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+// packagedUnitInstalled reports whether a package owns the agent unit (and with
+// it agentEnvFile, a conffile there).
+func packagedUnitInstalled() bool {
+	for _, p := range packagedUnitPaths {
 		if _, err := os.Stat(p); err == nil {
 			return true
 		}
 	}
 	return false
+}
+
+// unitReadsEnvFile reports whether the unit file at unitPath has an
+// EnvironmentFile= line (optionally "-"-prefixed) naming envFile.
+func unitReadsEnvFile(unitPath, envFile string) bool {
+	data, err := os.ReadFile(unitPath)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		v, ok := strings.CutPrefix(strings.TrimSpace(line), "EnvironmentFile=")
+		if ok && strings.TrimPrefix(strings.TrimSpace(v), "-") == envFile {
+			return true
+		}
+	}
+	return false
+}
+
+// warnDroppedProxy tells the user when setup without --proxy is about to
+// rewrite an env file that holds proxy variables: the file is replaced as a
+// whole, so the proxy would otherwise disappear without a word.
+func warnDroppedProxy(w io.Writer, envFile string, proxyEnv map[string]string) {
+	if len(proxyEnv) > 0 {
+		return
+	}
+	data, err := os.ReadFile(envFile)
+	if err != nil {
+		return
+	}
+	var keys []string
+	for _, line := range strings.Split(string(data), "\n") {
+		name, _, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok && proxyenv.IsProxyVar(name) {
+			keys = append(keys, name)
+		}
+	}
+	if len(keys) > 0 {
+		_, _ = fmt.Fprintf(w, "! %s sets %s; setup without --proxy removes them. Pass --proxy <URL> to keep a proxy.\n",
+			envFile, strings.Join(keys, ", "))
+	}
 }
 
 // envFileValue returns the last value of key in a KEY=value env file, or ""

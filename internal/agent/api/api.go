@@ -14,6 +14,7 @@ import (
 
 	"github.com/NurRobin/NurProxy/internal/agent/health"
 	"github.com/NurRobin/NurProxy/internal/agent/proxy"
+	"github.com/NurRobin/NurProxy/internal/shared/proxyenv"
 )
 
 // version is set at build time via ldflags.
@@ -487,9 +488,13 @@ func slugify(s string) string {
 	return strings.Trim(result, "-")
 }
 
+// ipDetectClient queries the public IP services, never through a proxy: via
+// --proxy the services would answer with the proxy's egress address.
+var ipDetectClient = proxyenv.DirectClient(5 * time.Second)
+
 // detectIP detects the agent's public IP using external services.
 func detectIP(ctx context.Context) (string, error) {
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := ipDetectClient
 	services := []string{
 		"https://api.ipify.org",
 		"https://ifconfig.me/ip",
