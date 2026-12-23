@@ -5,8 +5,10 @@ const { default: de } = await import('../src/locales/de.json', { with: { type: '
 const { default: en } = await import('../src/locales/en.json', { with: { type: 'json' } });
 
 // The only branch that may exist in German alone: the DNS provider texts
-// (ProviderConfigForm.tsx) fall back to the English description the backend
-// sends, so en.json carries no copy of them.
+// (ProviderConfigForm.tsx). en.json only overrides a few of them (cloudflare's
+// api_token field); everything else falls back to the English description the
+// backend sends. The prefix only excuses keys missing from en.json; keys that
+// en.json does carry are still checked against de.json.
 const DE_ONLY_PREFIXES = ['providerForm.types.'];
 
 /** Every leaf of a locale tree as a dotted key; array entries count by index. */
