@@ -200,7 +200,7 @@ func (c RootConfig) ValidateFor(name string) error {
 		}
 	}
 	if c.ManagedApply != nil {
-		if err := c.ManagedApply.ValidateFor(name, c.ProxyTarget.Kind); err != nil {
+		if err := c.ManagedApply.ValidateFor(name, c.ProxyTarget); err != nil {
 			return fmt.Errorf("invalid managed apply target: %w", err)
 		}
 	}
@@ -209,13 +209,16 @@ func (c RootConfig) ValidateFor(name string) error {
 
 // Validate checks the layout against the default instance's compiled paths.
 func (c ManagedApplyTargetConfig) Validate(proxyKind string) error {
-	return c.ValidateFor(instance.Default, proxyKind)
+	return c.ValidateFor(instance.Default, ProxyTargetConfig{Kind: proxyKind})
 }
 
 // ValidateFor checks the layout against the compiled paths of the instance
-// name. The default instance writes into the host's own vhost layout; a named
-// instance only into its own include directory, without an enabled directory.
-func (c ManagedApplyTargetConfig) ValidateFor(name, proxyKind string) error {
+// name and the proxy target it writes for. The default instance writes into
+// the host's own vhost layout; a named instance only into its own include
+// directory, without an enabled directory. For Apache that is the include
+// directory of the one server root the target's config roots lie in.
+func (c ManagedApplyTargetConfig) ValidateFor(name string, target ProxyTargetConfig) error {
+	proxyKind := target.Kind
 	if err := instance.Validate(name); err != nil {
 		return fmt.Errorf("invalid helper instance: %w", err)
 	}
@@ -242,7 +245,8 @@ func (c ManagedApplyTargetConfig) ValidateFor(name, proxyKind string) error {
 		validPair := (c.AvailableDir == "/etc/apache2/sites-available" && c.EnabledDir == "/etc/apache2/sites-enabled") ||
 			(c.AvailableDir == "/etc/httpd/conf.d" && c.EnabledDir == "")
 		if named {
-			validPair = (c.AvailableDir == paths.ApacheIncludeDir || c.AvailableDir == paths.ApacheIncludeDirRHEL) && c.EnabledDir == ""
+			serverRoot, ok := apacheServerRoot(target.ConfigRoots)
+			validPair = ok && c.AvailableDir == paths.ApacheInclude(serverRoot) && c.EnabledDir == ""
 		}
 		if !validPair || (c.ProxyVersion != "" && !validConfigID(c.ProxyVersion)) {
 			return fmt.Errorf("apache managed directories are not a compiled layout")
@@ -251,6 +255,26 @@ func (c ManagedApplyTargetConfig) ValidateFor(name, proxyKind string) error {
 		return fmt.Errorf("ordinary privileged apply is unsupported for this proxy kind")
 	}
 	return nil
+}
+
+// apacheServerRoot returns the one Apache server root (/etc/apache2 or
+// /etc/httpd) that every config root lies in. Roots spanning both layouts, or
+// none, give no server root.
+func apacheServerRoot(configRoots []string) (string, bool) {
+	serverRoot := ""
+	for _, root := range configRoots {
+		var found string
+		for _, candidate := range []string{"/etc/apache2", "/etc/httpd"} {
+			if pathWithinAny(root, []string{candidate}) {
+				found = candidate
+			}
+		}
+		if found == "" || (serverRoot != "" && serverRoot != found) {
+			return "", false
+		}
+		serverRoot = found
+	}
+	return serverRoot, serverRoot != ""
 }
 
 func (c PackageTargetConfig) Validate(proxyKind string) error {

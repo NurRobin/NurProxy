@@ -233,6 +233,14 @@ func TestWriteAndRefreshRootConfigAreAtomicAndStrict(t *testing.T) {
 	}
 }
 
+// withApacheConfigRoots returns cfg with its Apache target's config roots
+// replaced, for example to model a RHEL (/etc/httpd) server.
+func withApacheConfigRoots(cfg RootConfig, roots ...string) RootConfig {
+	cfg.ProxyTarget.Binary, cfg.ProxyTarget.Unit = "/usr/sbin/httpd", "httpd.service"
+	cfg.ProxyTarget.ConfigRoots = roots
+	return cfg
+}
+
 // instanceRootConfig is a configuration that is valid for the instance name
 // with the given managed layout.
 func instanceRootConfig(name, kind string, layout *ManagedApplyTargetConfig) RootConfig {
@@ -269,7 +277,10 @@ func TestRootConfigValidateForBindsInstancePaths(t *testing.T) {
 	for name, cfg := range map[string]RootConfig{
 		"nginx include dir":     nginxA(),
 		"apache debian include": instanceRootConfig(a, "apache", instanceLayout(a, pa.ApacheIncludeDir, "")),
-		"apache rhel include":   instanceRootConfig(a, "apache", instanceLayout(a, pa.ApacheIncludeDirRHEL, "")),
+		"apache rhel include": withApacheConfigRoots(
+			instanceRootConfig(a, "apache", instanceLayout(a, pa.ApacheIncludeDirRHEL, "")), "/etc/httpd"),
+		"apache rhel include, conf.d root": withApacheConfigRoots(
+			instanceRootConfig(a, "apache", instanceLayout(a, pa.ApacheIncludeDirRHEL, "")), "/etc/httpd/conf", "/etc/httpd/conf.d"),
 		"without managed apply": instanceRootConfig(a, "nginx", nil),
 		"key in a store subdir": func() RootConfig {
 			cfg := nginxA()
@@ -319,6 +330,12 @@ func TestRootConfigValidateForBindsInstancePaths(t *testing.T) {
 		"apache default conf.d":    instanceRootConfig(a, "apache", instanceLayout(a, "/etc/httpd/conf.d", "")),
 		"apache nginx dir":         instanceRootConfig(a, "apache", instanceLayout(a, pa.NginxIncludeDir, "")),
 		"nginx apache dir":         instanceRootConfig(a, "nginx", instanceLayout(a, pa.ApacheIncludeDir, "")),
+		// The include dir must belong to the server root the config roots name.
+		"apache rhel include on debian": instanceRootConfig(a, "apache", instanceLayout(a, pa.ApacheIncludeDirRHEL, "")),
+		"apache debian include on rhel": withApacheConfigRoots(
+			instanceRootConfig(a, "apache", instanceLayout(a, pa.ApacheIncludeDir, "")), "/etc/httpd"),
+		"apache roots span both layouts": withApacheConfigRoots(
+			instanceRootConfig(a, "apache", instanceLayout(a, pa.ApacheIncludeDir, "")), "/etc/apache2", "/etc/httpd"),
 	} {
 		t.Run("rejects "+name, func(t *testing.T) {
 			if err := cfg.ValidateFor(a); err == nil {
