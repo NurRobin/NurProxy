@@ -140,7 +140,6 @@ func sandboxFailover(t *testing.T, interval string, failback bool) {
 	type failoverStatus struct {
 		ActiveServerID string `json:"active_server_id"`
 		Switches       int    `json:"switches"`
-		Settling       bool   `json:"settling"`
 		Candidates     []struct {
 			ServerID string `json:"server_id"`
 			Healthy  bool   `json:"healthy"`
@@ -194,12 +193,14 @@ func sandboxFailover(t *testing.T, interval string, failback bool) {
 		return false
 	})
 
-	// The backup must be able to take over (standby route acknowledged with
-	// its certificate, heartbeat seen) and the start-up settle period over,
-	// so the measurement below covers the offline timeout alone.
+	// Both candidates must be healthy, so the backup is able to take over
+	// (standby route acknowledged with its certificate, heartbeat seen). The
+	// start-up settle period (failover_settle, 10 s) is not waited for here:
+	// the status reports settling only for an unhealthy target, and the
+	// settle period ends long before the offline timeout below runs out.
 	waitFor(t, 60*time.Second, func() bool {
 		st := status()
-		if st.Settling || len(st.Candidates) != 2 {
+		if len(st.Candidates) != 2 {
 			return false
 		}
 		for _, c := range st.Candidates {

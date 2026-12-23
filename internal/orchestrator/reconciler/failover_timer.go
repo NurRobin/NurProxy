@@ -133,7 +133,15 @@ func (r *Reconciler) failoverDeadlines() ([]failoverDeadline, error) {
 
 // nextFailoverDeadline is the earliest of these that lies after
 // st.EvaluatedAt: the active candidate's LastSeen + DownAfter, the pending
-// failback's PendingSince + FailbackAfter, and the end of the settle period.
+// failback's PendingSince + FailbackAfter, the end of the settle period, and,
+// while all candidates are down, any eligible candidate's LastSeen.
+//
+// The last one is an event rather than a deadline: the first heartbeat after
+// all-down ends it (and starts a settle period), so it must not wait for the
+// cycle. It matters when DownAfter is close to the heartbeat interval: firing
+// exactly at the active agent's deadline can catch a backup that beats in
+// phase with it just past DownAfter (LastSeen has second precision), and the
+// pass records all-down although the backup reports a moment later.
 func nextFailoverDeadline(cands []failover.Candidate, st models.DomainFailoverState, p failover.Policy) (time.Time, bool) {
 	var best time.Time
 	consider := func(at time.Time) {
@@ -159,6 +167,13 @@ func nextFailoverDeadline(cands []failover.Candidate, st models.DomainFailoverSt
 	}
 	if p.Failback && st.PendingServerID != "" && st.PendingSince != nil {
 		consider(st.PendingSince.Add(p.FailbackAfter))
+	}
+	if st.AllDown {
+		for i := range cands {
+			if cands[i].Eligible && cands[i].LastSeen != nil {
+				consider(*cands[i].LastSeen)
+			}
+		}
 	}
 	if p.Settle > 0 {
 		settleFrom := p.StartedAt

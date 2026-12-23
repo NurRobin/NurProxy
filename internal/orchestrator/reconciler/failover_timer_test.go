@@ -91,6 +91,56 @@ func TestFailoverTimer_retriesWhileTheDNSLockIsHeld(t *testing.T) {
 	}
 }
 
+// When the timer's down pass finds every candidate down (a backup beating in
+// phase with the primary, just past DownAfter), the backup's next heartbeat
+// ends all-down at once instead of on the next cycle, and the switch follows
+// the settle period that starts then.
+func TestFailoverTimer_allDownEndsOnTheNextHeartbeat(t *testing.T) {
+	d := testDB(t)
+	mp := registerMockProvider(t)
+	dom, primary, backup := setupFailover(t, d)
+	if err := d.SetSetting("failover_settle", "10"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	r := newFailoverReconciler(d, &now)
+	if err := r.reconcileDNS(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ft := &failoverTimer{fired: map[int64]time.Time{}}
+
+	now = now.Truncate(time.Second)
+	setLastSeen(t, d, primary.ID, now.Add(-100*time.Second))
+	setLastSeen(t, d, backup.ID, now.Add(-100*time.Second))
+	now = now.Add(21 * time.Second)
+	r.failoverTimerStep(ft)
+	if st, _ := d.GetDomainFailover(dom.ID); !st.AllDown {
+		t.Fatalf("setup: want all-down, got %+v", st)
+	}
+
+	// The backup reports a moment later: the timer runs a pass now, which
+	// ends all-down and starts the settle period.
+	now = now.Add(time.Second)
+	setLastSeen(t, d, backup.ID, now)
+	now = now.Add(failoverTimerSlack)
+	if wait := r.failoverTimerStep(ft); wait > failoverTimerPoll {
+		t.Fatalf("wait = %s, want at most the poll interval", wait)
+	}
+	st, _ := d.GetDomainFailover(dom.ID)
+	if st.AllDown || st.SettleSince == nil || !st.SettleSince.Equal(now) {
+		t.Fatalf("after the backup's heartbeat: %+v, want all-down ended and settling from %s", st, now)
+	}
+	if got := cnameContent(t, d, mp, dom.ID); got != primary.FQDN {
+		t.Fatalf("switched during the settle period: %s", got)
+	}
+
+	now = now.Add(10*time.Second + failoverTimerSlack)
+	r.failoverTimerStep(ft)
+	if got := cnameContent(t, d, mp, dom.ID); got != backup.FQDN {
+		t.Fatalf("after the settle period CNAME -> %s, want the backup %s", got, backup.FQDN)
+	}
+}
+
 // A pending failback completes when FailbackAfter has passed, not on the
 // next cycle.
 func TestFailoverTimer_failsBackAtThePendingDeadline(t *testing.T) {
@@ -164,6 +214,9 @@ func TestNextFailoverDeadline(t *testing.T) {
 		{name: "failback off ignores pending", cands: cands(at(100), at(250)), st: models.DomainFailoverState{ActiveServerID: "b", PendingServerID: "a", PendingSince: at(0), EvaluatedAt: at(250)}, p: failover.Policy{DownAfter: p.DownAfter, FailbackAfter: p.FailbackAfter}, want: at(370)},
 		{name: "settle end", cands: cands(at(0), at(0)), st: models.DomainFailoverState{ActiveServerID: "a", SettleSince: at(100), EvaluatedAt: at(150)}, p: p, want: at(190)},
 		{name: "start-up settle end", cands: cands(at(-500), at(0)), st: models.DomainFailoverState{ActiveServerID: "a", EvaluatedAt: at(5)}, p: failover.Policy{DownAfter: p.DownAfter, Settle: p.Settle, StartedAt: base}, want: at(90)},
+		{name: "all down: a heartbeat after the evaluation is due", cands: cands(at(0), at(130)), st: models.DomainFailoverState{ActiveServerID: "a", AllDown: true, EvaluatedAt: at(121)}, p: failover.Policy{DownAfter: p.DownAfter}, want: at(130)},
+		{name: "all down: heartbeats before the evaluation are not", cands: cands(at(0), at(1)), st: models.DomainFailoverState{ActiveServerID: "a", AllDown: true, EvaluatedAt: at(122)}, p: failover.Policy{DownAfter: p.DownAfter}, wantNil: true},
+		{name: "all down: an ineligible candidate does not count", cands: []failover.Candidate{{ServerID: "a", Eligible: true, LastSeen: at(0)}, {ServerID: "b", LastSeen: at(130)}}, st: models.DomainFailoverState{ActiveServerID: "a", AllDown: true, EvaluatedAt: at(121)}, p: failover.Policy{DownAfter: p.DownAfter}, wantNil: true},
 		{name: "active no longer a candidate", cands: cands(at(0), at(0)), st: models.DomainFailoverState{ActiveServerID: "gone", EvaluatedAt: at(1)}, p: failover.Policy{DownAfter: p.DownAfter}, wantNil: true},
 	}
 	for _, tt := range tests {

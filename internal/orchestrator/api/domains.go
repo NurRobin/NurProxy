@@ -452,8 +452,9 @@ type dnsReconciler interface {
 // triggerDNSReconcile runs a DNS pass for the domain in the background after a
 // create, rename or zone move, so the name gets its record (and an old one its
 // cleanup) right away instead of up to a reconcile interval later, while the
-// agent already serves the vhost. Best-effort: the pass is skipped while a
-// cycle runs, and the periodic cycle is the backstop.
+// agent already serves the vhost. Best-effort: while another DNS pass holds
+// the lock it retries for a few seconds, and the periodic cycle is the
+// backstop.
 func (s *Server) triggerDNSReconcile(domainID int64) {
 	rec, ok := s.takeover.(dnsReconciler)
 	if !ok {
