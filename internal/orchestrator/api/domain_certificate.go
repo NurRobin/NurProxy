@@ -396,7 +396,15 @@ func (s *Server) handleExportDomainCertificate(w http.ResponseWriter, r *http.Re
 	zw := zip.NewWriter(&buf)
 	modified := time.Now()
 	for _, f := range files {
-		fw, err := zw.CreateHeader(&zip.FileHeader{Name: f.name, Method: zip.Deflate, Modified: modified})
+		fh := &zip.FileHeader{Name: f.name, Method: zip.Deflate, Modified: modified}
+		// Unix modes travel with the entries so that unzip keeps the key
+		// private, as certbot does, instead of applying the umask default.
+		if f.name == "privkey.pem" {
+			fh.SetMode(0o600)
+		} else {
+			fh.SetMode(0o644)
+		}
+		fw, err := zw.CreateHeader(fh)
 		if err == nil {
 			_, err = fw.Write([]byte(f.body))
 		}

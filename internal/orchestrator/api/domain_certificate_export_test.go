@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"io"
+	"io/fs"
 	"net/http"
 	"sort"
 	"strconv"
@@ -35,6 +36,20 @@ func readZip(t *testing.T, body []byte) map[string]string {
 		files[f.Name] = string(b)
 	}
 	return files
+}
+
+// zipModes returns the Unix permission bits of each ZIP entry by name.
+func zipModes(t *testing.T, body []byte) map[string]fs.FileMode {
+	t.Helper()
+	zr, err := zip.NewReader(bytes.NewReader(body), int64(len(body)))
+	if err != nil {
+		t.Fatalf("response is not a ZIP: %v", err)
+	}
+	modes := map[string]fs.FileMode{}
+	for _, f := range zr.File {
+		modes[f.Name] = f.Mode().Perm()
+	}
+	return modes
 }
 
 func TestExportDomainCertificate(t *testing.T) {
@@ -102,6 +117,15 @@ func TestExportDomainCertificate(t *testing.T) {
 			sort.Strings(names)
 			if strings.Join(names, ",") != strings.Join(tc.wantFiles, ",") {
 				t.Fatalf("archive has %v, want %v", names, tc.wantFiles)
+			}
+			for name, mode := range zipModes(t, w.Body.Bytes()) {
+				want := fs.FileMode(0o644)
+				if name == "privkey.pem" {
+					want = 0o600
+				}
+				if mode != want {
+					t.Errorf("%s has mode %o, want %o", name, mode, want)
+				}
 			}
 			if tc.path != path("app") {
 				return
