@@ -24,6 +24,11 @@ const (
 	// more often than once a minute for long would only fill the log.
 	FirstBackoff = 10 * time.Second
 	MaxBackoff   = 60 * time.Second
+	// DownReportInterval spaces the heartbeats sent because the proxy went
+	// away. A proxy that starts and dies again every few seconds would
+	// otherwise send two beats per cycle, and the orchestrator would audit and
+	// notify a stop and a start for each one.
+	DownReportInterval = 60 * time.Second
 )
 
 // Process is the proxy subprocess.
@@ -69,6 +74,8 @@ type Supervisor struct {
 	restart   bool
 	// ownStart: the Supervisor itself started the process that is running.
 	ownStart bool
+	// downReportedAt is when OnChange last ran for the proxy going away.
+	downReportedAt time.Time
 }
 
 // Status is the retry state for the heartbeat: nil while the proxy runs or
@@ -188,6 +195,13 @@ func (s *Supervisor) Tick(ctx context.Context) {
 		// before the first restart attempt.
 		s.Health.SetCaddyRunning(false)
 		s.Health.SetError("the built-in proxy stopped unexpectedly")
+		// Send the stop now. The restart below usually succeeds within this
+		// tick, and its own report would otherwise be the only one, so the
+		// orchestrator would never learn that the proxy was down. The kick
+		// does not wait for the beat, so the restart is not delayed.
+		if s.OnChange != nil && s.reportDown(now) {
+			s.OnChange()
+		}
 	}
 	if wait {
 		return
@@ -237,6 +251,18 @@ func (s *Supervisor) Tick(ctx context.Context) {
 	if s.OnChange != nil {
 		s.OnChange()
 	}
+}
+
+// reportDown reports whether the proxy going away at now may send a beat of
+// its own: at most once per DownReportInterval.
+func (s *Supervisor) reportDown(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.downReportedAt.IsZero() && now.Sub(s.downReportedAt) < DownReportInterval {
+		return false
+	}
+	s.downReportedAt = now
+	return true
 }
 
 // reset clears the retry state and reports whether there was any.
