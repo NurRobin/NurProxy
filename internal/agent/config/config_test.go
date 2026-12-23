@@ -598,6 +598,7 @@ func TestLoadInstanceDataDir(t *testing.T) {
 		{name: "explicit default root", flags: Flags{Instance: "dwl", DataDir: "/var/lib/nurproxy-agent"}, wantErr: "/var/lib/nurproxy-agent/instances/dwl/state"},
 		{name: "explicit default state", env: map[string]string{"NP_INSTANCE": "dwl", "NP_DATA_DIR": "/var/lib/nurproxy-agent/state/"}, wantErr: "/var/lib/nurproxy-agent/instances/dwl/state"},
 		{name: "dry-run relocation kept", flags: Flags{Instance: "dwl", DryRun: true}, want: "dry"},
+		{name: "dry-run explicit default root", flags: Flags{Instance: "dwl", DryRun: true, DataDir: "/var/lib/nurproxy-agent"}, wantErr: "/var/lib/nurproxy-agent/instances/dwl/state"},
 		{name: "dry-run named in yaml", flags: Flags{DryRun: true}, yaml: "instance: dwl\n", want: "dry"},
 		{name: "yaml names default state", flags: Flags{Instance: "dwl", DryRun: true}, yaml: "data_dir: /var/lib/nurproxy-agent/state\n", wantErr: "/var/lib/nurproxy-agent/instances/dwl/state"},
 		{name: "yaml names own dir", flags: Flags{Instance: "dwl", DryRun: true}, yaml: "data_dir: /srv/dwl\n", want: "/srv/dwl"},

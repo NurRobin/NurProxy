@@ -199,6 +199,10 @@ orchestrator (for example a private one and a company one). Rules:
   register as one. Name the instance with `NP_INSTANCE` or `-instance`, not
   only in `agent.yaml`: the agent looks for `agent.yaml` in the instance's
   data dir, so a name found only in the first agent's file is refused too.
+  The package creates `/var/lib/nurproxy-agent` for root only, so create the
+  dir as root before the first start, owned by the second agent's user:
+  `install -d -o <user> -g <user> -m 0700 /var/lib/nurproxy-agent/instances/<name>/state`.
+  A unit copied from the packaged one also needs it in `ReadWritePaths=`.
 - **Own API port.** The local agent API listens on 127.0.0.1:8780 by default;
   give the second agent another one with `NP_API_PORT`.
 - **Own Caddy admin port.** An agent in built-in mode talks to its bundled
@@ -227,7 +231,8 @@ NP_API_PORT=8781
 NP_PROXY_MODE=existing
 NP_PROXY_TYPE=nginx
 NP_PROXY_CONFIG_DIR=/etc/nginx/nurproxy-work/conf.d
-# data dir: /var/lib/nurproxy-agent/instances/work/state (default for the name)
+# data dir: /var/lib/nurproxy-agent/instances/work/state (default for the name;
+# create it as root first, owned by the agent's user, and add it to ReadWritePaths=)
 ```
 
 The second agent still needs its own service unit, user and sudo rule, set up

@@ -292,8 +292,9 @@ func Load(f Flags) (*Config, error) {
 // checkInstanceDataDir refuses a named instance whose data dir is the
 // default instance's. explicit says the operator set the data dir (flag, env
 // or agent.yaml); namedFromFile says the name came only from agent.yaml, which
-// was then read from the default data dir. Dry-run, which relocates the
-// default dir to a temp dir, never trips either case.
+// was then read from the default data dir. Dry-run relocation to a temp dir
+// (no explicit data dir) never trips it; an explicit default dir in dry-run
+// is still refused.
 func checkInstanceDataDir(cfg Config, explicit, namedFromFile bool) error {
 	own := instance.For(cfg.Instance).DataDir
 	dir := filepath.Clean(cfg.DataDir)
