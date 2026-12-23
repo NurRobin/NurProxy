@@ -17,6 +17,9 @@ a hand edit. **Reset to settings** (Config page, or the domain dialog's
 Advanced tab) renders it from the domain's settings again and makes it
 generated. The dialog shows the difference before you confirm.
 
+A manual config also gets no [error page](error-pages): the global page and
+the domain's own page only go into generated configs.
+
 ## Changed on the host (drift)
 
 The agent reports a checksum of every config it applied. When someone edits

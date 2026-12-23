@@ -13,7 +13,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -186,6 +188,22 @@ func TestSandboxLiveTraffic(t *testing.T) {
 		t.Fatalf("response header from the updated domain never appeared (got %q)", header)
 	}
 
+	// The built-in proxy is kept running: a Caddy that dies is started again
+	// by the agent's supervisor, and "restart proxy now" replaces a running
+	// one. Both times the restarted Caddy starts empty, so serving the updated
+	// domain with its certificate again proves the routes and the TLS strategy
+	// were put back.
+	liveProxyRestart(t, stack, agent, agentID, adminPort, httpsPort, func() error {
+		h := http.Header{}
+		if _, err := get(httpsClient, fmt.Sprintf("https://%s:%d/", fqdn, httpsPort), h); err != nil {
+			return err
+		}
+		if got := h.Get("X-Sandbox-Live"); got != "yes" {
+			return fmt.Errorf("X-Sandbox-Live = %q, want yes", got)
+		}
+		return nil
+	})
+
 	// A second domain added to a Caddy that already has a TLS strategy: its
 	// certificate must be loaded too, which needs the re-apply to replace the
 	// strategy rather than fail on keys that already exist.
@@ -243,6 +261,161 @@ func TestSandboxLiveTraffic(t *testing.T) {
 	}
 
 	t.Logf("live sandbox: real Caddy on 127.0.0.1:%d/%d served %s and %s via the fake upstream with the dry-issued certs; HTTP redirected to the HTTPS port; updates applied live; certs unloaded after removal (%v)", httpPort, httpsPort, fqdn, fqdn2, handshakeErr)
+}
+
+// liveProxyRestart kills the agent's real Caddy and then restarts it through
+// the API, and checks after each that serve (an HTTPS request for a domain
+// that was set up before) succeeds again on a new Caddy process.
+func liveProxyRestart(t *testing.T, stack *sandboxStack, agent *process, agentID string, adminPort, httpsPort int, serve func() error) {
+	t.Helper()
+	// Finding and killing the agent's Caddy child walks /proc, which only
+	// Linux has; elsewhere (e.g. Homebrew caddy on macOS) skip just this part.
+	if _, err := os.Stat("/proc/self/task"); err != nil {
+		t.Logf("live sandbox: skipping the proxy restart checks, no Linux /proc on this host (%v)", err)
+		return
+	}
+	agentPID := agent.cmd.Process.Pid
+	type agentView struct {
+		ID           string `json:"id"`
+		CaddyRunning bool   `json:"caddy_running"`
+		ProxyRetry   *struct {
+			Attempts int `json:"attempts"`
+		} `json:"proxy_retry"`
+	}
+	getAgent := func() agentView {
+		var agents []agentView
+		stack.api.get("/api/v1/agents", &agents)
+		for _, a := range agents {
+			if a.ID == agentID {
+				return a
+			}
+		}
+		t.Fatalf("agent %s not listed", agentID)
+		return agentView{}
+	}
+	// back waits until a Caddy other than old is the agent's child, serves,
+	// and the orchestrator reports the proxy as running without a retry.
+	back := func(what string, old int) int {
+		t.Helper()
+		var pid int
+		var lastErr error
+		deadline := time.Now().Add(45 * time.Second)
+		for time.Now().Before(deadline) {
+			pid = caddyChildPID(agentPID)
+			if pid != 0 && pid != old {
+				if lastErr = serve(); lastErr == nil {
+					break
+				}
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+		if pid == 0 || pid == old || lastErr != nil {
+			t.Fatalf("%s: proxy not serving again on a new Caddy (child pid %d, old %d, last error %v)\nagent log:\n%s", what, pid, old, lastErr, agent.logTail(6000))
+		}
+		waitFor(t, 45*time.Second, func() bool {
+			a := getAgent()
+			return a.CaddyRunning && a.ProxyRetry == nil
+		})
+		return pid
+	}
+
+	first := caddyChildPID(agentPID)
+	if first == 0 {
+		t.Fatalf("no caddy child process of the agent (pid %d) found\nagent log:\n%s", agentPID, agent.logTail(6000))
+	}
+	if !getAgent().CaddyRunning {
+		t.Fatal("orchestrator does not report the built-in proxy as running before the kill")
+	}
+
+	// Caddy dies behind the agent's back. Until the supervisor notices, nothing
+	// listens on the HTTPS port any more.
+	const upLine = "Proxy: the built-in proxy is running again"
+	const exitLine = "Caddy process exited"
+	upsBeforeKill := strings.Count(agent.logTail(1<<20), upLine)
+	exitsBeforeKill := strings.Count(agent.logTail(1<<20), exitLine)
+	if err := syscall.Kill(first, syscall.SIGKILL); err != nil {
+		t.Fatalf("kill caddy %d: %v", first, err)
+	}
+	// The agent has reaped it once it logs the exit; only then are all its
+	// threads, and with them the listeners, gone.
+	waitFor(t, 10*time.Second, func() bool { return strings.Count(agent.logTail(1<<20), exitLine) > exitsBeforeKill })
+	if conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", httpsPort), time.Second); err == nil {
+		_ = conn.Close()
+		if strings.Count(agent.logTail(1<<20), upLine) == upsBeforeKill {
+			t.Fatalf("HTTPS port %d still accepts connections right after Caddy was killed", httpsPort)
+		}
+	}
+	second := back("after kill", first)
+
+	// "Restart proxy now" against a running real Caddy: the old process is
+	// replaced by exactly one new one, which keeps running.
+	ups := strings.Count(agent.logTail(1<<20), upLine)
+	if code := stack.api.status(http.MethodPost, "/api/v1/agents/"+agentID+"/proxy/restart"); code != http.StatusAccepted {
+		t.Fatalf("proxy restart = %d, want 202\nagent log:\n%s", code, agent.logTail(4000))
+	}
+	third := back("after restart", second)
+	if procExists(second) {
+		t.Errorf("Caddy %d still exists after the restart replaced it", second)
+	}
+	// One more supervisor round: a restart that the agent itself took for a
+	// crash would start yet another Caddy here.
+	time.Sleep(6 * time.Second)
+	if got := caddyChildPID(agentPID); got != third {
+		t.Fatalf("Caddy changed again after the restart settled: pid %d, want %d\nagent log:\n%s", got, third, agent.logTail(6000))
+	}
+	if n := strings.Count(agent.logTail(1<<20), upLine); n != ups+1 {
+		t.Fatalf("supervisor brought the proxy up %d times for one restart, want 1\nagent log:\n%s", n-ups, agent.logTail(6000))
+	}
+	if err := serve(); err != nil {
+		t.Fatalf("restarted proxy stopped serving: %v", err)
+	}
+	if !getAgent().CaddyRunning {
+		t.Fatal("orchestrator reports the proxy as stopped after the restart settled")
+	}
+	t.Logf("live sandbox: Caddy %d killed, %d started by the supervisor, %d after the API restart (admin port %d)", first, second, third, adminPort)
+}
+
+// caddyChildPID returns the PID of the agent's Caddy, found among the agent's
+// own children (not by process name, which could match another test's Caddy
+// on a shared runner), or 0.
+func caddyChildPID(agentPID int) int {
+	tasks, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/children", agentPID))
+	for _, f := range tasks {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		for _, field := range strings.Fields(string(b)) {
+			pid := atoiOrZero(field)
+			if pid == 0 {
+				continue
+			}
+			cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+			if err != nil {
+				continue
+			}
+			argv := strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00")
+			if len(argv) >= 2 && filepath.Base(argv[0]) == "caddy" && argv[1] == "run" {
+				return pid
+			}
+		}
+	}
+	return 0
+}
+
+// procExists reports whether pid still has a /proc entry, that is, has not
+// been reaped yet.
+func procExists(pid int) bool {
+	_, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
+	return err == nil
+}
+
+func atoiOrZero(s string) int {
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // tlsHandshake connects to addr and returns the error of a TLS handshake for

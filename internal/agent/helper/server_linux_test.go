@@ -158,7 +158,7 @@ func TestActivationFDRequiresExactlyOneMatchingSystemdDescriptor(t *testing.T) {
 			return ""
 		}
 	}
-	if fd, err := activationFD(valid, pid); err != nil || fd != 3 {
+	if fd, err := activationFD(valid, pid, ""); err != nil || fd != 3 {
 		t.Fatalf("activation fd = %d, %v", fd, err)
 	}
 	for name, mutate := range map[string]func(string) string{
@@ -182,7 +182,7 @@ func TestActivationFDRequiresExactlyOneMatchingSystemdDescriptor(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := activationFD(mutate, pid); err == nil || !strings.Contains(err.Error(), "socket activation") {
+			if _, err := activationFD(mutate, pid, ""); err == nil || !strings.Contains(err.Error(), "socket activation") {
 				t.Fatalf("invalid activation environment accepted: %v", err)
 			}
 		})

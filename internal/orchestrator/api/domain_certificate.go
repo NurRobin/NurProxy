@@ -1,6 +1,9 @@
 package api
 
 import (
+	"archive/zip"
+	"bytes"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
@@ -282,29 +285,8 @@ func (s *Server) handleDownloadDomainCertificate(w http.ResponseWriter, r *http.
 		writeError(w, http.StatusBadRequest, `part must be "fullchain" or "key"`)
 		return
 	}
-	snap, err := s.loadCertSnapshot()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to read certificates")
-		return
-	}
-	dom := snap.domain(id)
-	if dom == nil {
-		writeError(w, http.StatusNotFound, "domain not found")
-		return
-	}
-	host, fqdn := snap.certHostFor(dom)
-	if host == "" {
-		writeError(w, http.StatusNotFound, "NurProxy provides no certificate for "+fqdn)
-		return
-	}
-	cert, err := s.db.GetCertificate(host)
-	if err != nil {
-		if errors.Is(err, db.ErrCertNotFound) {
-			writeError(w, http.StatusNotFound, "no certificate issued for "+host+" yet")
-			return
-		}
-		log.Printf("api: reading certificate %s for download: %v", host, err)
-		writeError(w, http.StatusInternalServerError, "failed to read the certificate")
+	cert, host, fqdn, ok := s.servedCertificate(w, id, "download")
+	if !ok {
 		return
 	}
 	body, name, what := cert.CertPEM, agentCertBase(host)+"-fullchain.pem", "full chain"
@@ -322,4 +304,154 @@ func (s *Server) handleDownloadDomainCertificate(w http.ResponseWriter, r *http.
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(body))
+}
+
+// servedCertificate reads the stored certificate that serves domain id, for a
+// download or export: a wildcard consumer gets the shared zone certificate. It
+// writes a 404 and returns ok=false when the domain is unknown, NurProxy
+// provides no certificate for it, or none has been issued yet. host is the
+// certificate's host, fqdn the domain's name.
+func (s *Server) servedCertificate(w http.ResponseWriter, id int64, purpose string) (*models.Certificate, string, string, bool) {
+	snap, err := s.loadCertSnapshot()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to read certificates")
+		return nil, "", "", false
+	}
+	dom := snap.domain(id)
+	if dom == nil {
+		writeError(w, http.StatusNotFound, "domain not found")
+		return nil, "", "", false
+	}
+	host, fqdn := snap.certHostFor(dom)
+	if host == "" {
+		writeError(w, http.StatusNotFound, "NurProxy provides no certificate for "+fqdn)
+		return nil, "", "", false
+	}
+	cert, err := s.db.GetCertificate(host)
+	if err != nil {
+		if errors.Is(err, db.ErrCertNotFound) {
+			writeError(w, http.StatusNotFound, "no certificate issued for "+host+" yet")
+			return nil, "", "", false
+		}
+		log.Printf("api: reading certificate %s for %s: %v", host, purpose, err)
+		writeError(w, http.StatusInternalServerError, "failed to read the certificate")
+		return nil, "", "", false
+	}
+	return cert, host, fqdn, true
+}
+
+// POST /api/v1/domains/{id}/certificate/export   body {"format": "zip", "include_key": bool}
+//
+// Hands out the certificate serving the domain as one archive in the certbot
+// layout: cert.pem (the leaf), chain.pem (the intermediates, empty for a
+// self-signed certificate), fullchain.pem (both) and, only with include_key,
+// privkey.pem. A wildcard consumer gets the shared zone certificate. It is a
+// POST so a link or prefetch can never pull the key. Every export is audited
+// with its format and whether the key was in it; "pfx" is not supported yet.
+func (s *Server) handleExportDomainCertificate(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(pathParam(r, "id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid domain ID")
+		return
+	}
+	var req struct {
+		Format     string `json:"format"`
+		IncludeKey bool   `json:"include_key"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	switch req.Format {
+	case "zip":
+	case "pfx":
+		writeError(w, http.StatusBadRequest, `format "pfx" is not supported yet; use "zip"`)
+		return
+	default:
+		writeError(w, http.StatusBadRequest, `format must be "zip"`)
+		return
+	}
+	cert, host, fqdn, ok := s.servedCertificate(w, id, "export")
+	if !ok {
+		return
+	}
+	leaf, chain := splitCertChain(cert.CertPEM)
+	if leaf == "" {
+		writeError(w, http.StatusNotFound, "the stored certificate has no certificate")
+		return
+	}
+	if req.IncludeKey && strings.TrimSpace(cert.KeyPEM) == "" {
+		writeError(w, http.StatusNotFound, "the stored certificate has no private key")
+		return
+	}
+	files := []struct{ name, body string }{
+		{"cert.pem", leaf},
+		{"chain.pem", chain},
+		{"fullchain.pem", cert.CertPEM},
+	}
+	if req.IncludeKey {
+		files = append(files, struct{ name, body string }{"privkey.pem", cert.KeyPEM})
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	modified := time.Now()
+	for _, f := range files {
+		fh := &zip.FileHeader{Name: f.name, Method: zip.Deflate, Modified: modified}
+		// Unix modes travel with the entries so that unzip keeps the key
+		// private, as certbot does, instead of applying the umask default.
+		if f.name == "privkey.pem" {
+			fh.SetMode(0o600)
+		} else {
+			fh.SetMode(0o644)
+		}
+		fw, err := zw.CreateHeader(fh)
+		if err == nil {
+			_, err = fw.Write([]byte(f.body))
+		}
+		if err != nil {
+			log.Printf("api: building certificate export for %s: %v", host, err)
+			writeError(w, http.StatusInternalServerError, "failed to build the archive")
+			return
+		}
+	}
+	if err := zw.Close(); err != nil {
+		log.Printf("api: building certificate export for %s: %v", host, err)
+		writeError(w, http.StatusInternalServerError, "failed to build the archive")
+		return
+	}
+	key := "no private key"
+	if req.IncludeKey {
+		key = "private key included"
+	}
+	s.audit(r, "certificate", host, "cert_exported", fmt.Sprintf("%s export, %s, via domain %s", req.Format, key, fqdn))
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", agentCertBase(host)+"-certificate.zip"))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
+}
+
+// splitCertChain splits a full-chain PEM into its first certificate (the
+// leaf) and the certificates after it (the chain), each re-encoded as PEM.
+// Blocks other than CERTIFICATE are dropped.
+func splitCertChain(fullchain string) (leaf, chain string) {
+	var leafBuf, chainBuf bytes.Buffer
+	rest := []byte(fullchain)
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		out := &chainBuf
+		if leafBuf.Len() == 0 {
+			out = &leafBuf
+		}
+		_ = pem.Encode(out, &pem.Block{Type: block.Type, Bytes: block.Bytes})
+	}
+	return leafBuf.String(), chainBuf.String()
 }

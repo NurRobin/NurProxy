@@ -8,7 +8,8 @@
 - A running orchestrator. The cheapest setup is the dry sandbox (`make dev-sandbox`),
   which on default port **8099** runs `auth setup` (password `sandbox123`) and creates
   an admin API key via `nurproxy apikey create`, printing the first 14 chars
-  (`scripts/dev-sandbox.sh:84-88`). Capture the **full** key — you need it as the Bearer token.
+  (`scripts/dev-sandbox.sh:197-208`; `auth setup` reads the one-time setup token from
+  the orchestrator's data dir via `--data-dir`). Capture the **full** key — you need it as the Bearer token.
 - The MCP endpoint shares the orchestrator's HTTP listener at `/mcp` and `/mcp/`
   (`cmd/nurproxy/main.go:160-161`). It is **off by default**; the tests below enable it.
 - An admin API key MUST exist (`admin_api_key` setting non-empty) — MCP is unusable
@@ -24,7 +25,10 @@ echo "$KEY"   # must start with np_ak_ (internal/shared/auth/token.go:15)
 ```
 > When booting the orchestrator by hand instead of `make dev-sandbox`:
 > `NP_DRY_RUN=true ./nurproxy -port 8099 -data-dir /tmp/np` then
-> `./nurproxy auth setup --password sandbox123` and `./nurproxy apikey create --password sandbox123`.
+> `./nurproxy auth setup --password sandbox123 --data-dir /tmp/np` and
+> `./nurproxy apikey create --password sandbox123`. `auth setup` needs the one-time
+> setup token: `--data-dir` makes it read `/tmp/np/setup-token`; from another
+> host pass `--setup-token` with the token from the orchestrator log instead.
 
 ## Features covered
 - [ ] MCP off by default — disabled endpoint returns **404** (behaves as if it doesn't exist).

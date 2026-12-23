@@ -387,26 +387,32 @@ func cmdCert(args []string) {
 		if err != nil {
 			fatalf("%v", err)
 		}
-		if out == "-" {
-			_, _ = os.Stdout.Write(data)
-			return
-		}
 		if out == "" {
 			out = downloadName(hdr.Get("Content-Disposition"), ct.Host, part)
 		}
-		// O_EXCL: a download never overwrites an existing file, least of all a key.
-		f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		writeDownload("cert download", out, data)
+
+	case "export":
+		var asZip, withKey bool
+		var out string
+		c, _, host := parseClient("cert export", rest, "host", func(fs *flag.FlagSet) {
+			fs.BoolVar(&asZip, "zip", false, "Export as a ZIP of cert.pem, chain.pem and fullchain.pem (the only format so far)")
+			fs.BoolVar(&withKey, "private-key", false, "Also put privkey.pem into the archive (the export is logged; --key is the API key)")
+			fs.StringVar(&out, "out", "", "File to write (default: <host>-certificate.zip in the current directory; - for stdout)")
+		})
+		if !asZip {
+			fatalf("cert export: choose a format: --zip")
+		}
+		ct := findCert(c, host)
+		data, hdr, err := c.doHeader(http.MethodPost, fmt.Sprintf("/api/v1/domains/%d/certificate/export", ct.DomainIDs[0]),
+			map[string]any{"format": "zip", "include_key": withKey})
 		if err != nil {
-			fatalf("cert download: %v", err)
+			fatalf("%v", err)
 		}
-		if _, err := f.Write(data); err != nil {
-			_ = f.Close()
-			fatalf("cert download: %v", err)
+		if out == "" {
+			out = downloadName(hdr.Get("Content-Disposition"), ct.Host, "zip")
 		}
-		if err := f.Close(); err != nil {
-			fatalf("cert download: %v", err)
-		}
-		fmt.Println("wrote " + out)
+		writeDownload("cert export", out, data)
 
 	case "keep":
 		var off bool
@@ -427,6 +433,7 @@ func cmdCert(args []string) {
 	default:
 		usage("cert", "list", "renew <host> [--replace]   order a new certificate now",
 			"download <host> [--private-key] [--out FILE]   save the certificate chain (or the private key)",
+			"export <host> --zip [--private-key] [--out FILE]   save cert, chain and fullchain (and the key) as one ZIP",
 			"keep <host> [--off]   keep an uploaded certificate instead of replacing it with Let's Encrypt",
 			"reissue-staging   replace Let's Encrypt staging certificates with trusted ones")
 	}
@@ -461,10 +468,35 @@ func downloadName(disposition, host, part string) string {
 			return name
 		}
 	}
-	if part == "key" {
+	base := strings.ReplaceAll(host, "*", "_wildcard")
+	switch part {
+	case "zip":
+		return base + "-certificate.zip"
+	case "key":
 		part = "privkey"
 	}
-	return strings.ReplaceAll(host, "*", "_wildcard") + "-" + part + ".pem"
+	return base + "-" + part + ".pem"
+}
+
+// writeDownload saves data to out ("-" is stdout), readable only by the user.
+// It never overwrites an existing file, least of all a key.
+func writeDownload(cmd, out string, data []byte) {
+	if out == "-" {
+		_, _ = os.Stdout.Write(data)
+		return
+	}
+	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		fatalf("%s: %v", cmd, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		fatalf("%s: %v", cmd, err)
+	}
+	if err := f.Close(); err != nil {
+		fatalf("%s: %v", cmd, err)
+	}
+	fmt.Println("wrote " + out)
 }
 
 // certSource names where a certificate came from, for the SOURCE column.

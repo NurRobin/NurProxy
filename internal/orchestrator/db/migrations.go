@@ -1120,6 +1120,15 @@ var migrations = []string{
 	);
 	CREATE INDEX IF NOT EXISTS idx_agent_tunnels_provider ON agent_tunnels(tunnel_provider_id);
 	`,
+
+	// Migration 53: what the agent reports about itself each heartbeat.
+	// cert_dir is the directory its proxy loads pushed certificates from, shown
+	// in cert-only paths and the config preview; never used to write anything.
+	// instance is its validated instance name, '' for the default instance.
+	`
+	ALTER TABLE agents ADD COLUMN cert_dir TEXT NOT NULL DEFAULT '';
+	ALTER TABLE agents ADD COLUMN instance TEXT NOT NULL DEFAULT '';
+	`,
 }
 
 // migrationRestrictParentFKs is the placeholder text of the migration that

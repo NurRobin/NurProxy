@@ -14,8 +14,9 @@
 - `jq` and `curl` in PATH.
 - An **admin API key** to exercise authenticated REST calls. Bootstrap it on a fresh dry instance:
   ```bash
+  TOKEN=$(cat /tmp/np-api/setup-token)                             # one-time setup token (also in the orchestrator log)
   curl -s -X POST $NP_API_URL/api/v1/auth/setup -H 'Content-Type: application/json' \
-    -d '{"password":"hunter2!"}' -c /tmp/np.cookies >/dev/null      # sets admin password + session cookie
+    -d "{\"password\":\"hunter2!\",\"setup_token\":\"$TOKEN\"}" -c /tmp/np.cookies >/dev/null   # sets admin password + session cookie
   export NP_KEY=$(curl -s -X POST $NP_API_URL/api/v1/api-key -b /tmp/np.cookies | jq -r .api_key)
   echo "$NP_KEY"
   ```
@@ -47,8 +48,8 @@
   **Auth**
   | Method | Path | Auth | Purpose | Body |
   |---|---|---|---|---|
-  | GET | `/api/v1/auth/status` | none | `{setup_required, authenticated}` | — |
-  | POST | `/api/v1/auth/setup` | none | first-run admin password (409 if set) | `{"password":"..."}` |
+  | GET | `/api/v1/auth/status` | none | `{setup_required, authenticated}` (+ `setup_token_required` before setup) | — |
+  | POST | `/api/v1/auth/setup` | none (setup token) | first-run admin password (403 without a valid token, 409 if set) | `{"password":"...","setup_token":"..."}` |
   | POST | `/api/v1/auth/login` | none | password login → session cookie | `{"password":"..."}` |
   | POST | `/api/v1/auth/logout` | none | clears session cookie | — |
   | POST | `/api/v1/auth/change-password` | auth | rotate admin password | `{"current_password":"...","new_password":"..."}` |

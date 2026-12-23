@@ -53,6 +53,8 @@ type Heartbeat struct {
 	offlineStartFn       func() *models.OfflineStart
 	offlineDeliveredFn   func(*models.OfflineStart)
 	tunnelFn             func() *models.TunnelReport
+	certDirFn            func() string
+	instance             string
 	kick                 chan struct{}
 	client               *http.Client
 	// lastSent is the address pair of the last logged successful heartbeat;
@@ -202,6 +204,12 @@ type heartbeatPayload struct {
 	// Tunnel is what the tunnel connector is doing; absent while the agent
 	// has no tunnel assigned.
 	Tunnel *models.TunnelReport `json:"tunnel,omitempty"`
+	// CertDir is the directory the agent's proxy loads pushed certificates
+	// from right now, so the dashboard shows real paths. Instance is the
+	// agent's instance name, omitted for the default instance. Both ride only
+	// the heartbeat, never the IntentSet the root helper decodes strictly.
+	CertDir  string `json:"cert_dir,omitempty"`
+	Instance string `json:"instance,omitempty"`
 }
 
 // SyncReport is the agent's desired-state revision report for one beat.
@@ -417,6 +425,18 @@ func (h *Heartbeat) SetTunnelFn(fn func() *models.TunnelReport) {
 	h.tunnelFn = fn
 }
 
+// SetCertDirFn supplies the agent's effective certificate directory for each
+// beat; it can change with a proxy mode switch. "" is not sent.
+func (h *Heartbeat) SetCertDirFn(fn func() string) {
+	h.certDirFn = fn
+}
+
+// SetInstance sets the instance name reported on each beat; "" (the default
+// instance) is not sent.
+func (h *Heartbeat) SetInstance(name string) {
+	h.instance = name
+}
+
 func (h *Heartbeat) Start(ctx context.Context) {
 	ctx, h.cancel = context.WithCancel(ctx)
 	h.wg.Add(1)
@@ -557,6 +577,10 @@ func (h *Heartbeat) sendHeartbeat(ctx context.Context) {
 		RecoveryCapability: recoveryCapability,
 		Features:           h.features,
 		IPState:            h.ipState(),
+		Instance:           h.instance,
+	}
+	if h.certDirFn != nil {
+		payload.CertDir = h.certDirFn()
 	}
 	if h.probesFn != nil {
 		if probes := h.probesFn(); probes != nil {

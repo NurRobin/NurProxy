@@ -66,11 +66,12 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 }
 
 /**
- * GETs a file. The session cookie authenticates it like any other request;
- * errors come back as ApiError so callers can show the server's reason.
+ * Fetches a file (a GET unless options say otherwise). The session cookie
+ * authenticates it like any other request; errors come back as ApiError so
+ * callers can show the server's reason.
  */
-async function requestFile(path: string): Promise<{ blob: Blob; filename: string }> {
-  const res = await fetch(`${BASE}${path}`);
+async function requestFile(path: string, options?: RequestInit): Promise<{ blob: Blob; filename: string }> {
+  const res = await fetch(`${BASE}${path}`, options);
   if (!res.ok) {
     const body = await res.text();
     if (res.status === 401) {
@@ -394,6 +395,13 @@ export const api = {
   /** The PEM serving the domain: the full chain, or the private key (audited). */
   downloadDomainCertificate: (id: number, part: 'fullchain' | 'key') =>
     requestFile(`/domains/${id}/certificate/download?part=${part}`),
+  /** The certificate serving the domain as a ZIP of cert.pem, chain.pem and
+   *  fullchain.pem; privkey.pem only with includeKey. Audited, never cached. */
+  exportDomainCertificateZip: (id: number, includeKey: boolean) =>
+    requestFile(`/domains/${id}/certificate/export`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ format: 'zip', include_key: includeKey }),
+    }),
   /** Re-orders every staging certificate now (after switching to production). */
   reissueStagingCertificates: () =>
     request<{ count: number }>('/certificates/reissue-staging', { method: 'POST' }),
@@ -458,6 +466,8 @@ export const api = {
     return request<AuditLogResponse>(`/audit-log${qs}`);
   },
   getSettings: () => request<Setting[]>('/settings'),
+  /** The stored "Address for agents" (setting agent_url); '' when none is set. */
+  getAgentUrl: () => request<Setting[]>('/settings').then((s) => s.find((st) => st.key === 'agent_url')?.value ?? ''),
   updateSetting: (key: string, value: string) =>
     request<{ key: string; value: string }>(`/settings/${key}`, { method: 'PUT', body: JSON.stringify({ value }) }),
   getErrorPage: () => request<ErrorPageView>('/settings/error-page'),

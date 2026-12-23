@@ -270,6 +270,8 @@
       "cert_adopted": "Zertifikat übernommen",
       "cert_imported": "Zertifikat hochgeladen",
       "cert_key_downloaded": "Privater Schlüssel heruntergeladen",
+      "cert_exported": "Zertifikat exportiert",
+      "cert_key_exported": "Zertifikat mit privatem Schlüssel exportiert",
       "cert_downloaded": "Zertifikat heruntergeladen",
       "cert_keep": "Hochgeladenes Zertifikat wird behalten",
       "cert_keep_released": "Hochgeladenes Zertifikat wieder in der Erneuerung",
@@ -1598,6 +1600,15 @@
       "savedOff": "Fehlerseite ausgeschaltet.",
       "loadFailed": "Die Einstellung zur Fehlerseite konnte nicht geladen werden."
     },
+    "agentUrl": {
+      "title": "Adresse für Agents",
+      "description": "Die Orchestrator-Adresse, die in den Installationsbefehlen für Agents und im Bootstrap-Befehl des Recovery-Helfers steht. Setze sie, wenn Agents den Orchestrator anders erreichen als dein Browser, etwa hinter einem Reverse-Proxy, über ein VPN oder durch einen SSH-Tunnel.",
+      "label": "Orchestrator-URL für Agents",
+      "hint": "http:// oder https://, Host und optional Port, kein Pfad. Leer: die Adresse, unter der dieses Dashboard offen ist ({{origin}}). Bereits installierte Agents behalten ihre Adresse.",
+      "invalid": "Gib eine http://- oder https://-Adresse ohne Pfad ein, etwa https://proxy.example.com:8443.",
+      "saved": "Adresse für Agents gespeichert. Neue Installationsbefehle verwenden sie.",
+      "learnMore": "Wann eine eigene Adresse für Agents nötig ist"
+    },
     "auditRetention": {
       "title": "Aktivitätsprotokoll",
       "label": "Einträge aufbewahren",
@@ -2267,6 +2278,10 @@
     "downloadKeyTitle": "Privaten Schlüssel herunterladen?",
     "downloadKeyText": "Wer diese Datei hat, kann sich als {{host}} ausgeben. Bewahre sie sicher auf; der Download wird protokolliert.",
     "downloadKeyConfirm": "Schlüssel herunterladen",
+    "exportZip": "Als ZIP herunterladen",
+    "exportZipKey": "ZIP mit privatem Schlüssel…",
+    "exportZipKeyTitle": "ZIP mit privatem Schlüssel herunterladen?",
+    "exportZipKeyConfirm": "ZIP herunterladen",
     "downloadFailed": "Download fehlgeschlagen",
     "actions": "Aktionen für {{host}}",
     "history": "Verlauf",
@@ -2579,6 +2594,7 @@
       "secure_cookies": "Sichere Cookies",
       "acme_email": "Let's-Encrypt-E-Mail",
       "acme_directory": "Zertifizierungsstelle",
+      "agent_url": "Adresse für Agents",
       "webhook_url": "Benachrichtigungs-URL",
       "webhook_secret": "Benachrichtigungs-Secret",
       "webhook_format": "Benachrichtigungsformat",
@@ -2649,6 +2665,8 @@
       "cert_imported": "{{name}}: eigenes Zertifikat hochgeladen",
       "cert_downloaded": "{{name}}: Zertifikat heruntergeladen",
       "cert_key_downloaded": "{{name}}: privater Schlüssel heruntergeladen",
+      "cert_exported": "{{name}}: Zertifikat als ZIP exportiert",
+      "cert_key_exported": "{{name}}: Zertifikat mit privatem Schlüssel exportiert",
       "cert_keep": "{{name}}: hochgeladenes Zertifikat wird behalten",
       "cert_keep_released": "{{name}}: hochgeladenes Zertifikat wieder in der Erneuerung",
       "failover": "{{name}}: auf Ersatz umgeschaltet",
@@ -2839,6 +2857,28 @@
         "permissions": [
           "API-Token des Projekts, in dem die Zonen liegen, mit der Berechtigung „Read & Write“",
           "Feinere Rechte gibt es bei Hetzner nicht: Das Token darf alle Ressourcen dieses Projekts ändern, nicht nur DNS"
+        ]
+      },
+      "powerdns": {
+        "fields": {
+          "api_url": {
+            "label": "API-URL",
+            "help": "Adresse des PowerDNS-Webservers, z. B. http://ns1.internal:8081. Ein /api/v1 am Ende ist optional."
+          },
+          "api_key": {
+            "label": "API-Schlüssel",
+            "help": "Der api-key aus der PowerDNS-Konfiguration, gesendet als X-API-Key. Wird verschlüsselt gespeichert."
+          },
+          "server_id": {
+            "label": "Server-ID",
+            "help": "Leer bedeutet localhost, so nennt sich ein einzelner PowerDNS-Server."
+          }
+        },
+        "permissions": [
+          "PowerDNS Authoritative mit api=yes, webserver=yes und gesetztem api-key",
+          "Der Webserver ist vom Orchestrator aus erreichbar: webserver-address lauscht auf einer Adresse, die der Orchestrator erreicht, und webserver-allow-from enthält die Adresse des Orchestrators",
+          "Feinere Rechte gibt es für den API-Schlüssel nicht: Er darf jede Zone des Servers ändern, deshalb gehört der API-Port nicht ins Internet",
+          "Jede Zone, die NurProxy verwaltet, ist auf diesem Server eine primäre Zone (Native oder Master)"
         ]
       },
       "fakedns": {

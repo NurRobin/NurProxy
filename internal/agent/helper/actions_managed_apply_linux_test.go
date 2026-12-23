@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NurRobin/NurProxy/internal/agent/instance"
 	"github.com/NurRobin/NurProxy/internal/agent/proxy"
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
@@ -799,4 +800,33 @@ func bytesOfLength(length int, value byte) []byte {
 		data[index] = value
 	}
 	return data
+}
+
+// RunRootHelper builds the managed apply action with the helper's instance
+// name; the layout must be checked against that instance, not the default.
+func TestNewManagedApplyActionBindsInstanceLayout(t *testing.T) {
+	journal, err := NewJournal(filepath.Join(t.TempDir(), "journal"), uint32(os.Getuid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := &fakeProxyServiceHost{}
+	nginx := ProxyTargetConfig{Kind: "nginx", Binary: "/usr/sbin/nginx", Unit: "nginx.service", SystemctlBinary: "/usr/bin/systemctl", ConfigRoots: []string{"/etc/nginx"}}
+	alpha := *instanceLayout("alpha", instance.For("alpha").NginxIncludeDir, "")
+	beta := *instanceLayout("beta", instance.For("beta").NginxIncludeDir, "")
+	if action, err := newManagedApplyAction("alpha", 1000, nginx, alpha, journal, host); err != nil || action == nil {
+		t.Fatalf("own instance layout rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		layout ManagedApplyTargetConfig
+	}{
+		{"alpha", beta},
+		{"", alpha},
+		{instance.Default, alpha},
+		{"beta", alpha},
+	} {
+		if _, err := newManagedApplyAction(tc.name, 1000, nginx, tc.layout, journal, host); err == nil {
+			t.Fatalf("instance %q accepted layout %+v", tc.name, tc.layout)
+		}
+	}
 }

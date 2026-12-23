@@ -17,6 +17,7 @@ import MultiSelect from '../components/MultiSelect';
 import DiscoverySources from '../components/DiscoverySources';
 import TunnelAccesses from '../components/TunnelAccesses';
 import SettingsSection, { FieldError, SaveFooter } from '../components/SettingsSection';
+import AgentUrlSection from '../components/AgentUrlSection';
 import NotificationSettings from '../components/NotificationSettings';
 import ApiKeys from '../components/ApiKeys';
 import { CommandBlock } from '../components/CommandBlock';
@@ -47,7 +48,7 @@ const EMAIL_RE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
 // are the deep-link anchors (/settings#api-key).
 const NAV_GROUPS: { id: string; label: string; sections: { id: string; title: string }[] }[] = [
   { id: 'look', label: 'settings.groupAppearance', sections: [{ id: 'appearance', title: 'settings.appearance' }] },
-  { id: 'connections', label: 'settings.groupConnections', sections: [{ id: 'providers', title: 'settings.dnsProviders' }, { id: 'tunnels', title: 'tunnelAccess.title' }, { id: 'discovery', title: 'discovery.sectionTitle' }] },
+  { id: 'connections', label: 'settings.groupConnections', sections: [{ id: 'providers', title: 'settings.dnsProviders' }, { id: 'tunnels', title: 'tunnelAccess.title' }, { id: 'discovery', title: 'discovery.sectionTitle' }, { id: 'agent-url', title: 'settings.agentUrl.title' }] },
   { id: 'certs', label: 'settings.groupCertsAlerts', sections: [{ id: 'tls', title: 'settings.tls' }, { id: 'notifications', title: 'settings.notifTitle' }] },
   { id: 'security', label: 'settings.groupSecurity', sections: [{ id: 'password', title: 'settings.passwordTitle' }, { id: 'sessions', title: 'settings.sessions' }, { id: 'api-key', title: 'settings.adminApiKey' }] },
   { id: 'sys', label: 'settings.groupSystem', sections: [{ id: 'error-page', title: 'settings.errorPage.title' }, { id: 'sync', title: 'settings.reconciler' }, { id: 'audit-retention', title: 'settings.auditRetention.title' }, { id: 'repair', title: 'settings.safeAutoRepair' }, { id: 'system', title: 'settings.system' }] },
@@ -150,6 +151,7 @@ export default function Settings() {
   const [sessionDirty, setSessionDirty] = useState(false);
   const [retentionDirty, setRetentionDirty] = useState(false);
   const [errorPageDirty, setErrorPageDirty] = useState(false);
+  const [agentUrlDirty, setAgentUrlDirty] = useState(false);
   const mergeStored = useCallback((changed: Record<string, string>) => setStored((prev) => ({ ...prev, ...changed })), []);
   // The old DNS records still queued for deletion; null when unknown (older orchestrator, load failed).
   const [cleanups, setCleanups] = useState<DNSCleanup[] | null>(null);
@@ -283,7 +285,7 @@ export default function Settings() {
   const repairDirty = safeAutoRepair !== savedSafeAutoRepair;
   const acmeDirty = acmeEmail.trim() !== savedAcme.email || acmeStaging !== savedAcme.staging;
   const passwordDirty = !!(currentPassword || newPassword || confirmPassword);
-  const guard = useUnsavedGuard(syncDirty || sessionDirty || retentionDirty || errorPageDirty || repairDirty || acmeDirty || passwordDirty || notifDirty);
+  const guard = useUnsavedGuard(syncDirty || sessionDirty || retentionDirty || errorPageDirty || agentUrlDirty || repairDirty || acmeDirty || passwordDirty || notifDirty);
 
   function resetProviderModal(typeId = provType?.id ?? '') {
     const type = providerTypes.find((p) => p.id === typeId);
@@ -842,6 +844,10 @@ export default function Settings() {
           <TunnelAccesses id="tunnels" />
 
           <DiscoverySources id="discovery" />
+
+          {serverSettings(
+            <AgentUrlSection id="agent-url" stored={stored} onSaved={mergeStored} onDirtyChange={setAgentUrlDirty} />,
+          )}
 
           {serverSettings(
             <SettingsSection

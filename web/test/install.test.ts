@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { adoptZonePreselection, agentAddresses, agentInstallCommand, agentInstallInvalid, existingManagedDirs, existingPermBlock, firstLabel, fqdnInZone, fqdnTaken, latestAgent, localHostname, permConfigDirAllowed, proxyBinary, shellQuote, trustedBinaryPath } from '../src/lib/install.ts';
+import { adoptZonePreselection, agentAddresses, agentInstallCommand, agentInstallInvalid, agentOrchestratorUrl, agentUrlInvalid, existingManagedDirs, existingPermBlock, firstLabel, fqdnInZone, fqdnTaken, latestAgent, localHostname, permConfigDirAllowed, proxyBinary, shellQuote, trustedBinaryPath } from '../src/lib/install.ts';
 
 test('existingManagedDirs mirrors the agent layouts and never returns the whole config root', () => {
   const cases: [string, string, string[]][] = [
@@ -220,4 +220,30 @@ test('agentAddresses lists reported addresses, IPv4 first, and nothing while the
   assert.deepEqual(agentAddresses({ public_ip: '', public_ip6: '' }), []);
   assert.deepEqual(agentAddresses({ public_ip6: '2001:db8::9' }), ['2001:db8::9']);
   assert.deepEqual(agentAddresses({ public_ip: '203.0.113.9', public_ip6: '2001:db8::9' }), ['203.0.113.9', '2001:db8::9']);
+});
+
+test('agentOrchestratorUrl prefers the stored agent_url and falls back to the origin', () => {
+  const origin = 'https://dash.example.com';
+  assert.equal(agentOrchestratorUrl('https://np.example.com:8443', origin), 'https://np.example.com:8443');
+  assert.equal(agentOrchestratorUrl(' https://np.example.com/ ', origin), 'https://np.example.com');
+  assert.equal(agentOrchestratorUrl('', origin), origin);
+  assert.equal(agentOrchestratorUrl('   ', origin), origin);
+  assert.equal(agentOrchestratorUrl(undefined, origin), origin);
+  assert.equal(agentOrchestratorUrl(null, origin), origin);
+  assert.match(agentInstallCommand(agentOrchestratorUrl('http://10.0.0.2:8080', origin), 'edge1.example.com'), /--orchestrator http:\/\/10\.0\.0\.2:8080 /);
+});
+
+test('agentUrlInvalid mirrors the server rule for agent_url', () => {
+  for (const ok of ['', '  ', 'https://np.example.com', 'https://np.example.com/', 'http://10.0.0.2:8080', 'http://[fd00::2]:8080', 'HTTPS://NP.example.com', 'https://np.example.com:65535']) {
+    assert.equal(agentUrlInvalid(ok), false, ok);
+  }
+  for (const bad of [
+    'np.example.com', 'ftp://np.example.com', 'https://np.example.com/sub', 'https://np.example.com//',
+    'https://np.example.com/?x=1', 'https://np.example.com?', 'https://np.example.com#top', 'https://user:pw@np.example.com',
+    'https:np.example.com', 'https://', "https://np.example.com;rm -rf /", 'https://np.example.com$(id)', 'https://np(1).example.com', 'https://np.example.com/ x',
+    'https://np.example.com:99999', 'https://np.example.com:0', 'https://np.example.com:', 'https://np.example.com:/',
+    'https://np.example.com/.', 'https://np.example.com/..',
+  ]) {
+    assert.equal(agentUrlInvalid(bad), true, bad);
+  }
 });

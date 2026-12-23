@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { ChevronRight, CircleAlert, Search, TriangleAlert, X } from 'lucide-react';
 import { api } from '../lib/api';
-import { apiKeyName, backendEvent, effectiveAction, groupActivity, isAccess, severityOf, sinceFor, type ActivityGroup, type Severity } from '../lib/activity';
+import { apiKeyName, backendEvent, effectiveAction, groupActivity, isAccess, KEY_HANDED_OUT, severityOf, sinceFor, type ActivityGroup, type Severity } from '../lib/activity';
 import { latestOnly } from '../lib/latest';
 import type { AuditLogEntry } from '../lib/types';
 import { usePolling, useTick } from '../lib/usePolling';
@@ -160,6 +160,7 @@ function certDetailText(t: TFunction, e: AuditLogEntry): string | undefined {
   };
   switch (e.action) {
     case 'cert_downloaded':
+    case 'cert_exported':
     case 'cert_keep':
     case 'cert_keep_released':
       return '';
@@ -269,7 +270,7 @@ function EntryLine({ entry: e, name, onSource }: { entry: AuditLogEntry; name?: 
   const subject = e.entity_type === 'setting'
     ? settingLabel(t, e.entity_id)
     : `${t(`overview.entity.${e.entity_type}`, { defaultValue: humanize(e.entity_type) })}${e.entity_name && e.entity_name !== name ? ` ${e.entity_name}` : ''}`;
-  const tone = action === 'cert_key_downloaded' ? 'warn' : severityOf(e);
+  const tone = KEY_HANDED_OUT.has(action) ? 'warn' : severityOf(e);
   const raw = rawDetails(t, e);
   return (
     <li className="text-xs">
