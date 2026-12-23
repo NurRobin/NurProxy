@@ -63,17 +63,25 @@ func (s *Server) handleCreateZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if z := findExistingZone(existing, req.ProviderID, req.ExternalID, req.Name); z != nil {
-		resp := map[string]any{"id": z.ID, "name": z.Name, "existing": true}
-		if owner := s.zoneOwnedElsewhere(z, req.ProviderID); owner != nil {
-			resp["provider_id"] = owner.ID
-			resp["provider_name"] = owner.Name
-		}
-		writeJSON(w, http.StatusOK, resp)
+		s.writeExistingZone(w, z, req.ProviderID)
 		return
 	}
 
 	if err := s.checkManualZone(r.Context(), prov, req.Name); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.zoneCreateMu.Lock()
+	defer s.zoneCreateMu.Unlock()
+	// The write test can take seconds; look again so a concurrent create of
+	// the same zone is answered with its row instead of a second one.
+	if existing, err = s.db.ListZones(); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list zones")
+		return
+	}
+	if z := findExistingZone(existing, req.ProviderID, req.ExternalID, req.Name); z != nil {
+		s.writeExistingZone(w, z, req.ProviderID)
 		return
 	}
 
@@ -158,6 +166,14 @@ func (s *Server) handleCreateZonesBatch(w http.ResponseWriter, r *http.Request) 
 	}
 	resp := []zoneResp{}
 
+	s.zoneCreateMu.Lock()
+	defer s.zoneCreateMu.Unlock()
+	// Listed again under the lock: the write tests above can take seconds,
+	// and a concurrent request may have stored one of these zones meanwhile.
+	if existing, err = s.db.ListZones(); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list zones")
+		return
+	}
 	for _, zr := range req.Zones {
 		// Connecting the same account twice (a reload in the setup wizard, a
 		// retried request) must not create the zone a second time: every
@@ -210,11 +226,12 @@ func manualZone(providerType, externalID, name string) (string, string, error) {
 	return zone, zone, nil
 }
 
-// refusedHint follows a write test the server answered with REFUSED.
-// PowerDNS gives every TSIG problem that answer, and serves a zone created
-// moments ago only after its zone cache is refreshed.
-const refusedHint = "The server refused the update: check the TSIG key name, secret and algorithm and that the key may update this zone. " +
-	"On PowerDNS a newly created zone is only served after the zone cache refresh (zone-cache-refresh-interval, 300 seconds by default); wait and try again."
+// refusedHint follows a write test the server answered with REFUSED. The
+// provider's error already names the key causes; what it cannot know is that
+// PowerDNS serves a zone created moments ago only after its zone cache is
+// refreshed, and answers REFUSED until then.
+const refusedHint = "If the zone was just created on PowerDNS, it is only served after the zone cache refresh " +
+	"(zone-cache-refresh-interval, 300 seconds by default); wait and try again."
 
 // checkManualZone proves that NurProxy may write to a zone the operator typed
 // in: for a provider that cannot list its zones, the name alone says nothing
@@ -245,6 +262,17 @@ func (s *Server) checkManualZone(ctx context.Context, prov *models.Provider, zon
 		return errors.New(msg)
 	}
 	return nil
+}
+
+// writeExistingZone answers a create request for a zone that is already
+// stored, naming its provider when that is not the one asked for.
+func (s *Server) writeExistingZone(w http.ResponseWriter, z *models.Zone, requestedProviderID string) {
+	resp := map[string]any{"id": z.ID, "name": z.Name, "existing": true}
+	if owner := s.zoneOwnedElsewhere(z, requestedProviderID); owner != nil {
+		resp["provider_id"] = owner.ID
+		resp["provider_name"] = owner.Name
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // findExistingZone returns the zone a create request would duplicate: one with

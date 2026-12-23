@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/NurRobin/NurProxy/internal/provider"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
@@ -22,6 +23,9 @@ type zoneCheckStub struct {
 
 	mu    sync.Mutex
 	zones []string
+	// slow, when set, holds every write test of slow.example until it is
+	// done, so concurrent creates overlap the way a slow server makes them.
+	slow *sync.WaitGroup
 }
 
 func (p *zoneCheckStub) Info() provider.ProviderInfo {
@@ -45,7 +49,18 @@ func (p *zoneCheckStub) ValidateConfig(_ context.Context, raw json.RawMessage) e
 	}
 	p.mu.Lock()
 	p.zones = append(p.zones, cfg.ZoneID)
+	slow := p.slow
 	p.mu.Unlock()
+	if cfg.ZoneID == "slow.example" && slow != nil {
+		slow.Done()
+		done := make(chan struct{})
+		go func() { slow.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			return errors.New("stub: the other write test never came")
+		}
+	}
 	if cfg.Server != "dns.invalid" {
 		return errors.New("stub: stored config was not passed on")
 	}
@@ -68,6 +83,7 @@ func (p *zoneCheckStub) reset() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.zones = nil
+	p.slow = nil
 }
 
 func (p *zoneCheckStub) ListZones(context.Context, json.RawMessage) ([]provider.Zone, error) {
@@ -116,8 +132,9 @@ func TestCreateZone_manualZoneWriteTest(t *testing.T) {
 	}{
 		{name: "write test passes", provider: manualStub, zone: "ok.example",
 			wantCode: http.StatusCreated, wantChecks: []string{"ok.example"}},
-		{name: "refused gets the TSIG and zone cache hint", provider: manualStub, zone: "Refused.Example.",
-			wantCode: http.StatusBadRequest, wantMsg: []string{"refused.example", "REFUSED", "TSIG", "zone-cache-refresh-interval", "300 seconds"},
+		{name: "refused gets the zone cache hint", provider: manualStub, zone: "Refused.Example.",
+			wantCode: http.StatusBadRequest, wantMsg: []string{"refused.example", "REFUSED", "zone-cache-refresh-interval", "300 seconds"},
+			notMsg:     []string{"TSIG"},
 			wantChecks: []string{"refused.example"}},
 		{name: "other failure has no REFUSED hint", provider: manualStub, zone: "broken.example",
 			wantCode: http.StatusBadRequest, wantMsg: []string{"broken.example", "NOTAUTH"}, notMsg: []string{"zone-cache-refresh-interval"},
@@ -206,5 +223,55 @@ func TestCreateZone_existingManualZoneIsNotRetested(t *testing.T) {
 	}
 	if got := manualStub.calls(); len(got) != 0 {
 		t.Errorf("write tests for %v, want none", got)
+	}
+}
+
+// TestCreateZone_concurrentManualCreatesStoreOneZone checks that two creates
+// of the same new zone whose write tests overlap store it once: the second
+// one to finish finds the first one's row and answers "existing".
+func TestCreateZone_concurrentManualCreatesStoreOneZone(t *testing.T) {
+	for _, path := range []string{"/api/v1/zones", "/api/v1/zones/batch"} {
+		t.Run(path, func(t *testing.T) {
+			srv, database := testServer(t)
+			handler := srv.Handler()
+			cookie := setupAdmin(t, handler)
+			if err := database.CreateProvider(&models.Provider{ID: "prov", Type: manualStub.id, Name: "dns", Config: `{"server":"dns.invalid"}`}); err != nil {
+				t.Fatal(err)
+			}
+			manualStub.reset()
+			var slow sync.WaitGroup
+			slow.Add(2)
+			manualStub.mu.Lock()
+			manualStub.slow = &slow
+			manualStub.mu.Unlock()
+			defer manualStub.reset()
+
+			body := map[string]any{"provider_id": "prov", "name": "slow.example"}
+			if strings.HasSuffix(path, "/batch") {
+				body = map[string]any{"provider_id": "prov", "zones": []map[string]string{{"name": "slow.example"}}}
+			}
+			codes := make([]int, 2)
+			var wg sync.WaitGroup
+			for i := range codes {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					codes[i] = doRequest(t, handler, http.MethodPost, path, body, cookie).Code
+				}()
+			}
+			wg.Wait()
+			for _, c := range codes {
+				if c >= 300 {
+					t.Fatalf("status codes %v, want both to succeed", codes)
+				}
+			}
+			zones, err := database.ListZones()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(zones) != 1 {
+				t.Errorf("stored %d zones, want 1: %+v", len(zones), zones)
+			}
+		})
 	}
 }
