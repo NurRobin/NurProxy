@@ -9,7 +9,7 @@ import { Field, Input, Select, Textarea } from '../components/Field';
 import { CommandBlock } from '../components/CommandBlock';
 import { api } from '../lib/api';
 import { errMessage } from '../components/toast-context';
-import { existingPermBlock, permConfigDirAllowed, proxyBinary } from '../lib/install';
+import { existingPermBlock, existingPermInstance, existingPermTarget, permConfigDirAllowed, proxyBinary } from '../lib/install';
 import { usePolling } from '../lib/usePolling';
 import type { Agent, ProxyDetection, PreparedAdminOp } from '../lib/types';
 
@@ -182,10 +182,15 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
   // installer's default. A root agent needs no group or sudoers grant.
   const runtimeEnv = agent.proxy_permissions?.runtime_env;
   const agentIsRoot = runtimeEnv?.is_root === true;
+  // A named instance gets its own group; when the agent's user, its instance
+  // and the config dir name different instances, no commands are shown.
+  const permOpts = { kind, configDir, user: runtimeEnv?.user, instance: agent.instance };
+  const permTarget = existingPermTarget(permOpts);
   const permBlock = useMemo(
-    () => existingPermBlock({ kind, configDir, testCmd, reloadCmd, user: runtimeEnv?.user }),
-    [kind, configDir, testCmd, reloadCmd, runtimeEnv?.user],
+    () => existingPermBlock({ kind, configDir, testCmd, reloadCmd, user: runtimeEnv?.user, instance: agent.instance }),
+    [kind, configDir, testCmd, reloadCmd, runtimeEnv?.user, agent.instance],
   );
+  const permMismatchInstance = permTarget ? undefined : existingPermInstance(permOpts);
   const testNeedsPath = commandNeedsPath(testCmd);
   const reloadNeedsPath = commandNeedsPath(reloadCmd);
 
@@ -369,6 +374,9 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
               dockerCmd={dockerCmd}
               permBlock={agentIsRoot ? '' : permBlock}
               permUnsafe={!agentIsRoot && !permBlock}
+              permGroup={permTarget?.group ?? ''}
+              permMismatch={!agentIsRoot && !permTarget && (!configDir.trim() || permConfigDirAllowed(kind, configDir))}
+              permMismatchInstance={permMismatchInstance}
               applied={applied}
               onCancel={cancel}
             />
@@ -415,6 +423,9 @@ function ResultPanel({
   dockerCmd,
   permBlock,
   permUnsafe,
+  permGroup,
+  permMismatch,
+  permMismatchInstance,
   applied,
   onCancel,
 }: {
@@ -424,6 +435,9 @@ function ResultPanel({
   dockerCmd: string;
   permBlock: string;
   permUnsafe: boolean;
+  permGroup: string;
+  permMismatch: boolean;
+  permMismatchInstance?: string;
   applied: boolean;
   onCancel: () => void;
 }) {
@@ -453,7 +467,12 @@ function ResultPanel({
       </div>
 
       {permBlock ? (
-        <CommandBlock text={permBlock} label={t('existing.permsTitle')} explanation={t('existing.permsExplain')} />
+        <CommandBlock text={permBlock} label={t('existing.permsTitle')} explanation={t('existing.permsExplain', { group: permGroup })} />
+      ) : permMismatch ? (
+        <Callout tone="warning">
+          {t('existing.permsInstanceMismatch')}{' '}
+          <code className="font-mono">{`sudo nurproxy-agent setup --instance ${permMismatchInstance ?? '<name>'}`}</code>
+        </Callout>
       ) : permUnsafe ? (
         <Callout tone="warning">{t('existing.permsUnsafeDir')}</Callout>
       ) : (
