@@ -77,10 +77,13 @@ export function agentUrlInvalid(value: string): boolean {
   if (!v) return false;
   // Goes unquoted into shell commands: only URL characters a shell leaves alone.
   if (!/^[A-Za-z0-9:/._[\]-]+$/.test(v)) return true;
+  // Scheme, host and port, at most one trailing slash. Checked on the raw text
+  // because URL() turns 'host:' and 'host/.' into a bare origin the server refuses.
+  if (!/^https?:\/\/[^/]*[^/:]\/?$/i.test(v)) return true;
   try {
     const u = new URL(v);
     return !/^https?:\/\//i.test(v) || !/^https?:$/.test(u.protocol) || !u.hostname
-      || u.username !== '' || u.password !== '' || u.pathname !== '/';
+      || u.username !== '' || u.password !== '' || u.pathname !== '/' || u.port === '0';
   } catch {
     return true;
   }

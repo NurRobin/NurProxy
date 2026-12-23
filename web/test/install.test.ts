@@ -234,13 +234,15 @@ test('agentOrchestratorUrl prefers the stored agent_url and falls back to the or
 });
 
 test('agentUrlInvalid mirrors the server rule for agent_url', () => {
-  for (const ok of ['', '  ', 'https://np.example.com', 'https://np.example.com/', 'http://10.0.0.2:8080', 'http://[fd00::2]:8080', 'HTTPS://NP.example.com']) {
+  for (const ok of ['', '  ', 'https://np.example.com', 'https://np.example.com/', 'http://10.0.0.2:8080', 'http://[fd00::2]:8080', 'HTTPS://NP.example.com', 'https://np.example.com:65535']) {
     assert.equal(agentUrlInvalid(ok), false, ok);
   }
   for (const bad of [
     'np.example.com', 'ftp://np.example.com', 'https://np.example.com/sub', 'https://np.example.com//',
     'https://np.example.com/?x=1', 'https://np.example.com?', 'https://np.example.com#top', 'https://user:pw@np.example.com',
     'https:np.example.com', 'https://', "https://np.example.com;rm -rf /", 'https://np.example.com$(id)', 'https://np(1).example.com', 'https://np.example.com/ x',
+    'https://np.example.com:99999', 'https://np.example.com:0', 'https://np.example.com:', 'https://np.example.com:/',
+    'https://np.example.com/.', 'https://np.example.com/..',
   ]) {
     assert.equal(agentUrlInvalid(bad), true, bad);
   }

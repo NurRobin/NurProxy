@@ -2583,6 +2583,7 @@
       "secure_cookies": "Sichere Cookies",
       "acme_email": "Let's-Encrypt-E-Mail",
       "acme_directory": "Zertifizierungsstelle",
+      "agent_url": "Adresse für Agents",
       "webhook_url": "Benachrichtigungs-URL",
       "webhook_secret": "Benachrichtigungs-Secret",
       "webhook_format": "Benachrichtigungsformat",

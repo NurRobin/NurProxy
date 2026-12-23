@@ -31,6 +31,12 @@ func TestAgentURLSettingValidated(t *testing.T) {
 		{"https://proxy.example.com$(id)", "", true},
 		{"https://proxy(1).example.com", "", true},
 		{"https://proxy.example.com:80a", "", true},
+		{"https://proxy.example.com:65535", "https://proxy.example.com:65535", false},
+		{"https://proxy.example.com:99999", "", true},
+		{"https://proxy.example.com:0", "", true},
+		{"https://proxy.example.com:", "", true},
+		{"https://proxy.example.com/.", "", true},
+		{"https://proxy.example.com/..", "", true},
 	} {
 		t.Run(tt.value, func(t *testing.T) {
 			got, err := validateSetting(agentURLSetting, tt.value)

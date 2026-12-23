@@ -520,6 +520,11 @@ func agentURLRule(value string) (string, error) {
 	if !agentURLHost.MatchString(u.Host) {
 		return "", errors.New(msg)
 	}
+	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err != nil || n < 1 || n > 65535 {
+			return "", errors.New("port must be between 1 and 65535")
+		}
+	}
 	return u.Scheme + "://" + u.Host, nil
 }
 
