@@ -59,7 +59,11 @@ func TestSandboxBackendChecksAndProxyRestart(t *testing.T) {
 		CaddyRunning bool      `json:"caddy_running"`
 		Features     []string  `json:"features"`
 		LastSeen     time.Time `json:"last_seen"`
-		ProxyRetry   *struct {
+		// InstanceReported: the agent names its instance in every beat, so
+		// its empty instance is the default one (the dashboard's permission
+		// block relies on it).
+		InstanceReported bool `json:"instance_reported"`
+		ProxyRetry       *struct {
 			Attempts  int    `json:"attempts"`
 			NextAt    string `json:"next_at"`
 			LastError string `json:"last_error"`
@@ -92,6 +96,9 @@ func TestSandboxBackendChecksAndProxyRestart(t *testing.T) {
 	})
 	if got := getAgent().Features; len(got) == 0 {
 		t.Fatalf("agent announced no features\nagent log:\n%s", agent.logTail(40))
+	}
+	if a := getAgent(); !a.InstanceReported || !slices.Contains(a.Features, "instance") {
+		t.Fatalf("agent did not report its instance: instance_reported=%v features=%v", a.InstanceReported, a.Features)
 	}
 
 	// "Restart proxy now" reaches the agent and the proxy is up again after it.

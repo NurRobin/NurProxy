@@ -260,6 +260,15 @@ function instanceOfConfigDir(kind: string, configDir: string): InstanceHint {
   return 'default';
 }
 
+// agentReportedInstance is the instance the agent reported, as the permission
+// helpers take it: its name, '' for the default instance, or undefined when
+// the agent did not say (an older agent or an invalid name). A missing name
+// alone is not the default instance.
+export function agentReportedInstance(agent: { instance?: string; instance_reported?: boolean }): string | undefined {
+  if (agent.instance) return agent.instance;
+  return agent.instance_reported ? '' : undefined;
+}
+
 export type ExistingPermTarget = {
   // The agent instance the grants are for; '' is the default instance.
   instance: string;
@@ -279,7 +288,9 @@ export type ExistingPermTarget = {
 // and helper-staging, so an instance's user must never join it. The instance
 // comes from the agent's report, its user name and the config directory; when
 // they do not name the same instance the result is null and no command may be
-// shown.
+// shown. instance undefined means the agent reported none, which is not the
+// default instance: then the user or the directory has to name the instance,
+// or the result is null too (permInstanceUnreported).
 export function existingPermTarget(opts: { kind: string; configDir: string; user?: string; instance?: string }): ExistingPermTarget | null {
   const reportedUser = opts.user?.trim() ?? '';
   const hints: InstanceHint[] = [
@@ -288,6 +299,7 @@ export function existingPermTarget(opts: { kind: string; configDir: string; user
   ];
   if (opts.instance !== undefined) hints.push(instanceFromName(opts.instance.trim()));
   if (hints.includes('invalid')) return null;
+  if (permInstanceUnreported(opts)) return null;
   const known = hints.filter((h): h is { named: string } | 'default' => h !== 'unknown');
   const name = (h: { named: string } | 'default') => (h === 'default' ? '' : h.named);
   const instance = known.length > 0 ? name(known[0]) : '';
@@ -299,14 +311,29 @@ export function existingPermTarget(opts: { kind: string; configDir: string; user
   return { instance, group: own, user: reportedUser || own, sudoersFile: `${SUDOERS_FILE}-${instance}` };
 }
 
-// What to tell the operator when existingPermTarget refuses: when the agent's
-// user and its reported instance agree on a named instance, only the config
-// dir is wrong, so the instance's own dirs are named (configDirs). Otherwise
-// the agent itself is not set up as one instance and `setup --instance` is
-// the fix, for the instance named by the report, the dir or the user.
-export type ExistingPermFix = { configDirs: string[]; instance?: string };
+// permInstanceUnreported: the agent reported no instance (instance undefined),
+// its user is neither nurproxy nor nurproxy-NAME and the config directory is
+// no instance's own, so nothing says whose grants these are. The user may be
+// a named instance's on an older agent, and the group nurproxy would open the
+// default agent's helper socket, agent.env and helper-staging to it.
+export function permInstanceUnreported(opts: { kind: string; configDir: string; user?: string; instance?: string }): boolean {
+  if (opts.instance !== undefined) return false;
+  const user = opts.user?.trim() ?? '';
+  if (user && instanceOfUser(user) !== 'unknown') return false;
+  return typeof instanceOfConfigDir(opts.kind, opts.configDir) !== 'object';
+}
+
+// What to tell the operator when existingPermTarget refuses: when the agent
+// reported no instance and nothing else names one (unreported), the agent has
+// to be updated or the grants set by hand. When the agent's user and its
+// reported instance agree on a named instance, only the config dir is wrong,
+// so the instance's own dirs are named (configDirs). Otherwise the agent
+// itself is not set up as one instance and `setup --instance` is the fix, for
+// the instance named by the report, the dir or the user.
+export type ExistingPermFix = { configDirs: string[]; instance?: string; unreported?: true };
 
 export function existingPermFix(opts: { kind: string; configDir: string; user?: string; instance?: string }): ExistingPermFix {
+  if (permInstanceUnreported(opts)) return { configDirs: [], unreported: true };
   const user = opts.user?.trim() ?? '';
   const agent = [
     user ? instanceOfUser(user) : 'unknown',

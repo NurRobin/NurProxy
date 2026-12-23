@@ -354,6 +354,12 @@ type Agent struct {
 	// Instance is the agent's instance name as last reported, "" for the
 	// default instance. Only a name that passes instance validation is stored.
 	Instance string `json:"instance,omitempty"`
+	// InstanceReported is true when the agent's latest heartbeat announced
+	// AgentFeatureInstance with a valid instance name, so an empty Instance
+	// is the default instance. False means an empty Instance is unknown: an
+	// older agent, an invalid name, or no beat since the orchestrator
+	// started. Kept in memory only, like Features.
+	InstanceReported bool `json:"instance_reported,omitempty"`
 	// LastError is the most recent operational error the agent reported about
 	// itself (e.g. a Caddy bind failure). Owned by the agent via heartbeat.
 	LastError string `json:"last_error,omitempty"`

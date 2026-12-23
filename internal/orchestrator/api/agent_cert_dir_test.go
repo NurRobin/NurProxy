@@ -262,3 +262,77 @@ func TestRenderDomainPreviewErrorPage(t *testing.T) {
 		})
 	}
 }
+
+// An empty instance means the default instance only when the agent announced
+// the instance report and sent a valid name; otherwise the list says it is
+// unknown, so the dashboard never hands the default agent's group to it.
+func TestHeartbeatInstanceReported(t *testing.T) {
+	feature := []string{models.AgentFeatureInstance}
+	tests := []struct {
+		name string
+		body map[string]any
+		want bool
+	}{
+		{"older agent", map[string]any{"public_ip": "1.2.3.4"}, false},
+		{"older agent with cert dir", map[string]any{"cert_dir": "/var/lib/nurproxy-agent/certs"}, false},
+		{"default instance", map[string]any{"features": feature}, true},
+		{"default spelled out", map[string]any{"features": feature, "instance": "default"}, true},
+		{"named instance", map[string]any{"features": feature, "instance": "edge2"}, true},
+		{"invalid name", map[string]any{"features": feature, "instance": "edge2; rm -rf /"}, false},
+		{"reserved name", map[string]any{"features": feature, "instance": "helper"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, _ := testServer(t)
+			h := srv.Handler()
+			cookie := setupAdmin(t, h)
+			seedLiveTopology(t, srv)
+			if got := listedInstanceReported(t, h, cookie); got {
+				t.Fatal("instance_reported before any beat, want false")
+			}
+			if w := doRequestWithAuth(t, h, "POST", "/api/v1/agents/agent-1/heartbeat", tt.body, liveTestToken); w.Code != http.StatusOK {
+				t.Fatalf("heartbeat: %d %s", w.Code, w.Body.String())
+			}
+			if got := listedInstanceReported(t, h, cookie); got != tt.want {
+				t.Errorf("instance_reported = %v, want %v", got, tt.want)
+			}
+		})
+	}
+
+	// A downgraded agent stops announcing it, and the next beat says so.
+	srv, _ := testServer(t)
+	h := srv.Handler()
+	cookie := setupAdmin(t, h)
+	seedLiveTopology(t, srv)
+	for i, body := range []map[string]any{{"features": feature}, {"public_ip": "1.2.3.4"}} {
+		if w := doRequestWithAuth(t, h, "POST", "/api/v1/agents/agent-1/heartbeat", body, liveTestToken); w.Code != http.StatusOK {
+			t.Fatalf("heartbeat %d: %d %s", i, w.Code, w.Body.String())
+		}
+	}
+	if listedInstanceReported(t, h, cookie) {
+		t.Error("instance_reported after a beat without the feature, want false")
+	}
+}
+
+// listedInstanceReported returns agent-1's instance_reported from the agent list.
+func listedInstanceReported(t *testing.T, h http.Handler, cookie *http.Cookie) bool {
+	t.Helper()
+	w := doRequest(t, h, "GET", "/api/v1/agents", nil, cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("list agents: %d %s", w.Code, w.Body.String())
+	}
+	var list []struct {
+		ID               string `json:"id"`
+		InstanceReported *bool  `json:"instance_reported"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range list {
+		if a.ID == "agent-1" {
+			return a.InstanceReported != nil && *a.InstanceReported
+		}
+	}
+	t.Fatal("agent-1 not listed")
+	return false
+}

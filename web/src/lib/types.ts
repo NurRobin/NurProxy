@@ -245,6 +245,13 @@ export interface Agent {
   proxy_mode?: 'built-in' | 'existing';
   /** The agent's instance name when several agents share one host; absent for the default instance. */
   instance?: string;
+  /**
+   * True when the agent's latest heartbeat named its instance, so an absent
+   * `instance` really is the default instance. False or absent: an older
+   * agent, an invalid name, or no beat since the orchestrator started, and an
+   * absent `instance` says nothing.
+   */
+  instance_reported?: boolean;
   last_error?: string;
   dns_error?: string;
   proxy_detection?: ProxyDetection;
