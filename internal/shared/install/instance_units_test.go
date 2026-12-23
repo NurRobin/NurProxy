@@ -521,10 +521,21 @@ func TestAgentPostinstallRefusesLinkedDirectories(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	owned := strings.Index(string(script), "\ninstall -d -o root -g root -m 0755 /var/lib/nurproxy-agent\n")
-	check := strings.Index(string(script), "\nrefuse_linked_dirs /var/lib/nurproxy-agent\n")
-	stop := strings.Index(string(script), "\n  stop_agent_units\n")
-	if owned < 0 || check < owned || stop < check {
-		t.Errorf("order in postinstall: own=%d check=%d stop=%d, want own < check < stop", owned, check, stop)
+	// Own and check before the units stop (a refusal keeps the agent running)
+	// and again before anything below the directory is touched.
+	rest := string(script)
+	for _, step := range []string{
+		"\ninstall -d -o root -g root -m 0755 /var/lib/nurproxy-agent\n",
+		"refuse_linked_dirs /var/lib/nurproxy-agent\n",
+		"\n  stop_agent_units\n",
+		"\ninstall -d -o root -g root -m 0755 /var/lib/nurproxy-agent\n",
+		"refuse_linked_dirs /var/lib/nurproxy-agent\n",
+		"\ninstall -d -o nurproxy -g nurproxy -m 0700 /var/lib/nurproxy-agent/state\n",
+	} {
+		at := strings.Index(rest, step)
+		if at < 0 {
+			t.Fatalf("postinstall step %q missing or out of order", step)
+		}
+		rest = rest[at+len(step):]
 	}
 }

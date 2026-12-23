@@ -121,13 +121,17 @@ agent_was_active=0
 units_failed=0
 
 # Checked before any unit is stopped, so a refused upgrade leaves the agent
-# running. Root takes the directory first; after that nobody can swap entries.
+# running.
 install -d -o root -g root -m 0755 /var/lib/nurproxy-agent
 refuse_linked_dirs /var/lib/nurproxy-agent
 
 if command -v systemctl >/dev/null 2>&1; then
   stop_agent_units
 fi
+# Again with every agent stopped: an old agent with CAP_CHOWN from a legacy
+# drop-in could have taken the directory back after the first check.
+install -d -o root -g root -m 0755 /var/lib/nurproxy-agent
+refuse_linked_dirs /var/lib/nurproxy-agent
 
 if ! getent group nurproxy >/dev/null 2>&1; then
   groupadd --system nurproxy
