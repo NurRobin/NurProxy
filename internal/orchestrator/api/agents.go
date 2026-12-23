@@ -172,6 +172,11 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "agent with this FQDN already registered")
 		return
 	}
+	if ferr := s.anchorNameTaken(req.FQDN); ferr != nil {
+		writeError(w, ferr.code, ferr.msg)
+		return
+	}
+	req.PublicIP, req.PublicIP6 = s.reportedAddresses(req.FQDN, false, req.PublicIP, req.PublicIP6)
 
 	// Hash the token before storing
 	tokenHash := auth.HashToken(req.Token)
@@ -263,6 +268,11 @@ func (s *Server) handleAdoptAgent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err.code, err.msg)
 		return
 	}
+	// The name it registered with may have become an apex domain's since.
+	if err := s.anchorNameTaken(agent.FQDN); err != nil {
+		writeError(w, err.code, err.msg)
+		return
+	}
 	if req.DNSMode != "" {
 		if refuseTunnelModeChange(w, agent.DNSMode, req.DNSMode) {
 			return
@@ -320,6 +330,7 @@ func (s *Server) handleRejectAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.badAddresses.forget(id)
 	s.adoptionWaits.wake(id)
 	s.audit(r, "agent", id, "reject", agent.FQDN)
 
@@ -429,6 +440,7 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	s.backends.forget(id)
 	s.ipGone.forget(id)
+	s.badAddresses.forget(id)
 	s.offlineStarts.forget(id)
 	s.adoptionWaits.wake(id)
 	s.audit(r, "agent", id, "delete", "")
@@ -513,6 +525,9 @@ func (s *Server) applyFQDNChange(agent *models.Agent, fqdn string) *fqdnError {
 	}
 	if existing, err := s.db.GetAgentByFQDN(fqdn); err == nil && existing != nil && existing.ID != agent.ID {
 		return &fqdnError{http.StatusConflict, "another agent already uses this FQDN"}
+	}
+	if err := s.anchorNameTaken(fqdn); err != nil {
+		return err
 	}
 	agent.FQDN = fqdn
 	agent.DNSRecordID = ""  // anchor moved — recreate the A record at the new name
@@ -688,6 +703,8 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// them: built-in mode has no permission state). A heartbeat is proof of
 	// life: an agent marked offline is back. Adoption itself is owned by the
 	// operator, so only the offline<->adopted axis flips here.
+	// A refused address counts as not reported: the stored one stays.
+	req.PublicIP, req.PublicIP6 = s.reportedAddresses(id, prev.Status != models.AgentStatusPending, req.PublicIP, req.PublicIP6)
 	update := db.HeartbeatUpdate{
 		PublicIP: req.PublicIP, PublicIP6: req.PublicIP6,
 		CaddyRunning: caddyRunning, LastError: req.LastError, ProxyMode: req.ProxyMode,

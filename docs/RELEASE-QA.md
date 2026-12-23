@@ -229,7 +229,7 @@ Legend: **D** = coverable in dry, **R** = needs a real run.
 
 ### 2.14 DNS providers RFC 2136, Hetzner, deSEC — D (against fakes) / R (real zones)
 - **Must:** each lists or takes its zones, writes A/AAAA/CNAME/TXT, issues certificates
-  over DNS-01 and refuses apex domains; deSEC respects its minimum TTL and rate limits,
+  over DNS-01 and gives apex domains A/AAAA copies of the agent's addresses; deSEC respects its minimum TTL and rate limits,
   Hetzner uses the Cloud API.
 - **Steps:** sandbox tests against fakes (`TestSandboxRFC2136`, `TestSandboxHetznerProvider`,
   `TestSandboxDeSEC`), `-tags=integration` for BIND/PowerDNS; one throwaway zone per

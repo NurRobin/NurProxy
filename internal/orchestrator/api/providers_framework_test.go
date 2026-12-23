@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
@@ -73,7 +74,7 @@ func TestProviderTypes(t *testing.T) {
 }
 
 // apexFixture seeds a Cloudflare zone, a zone on the fake provider (no CNAME
-// at the apex) and a server.
+// at the apex), a server and a server on a tunnel edge.
 func apexFixture(t *testing.T, database *db.DB) {
 	t.Helper()
 	fakedns.Register()
@@ -89,19 +90,24 @@ func apexFixture(t *testing.T, database *db.DB) {
 	must(database.CreateZone(&models.Zone{ID: "zone-fake", ProviderID: "prov-fake", ExternalID: "fake.test", Name: "fake.test"}))
 	must(database.CreateAgent(&models.Agent{ID: "agent-1", Name: "A", FQDN: "agent.example.com", DNSMode: models.DNSModeStatic, Status: models.AgentStatusAdopted}))
 	must(database.CreateServer(&models.Server{ID: "srv-1", AgentID: "agent-1", Name: "B", Address: "10.0.0.1"}))
+	must(database.CreateAgent(&models.Agent{ID: "agent-t", Name: "Edge", FQDN: "edge.example.com", DNSMode: models.DNSModeTunnel, Status: models.AgentStatusAdopted}))
+	must(database.CreateServer(&models.Server{ID: "srv-t", AgentID: "agent-t", Name: "T", Address: "10.0.0.2"}))
 }
 
 func TestDomainApex(t *testing.T) {
 	tests := []struct {
 		name      string
 		zone, sub string
+		server    string
 		certOnly  bool
 		wantCode  int
 	}{
-		{"apex on cloudflare", "zone-cf", "@", false, http.StatusCreated},
-		{"apex without flattening", "zone-fake", "@", false, http.StatusBadRequest},
-		{"apex cert-only without flattening", "zone-fake", "@", true, http.StatusCreated},
-		{"subdomain without flattening", "zone-fake", "www", false, http.StatusCreated},
+		{"apex on cloudflare", "zone-cf", "@", "srv-1", false, http.StatusCreated},
+		// It gets A/AAAA records with the agent's addresses (REQ-778).
+		{"apex without flattening", "zone-fake", "@", "srv-1", false, http.StatusCreated},
+		{"apex without flattening on a tunnel edge", "zone-fake", "@", "srv-t", false, http.StatusBadRequest},
+		{"apex cert-only without flattening", "zone-fake", "@", "srv-1", true, http.StatusCreated},
+		{"subdomain without flattening", "zone-fake", "www", "srv-1", false, http.StatusCreated},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -111,34 +117,48 @@ func TestDomainApex(t *testing.T) {
 			apexFixture(t, database)
 
 			w := doRequest(t, handler, http.MethodPost, "/api/v1/domains", map[string]any{
-				"subdomain": tc.sub, "zone_id": tc.zone, "server_id": "srv-1", "port": 8080, "cert_only": tc.certOnly,
+				"subdomain": tc.sub, "zone_id": tc.zone, "server_id": tc.server, "port": 8080, "cert_only": tc.certOnly,
 			}, cookie)
 			if w.Code != tc.wantCode {
 				t.Fatalf("status = %d, want %d: %s", w.Code, tc.wantCode, w.Body.String())
 			}
+			if w.Code == http.StatusBadRequest && !strings.Contains(w.Body.String(), "zone apex") {
+				t.Fatalf("refused for another reason: %s", w.Body.String())
+			}
 		})
 	}
 
-	t.Run("rename onto apex", func(t *testing.T) {
-		srv, database := testServer(t)
-		handler := srv.Handler()
-		cookie := setupAdmin(t, handler)
-		apexFixture(t, database)
-		w := doRequest(t, handler, http.MethodPost, "/api/v1/domains", map[string]any{
-			"subdomain": "www", "zone_id": "zone-fake", "server_id": "srv-1", "port": 8080,
-		}, cookie)
-		if w.Code != http.StatusCreated {
-			t.Fatalf("create = %d: %s", w.Code, w.Body.String())
-		}
-		var dom models.Domain
-		if err := json.NewDecoder(w.Body).Decode(&dom); err != nil {
-			t.Fatal(err)
-		}
-		w = doRequest(t, handler, http.MethodPut, "/api/v1/domains/"+strconv.FormatInt(dom.ID, 10), map[string]any{"subdomain": "@"}, cookie)
-		if w.Code != http.StatusBadRequest {
-			t.Fatalf("rename = %d, want 400: %s", w.Code, w.Body.String())
-		}
-	})
+	for _, tc := range []struct {
+		name, server string
+		wantCode     int
+	}{
+		{"rename onto apex", "srv-1", http.StatusOK},
+		{"rename onto apex and move to a tunnel edge", "srv-t", http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, database := testServer(t)
+			handler := srv.Handler()
+			cookie := setupAdmin(t, handler)
+			apexFixture(t, database)
+			w := doRequest(t, handler, http.MethodPost, "/api/v1/domains", map[string]any{
+				"subdomain": "www", "zone_id": "zone-fake", "server_id": "srv-1", "port": 8080,
+			}, cookie)
+			if w.Code != http.StatusCreated {
+				t.Fatalf("create = %d: %s", w.Code, w.Body.String())
+			}
+			var dom models.Domain
+			if err := json.NewDecoder(w.Body).Decode(&dom); err != nil {
+				t.Fatal(err)
+			}
+			w = doRequest(t, handler, http.MethodPut, "/api/v1/domains/"+strconv.FormatInt(dom.ID, 10), map[string]any{"subdomain": "@", "server_id": tc.server}, cookie)
+			if w.Code != tc.wantCode {
+				t.Fatalf("rename = %d, want %d: %s", w.Code, tc.wantCode, w.Body.String())
+			}
+			if w.Code == http.StatusBadRequest && !strings.Contains(w.Body.String(), "zone apex") {
+				t.Fatalf("rename refused for another reason: %s", w.Body.String())
+			}
+		})
+	}
 }
 
 func TestManualZones(t *testing.T) {

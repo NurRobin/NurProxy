@@ -220,3 +220,24 @@ export function backendState(server: { probes?: { ok: boolean }[] }, inUse: bool
   if (!inUse) return 'unused';
   return server.probes && server.probes.length > 0 ? 'ok' : 'unknown';
 }
+
+/** A domain's public DNS record as the dashboard shows it. */
+export type DomainDnsRecord = 'none' | 'managed' | 'adopted';
+
+/**
+ * domainDnsRecord says whether the domain has its public record and who owns
+ * it: the CNAME (dns_record_id), or for an apex domain on a DNS provider
+ * without CNAME flattening its A/AAAA records (apex_records). It is managed
+ * only when NurProxy created every record, since deleting the domain then
+ * deletes them all; one adopted record makes it adopted.
+ */
+export function domainDnsRecord(d: {
+  dns_record_id?: string;
+  dns_managed?: boolean;
+  apex_records?: { managed: boolean }[];
+}): DomainDnsRecord {
+  if (d.dns_record_id) return d.dns_managed ? 'managed' : 'adopted';
+  const recs = d.apex_records ?? [];
+  if (recs.length === 0) return 'none';
+  return recs.every((r) => r.managed) ? 'managed' : 'adopted';
+}

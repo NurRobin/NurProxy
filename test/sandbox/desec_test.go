@@ -23,7 +23,8 @@ import (
 // the orchestrator has mock ACME but real DNS, pointed at the fake through
 // NP_DNS_API_BASE_DESEC. A provider and zone are connected, a DDNS agent's
 // anchor and a domain's CNAME land in the fake with deSEC's minimum TTL, the
-// DNS-01 TXT value is written and removed again, and the zone apex is refused.
+// DNS-01 TXT value is written and removed again, and an apex domain gets an A
+// record with the agent's address.
 func TestSandboxDeSEC(t *testing.T) {
 	t.Parallel()
 	const token = "desec-sandbox-token-0123456789"
@@ -190,14 +191,27 @@ func TestSandboxDeSEC(t *testing.T) {
 		t.Error("challenge TXT still there after issuance")
 	}
 
-	// The zone apex is refused: deSEC cannot hold a CNAME there.
+	// deSEC cannot hold a CNAME at the zone apex, so an apex domain gets the
+	// agent's address as an A record, at deSEC's minimum TTL (REQ-778).
 	status, body := desecPost(t, c, "/api/v1/domains", map[string]any{
 		"subdomain": "@", "zone_id": zone.ID, "server_id": server.ID,
-		"port": 8080, "ssl_mode": "central",
+		"port": 8080, "ssl_mode": "off",
 	})
-	if status != http.StatusBadRequest || !strings.Contains(body, "apex") {
-		t.Errorf("apex domain: status %d, body %s", status, body)
+	if status != http.StatusCreated {
+		t.Fatalf("apex domain: status %d, body %s", status, body)
 	}
+	var apex struct {
+		ID int `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(body), &apex); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 75*time.Second, func() bool { return fake.RRset("sandbox.test", "", "A") != nil })
+	if a := fake.RRset("sandbox.test", "", "A"); len(a.Records) != 1 || a.Records[0] != "203.0.113.30" || a.TTL != 3600 {
+		t.Errorf("apex A = %+v, want 203.0.113.30 with TTL 3600", a)
+	}
+	c.del(fmt.Sprintf("/api/v1/domains/%d", apex.ID))
+	waitFor(t, 75*time.Second, func() bool { return fake.RRset("sandbox.test", "", "A") == nil })
 
 	// Deleting the domain removes its CNAME.
 	c.del(fmt.Sprintf("/api/v1/domains/%d", domain.ID))

@@ -16,7 +16,7 @@
 
 ## Features covered
 - [ ] Tunnel accesses (`/api/v1/tunnel-providers`) and tunnel edges (`PUT/GET/DELETE /api/v1/agents/{id}/tunnel`), the connector on the agent, `tunnel_down` / `tunnel_recovered`.
-- [ ] DNS providers RFC 2136, Hetzner, deSEC (`GET /api/v1/providers/types`, apex refusal, minimum TTLs).
+- [ ] DNS providers RFC 2136, Hetzner, deSEC (`GET /api/v1/providers/types`, apex A/AAAA records, minimum TTLs).
 - [ ] Custom error page, global (`/api/v1/settings/error-page`) and per domain (`/api/v1/domains/{id}/error-page`), 64 KiB / 1 MiB limits.
 - [ ] Reachability check from outside (`/api/v1/agents/{id}/reachability`, `/check`, `/external`), peer checks, `edge_unreachable`.
 - [ ] Offline start from `<data-dir>/state/last-applied.bin`, `agent_served_offline`.
@@ -44,11 +44,11 @@
 - **Pitfalls:** the ingress always targets ports 443/80 on the agent's host; a non-default Caddy port is not known to the orchestrator. While the tunnel itself is down, Cloudflare shows its own error 1016/1033, not NurProxy's error page. Tunnel edges are skipped by the reachability check. See `wiki/cloudflare-tunnel.md`.
 
 ### DNS providers: RFC 2136, Hetzner, deSEC
-- **Must:** each type appears in `GET /api/v1/providers/types` with its fields and permission text; the dashboard builds the provider form from it. All three write A, AAAA, CNAME and TXT (DNS-01) and refuse a domain on the zone apex (no CNAME flattening); cert-only domains on the apex stay allowed. RFC 2136: TSIG-signed updates, zones typed in by name, secret never returned. Hetzner: Cloud API (`api.hetzner.cloud`), TTL at least 60 s. deSEC: records get at least the domain's minimum TTL (usually 3600 s), short `429 Retry-After` waited out, a long one shown as an error.
+- **Must:** each type appears in `GET /api/v1/providers/types` with its fields and permission text; the dashboard builds the provider form from it. All three write A, AAAA, CNAME and TXT (DNS-01) and give a domain on the zone apex A/AAAA records with its agent's addresses (no CNAME flattening), refused only on a tunnel edge; cert-only domains on the apex stay allowed. RFC 2136: TSIG-signed updates, zones typed in by name, secret never returned. Hetzner: Cloud API (`api.hetzner.cloud`), TTL at least 60 s. deSEC: records get at least the domain's minimum TTL (usually 3600 s), short `429 Retry-After` waited out, a long one shown as an error.
 - **Access:** Settings → DNS providers; REST `/api/v1/providers`.
 - **Steps (dry):** `curl -s -H "$H" $NP_API_URL/api/v1/providers/types | jq '.[].id'` lists `rfc2136`, `hetzner`, `desec`; create a provider of each type in the dashboard and check that secret fields stay empty when editing. The sandbox tests run the real provider code against fakes: `TestSandboxRFC2136` (TSIG-checking DNS server in process), `TestSandboxHetznerProvider` (`NP_DNS_API_BASE_HETZNER`), `TestSandboxDeSEC` (`NP_DNS_API_BASE_DESEC`). `go test -tags=integration ./internal/provider/rfc2136/` runs BIND and PowerDNS in containers.
 - **Steps (real, R):** per provider, a throwaway zone: connect, create one domain on an agent, wait for a real certificate (DNS-01), check the CNAME at the zone's authoritative server (`dig @<ns> <name> CNAME`), delete the domain, check the record is gone.
-- **Pass:** provider validates and lists zones (RFC 2136: the typed zones); domain reaches `active` with a real certificate; apex domain refused with a clear message; records removed on delete.
+- **Pass:** provider validates and lists zones (RFC 2136: the typed zones); domain reaches `active` with a real certificate; apex domain gets A/AAAA records that follow an address change; records removed on delete.
 - **Coverage:** D (provider code against fakes), R (real servers and accounts).
 - **Pitfalls:** deSEC's minimum TTL also applies to DDNS anchors and failover records, so address changes take up to that long. The old `dns.hetzner.com` API is shut down and not supported. Guides: `wiki/rfc2136.md`, `wiki/hetzner-token.md`, `wiki/desec-token.md`.
 
@@ -143,7 +143,7 @@
 **Dry (every RC):**
 - [ ] `make test-sandbox` green (covers tunnel, DNS provider fakes, error page live, reachability, offline start, event stream).
 - [ ] Tunnel access listed without token; tunnel edge `connected`; access in use → 409; `NP_DRY_RUN_TUNNEL_FAIL=down` → `tunnel_down` after a minute.
-- [ ] `GET /api/v1/providers/types` lists `rfc2136`, `hetzner`, `desec`; apex domain refused on each.
+- [ ] `GET /api/v1/providers/types` lists `rfc2136`, `hetzner`, `desec`; apex domain gets A/AAAA records on each.
 - [ ] Global and per-domain error page set, served with 502 through the live Caddy, removed again; 70 000-byte page → 400.
 - [ ] `NP_DRY_RUN_REACH=v4:down,v6:up` → v4 unreachable, v6 reachable, domain status unchanged.
 - [ ] Offline start in the live profile: the domain serves while the orchestrator is stopped; `agent_served_offline` after reconnect.

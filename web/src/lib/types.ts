@@ -10,7 +10,8 @@ export interface Provider {
   supports_proxied?: boolean;
   /** False: zones are typed in by hand, the provider cannot list them. */
   lists_zones?: boolean;
-  /** False: a domain on the zone apex is refused (no CNAME flattening). */
+  /** False: no CNAME flattening; a domain on the zone apex gets A/AAAA
+   *  records with its agent's addresses, and is refused on a tunnel edge. */
   apex_cname?: boolean;
 }
 
@@ -620,6 +621,9 @@ export interface Domain {
   /** true: NurProxy created or took over the record and deletes it with the
    *  domain; false with a record id: an existing record it uses but leaves. */
   dns_managed?: boolean;
+  /** The A/AAAA records of an apex domain on a DNS provider without CNAME
+   *  flattening, which gets its agent's addresses instead of a CNAME. */
+  apex_records?: { type: 'A' | 'AAAA'; record_id: string; managed: boolean }[];
   /** Maintenance mode; absent from orchestrators that predate it. */
   maintenance?: DomainMaintenance;
   status: 'pending' | 'active' | 'error' | 'deleting' | 'degraded';
@@ -674,6 +678,9 @@ export interface DNSTakeoverPlan {
   fqdn: string;
   target: string;
   action: 'adopt' | 'replace' | 'create';
+  /** The takeover leaves A/AAAA records with the agent's addresses (listed
+   *  in target) instead of a CNAME: an apex domain without CNAME flattening. */
+  address?: boolean;
   delete: DNSRecordInfo[];
   proxied: boolean;
 }

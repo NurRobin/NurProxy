@@ -22,8 +22,11 @@ var ErrDNSTakeoverRefused = models.ErrDNSTakeoverRefused
 // what it was. Deletes and the create are separate provider calls; there is no
 // transaction to roll back.
 type DNSTakeoverIncompleteError struct {
-	FQDN    string
-	Target  string
+	FQDN   string
+	Target string
+	// Address: the takeover writes A/AAAA records (Target lists their
+	// addresses) instead of a CNAME.
+	Address bool
 	Deleted []provider.Record
 	// Left holds records at the name that were not deleted (the one whose
 	// delete failed and those after it). Empty when the create failed.
@@ -32,14 +35,23 @@ type DNSTakeoverIncompleteError struct {
 }
 
 func (e *DNSTakeoverIncompleteError) Error() string {
+	what := "the CNAME → " + e.Target
+	if e.Address {
+		what = "the address records → " + e.Target
+	}
 	if len(e.Left) > 0 {
 		return fmt.Sprintf("DNS takeover for %s is incomplete: %s were already deleted, then deleting %s failed: %v. "+
-			"The deleted records are not restored. Retry the takeover to delete the rest and create the CNAME → %s.",
-			e.FQDN, describeRecords(e.Deleted), describeRecords(e.Left), e.Err, e.Target)
+			"The deleted records are not restored. Retry the takeover to delete the rest and create %s.",
+			e.FQDN, describeRecords(e.Deleted), describeRecords(e.Left), e.Err, what)
 	}
-	return fmt.Sprintf("DNS takeover for %s is incomplete: the old records (%s) were already deleted, but creating the CNAME → %s failed: %v. "+
+	if e.Address {
+		return fmt.Sprintf("DNS takeover for %s is incomplete: the old records (%s) were already deleted, but creating %s failed: %v. "+
+			"Retry the takeover: it creates the missing records.",
+			e.FQDN, describeOrNone(e.Deleted), what, e.Err)
+	}
+	return fmt.Sprintf("DNS takeover for %s is incomplete: the old records (%s) were already deleted, but creating %s failed: %v. "+
 		"%s has no DNS record now. Retry the takeover: the name is free and it creates the CNAME.",
-		e.FQDN, describeRecords(e.Deleted), e.Target, e.Err, e.FQDN)
+		e.FQDN, describeRecords(e.Deleted), what, e.Err, e.FQDN)
 }
 
 func (e *DNSTakeoverIncompleteError) Unwrap() error { return e.Err }
@@ -62,6 +74,15 @@ type takeoverTarget struct {
 	config   json.RawMessage
 	existing []provider.Record
 	plan     *models.DNSTakeoverPlan
+	// addresses are the records an apex domain on a provider without CNAME
+	// flattening gets instead of the CNAME (plan.Address); ttl is theirs and
+	// addressAgentID the agent whose addresses they are.
+	addresses      []apexAddress
+	ttl            int
+	addressAgentID string
+	// keep are the ids of the domain's own address records the takeover
+	// leaves in place (apexTakeoverKeep).
+	keep []string
 }
 
 // resolveTakeover loads the domain, its zone's provider and the records at its
@@ -136,6 +157,42 @@ func (r *Reconciler) resolveTakeover(ctx context.Context, domID int64, apply boo
 	existing, err := lookupRecordsByName(ctx, dnsProvider, provConfig, fqdn)
 	if err != nil {
 		return nil, fmt.Errorf("looking up existing DNS records for %s: %w", fqdn, err)
+	}
+
+	if dom.IsApex() && !dnsProvider.Info().ApexCNAME {
+		if tun.target != "" {
+			return nil, fmt.Errorf("%w: %v", ErrDNSTakeoverRefused, db.ApexUnsupportedError(zone.Name, prov.Type, agent.Name))
+		}
+		want := apexAddresses(agent)
+		if len(want) == 0 {
+			return nil, fmt.Errorf("%w: %s", ErrDNSTakeoverRefused, noApexAddressMessage(fqdn, agent))
+		}
+		// A takeover deletes and replaces records at the apex: never those
+		// of an agent's anchor.
+		stored, sErr := r.db.ListDomainApexRecords(dom.ID)
+		if sErr != nil {
+			return nil, fmt.Errorf("reading the apex records of domain %d: %w", domID, sErr)
+		}
+		// A static agent's record keeps the address it holds here too: a
+		// takeover for the other family must not move it (updateApexAddress).
+		for i := range want {
+			for j := range stored {
+				if stored[j].Type == want[i].recordType {
+					want[i].ip, _ = heldApexAddress(agent, want[i], &stored[j])
+				}
+			}
+		}
+		clash, cErr := r.anchorClash(dom, fqdn, apexRecordIDs(stored, existing))
+		if cErr != nil {
+			return nil, fmt.Errorf("checking the agent anchors at %s: %w", fqdn, cErr)
+		}
+		if clash != "" {
+			return nil, fmt.Errorf("%w: %s", ErrDNSTakeoverRefused, anchorClashMessage(fqdn, clash))
+		}
+		ttl := dnsProvider.Info().ClampTTL(apexTTL(agent, t.failover))
+		keep := apexTakeoverKeep(agent, want, stored)
+		return &takeoverTarget{dom: dom, agentID: srv.AgentID, provider: dnsProvider, config: provConfig, existing: existing,
+			plan: apexTakeoverPlan(dom.ID, fqdn, want, keep, existing), addresses: want, ttl: ttl, addressAgentID: agent.ID, keep: keep}, nil
 	}
 
 	plan := &models.DNSTakeoverPlan{DomainID: dom.ID, FQDN: fqdn, Target: target, Delete: []models.DNSRecordInfo{}}
@@ -217,7 +274,12 @@ func (r *Reconciler) TakeoverDomainDNS(ctx context.Context, domID int64, expectD
 		return nil, fmt.Errorf("%w: %s now has %s; preview again before taking over", models.ErrDNSTakeoverPlanChanged, plan.FQDN, describeOrNone(t.existing))
 	}
 
-	if plan.Action == models.DNSTakeoverAdopt {
+	switch {
+	case plan.Address:
+		if err := r.takeoverApexAddresses(ctx, t); err != nil {
+			return nil, err
+		}
+	case plan.Action == models.DNSTakeoverAdopt:
 		adopt := matchingRecord(t.existing, "CNAME", plan.Target)
 		if dErr := r.db.SetDomainDNSRecordIfNamed(dom.ID, dom.Subdomain, dom.ZoneID, adopt.ID, true); dErr != nil {
 			if errors.Is(dErr, db.ErrDomainRenamed) {
@@ -229,7 +291,7 @@ func (r *Reconciler) TakeoverDomainDNS(ctx context.Context, domID int64, expectD
 		if pErr := r.enforceProxied(ctx, dom, plan.FQDN, adopt, t.provider, t.config); pErr != nil {
 			return nil, fmt.Errorf("setting proxy state on %s: %w", plan.FQDN, pErr)
 		}
-	} else {
+	default:
 		for i := range t.existing {
 			if dErr := t.provider.DeleteRecord(ctx, t.config, t.existing[i].ID); dErr != nil && !errors.Is(dErr, provider.ErrRecordNotFound) {
 				if i == 0 {

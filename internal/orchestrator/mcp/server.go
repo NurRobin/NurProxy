@@ -415,6 +415,9 @@ func toolListDomains(d *db.DB, args json.RawMessage) (any, error) {
 	if err := d.FillDomainFailover(domains); err != nil {
 		return nil, err
 	}
+	if err := d.FillDomainApexRecords(domains); err != nil {
+		return nil, err
+	}
 	// Same redaction as REST: the basic-auth hash never leaves the orchestrator.
 	for i := range domains {
 		domains[i] = domains[i].Redacted()
@@ -467,7 +470,7 @@ func (h *Handler) toolCreateDomain(ctx context.Context, args json.RawMessage) (a
 	if err := d.ValidateDomainProxied(in.ZoneID, false, in.Proxied); err != nil {
 		return nil, err
 	}
-	if err := d.ValidateDomainApex(in.ZoneID, in.Subdomain, false); err != nil {
+	if err := d.ValidateDomainApex(in.ZoneID, in.Subdomain, in.ServerID, false); err != nil {
 		return nil, err
 	}
 	existing, _ := d.ListDomains(db.DomainFilter{})
@@ -583,7 +586,7 @@ func (h *Handler) toolUpdateDomain(ctx context.Context, args json.RawMessage) (a
 	if err := d.ValidateDomainProxied(dom.ZoneID, dom.CertOnly, dom.Proxied); err != nil {
 		return nil, err
 	}
-	if err := d.ValidateDomainApex(dom.ZoneID, dom.Subdomain, dom.CertOnly); err != nil {
+	if err := d.ValidateDomainApex(dom.ZoneID, dom.Subdomain, dom.ServerID, dom.CertOnly); err != nil {
 		return nil, err
 	}
 	applyLoggingArgs(&dom.ProxyConfig, in.AccessLog, in.ErrorLogLevel)

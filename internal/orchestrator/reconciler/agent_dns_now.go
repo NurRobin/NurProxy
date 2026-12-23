@@ -61,9 +61,12 @@ func (r *Reconciler) agentDNSLock(agentID string) *sync.Mutex {
 
 // ReconcileAgentDNSNow runs the anchor phase for one agent at once, so an
 // address a heartbeat just changed reaches DNS within seconds instead of at
-// the next cycle. Best-effort: the cycle runs the same pass as a backstop.
+// the next cycle, and then the DNS pass of the apex domains that carry a copy
+// of its addresses (REQ-778). Best-effort: the cycle runs the same passes as
+// a backstop.
 func (r *Reconciler) ReconcileAgentDNSNow(agentID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), agentDNSTimeout)
 	defer cancel()
 	r.reconcileAgentDNSByID(ctx, agentID)
+	r.reconcileAgentApexDomains(ctx, agentID)
 }

@@ -67,7 +67,7 @@ func (p *Provider) Info() provider.ProviderInfo {
 		},
 		Permissions: []string{
 			"Update rights for every zone NurProxy should manage",
-			"A, AAAA, CNAME and TXT records below the zone apex",
+			"A, AAAA, CNAME and TXT records below the zone apex, A and AAAA also on it",
 		},
 		PropagationTimeout: 2 * time.Minute,
 	}
