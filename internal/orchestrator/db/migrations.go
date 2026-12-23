@@ -1129,6 +1129,25 @@ var migrations = []string{
 	ALTER TABLE agents ADD COLUMN cert_dir TEXT NOT NULL DEFAULT '';
 	ALTER TABLE agents ADD COLUMN instance TEXT NOT NULL DEFAULT '';
 	`,
+
+	// Migration 54: a domain's maintenance mode (REQ-775). maintenance_until
+	// is RFC 3339 in UTC with whole seconds ('' = no end time), so the
+	// reconciler's switch-off compares it as text. maintenance_allow is a JSON
+	// list of IPs and CIDR ranges. The domain's own maintenance page is kept
+	// out of the domains row for the same reason as its error page
+	// (migration 50); without one the domain shows the standard page.
+	`
+	ALTER TABLE domains ADD COLUMN maintenance_enabled INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE domains ADD COLUMN maintenance_until TEXT NOT NULL DEFAULT '';
+	ALTER TABLE domains ADD COLUMN maintenance_allow TEXT NOT NULL DEFAULT '[]';
+	CREATE TABLE IF NOT EXISTS domain_maintenance_pages (
+		domain_id  INTEGER PRIMARY KEY REFERENCES domains(id) ON DELETE CASCADE,
+		html       TEXT NOT NULL,
+		digest     TEXT NOT NULL,
+		size       INTEGER NOT NULL,
+		updated_at TEXT NOT NULL
+	);
+	`,
 }
 
 // migrationRestrictParentFKs is the placeholder text of the migration that

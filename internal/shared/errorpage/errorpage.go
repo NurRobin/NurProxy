@@ -23,6 +23,21 @@ var defaultHTML string
 // Default returns the shipped error page.
 func Default() string { return defaultHTML }
 
+// maintenanceHTML is the standard maintenance page: self-contained like
+// defaultHTML, with a text for planned work instead of an outage.
+//
+//go:embed maintenance.html
+var maintenanceHTML string
+
+// DefaultMaintenance returns the shipped maintenance page, which a domain in
+// maintenance shows unless it has its own.
+func DefaultMaintenance() string { return maintenanceHTML }
+
+// DefaultMaintenancePage is DefaultMaintenance as a pushed page.
+func DefaultMaintenancePage() proxymodel.ErrorPage {
+	return proxymodel.ErrorPage{Digest: proxymodel.ErrorPageDigest(maintenanceHTML), HTML: maintenanceHTML}
+}
+
 // SettingKey is the settings row holding the global error page as JSON.
 const SettingKey = "error_page"
 

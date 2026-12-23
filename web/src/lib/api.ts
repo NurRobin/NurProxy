@@ -4,6 +4,7 @@ import type { Provider, Zone, Agent, Server, DiscoveryType, DiscoverySource, Dis
 import type { ProxyConfigUpdate } from './proxy-config';
 import type { CertificateView } from './certificates';
 import type { DomainErrorPageView, ErrorPageSetting, ErrorPageView } from './error-page';
+import type { MaintenanceUpdate, MaintenanceView } from './maintenance';
 
 const BASE = '/api/v1';
 
@@ -365,6 +366,9 @@ export const api = {
   /** html null removes the domain's own page; it then shows the global one. */
   updateDomainErrorPage: (id: number, html: string | null) =>
     request<DomainErrorPageView>(`/domains/${id}/error-page`, { method: 'PUT', body: JSON.stringify({ html }) }),
+  getDomainMaintenance: (id: number) => request<MaintenanceView>(`/domains/${id}/maintenance`),
+  updateDomainMaintenance: (id: number, update: MaintenanceUpdate) =>
+    request<MaintenanceView>(`/domains/${id}/maintenance`, { method: 'PUT', body: JSON.stringify(update) }),
   setDomainBackups: (id: number, serverIds: string[]) =>
     request<DomainFailoverStatus>(`/domains/${id}/backups`, { method: 'PUT', body: JSON.stringify({ server_ids: serverIds }) }),
   getDomainConfig: (id: number) => request<DomainConfig>(`/domains/${id}/config`),

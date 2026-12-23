@@ -343,6 +343,8 @@
       "tls_wildcard_set": "Wildcard certificate setting changed",
       "error_page_set": "Own error page set",
       "error_page_removed": "Own error page removed",
+      "maintenance_set": "Maintenance mode changed",
+      "maintenance_ended": "Maintenance ended at its end time",
       "unmanaged_route": "Route on the host not managed by NurProxy",
       "update_config": "Config set to manual",
       "upgrade_done": "Upgrade finished",
@@ -2655,6 +2657,8 @@
       "tls_wildcard_set": "{{name}}: wildcard certificate setting changed",
       "error_page_set": "{{name}}: own error page set",
       "error_page_removed": "{{name}}: own error page removed",
+      "maintenance_set": "{{name}}: maintenance mode changed",
+      "maintenance_ended": "{{name}}: maintenance ended at its end time",
       "renewed": "{{name}}: certificate renewed",
       "cert_issued": "{{name}}: certificate issued",
       "renew_failed": "{{name}}: certificate renewal failed",
@@ -2798,6 +2802,30 @@
         }
       }
     }
+  },
+  "maintenance": {
+    "title": "Maintenance mode",
+    "description": "While on, visitors get the maintenance page with status 503 instead of the backend. Addresses you allow still reach the backend.",
+    "enabled": "Put this domain in maintenance",
+    "enabledHint": "Search engines and monitors see 503 and treat the outage as temporary.",
+    "until": "End time",
+    "untilHint": "Optional. Maintenance switches off by itself then, and the Retry-After header tells clients when to come back. Without one it stays on until you switch it off.",
+    "untilPast": "The end time must be in the future.",
+    "allow": "Still let through",
+    "allowHint": "IP addresses or ranges (CIDR), one per line, that keep reaching the backend, for example your own address for testing.",
+    "ownPage": "Use an own maintenance page",
+    "ownPageHint": "Without one, this domain shows the standard maintenance page NurProxy ships.",
+    "manualConfig": "This domain uses a hand-written config, which does not get maintenance mode.",
+    "unsupported_one": "{{agents}} serves this domain and cannot do maintenance mode yet; it keeps forwarding visitors to the backend until the agent is updated.",
+    "unsupported_other": "{{count}} agents serve this domain and cannot do maintenance mode yet ({{agents}}); they keep forwarding visitors to the backend until they are updated.",
+    "save": "Apply maintenance settings",
+    "saved": "Maintenance settings saved.",
+    "savedOn": "Maintenance mode is on.",
+    "saveFailed": "Could not save the maintenance settings.",
+    "loadFailed": "Could not load this domain's maintenance mode.",
+    "chip": "Maintenance",
+    "chipTitle": "In maintenance: visitors get the maintenance page (503) until you switch it off.",
+    "chipUntil": "In maintenance until {{time}}: visitors get the maintenance page (503)."
   },
   "domainErrorPage": {
     "title": "Own error page",

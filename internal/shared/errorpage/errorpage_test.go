@@ -31,6 +31,27 @@ func TestDefaultPageIsSelfContained(t *testing.T) {
 	}
 }
 
+func TestDefaultMaintenancePageIsSelfContained(t *testing.T) {
+	page := DefaultMaintenancePage()
+	if err := page.Validate(); err != nil {
+		t.Fatalf("maintenance page fails validation: %v", err)
+	}
+	if page.Digest == proxymodel.ErrorPageDigest(Default()) {
+		t.Fatal("maintenance page is the error page")
+	}
+	lower := strings.ToLower(page.HTML)
+	for _, banned := range []string{"<script", "http://", "https://", "src=", "@import", "url(", "<link", "{env.", "{file.", "{http.", "{{"} {
+		if strings.Contains(lower, banned) {
+			t.Errorf("maintenance page contains %q; it must be static and self-contained", banned)
+		}
+	}
+	for _, want := range []string{"prefers-color-scheme: dark", `charset="utf-8"`, "noindex", "maintenance"} {
+		if !strings.Contains(page.HTML, want) {
+			t.Errorf("maintenance page lacks %q", want)
+		}
+	}
+}
+
 func TestParse(t *testing.T) {
 	big := strings.Repeat("a", proxymodel.MaxErrorPageBytes+1)
 	tests := []struct {

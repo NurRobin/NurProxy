@@ -1,0 +1,56 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  fromLocalInput, maintenanceActive, maintenanceForm, maintenanceProblem, maintenanceUpdate, parseAllow, toLocalInput,
+  type MaintenanceView,
+} from '../src/lib/maintenance.ts';
+
+const now = Date.parse('2026-12-23T10:00:00Z');
+
+test('active means switched on and the end time not reached', () => {
+  assert.equal(maintenanceActive(undefined, now), false);
+  assert.equal(maintenanceActive({ enabled: false }, now), false);
+  assert.equal(maintenanceActive({ enabled: true }, now), true);
+  assert.equal(maintenanceActive({ enabled: true, until: '2026-12-23T10:00:01Z' }, now), true);
+  assert.equal(maintenanceActive({ enabled: true, until: '2026-12-23T10:00:00Z' }, now), false);
+});
+
+test('datetime-local values round-trip through RFC 3339', () => {
+  const local = toLocalInput('2026-12-24T17:30:00Z');
+  assert.match(local, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
+  assert.equal(fromLocalInput(local), '2026-12-24T17:30:00Z');
+  assert.equal(toLocalInput(undefined), '');
+  assert.equal(fromLocalInput(''), '');
+  assert.equal(fromLocalInput('not a date'), '');
+});
+
+test('the allow list takes lines and commas', () => {
+  assert.deepEqual(parseAllow(' 192.0.2.1 \n\n10.0.0.0/8, 2001:db8::1 '), ['192.0.2.1', '10.0.0.0/8', '2001:db8::1']);
+  assert.deepEqual(parseAllow(''), []);
+});
+
+const view: MaintenanceView = {
+  enabled: true, until: '2026-12-24T17:30:00Z', allow: ['192.0.2.1'], active: true,
+  page: { set: false }, max_bytes: 10, default_html: '<p>std</p>', unsupported_agents: [],
+};
+
+test('an unchanged form sends nothing; changes send only themselves', () => {
+  const form = maintenanceForm(view);
+  assert.deepEqual(maintenanceUpdate(view, form), {});
+  assert.deepEqual(maintenanceUpdate(view, { ...form, enabled: false }), { enabled: false });
+  assert.deepEqual(maintenanceUpdate(view, { ...form, until: '' }), { until: null });
+  assert.deepEqual(maintenanceUpdate(view, { ...form, allow: '192.0.2.1\n10.0.0.0/8' }), { allow: ['192.0.2.1', '10.0.0.0/8'] });
+  assert.deepEqual(maintenanceUpdate(view, { ...form, allow: '' }), { allow: [] });
+  assert.deepEqual(maintenanceUpdate(view, { ...form, html: '<p>own</p>' }), { html: '<p>own</p>' });
+  const own = { ...view, page: { set: true, html: '<p>own</p>' } };
+  assert.deepEqual(maintenanceUpdate(own, { ...maintenanceForm(own), html: null }), { html: null });
+});
+
+test('a past end time or a bad page keeps the form from saving', () => {
+  const form = maintenanceForm(view);
+  assert.equal(maintenanceProblem(form, 10, now), '');
+  assert.equal(maintenanceProblem({ ...form, until: toLocalInput('2026-12-23T09:00:00Z') }, 10, now), 'untilPast');
+  assert.equal(maintenanceProblem({ ...form, enabled: false, until: toLocalInput('2026-12-23T09:00:00Z') }, 10, now), '');
+  assert.equal(maintenanceProblem({ ...form, html: ' ' }, 10, now), 'pageEmpty');
+  assert.equal(maintenanceProblem({ ...form, html: 'ääääää' }, 10, now), 'pageTooLarge');
+});

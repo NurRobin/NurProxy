@@ -1,3 +1,5 @@
+import type { DomainMaintenance } from './maintenance';
+
 export interface Provider {
   id: string;
   type: string;
@@ -182,6 +184,8 @@ export interface ProxyCapabilities {
    * nginx without the realip module.
    */
   client_ip_header?: boolean;
+  /** Renders maintenance mode. Absent on agents that predate it. */
+  maintenance?: boolean;
   /** Version of the proxy the agent drives (built-in Caddy). Absent on older agents. */
   engine_version?: string;
 }
@@ -613,6 +617,8 @@ export interface Domain {
   /** true: NurProxy created or took over the record and deletes it with the
    *  domain; false with a record id: an existing record it uses but leaves. */
   dns_managed?: boolean;
+  /** Maintenance mode; absent from orchestrators that predate it. */
+  maintenance?: DomainMaintenance;
   status: 'pending' | 'active' | 'error' | 'deleting' | 'degraded';
   error_msg?: string;
   /** Why the last DNS pass could not create, adopt or correct the record. */

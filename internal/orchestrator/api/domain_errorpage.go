@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
@@ -178,45 +179,14 @@ func (s *Server) newDomainErrorPageResponse(domainID int64) domainErrorPageRespo
 
 // domainErrorPageFits checks that every agent serving the domain stays within
 // proxymodel.MaxErrorPagesBytes of distinct pages with html as the domain's
-// page. The reconciler falls back to the global page for a domain whose page
-// does not fit; refusing here tells the operator instead.
+// error page (db.DomainPagesFit).
 func (s *Server) domainErrorPageFits(domainID int64, html string) error {
-	agentIDs, err := s.db.AgentsServingDomain(domainID)
-	if err != nil {
-		return err
+	err := s.db.DomainPagesFit(domainID, &html, nil)
+	if errors.Is(err, db.ErrDomainPagesTooLarge) {
+		// The message without the sentinel's prefix, as before.
+		return errors.New(strings.TrimPrefix(err.Error(), db.ErrDomainPagesTooLarge.Error()+": "))
 	}
-	global, err := s.db.GlobalErrorPage()
-	if err != nil {
-		global = nil
-	}
-	digest := proxymodel.ErrorPageDigest(html)
-	for _, agentID := range agentIDs {
-		sizes, err := s.db.AgentDomainErrorPageSizes(agentID)
-		if err != nil {
-			return err
-		}
-		sizes[domainID] = models.DomainErrorPageInfo{Digest: digest, Size: len(html)}
-		distinct := map[string]int{}
-		if global != nil {
-			distinct[global.Digest] = len(global.HTML)
-		}
-		for _, info := range sizes {
-			distinct[info.Digest] = info.Size
-		}
-		total := 0
-		for _, n := range distinct {
-			total += n
-		}
-		if total > proxymodel.MaxErrorPagesBytes {
-			name := agentID
-			if a, err := s.db.GetAgent(agentID); err == nil {
-				name = a.Name
-			}
-			return fmt.Errorf("the error pages of agent %s would total %d KiB, more than the %d KiB one agent can hold; use a smaller page or share one page between domains",
-				name, (total+1023)>>10, proxymodel.MaxErrorPagesBytes>>10)
-		}
-	}
-	return nil
+	return err
 }
 
 // pushDomainAgents pushes the routes of every agent serving the domain,

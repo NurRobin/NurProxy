@@ -33,6 +33,8 @@ import CertificateChip from '../components/CertificateChip';
 import CertificateSection from '../components/CertificateSection';
 import DomainFailoverPanel, { MAX_BACKUPS } from '../components/DomainFailoverPanel';
 import DomainErrorPagePanel from '../components/DomainErrorPagePanel';
+import DomainMaintenancePanel from '../components/DomainMaintenancePanel';
+import { maintenanceActive } from '../lib/maintenance';
 import { domainErrorPageDraft, domainErrorPageProblem, type DomainErrorPageView } from '../lib/error-page';
 import { IPv6OnlyWarning } from '../components/AnchorFamilies';
 import { ClientIPNote, TunnelRefusalCallout, TunnelWarnings } from '../components/AgentTunnel';
@@ -1383,6 +1385,15 @@ export default function Domains() {
   const serverFilterInfo = serverFilter ? getServerInfo(serverFilter) : undefined;
 
   const chip = 'inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium';
+  // "Maintenance" next to the status: the domain is fine, it answers 503 on purpose.
+  const maintenanceChip = (d: Domain) => {
+    if (!maintenanceActive(d.maintenance, Date.now())) return null;
+    const until = d.maintenance?.until;
+    return (
+      <span title={until ? t('maintenance.chipUntil', { time: new Date(until).toLocaleString() }) : t('maintenance.chipTitle')}
+        className={cn(chip, 'bg-warning-soft text-warning-fg')}>{t('maintenance.chip')}</span>
+    );
+  };
   // A small "open the site" icon next to a name; cert-only domains serve nothing here.
   const openSite = (d: Domain, fqdn: string) => (d.cert_only ? null : (
     <a href={siteUrl(d, fqdn)} target="_blank" rel="noreferrer" aria-label={t('domains.openSiteAria', { fqdn })} title={t('domains.openSite')}
@@ -1432,12 +1443,12 @@ export default function Domains() {
   );
   // Status plus, for problems, the reason in one line, so an operator does not
   // have to open every red row to learn why.
-  const statusCell = (info: RowInfo) => {
+  const statusCell = (d: Domain, info: RowInfo) => {
     // "No certificate" already shows in the HTTPS chip next to it.
     const reason = info.certInChip ? undefined : info.reason;
     return (
       <div className="min-w-0">
-        <StatusBadge status={info.status} />
+        <span className="inline-flex flex-wrap items-center gap-1.5"><StatusBadge status={info.status} />{maintenanceChip(d)}</span>
         {reason && (
           <p title={info.reasonRaw ?? reason} className={cn('mt-1 line-clamp-2 max-w-72 break-words text-xs', info.status === 'degraded' ? 'text-warning-fg' : 'text-danger-fg')}>
             {reason}
@@ -1652,7 +1663,7 @@ export default function Domains() {
                               </button>
                               {openSite(d, info.fqdn)}
                             </div>
-                            <span className="flex-shrink-0"><StatusBadge status={info.status} /></span>
+                            <span className="flex flex-shrink-0 items-center gap-1.5">{maintenanceChip(d)}<StatusBadge status={info.status} /></span>
                           </div>
                           {info.reason && !info.certInChip && (
                             <p title={info.reasonRaw ?? info.reason}
@@ -1731,7 +1742,7 @@ export default function Domains() {
                               {agentExtras(info)}
                             </div>
                           </td>
-                          <td className="px-4 py-2 align-middle">{statusCell(info)}</td>
+                          <td className="px-4 py-2 align-middle">{statusCell(d, info)}</td>
                           <td className="px-4 py-2 align-middle"><CertificateChip cert={info.cert} compact /></td>
                           <td className="whitespace-nowrap px-4 py-2 align-middle text-xs text-fg-muted">{d.cert_only ? '—' : seen(d.last_synced)}</td>
                           <td className="px-4 py-2 align-middle">{rowActions(d, info.fqdn)}</td>
@@ -2005,6 +2016,7 @@ export default function Domains() {
             <div className="space-y-3">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                 <StatusBadge status={info.status} />
+                {maintenanceChip(d)}
                 {!d.cert_only && <span className="text-xs text-fg-muted">{t('domains.lastSynced', { time: seen(d.last_synced) })}</span>}
                 {!d.cert_only && (
                   <span title={dnsOwner(d)} className={cn(chip, ownsRecord ? 'bg-surface-2 text-fg-muted' : 'bg-warning-soft text-warning-fg')}>{dnsBadge}</span>
@@ -2204,6 +2216,11 @@ export default function Domains() {
                   <div>
                     <span className="flex items-center gap-1.5" title={unsupportedHint('websocket')}><Checkbox label={t('domains.websocket')} checked={editWebsocket} disabled={!supports('websocket') && !editWebsocket} onChange={(e) => setEditWebsocket(e.target.checked)} /><HelpTip term="websocket" /></span>
                     <span className="flex items-center gap-1.5" title={unsupportedHint('force_https')}><Checkbox label={t('domains.forceHttps')} checked={editForceHttps} disabled={!supports('force_https') && !editForceHttps} onChange={(e) => setEditForceHttps(e.target.checked)} /><HelpTip term="force-https" /></span>
+                  </div>
+                )}
+                {!d.cert_only && (
+                  <div className="border-t border-border pt-4">
+                    <DomainMaintenancePanel key={d.id} domainId={d.id} manualConfig={configManual} onSaved={() => fetchData()} />
                   </div>
                 )}
               </div>

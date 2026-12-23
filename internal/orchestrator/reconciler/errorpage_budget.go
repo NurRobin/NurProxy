@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
+	"github.com/NurRobin/NurProxy/internal/shared/errorpage"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 )
@@ -46,6 +47,21 @@ func (b *errorPageBudget) pick(dom *models.Domain, fqdn string) *proxymodel.Erro
 	return b.snap.ErrorPage
 }
 
+// pickMaintenance returns the maintenance page dom's route shows: its own
+// page when it fits, else the standard one, which buildDesired reserved.
+func (b *errorPageBudget) pickMaintenance(dom *models.Domain, fqdn string) proxymodel.ErrorPage {
+	if own, ok := b.snap.DomainMaintenancePages[dom.ID]; ok {
+		if b.counted[own.Digest] || b.spent+len(own.HTML) <= proxymodel.MaxErrorPagesBytes {
+			b.charge(own)
+			return own
+		}
+		b.fallbacks = append(b.fallbacks, fqdn+" (maintenance)")
+	}
+	page := errorpage.DefaultMaintenancePage()
+	b.charge(page)
+	return page
+}
+
 func (b *errorPageBudget) charge(p proxymodel.ErrorPage) {
 	if !b.counted[p.Digest] {
 		b.counted[p.Digest] = true
@@ -58,7 +74,7 @@ func (b *errorPageBudget) logFallbacks(agent *models.Agent) {
 	if len(b.fallbacks) == 0 {
 		return
 	}
-	log.Printf("reconciler: agent %s: own error pages of %d domain(s) exceed %d KiB per agent, they show the global page instead: %s",
+	log.Printf("reconciler: agent %s: own pages of %d domain(s) exceed %d KiB per agent, they show the global or standard page instead: %s",
 		agent.ID, len(b.fallbacks), proxymodel.MaxErrorPagesBytes>>10, strings.Join(b.fallbacks, ", "))
 }
 
