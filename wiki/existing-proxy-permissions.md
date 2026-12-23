@@ -16,6 +16,51 @@ the agent's health card in the dashboard, telling you which grant is missing.
 Fix the grant and the error clears on the next heartbeat. (This mirrors the
 built-in Caddy behavior when ports 80/443 are already taken: report, don't die.)
 
+The examples below are for the **default agent** (group `nurproxy`, sudoers
+file `/etc/sudoers.d/nurproxy-agent`). A named agent instance uses its own
+names instead; see [Named agent instances](#named-agent-instances) first if
+your agent runs with `NP_INSTANCE` or was set up with `setup --instance`.
+
+## Named agent instances
+
+A second agent on the same host, named `NAME`, gets its own set of grants.
+`nurproxy-agent setup --instance NAME` creates them for you; if you set them
+up by hand, use exactly these names:
+
+- **User and group** `nurproxy-NAME`. The group owns the instance's include
+  dir and is the only one it needs write access through. The user's one
+  extra group is `nurproxy-locks`, which owns the lock directory all agents
+  on the host share.
+- **Config dir** the instance's own include dir, never the default agent's:
+  `/etc/nginx/nurproxy-NAME/conf.d` for nginx, `/etc/apache2/nurproxy-NAME`
+  for Apache on Debian/Ubuntu, `/etc/httpd/nurproxy-NAME/conf.d` on RHEL.
+- **Sudoers file** `/etc/sudoers.d/nurproxy-agent-NAME`, so it never
+  overwrites the default agent's `/etc/sudoers.d/nurproxy-agent`.
+
+Never add an instance's user to the group `nurproxy`: that group opens the
+default agent's root helper socket, its `agent.env` and its `helper-staging`
+directory. Never give `nurproxy-locks` to a user that is not an agent, and
+never make it the group of a config dir. The names `helper` and `locks` are
+reserved, so `nurproxy-helper` and `nurproxy-locks` are never an instance's.
+
+Example for an nginx instance `work` on Debian/Ubuntu:
+
+```bash
+sudo groupadd -f --system nurproxy-locks
+sudo groupadd -f --system nurproxy-work
+sudo usermod -aG nurproxy-work,nurproxy-locks nurproxy-work
+
+sudo mkdir -p /etc/nginx/nurproxy-work/conf.d
+sudo chgrp nurproxy-work /etc/nginx/nurproxy-work/conf.d
+sudo chmod g+ws          /etc/nginx/nurproxy-work/conf.d
+```
+
+```sudoers
+# /etc/sudoers.d/nurproxy-agent-work (validate with visudo -cf)
+nurproxy-work ALL=(root) NOPASSWD: /usr/sbin/nginx -t
+nurproxy-work ALL=(root) NOPASSWD: /usr/sbin/nginx -s reload
+```
+
 ## 1. Write access — via group/ownership, not sudo
 
 Add the agent's user to the group that owns the proxy's config directory, or

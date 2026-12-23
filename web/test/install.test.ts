@@ -234,6 +234,9 @@ test('existingPermBlock offers nothing when user, instance and directory disagre
     { configDir: '/etc/apache2/nurproxy-edge', user: 'nurproxy-edge', instance: 'default' },
     { configDir: '/etc/apache2/nurproxy-Edge', user: 'nurproxy-edge' },
     { configDir: '/etc/apache2/nurproxy-helper' },
+    { configDir: '/etc/apache2/nurproxy-locks' },
+    { configDir: '/etc/apache2', user: 'nurproxy-locks' },
+    { configDir: '/etc/apache2', instance: 'locks' },
     { configDir: '/etc/apache2/nurproxy-default' },
     { configDir: '/etc/apache2', user: 'nurproxy-default' },
     { configDir: '/etc/apache2', instance: 'Bad Name' },
@@ -253,6 +256,18 @@ test('existingPermTarget picks the instance group and sudoers file like BuildRem
     { instance: 'edge', group: 'nurproxy-edge', user: 'np-agent', sudoersFile: '/etc/sudoers.d/nurproxy-agent-edge' });
   assert.deepEqual(existingPermTarget({ kind: 'apache', configDir: '/etc/apache2/nurproxy-edge', user: 'nurproxy-edge', instance: 'edge' }),
     { instance: 'edge', group: 'nurproxy-edge', user: 'nurproxy-edge', sudoersFile: '/etc/sudoers.d/nurproxy-agent-edge' });
+});
+
+test('the shared lock group nurproxy-locks is never an instance', () => {
+  // instance.Validate reserves "locks": nurproxy-locks is the group every
+  // instance user joins, so no grant may hand it to a foreign user.
+  const cases: { kind: string; configDir: string; user?: string; instance?: string }[] = [
+    { kind: 'nginx', configDir: '/etc/nginx/nurproxy-locks/conf.d', user: 'np-agent' },
+    { kind: 'nginx', configDir: '/etc/nginx', user: 'nurproxy-locks' },
+    { kind: 'apache', configDir: '/etc/apache2/nurproxy-locks', user: 'nurproxy-locks', instance: 'locks' },
+  ];
+  for (const c of cases) assert.equal(existingPermTarget(c), null, JSON.stringify(c));
+  assert.deepEqual(instanceConfigDirs('nginx', 'locks'), []);
 });
 
 test('existingPermFix names the instance dir when only the config dir is wrong', () => {
@@ -288,6 +303,9 @@ test('an instance include dir gets the instance block', () => {
     ['nginx', '/etc/nginx/nurproxy-edge/sites-available'],
     ['nginx', '/etc/nginx/nurproxy-Edge/conf.d'],
     ['nginx', '/etc/nginx/nurproxy-helper/conf.d'],
+    ['nginx', '/etc/nginx/nurproxy-locks/conf.d'],
+    ['apache', '/etc/apache2/nurproxy-locks'],
+    ['apache', '/etc/apache2/nurproxy-helper'],
     ['nginx', '/etc/nginx/other/conf.d'],
     ['apache', '/etc/apache2/nurproxy-edge/conf.d'],
     ['apache', '/etc/httpd/nurproxy-edge/conf.d/x'],

@@ -188,6 +188,9 @@ const PERM_CONFIG_ROOTS: Record<string, string[]> = {
 export function permConfigDirAllowed(kind: string, configDir: string): boolean {
   const dir = configDir.trim().replace(/\/+$/, '');
   const name = instanceOfConfigDir(kind, dir);
+  // nurproxy-X where X is no valid instance name (a reserved one such as
+  // locks, or a malformed one) is never a plain config dir either.
+  if (name === 'invalid') return false;
   if (typeof name === 'object' && instanceConfigDirs(kind, name.named).includes(dir)) return true;
   return (PERM_CONFIG_ROOTS[kind] ?? []).some((root) => {
     if (dir === root) return true;
@@ -198,8 +201,14 @@ export function permConfigDirAllowed(kind: string, configDir: string): boolean {
 }
 
 // A named agent instance as the agent validates it (internal/agent/instance):
-// 1 to 32 lowercase letters, digits and inner dashes, "helper" reserved.
+// 1 to 32 lowercase letters, digits and inner dashes, minus the reserved names.
 const INSTANCE_NAME = /^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$/;
+
+// The names instance.Validate refuses (instance.reserved): "helper" would
+// collide with the default instance's helper paths, and "locks" would make
+// nurproxy-locks, the lock group every instance user on the host shares, an
+// instance's own group.
+const RESERVED_INSTANCE_NAMES: ReadonlySet<string> = new Set(['helper', 'locks']);
 
 // instanceConfigDirs lists the include dirs a named instance's existing proxy
 // uses, mirroring instance.Paths: nginx's conf.d, Apache's flat Debian dir and
@@ -232,7 +241,7 @@ type InstanceHint = { named: string } | 'default' | 'unknown' | 'invalid';
 
 function instanceFromName(name: string): InstanceHint {
   if (name === '' || name === 'default') return 'default';
-  return INSTANCE_NAME.test(name) && name !== 'helper' ? { named: name } : 'invalid';
+  return INSTANCE_NAME.test(name) && !RESERVED_INSTANCE_NAMES.has(name) ? { named: name } : 'invalid';
 }
 
 // The instance a user name belongs to: nurproxy is the default agent's user,
