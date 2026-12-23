@@ -166,6 +166,7 @@ export default function TunnelAccesses({ id }: { id: string }) {
         const access = draft.access;
         setTestResult(null);
         setAccountInUse({ accessId: access.id, agents: null });
+        void load();
         agentsOf(access)
           .then((agents) => setAccountInUse((cur) => cur && cur.accessId === access.id ? { ...cur, agents } : cur))
           .catch(() => setAccountInUse((cur) => cur && cur.accessId === access.id ? { ...cur, agents: [] } : cur));
