@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -33,8 +34,11 @@ func switchExisting(h *proxy.Holder, dir string, deps proxy.ReconfigureDeps) pro
 	return h.Reconfigure(context.Background(), proxy.ReconfigureRequest{Mode: "existing", Type: "nginx", ConfigDir: dir}, deps)
 }
 
+// mustSwitch also keeps h alive until the test ends: a holder the test no
+// longer uses may be collected, which closes its lock file and frees the lock.
 func mustSwitch(t *testing.T, h *proxy.Holder, dir string, deps proxy.ReconfigureDeps) {
 	t.Helper()
+	t.Cleanup(func() { runtime.KeepAlive(h) })
 	if res := switchExisting(h, dir, deps); !res.OK || h.Mode() != "existing" {
 		t.Fatalf("switch to %s: %+v (mode %s)", dir, res, h.Mode())
 	}
