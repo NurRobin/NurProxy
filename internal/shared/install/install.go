@@ -11,8 +11,10 @@ package install
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -239,6 +241,48 @@ func RenderUnit(s Service) string {
 	w("WantedBy=multi-user.target\n")
 
 	return b.String()
+}
+
+// ProxyNoProxy is the NO_PROXY value written next to a --proxy setting, so
+// loopback traffic (Caddy admin API, local health checks) never takes the proxy.
+const ProxyNoProxy = "localhost,127.0.0.1,::1"
+
+// ProxyEnv validates an outbound proxy URL given with --proxy and returns the
+// environment the service needs to use it: HTTPS_PROXY, HTTP_PROXY and
+// NO_PROXY. Go's default HTTP transport reads these variables. An empty raw
+// value returns nil, so callers can merge the result unconditionally.
+func ProxyEnv(raw string) (map[string]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	for _, r := range raw {
+		if r < 0x21 || r == 0x7f || strings.ContainsRune("\"'\\$`", r) {
+			return nil, errors.New("proxy URL contains whitespace, a control character or one of \" ' \\ $ ` (percent-encode them in the user name or password)")
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		// url.Error repeats the input, which may carry a password.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		return nil, fmt.Errorf("proxy URL is invalid: %w", err)
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, errors.New("proxy URL needs a scheme of http, https, socks5 or socks5h (e.g. http://proxy.example.com:3128)")
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("proxy URL has no host")
+	}
+	return map[string]string{
+		"HTTPS_PROXY": raw,
+		"HTTP_PROXY":  raw,
+		"NO_PROXY":    ProxyNoProxy,
+	}, nil
 }
 
 // RenderEnv renders an EnvironmentFile body with keys sorted for stable output.

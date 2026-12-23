@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +23,9 @@ import (
 // NP_FQDN). `setup` writes it and starts the service.
 const agentEnvFile = "/etc/nurproxy-agent/agent.env"
 
+// proxyFlagUsage documents --proxy on install and setup.
+const proxyFlagUsage = "Outbound HTTP(S) proxy URL for the service (sets HTTPS_PROXY, HTTP_PROXY and NO_PROXY=localhost,127.0.0.1,::1)"
+
 // cmdSetup handles `nurproxy-agent setup`: a guided, one-shot configure for the
 // two values the agent needs (orchestrator URL + FQDN), then it starts the
 // service. Flags skip the prompts for non-interactive use.
@@ -32,8 +36,13 @@ func cmdSetup(args []string) {
 	dataDir := fs.String("data-dir", "/var/lib/nurproxy-agent/state", "Data directory")
 	user := fs.String("user", "nurproxy", "System user to run the service as")
 	bin := fs.String("bin", selfPath(), "Path to the nurproxy-agent binary the service runs")
+	proxy := fs.String("proxy", "", proxyFlagUsage)
 	_ = fs.Parse(args)
 
+	proxyEnv, err := install.ProxyEnv(*proxy)
+	if err != nil {
+		log.Fatalf("setup: --proxy: %v", err)
+	}
 	if os.Geteuid() != 0 {
 		log.Fatalf("setup must run as root (try: sudo %s setup)", filepath.Base(os.Args[0]))
 	}
@@ -51,11 +60,11 @@ func cmdSetup(args []string) {
 		log.Fatalf("setup needs both an orchestrator URL and an FQDN")
 	}
 
-	checkReachable(orch)
+	checkReachable(orch, proxyEnv)
 	caddy.SetConfiguredBinary(envFileValue(agentEnvFile, "NP_CADDY_BINARY"))
 	reportBuiltinCaddy(os.Stdout, builtinCaddyFacts(context.Background()))
 
-	env := map[string]string{"NP_ORCHESTRATOR": orch, "NP_FQDN": fq}
+	env := setupEnv(orch, fq, proxyEnv)
 
 	if unitInstalled() {
 		// A package already laid down the EnvironmentFile-based unit — just fill
@@ -88,6 +97,16 @@ func cmdSetup(args []string) {
 	printApproveHint(os.Stdout)
 }
 
+// setupEnv is the content setup writes to agentEnvFile: the two answers plus
+// the proxy variables from --proxy, if any.
+func setupEnv(orchestrator, fqdn string, proxyEnv map[string]string) map[string]string {
+	env := map[string]string{"NP_ORCHESTRATOR": orchestrator, "NP_FQDN": fqdn}
+	for k, v := range proxyEnv {
+		env[k] = v
+	}
+	return env
+}
+
 // prompt reads a trimmed line from in after printing label.
 func prompt(in *bufio.Reader, label string) string {
 	fmt.Printf("%s: ", label)
@@ -97,9 +116,32 @@ func prompt(in *bufio.Reader, label string) string {
 
 // checkReachable does a best-effort HTTP probe of the orchestrator FROM THIS
 // host — the single most common setup mistake is an address only reachable from
-// the browser. Any HTTP response counts as reachable; failure only warns.
-func checkReachable(rawURL string) bool {
-	return probeOrchestrator(os.Stdout, &http.Client{Timeout: 5 * time.Second}, rawURL)
+// the browser. Any HTTP response counts as reachable; failure only warns. With
+// --proxy the probe goes through that proxy, as the service will.
+func checkReachable(rawURL string, proxyEnv map[string]string) bool {
+	return probeOrchestrator(os.Stdout, probeClient(proxyEnv), rawURL)
+}
+
+// probeClient is the HTTP client for checkReachable. Without proxyEnv it uses
+// the default transport (and thus the caller's own proxy environment); with it,
+// requests go through proxyEnv's HTTPS_PROXY except to loopback hosts, matching
+// the NO_PROXY written next to it.
+func probeClient(proxyEnv map[string]string) *http.Client {
+	client := &http.Client{Timeout: 5 * time.Second}
+	proxyURL, err := url.Parse(proxyEnv["HTTPS_PROXY"])
+	if proxyEnv["HTTPS_PROXY"] == "" || err != nil {
+		return client
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		switch req.URL.Hostname() {
+		case "localhost", "127.0.0.1", "::1":
+			return nil, nil
+		}
+		return proxyURL, nil
+	}
+	client.Transport = tr
+	return client
 }
 
 // probeOrchestrator is checkReachable with the output and client injectable.

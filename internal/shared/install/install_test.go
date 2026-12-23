@@ -171,3 +171,72 @@ func TestUnitPath(t *testing.T) {
 		t.Errorf("UnitPath = %q", p)
 	}
 }
+
+func TestProxyEnv(t *testing.T) {
+	got, err := ProxyEnv("  http://user:p%40ss@proxy.example.com:3128 ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"HTTPS_PROXY": "http://user:p%40ss@proxy.example.com:3128",
+		"HTTP_PROXY":  "http://user:p%40ss@proxy.example.com:3128",
+		"NO_PROXY":    "localhost,127.0.0.1,::1",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ProxyEnv = %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	for _, ok := range []string{"https://proxy.example.com", "socks5://10.0.0.1:1080", "socks5h://proxy:1080"} {
+		if _, err := ProxyEnv(ok); err != nil {
+			t.Errorf("ProxyEnv(%q) rejected: %v", ok, err)
+		}
+	}
+	if env, err := ProxyEnv(""); env != nil || err != nil {
+		t.Errorf("ProxyEnv(\"\") = %v, %v; want nil, nil", env, err)
+	}
+}
+
+func TestProxyEnvRejectsUnsafeOrMalformed(t *testing.T) {
+	for _, raw := range []string{
+		"proxy.example.com:3128",            // no scheme
+		"ftp://proxy.example.com",           // wrong scheme
+		"http://",                           // no host
+		"http://proxy.example.com\nX=1",     // would inject a second env line
+		"http://proxy example.com",          // whitespace
+		"http://u:pa$$@proxy.example.com",   // $ is expanded by OpenRC's export
+		"http://u:\"x@proxy.example.com",    // quote breaks env-file quoting
+		"http://u:pa`id`@proxy.example.com", // command substitution
+		"http://[::1",                       // unparsable
+	} {
+		if _, err := ProxyEnv(raw); err == nil {
+			t.Errorf("ProxyEnv(%q) accepted", raw)
+		}
+	}
+}
+
+func TestProxyEnvErrorHidesPassword(t *testing.T) {
+	_, err := ProxyEnv("http://user:secretpw@[::1")
+	if err == nil {
+		t.Fatal("accepted unparsable URL")
+	}
+	if strings.Contains(err.Error(), "secretpw") {
+		t.Errorf("error leaks the password: %v", err)
+	}
+}
+
+func TestRenderEnvWithProxy(t *testing.T) {
+	env, err := ProxyEnv("http://proxy.example.com:3128")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env["NP_PORT"] = "8080"
+	got := RenderEnv(env)
+	want := "HTTPS_PROXY=http://proxy.example.com:3128\nHTTP_PROXY=http://proxy.example.com:3128\nNO_PROXY=localhost,127.0.0.1,::1\nNP_PORT=8080\n"
+	if got != want {
+		t.Errorf("RenderEnv = %q, want %q", got, want)
+	}
+}
