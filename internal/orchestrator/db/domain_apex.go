@@ -1,6 +1,7 @@
 package db
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 
@@ -46,7 +47,57 @@ func (d *DB) ValidateDomainApex(zoneID, subdomain, serverID string, certOnly boo
 	if agent.DNSMode == models.DNSModeTunnel {
 		return ApexUnsupportedError(zone.Name, prov.Type, agent.Name)
 	}
+	// The address records would share their name with that agent's anchor
+	// records, and each side would take the other's records for its own.
+	if other, found, err := d.agentNamed(zone.Name); err != nil {
+		return err
+	} else if found {
+		return fmt.Errorf("%w: %s is the zone apex, where NurProxy writes the addresses of the domain's agent as A/AAAA records (DNS provider %q cannot put a CNAME there), but agent %s already uses %s as its own name and keeps its anchor records there. Give that agent another name, such as edge1.%s, or use a subdomain such as www.%s",
+			ErrApexUnsupported, zone.Name, prov.Type, other, zone.Name, zone.Name, zone.Name)
+	}
 	return nil
+}
+
+// agentNamed returns the name of the agent whose FQDN is name, if any.
+func (d *DB) agentNamed(name string) (string, bool, error) {
+	var agentName string
+	err := d.read.QueryRow(`SELECT name FROM agents WHERE lower(fqdn) = lower(?) LIMIT 1`, name).Scan(&agentName)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return "", false, nil
+	case err != nil:
+		return "", false, fmt.Errorf("checking agent names: %w", err)
+	}
+	return agentName, true, nil
+}
+
+// ApexAddressDomainAt returns the id of a domain on the apex of a zone named
+// name whose DNS provider cannot hold a CNAME there, so the domain has (or
+// will get) A/AAAA records at that name. An agent must not take name as its
+// FQDN: its anchor records would share the name with the domain's records.
+// Cert-only domains write no record and do not count.
+func (d *DB) ApexAddressDomainAt(name string) (int64, bool, error) {
+	rows, err := d.read.Query(`
+		SELECT d.id, p.type FROM domains d
+		JOIN zones z ON z.id = d.zone_id
+		JOIN providers p ON p.id = z.provider_id
+		WHERE d.subdomain = '@' AND d.cert_only = 0 AND lower(z.name) = lower(?)
+		ORDER BY d.id`, name)
+	if err != nil {
+		return 0, false, fmt.Errorf("checking apex domains at %s: %w", name, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var typ string
+		if err := rows.Scan(&id, &typ); err != nil {
+			return 0, false, fmt.Errorf("scanning apex domain: %w", err)
+		}
+		if !provider.ApexCNAME(typ) {
+			return id, true, nil
+		}
+	}
+	return 0, false, rows.Err()
 }
 
 // ApexUnsupportedError is the message for an apex domain on a provider without

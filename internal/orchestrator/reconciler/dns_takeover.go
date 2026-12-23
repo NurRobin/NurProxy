@@ -75,9 +75,11 @@ type takeoverTarget struct {
 	existing []provider.Record
 	plan     *models.DNSTakeoverPlan
 	// addresses are the records an apex domain on a provider without CNAME
-	// flattening gets instead of the CNAME (plan.Address); ttl is theirs.
-	addresses []apexAddress
-	ttl       int
+	// flattening gets instead of the CNAME (plan.Address); ttl is theirs and
+	// addressAgentID the agent whose addresses they are.
+	addresses      []apexAddress
+	ttl            int
+	addressAgentID string
 }
 
 // resolveTakeover loads the domain, its zone's provider and the records at its
@@ -162,9 +164,22 @@ func (r *Reconciler) resolveTakeover(ctx context.Context, domID int64, apply boo
 		if len(want) == 0 {
 			return nil, fmt.Errorf("%w: %s", ErrDNSTakeoverRefused, noApexAddressMessage(fqdn, agent))
 		}
+		// A takeover deletes and replaces records at the apex: never those
+		// of an agent's anchor.
+		stored, sErr := r.db.ListDomainApexRecords(dom.ID)
+		if sErr != nil {
+			return nil, fmt.Errorf("reading the apex records of domain %d: %w", domID, sErr)
+		}
+		clash, cErr := r.anchorClash(dom, fqdn, apexRecordIDs(stored, existing))
+		if cErr != nil {
+			return nil, fmt.Errorf("checking the agent anchors at %s: %w", fqdn, cErr)
+		}
+		if clash != "" {
+			return nil, fmt.Errorf("%w: %s", ErrDNSTakeoverRefused, anchorClashMessage(fqdn, clash))
+		}
 		ttl := dnsProvider.Info().ClampTTL(apexTTL(agent, t.failover))
 		return &takeoverTarget{dom: dom, agentID: srv.AgentID, provider: dnsProvider, config: provConfig, existing: existing,
-			plan: apexTakeoverPlan(dom.ID, fqdn, want, existing), addresses: want, ttl: ttl}, nil
+			plan: apexTakeoverPlan(dom.ID, fqdn, want, existing), addresses: want, ttl: ttl, addressAgentID: agent.ID}, nil
 	}
 
 	plan := &models.DNSTakeoverPlan{DomainID: dom.ID, FQDN: fqdn, Target: target, Delete: []models.DNSRecordInfo{}}

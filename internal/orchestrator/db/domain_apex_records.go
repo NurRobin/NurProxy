@@ -23,7 +23,7 @@ func (d *DB) AllDomainApexRecords() (map[int64][]models.DomainApexRecord, error)
 }
 
 func (d *DB) listApexRecords(where string, args ...any) (map[int64][]models.DomainApexRecord, error) {
-	rows, err := d.read.Query(`SELECT domain_id, type, record_id, managed FROM domain_apex_records `+where+` ORDER BY domain_id, type`, args...)
+	rows, err := d.read.Query(`SELECT domain_id, type, record_id, managed, agent_id FROM domain_apex_records `+where+` ORDER BY domain_id, type`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("listing apex records: %w", err)
 	}
@@ -33,7 +33,7 @@ func (d *DB) listApexRecords(where string, args ...any) (map[int64][]models.Doma
 		var id int64
 		var rec models.DomainApexRecord
 		var managed int
-		if err := rows.Scan(&id, &rec.Type, &rec.RecordID, &managed); err != nil {
+		if err := rows.Scan(&id, &rec.Type, &rec.RecordID, &managed, &rec.AgentID); err != nil {
 			return nil, fmt.Errorf("scanning apex record: %w", err)
 		}
 		rec.Managed = managed != 0
@@ -58,23 +58,33 @@ func (d *DB) FillDomainApexRecords(doms []models.Domain) error {
 }
 
 // SetDomainApexRecordIfNamed stores the record of one family the reconciler
-// created or found at the apex for the domain, but only while the domain
-// still has the subdomain and zone it was resolved for. Otherwise nothing is
-// written and ErrDomainRenamed is returned.
-func (d *DB) SetDomainApexRecordIfNamed(domainID int64, subdomain, zoneID, recordType, recordID string, managed bool) error {
-	return setApexRecordTx(d.sql, domainID, subdomain, zoneID, recordType, recordID, managed)
+// created or found at the apex for the domain, with the agent whose address
+// it holds ("" when that is unknown), but only while the domain still has
+// the subdomain and zone it was resolved for. Otherwise nothing is written
+// and ErrDomainRenamed is returned.
+func (d *DB) SetDomainApexRecordIfNamed(domainID int64, subdomain, zoneID, recordType, recordID string, managed bool, agentID string) error {
+	return setApexRecordTx(d.sql, domainID, subdomain, zoneID, recordType, recordID, managed, agentID)
+}
+
+// SetDomainApexRecordAgent notes that the domain's record of one family now
+// holds the address of agentID, after NurProxy wrote it there.
+func (d *DB) SetDomainApexRecordAgent(domainID int64, recordType, agentID string) error {
+	if _, err := d.sql.Exec(`UPDATE domain_apex_records SET agent_id = ? WHERE domain_id = ? AND type = ?`, agentID, domainID, recordType); err != nil {
+		return fmt.Errorf("storing the agent of the %s apex record of domain %d: %w", recordType, domainID, err)
+	}
+	return nil
 }
 
 type execer interface {
 	Exec(query string, args ...any) (sql.Result, error)
 }
 
-func setApexRecordTx(x execer, domainID int64, subdomain, zoneID, recordType, recordID string, managed bool) error {
+func setApexRecordTx(x execer, domainID int64, subdomain, zoneID, recordType, recordID string, managed bool, agentID string) error {
 	res, err := x.Exec(`
-		INSERT INTO domain_apex_records (domain_id, type, record_id, managed)
-		SELECT id, ?, ?, ? FROM domains WHERE id = ? AND subdomain = ? AND zone_id = ?
-		ON CONFLICT(domain_id, type) DO UPDATE SET record_id = excluded.record_id, managed = excluded.managed`,
-		recordType, recordID, boolToInt(managed), domainID, subdomain, zoneID)
+		INSERT INTO domain_apex_records (domain_id, type, record_id, managed, agent_id)
+		SELECT id, ?, ?, ?, ? FROM domains WHERE id = ? AND subdomain = ? AND zone_id = ?
+		ON CONFLICT(domain_id, type) DO UPDATE SET record_id = excluded.record_id, managed = excluded.managed, agent_id = excluded.agent_id`,
+		recordType, recordID, boolToInt(managed), agentID, domainID, subdomain, zoneID)
 	if err != nil {
 		return fmt.Errorf("storing %s apex record of domain %d: %w", recordType, domainID, err)
 	}
@@ -87,9 +97,10 @@ func setApexRecordTx(x execer, domainID int64, subdomain, zoneID, recordType, re
 // AdoptDomainApexRecord stores an existing record found at the apex as the
 // domain's record of that family. A record still queued for cleanup (the
 // domain came back to the apex before it was deleted) leaves the queue and
-// keeps the ownership it had; any other record is stored with managed. It
+// keeps the ownership it had; any other record is stored with managed.
+// agentID is the agent whose address the record holds ("" when unknown). It
 // returns the ownership stored, or ErrDomainRenamed with nothing changed.
-func (d *DB) AdoptDomainApexRecord(domainID int64, subdomain, zoneID, recordType, recordID string, managed bool) (bool, error) {
+func (d *DB) AdoptDomainApexRecord(domainID int64, subdomain, zoneID, recordType, recordID string, managed bool, agentID string) (bool, error) {
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return false, fmt.Errorf("beginning apex record adopt: %w", err)
@@ -105,7 +116,7 @@ func (d *DB) AdoptDomainApexRecord(domainID int64, subdomain, zoneID, recordType
 		}
 		managed = owned
 	}
-	if err := setApexRecordTx(tx, domainID, subdomain, zoneID, recordType, recordID, managed); err != nil {
+	if err := setApexRecordTx(tx, domainID, subdomain, zoneID, recordType, recordID, managed, agentID); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -157,4 +168,24 @@ func releaseApexRecordsTx(tx *sql.Tx, domainID int64, oldFQDN, zoneID, providerI
 		return fmt.Errorf("releasing apex records of domain %d: %w", domainID, err)
 	}
 	return nil
+}
+
+// ApexRecordInZone reports whether a domain holds the record recordID as one
+// of its apex address records in the provider zone of zoneID or
+// zoneExternalID (either may be ""; both empty matches the id in any zone).
+// The anchor cleanup asks before it deletes a record, so a record an apex
+// domain uses is never deleted as an agent's old anchor.
+func (d *DB) ApexRecordInZone(recordID, zoneID, zoneExternalID string) (bool, error) {
+	var n int
+	err := d.read.QueryRow(`
+		SELECT COUNT(*) FROM domain_apex_records r
+		JOIN domains d ON d.id = r.domain_id
+		JOIN zones z ON z.id = d.zone_id
+		WHERE r.record_id = ?
+		  AND ((? = '' AND ? = '') OR (? != '' AND d.zone_id = ?) OR (? != '' AND z.external_id = ?))`,
+		recordID, zoneID, zoneExternalID, zoneID, zoneID, zoneExternalID, zoneExternalID).Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("checking apex records for record %s: %w", recordID, err)
+	}
+	return n > 0, nil
 }

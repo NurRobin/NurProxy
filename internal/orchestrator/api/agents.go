@@ -172,6 +172,11 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "agent with this FQDN already registered")
 		return
 	}
+	if ferr := s.anchorNameTaken(req.FQDN); ferr != nil {
+		writeError(w, ferr.code, ferr.msg)
+		return
+	}
+	req.PublicIP, req.PublicIP6 = s.reportedAddresses(req.FQDN, req.PublicIP, req.PublicIP6)
 
 	// Hash the token before storing
 	tokenHash := auth.HashToken(req.Token)
@@ -260,6 +265,11 @@ func (s *Server) handleAdoptAgent(w http.ResponseWriter, r *http.Request) {
 		agent.Name = req.Name
 	}
 	if err := s.applyFQDNChange(agent, req.FQDN); err != nil {
+		writeError(w, err.code, err.msg)
+		return
+	}
+	// The name it registered with may have become an apex domain's since.
+	if err := s.anchorNameTaken(agent.FQDN); err != nil {
 		writeError(w, err.code, err.msg)
 		return
 	}
@@ -514,6 +524,9 @@ func (s *Server) applyFQDNChange(agent *models.Agent, fqdn string) *fqdnError {
 	if existing, err := s.db.GetAgentByFQDN(fqdn); err == nil && existing != nil && existing.ID != agent.ID {
 		return &fqdnError{http.StatusConflict, "another agent already uses this FQDN"}
 	}
+	if err := s.anchorNameTaken(fqdn); err != nil {
+		return err
+	}
 	agent.FQDN = fqdn
 	agent.DNSRecordID = ""  // anchor moved — recreate the A record at the new name
 	agent.DNSRecordID6 = "" // and the AAAA record
@@ -688,6 +701,8 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// them: built-in mode has no permission state). A heartbeat is proof of
 	// life: an agent marked offline is back. Adoption itself is owned by the
 	// operator, so only the offline<->adopted axis flips here.
+	// A refused address counts as not reported: the stored one stays.
+	req.PublicIP, req.PublicIP6 = s.reportedAddresses(id, req.PublicIP, req.PublicIP6)
 	update := db.HeartbeatUpdate{
 		PublicIP: req.PublicIP, PublicIP6: req.PublicIP6,
 		CaddyRunning: caddyRunning, LastError: req.LastError, ProxyMode: req.ProxyMode,

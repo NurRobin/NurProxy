@@ -42,16 +42,16 @@ func TestMigrationApexRecordsTable(t *testing.T) {
 func TestDomainApexRecords(t *testing.T) {
 	d := testDB(t)
 	dom := apexDomain(t, d)
-	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "A", "rec-a", true); err != nil {
+	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "A", "rec-a", true, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "A", "rec-a2", true); err != nil {
+	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "A", "rec-a2", true, ""); err != nil {
 		t.Fatal(err)
 	}
-	if owned, err := d.AdoptDomainApexRecord(dom.ID, "@", "zone-1", "AAAA", "rec-6", false); err != nil || owned {
+	if owned, err := d.AdoptDomainApexRecord(dom.ID, "@", "zone-1", "AAAA", "rec-6", false, ""); err != nil || owned {
 		t.Fatalf("adopt = %v, %v", owned, err)
 	}
-	if err := d.SetDomainApexRecordIfNamed(dom.ID, "www", "zone-1", "A", "rec-x", true); !errors.Is(err, ErrDomainRenamed) {
+	if err := d.SetDomainApexRecordIfNamed(dom.ID, "www", "zone-1", "A", "rec-x", true, ""); !errors.Is(err, ErrDomainRenamed) {
 		t.Fatalf("store under another name = %v, want ErrDomainRenamed", err)
 	}
 	recs, err := d.ListDomainApexRecords(dom.ID)
@@ -79,10 +79,10 @@ func TestDomainApexRecords(t *testing.T) {
 func TestApexRecordsReleasedOnRename(t *testing.T) {
 	d := testDB(t)
 	dom := apexDomain(t, d)
-	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "A", "rec-a", true); err != nil {
+	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "A", "rec-a", true, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "AAAA", "rec-6", false); err != nil {
+	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "AAAA", "rec-6", false, ""); err != nil {
 		t.Fatal(err)
 	}
 	cur, err := d.GetDomain(dom.ID)
@@ -115,11 +115,52 @@ func TestApexRecordsReleasedOnRename(t *testing.T) {
 	if err := d.UpdateDomain(cur); err != nil {
 		t.Fatal(err)
 	}
-	got, err := d.AdoptDomainApexRecord(dom.ID, "@", "zone-1", "A", "rec-a", false)
+	got, err := d.AdoptDomainApexRecord(dom.ID, "@", "zone-1", "A", "rec-a", false, "")
 	if err != nil || !got {
 		t.Fatalf("taking back the owned record = %v, %v; want it owned", got, err)
 	}
 	if left, _ := d.ListDomainDNSCleanups(); len(left) != 1 || left[0].RecordID != "rec-6" {
 		t.Fatalf("queue after taking back = %+v", left)
+	}
+}
+
+// The agent a record holds the address of is stored with it and updated on
+// its own; ApexRecordInZone finds a held record only in its provider zone.
+func TestDomainApexRecordAgentAndZone(t *testing.T) {
+	d := testDB(t)
+	dom := apexDomain(t, d)
+	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "A", "rec-a", true, "agent-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetDomainApexRecordAgent(dom.ID, "A", "agent-2"); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := d.ListDomainApexRecords(dom.ID)
+	if err != nil || len(recs) != 1 || recs[0].AgentID != "agent-2" || recs[0].RecordID != "rec-a" {
+		t.Fatalf("records = %+v, %v; want rec-a held for agent-2", recs, err)
+	}
+	for _, tc := range []struct {
+		zoneID, ext string
+		want        bool
+	}{
+		{"zone-1", "", true},
+		{"", "apex.test", true},
+		{"", "", true},
+		{"zone-2", "other.test", false},
+	} {
+		got, err := d.ApexRecordInZone("rec-a", tc.zoneID, tc.ext)
+		if err != nil || got != tc.want {
+			t.Errorf("ApexRecordInZone(rec-a, %q, %q) = %t, %v; want %t", tc.zoneID, tc.ext, got, err, tc.want)
+		}
+	}
+	if got, err := d.ApexRecordInZone("rec-other", "zone-1", ""); err != nil || got {
+		t.Fatalf("unknown record held = %t, %v", got, err)
+	}
+	// An apex domain on a provider without CNAME flattening owns its apex name.
+	if id, found, err := d.ApexAddressDomainAt("APEX.test"); err != nil || !found || id != dom.ID {
+		t.Fatalf("ApexAddressDomainAt = %d, %t, %v; want domain %d", id, found, err, dom.ID)
+	}
+	if _, found, err := d.ApexAddressDomainAt("www.apex.test"); err != nil || found {
+		t.Fatalf("ApexAddressDomainAt(www) = %t, %v; want none", found, err)
 	}
 }

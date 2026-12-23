@@ -140,12 +140,13 @@ func TestApexAddressRecords(t *testing.T) {
 	}
 }
 
-// TestApexFollowsAddressChange: a new agent address reaches the apex through
-// ReconcileAgentDNSNow, the record is moved (not duplicated) and its new id
-// is stored, so the next pass finds it again.
+// TestApexFollowsAddressChange: a new address of an agent in DDNS mode
+// reaches the apex through ReconcileAgentDNSNow, the record is moved (not
+// duplicated) and its new id is stored, so the next pass finds it again.
 func TestApexFollowsAddressChange(t *testing.T) {
 	d := testDB(t)
 	fake, dom, agent := setupApex(t, d)
+	updateAgent(t, d, agent.ID, func(a *models.Agent) { a.DNSMode = models.DNSModeDDNS })
 	r := New(d, newMockAgentClient(), time.Minute)
 	r.reconcileDomainDNSByID(context.Background(), dom.ID)
 
@@ -427,10 +428,12 @@ func (p *readbackFailDNS) failReadback(on bool) {
 }
 
 // setupApexReadbackFail is setupApex with readbackFailDNS in front of the
-// fake, the A record created and a later read-back after an update failing.
+// fake, the agent in DDNS mode, the A record created and a later read-back
+// after an update failing.
 func setupApexReadbackFail(t *testing.T, d *db.DB) (*readbackFailDNS, *models.Domain, *models.Agent, *Reconciler) {
 	t.Helper()
 	fake, dom, agent := setupApex(t, d)
+	updateAgent(t, d, agent.ID, func(a *models.Agent) { a.DNSMode = models.DNSModeDDNS })
 	wrapped := &readbackFailDNS{Provider: fake}
 	provider.Register(wrapped)
 	r := New(d, newMockAgentClient(), time.Minute)
@@ -503,7 +506,7 @@ func TestApexStoreAfterRenameKeepsAdopted(t *testing.T) {
 		if err := d.UpdateDomain(cur); err != nil {
 			t.Fatal(err)
 		}
-		if r.storeApexAddress(&stale, apexZone, apexAddress{"A", apexIP4}, "A|apex.test.|"+apexIP4, managed, false) {
+		if r.storeApexAddress(&stale, apexZone, apexAddress{"A", apexIP4}, "A|apex.test.|"+apexIP4, managed, false, "agent-1") {
 			t.Fatal("store after the rename reported success")
 		}
 		queued, err := d.ListDomainDNSCleanups()

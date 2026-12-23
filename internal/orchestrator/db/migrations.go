@@ -1153,13 +1153,16 @@ var migrations = []string{
 	// without CNAME flattening (REQ-778). Such a domain gets a copy of its
 	// active agent's addresses instead of a CNAME, one record per family,
 	// so it cannot live in the single dns_record_id of the domains row.
-	// managed has the meaning of domains.dns_managed.
+	// managed has the meaning of domains.dns_managed. agent_id is the agent
+	// whose address NurProxy last wrote or adopted ('' = unknown): only a
+	// DDNS agent's own new address moves a record written for it.
 	`
 	CREATE TABLE IF NOT EXISTS domain_apex_records (
 		domain_id INTEGER NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
 		type      TEXT NOT NULL CHECK (type IN ('A', 'AAAA')),
 		record_id TEXT NOT NULL,
 		managed   INTEGER NOT NULL DEFAULT 0,
+		agent_id  TEXT NOT NULL DEFAULT '',
 		PRIMARY KEY (domain_id, type)
 	);
 	`,

@@ -670,6 +670,10 @@ type DomainApexRecord struct {
 	// Managed: NurProxy created the record (true) or adopted one that already
 	// had the address (false). Only managed records are deleted.
 	Managed bool `json:"managed"`
+	// AgentID is the agent whose address NurProxy last wrote or adopted
+	// there, "" when that is unknown. A new address an agent outside DDNS
+	// mode reports does not move a record written for it.
+	AgentID string `json:"agent_id,omitempty"`
 }
 
 // DNSTakeoverPlan describes what a DNS takeover of one domain does: the

@@ -222,7 +222,9 @@ type cleanupScope struct {
 	zones   map[string]models.Zone
 	// apex are the address records of apex domains, by domain.
 	apex map[int64][]models.DomainApexRecord
-	now  time.Time
+	// agents are read for their anchors (anchorUses).
+	agents []models.Agent
+	now    time.Time
 }
 
 func (r *Reconciler) loadCleanupScope() (*cleanupScope, error) {
@@ -238,8 +240,12 @@ func (r *Reconciler) loadCleanupScope() (*cleanupScope, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing apex records: %w", err)
 	}
+	agents, err := r.db.ListAgentsBrief()
+	if err != nil {
+		return nil, fmt.Errorf("listing agents: %w", err)
+	}
 	s := &cleanupScope{domains: domains, byID: make(map[int64]*models.Domain, len(domains)),
-		zones: make(map[string]models.Zone, len(zones)), apex: apex, now: time.Now().UTC()}
+		zones: make(map[string]models.Zone, len(zones)), apex: apex, agents: agents, now: time.Now().UTC()}
 	for i := range domains {
 		s.byID[domains[i].ID] = &domains[i]
 	}
@@ -260,6 +266,25 @@ func (s *cleanupScope) sameProviderZone(zoneID string, c *db.DomainDNSCleanup) b
 	return ok && c.ZoneExternalID != "" && z.ExternalID == c.ZoneExternalID
 }
 
+// anchorUses returns why the released record belongs to an agent's anchor
+// and must stay: it is an agent's stored anchor record in the same provider
+// zone, or it sits at a name an agent uses as its FQDN (an apex domain that
+// left a zone named like an agent). "" means no anchor uses it.
+func (s *cleanupScope) anchorUses(c *db.DomainDNSCleanup) string {
+	for i := range s.agents {
+		a := &s.agents[i]
+		if sameRecordContent(a.FQDN, c.FQDN) {
+			return fmt.Sprintf("record %s at %s left in place: agent %s uses that name for its anchor records", c.RecordID, c.FQDN, a.Name)
+		}
+		for _, anchor := range []struct{ id, zone string }{{a.DNSRecordID, a.DNSRecordZoneID}, {a.DNSRecordID6, a.DNSRecordZoneID6}} {
+			if anchor.id == c.RecordID && (anchor.zone == "" || s.sameProviderZone(anchor.zone, c)) {
+				return fmt.Sprintf("record %s at %s left in place: it is the anchor record of agent %s", c.RecordID, c.FQDN, a.Name)
+			}
+		}
+	}
+	return ""
+}
+
 // decide returns what to do with c and why. Nothing is ever deleted that a
 // live domain may still use: a record any domain holds (in the same provider
 // zone), or a record at a name any domain serves, whatever its zone or
@@ -272,6 +297,9 @@ func (s *cleanupScope) decide(c *db.DomainDNSCleanup, maxWait time.Duration) (cl
 			return cleanupWait, ""
 		}
 		return cleanupForget, ""
+	}
+	if why := s.anchorUses(c); why != "" {
+		return cleanupDrop, why
 	}
 	for i := range s.domains {
 		d := &s.domains[i]

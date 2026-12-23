@@ -17,8 +17,9 @@ import (
 // without CNAME flattening (the dry stack's fakedns, REQ-778) through the
 // whole stack: the apex gets an A record with the primary agent's address
 // instead of a CNAME, the record follows an address change of the agent
-// (NP_DRY_RUN_PUBLIC_IP_FILE) and a failover to the backup agent, and it is
-// deleted with the domain.
+// (NP_DRY_RUN_PUBLIC_IP_FILE; the agent runs in DDNS mode, since a static
+// agent's new address moves no record) and a failover to the backup agent,
+// and it is deleted with the domain.
 func TestSandboxApexAddressRecords(t *testing.T) {
 	t.Parallel()
 	root := repoRoot(t)
@@ -88,7 +89,7 @@ func TestSandboxApexAddressRecords(t *testing.T) {
 		}, "NP_DRY_RUN_PUBLIC_IP_FILE="+ipFile, "NP_DRY_RUN_HEARTBEAT_INTERVAL=5s")
 		return p, ipFile
 	}
-	adopt := func(n int, ip string) string {
+	adopt := func(n int, ip, mode string) string {
 		fqdn := fmt.Sprintf("edge%d.apex.test", n)
 		var id string
 		waitFor(t, 20*time.Second, func() bool {
@@ -106,15 +107,15 @@ func TestSandboxApexAddressRecords(t *testing.T) {
 			}
 			return false
 		})
-		api.put("/api/v1/agents/"+id+"/adopt", map[string]any{"name": fmt.Sprintf("edge%d", n), "zone_ids": []string{zone.ID}}, nil)
+		api.put("/api/v1/agents/"+id+"/adopt", map[string]any{"name": fmt.Sprintf("edge%d", n), "zone_ids": []string{zone.ID}, "dns_mode": mode}, nil)
 		return id
 	}
 	agent1, ipFile1 := startAgent(1, "203.0.113.41")
 	defer func() { agent1.stop() }()
-	agent1ID := adopt(1, "203.0.113.41")
+	agent1ID := adopt(1, "203.0.113.41", "ddns")
 	agent2, _ := startAgent(2, "203.0.113.42")
 	defer agent2.stop()
-	agent2ID := adopt(2, "203.0.113.42")
+	agent2ID := adopt(2, "203.0.113.42", "static")
 
 	var srv1, srv2 struct {
 		ID string `json:"id"`
