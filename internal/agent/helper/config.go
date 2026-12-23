@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/NurRobin/NurProxy/internal/agent/instance"
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
 )
 
@@ -36,6 +37,43 @@ type RootConfig struct {
 	// it exits; systemd starts it again on the next connection. Absent means
 	// DefaultIdleExit, 0 means never exit.
 	IdleExitSeconds *int64 `json:"idle_exit_seconds,omitempty"`
+
+	// instance is the agent instance whose compiled paths this configuration
+	// was loaded and validated for. It never comes from the JSON: only
+	// LoadRootConfigFor sets it, and NewEngine validates against it. Empty is
+	// the default instance.
+	instance string
+}
+
+// rootConfigWire is RootConfig without its methods, so decoding and encoding
+// do not run the default-instance Validate on their own; callers validate for
+// the instance they are bound to.
+type rootConfigWire RootConfig
+
+// rootConfigTrustRoot is the directory down from which every ancestor of a
+// root configuration file must be root-owned and not group- or
+// world-writable.
+var rootConfigTrustRoot = filepath.Dir(DefaultRootConfigPath)
+
+// rootConfigLocation is where one instance's root configuration lives.
+type rootConfigLocation struct {
+	path string
+	// trustRoot is the highest directory whose ownership and mode are
+	// checked; every directory from the file's parent up to it must be
+	// trusted.
+	trustRoot string
+	instance  string
+}
+
+func defaultRootConfigLocation(path string) rootConfigLocation {
+	return rootConfigLocation{path: path, trustRoot: filepath.Dir(path), instance: instance.Default}
+}
+
+func rootConfigLocationFor(name string) (rootConfigLocation, error) {
+	if err := instance.Validate(name); err != nil {
+		return rootConfigLocation{}, fmt.Errorf("invalid helper instance: %w", err)
+	}
+	return rootConfigLocation{path: instance.For(name).HelperConfig, trustRoot: rootConfigTrustRoot, instance: name}, nil
 }
 
 const (
@@ -111,7 +149,20 @@ type ProxyTargetConfig struct {
 	ConfigRoots     []string `json:"config_roots"`
 }
 
+// Validate checks the configuration against the default instance's compiled
+// paths. Use ValidateFor for a named instance.
 func (c RootConfig) Validate() error {
+	return c.ValidateFor(instance.Default)
+}
+
+// ValidateFor checks the configuration against the compiled paths of the
+// instance name. A named instance's helper store, staging, certificate and
+// vhost directories must be its own; the binding comes from instance.For,
+// never from the configuration itself.
+func (c RootConfig) ValidateFor(name string) error {
+	if err := instance.Validate(name); err != nil {
+		return fmt.Errorf("invalid helper instance: %w", err)
+	}
 	if !validConfigID(c.AgentID) || !validConfigID(c.HelperInstanceID) || !validConfigID(c.ExpectedBuildID) ||
 		!validConfigID(c.AgentUser) || c.AgentUID == 0 ||
 		!validConfigID(c.OrchestratorKeyID) || !validConfigID(c.AttestationKeyID) {
@@ -126,6 +177,13 @@ func (c RootConfig) Validate() error {
 	}
 	if err := validatePrivatePath(c.StoreDir); err != nil {
 		return fmt.Errorf("invalid helper store path: %w", err)
+	}
+	if !instance.IsDefault(name) {
+		store := instance.For(name).HelperStoreDir
+		if !pathWithinAny(c.StoreDir, []string{store}) || c.AttestationPrivateKeyFile == store ||
+			!pathWithinAny(c.AttestationPrivateKeyFile, []string{store}) {
+			return fmt.Errorf("helper store or attestation key is outside the instance's helper store %s", store)
+		}
 	}
 	if !validIdleExitSeconds(c.IdleExitSeconds) {
 		return fmt.Errorf("idle_exit_seconds must be 0 or between %d and %d", MinIdleExitSeconds, MaxIdleExitSeconds)
@@ -142,16 +200,32 @@ func (c RootConfig) Validate() error {
 		}
 	}
 	if c.ManagedApply != nil {
-		if err := c.ManagedApply.Validate(c.ProxyTarget.Kind); err != nil {
+		if err := c.ManagedApply.ValidateFor(name, c.ProxyTarget); err != nil {
 			return fmt.Errorf("invalid managed apply target: %w", err)
 		}
 	}
 	return nil
 }
 
+// Validate checks the layout against the default instance's compiled paths.
 func (c ManagedApplyTargetConfig) Validate(proxyKind string) error {
+	return c.ValidateFor(instance.Default, ProxyTargetConfig{Kind: proxyKind})
+}
+
+// ValidateFor checks the layout against the compiled paths of the instance
+// name and the proxy target it writes for. The default instance writes into
+// the host's own vhost layout; a named instance only into its own include
+// directory, without an enabled directory. For Apache that is the include
+// directory of the one server root the target's config roots lie in.
+func (c ManagedApplyTargetConfig) ValidateFor(name string, target ProxyTargetConfig) error {
+	proxyKind := target.Kind
+	if err := instance.Validate(name); err != nil {
+		return fmt.Errorf("invalid helper instance: %w", err)
+	}
+	paths := instance.For(name)
+	named := !instance.IsDefault(name)
 	if !validConfigID(c.CustomPolicyVersion) || validatePrivatePath(c.StagingDir) != nil || validatePrivatePath(c.CertificateDir) != nil ||
-		c.StagingDir != "/var/lib/nurproxy-agent/helper-staging" || c.CertificateDir != "/var/lib/nurproxy-agent/certs" {
+		c.StagingDir != paths.HelperStagingDir || c.CertificateDir != paths.CertDir {
 		return fmt.Errorf("managed staging, certificate, or policy mapping is invalid")
 	}
 	switch proxyKind {
@@ -161,12 +235,19 @@ func (c ManagedApplyTargetConfig) Validate(proxyKind string) error {
 		}
 		validPair := (c.AvailableDir == "/etc/nginx/sites-available" && c.EnabledDir == "/etc/nginx/sites-enabled") ||
 			(c.AvailableDir == "/etc/nginx/conf.d" && c.EnabledDir == "")
+		if named {
+			validPair = c.AvailableDir == paths.NginxIncludeDir && c.EnabledDir == ""
+		}
 		if !validPair {
 			return fmt.Errorf("nginx managed directories are not a compiled layout")
 		}
 	case "apache":
 		validPair := (c.AvailableDir == "/etc/apache2/sites-available" && c.EnabledDir == "/etc/apache2/sites-enabled") ||
 			(c.AvailableDir == "/etc/httpd/conf.d" && c.EnabledDir == "")
+		if named {
+			serverRoot, ok := apacheServerRoot(target.ConfigRoots)
+			validPair = ok && c.AvailableDir == paths.ApacheInclude(serverRoot) && c.EnabledDir == ""
+		}
 		if !validPair || (c.ProxyVersion != "" && !validConfigID(c.ProxyVersion)) {
 			return fmt.Errorf("apache managed directories are not a compiled layout")
 		}
@@ -174,6 +255,26 @@ func (c ManagedApplyTargetConfig) Validate(proxyKind string) error {
 		return fmt.Errorf("ordinary privileged apply is unsupported for this proxy kind")
 	}
 	return nil
+}
+
+// apacheServerRoot returns the one Apache server root (/etc/apache2 or
+// /etc/httpd) that every config root lies in. Roots spanning both layouts, or
+// none, give no server root.
+func apacheServerRoot(configRoots []string) (string, bool) {
+	serverRoot := ""
+	for _, root := range configRoots {
+		var found string
+		for _, candidate := range []string{"/etc/apache2", "/etc/httpd"} {
+			if pathWithinAny(root, []string{candidate}) {
+				found = candidate
+			}
+		}
+		if found == "" || (serverRoot != "" && serverRoot != found) {
+			return "", false
+		}
+		serverRoot = found
+	}
+	return serverRoot, serverRoot != ""
 }
 
 func (c PackageTargetConfig) Validate(proxyKind string) error {
@@ -261,26 +362,49 @@ func (c RootConfig) OrchestratorPublicKey() ed25519.PublicKey {
 	return ed25519.PublicKey(append([]byte(nil), decoded...))
 }
 
+// LoadRootConfig reads the default instance's configuration from path.
 func LoadRootConfig(path string) (RootConfig, error) {
-	return loadRootConfig(path, 0, user.Lookup)
+	return loadRootConfig(defaultRootConfigLocation(path), 0, user.Lookup)
 }
 
+// LoadRootConfigFor reads and validates the configuration of the instance
+// name from its compiled location.
+func LoadRootConfigFor(name string) (RootConfig, error) {
+	location, err := rootConfigLocationFor(name)
+	if err != nil {
+		return RootConfig{}, err
+	}
+	return loadRootConfig(location, 0, user.Lookup)
+}
+
+// WriteRootConfig writes the default instance's configuration to path.
 func WriteRootConfig(path string, config RootConfig) error {
-	return writeRootConfig(path, config, 0)
+	return writeRootConfig(defaultRootConfigLocation(path), config, 0)
 }
 
-func writeRootConfig(path string, config RootConfig, expectedOwnerUID uint32) error {
-	if err := config.Validate(); err != nil {
+// WriteRootConfigFor validates config for the instance name and writes it to
+// that instance's compiled location.
+func WriteRootConfigFor(name string, config RootConfig) error {
+	location, err := rootConfigLocationFor(name)
+	if err != nil {
 		return err
 	}
+	return writeRootConfig(location, config, 0)
+}
+
+func writeRootConfig(location rootConfigLocation, config RootConfig, expectedOwnerUID uint32) error {
+	if err := config.ValidateFor(location.instance); err != nil {
+		return err
+	}
+	path := location.path
 	if err := validatePrivatePath(path); err != nil {
 		return err
 	}
 	parent := filepath.Dir(path)
-	if err := validateTrustedDirectory(parent, expectedOwnerUID); err != nil {
+	if err := validateTrustedAncestors(parent, location.trustRoot, expectedOwnerUID); err != nil {
 		return fmt.Errorf("root configuration parent is not trusted: %w", err)
 	}
-	payload, err := helperprotocol.CanonicalBytes(config)
+	payload, err := helperprotocol.CanonicalBytes(rootConfigWire(config))
 	if err != nil || len(payload) > MaxRootConfigBytes {
 		return fmt.Errorf("encode bounded root configuration")
 	}
@@ -311,15 +435,27 @@ func writeRootConfig(path string, config RootConfig, expectedOwnerUID uint32) er
 	return syncDirectory(parent)
 }
 
+// RefreshRootConfigBuildID updates the default instance's configuration at
+// path to buildID.
 func RefreshRootConfigBuildID(path, buildID string) (bool, error) {
-	return refreshRootConfigBuildID(path, buildID, 0, user.Lookup)
+	return refreshRootConfigBuildID(defaultRootConfigLocation(path), buildID, 0, user.Lookup)
 }
 
-func refreshRootConfigBuildID(path, buildID string, expectedOwnerUID uint32, lookup func(string) (*user.User, error)) (bool, error) {
+// RefreshRootConfigBuildIDFor updates the configuration of the instance name
+// to buildID.
+func RefreshRootConfigBuildIDFor(name, buildID string) (bool, error) {
+	location, err := rootConfigLocationFor(name)
+	if err != nil {
+		return false, err
+	}
+	return refreshRootConfigBuildID(location, buildID, 0, user.Lookup)
+}
+
+func refreshRootConfigBuildID(location rootConfigLocation, buildID string, expectedOwnerUID uint32, lookup func(string) (*user.User, error)) (bool, error) {
 	if !validConfigID(buildID) {
 		return false, fmt.Errorf("invalid helper build identity")
 	}
-	config, err := loadRootConfig(path, expectedOwnerUID, lookup)
+	config, err := loadRootConfig(location, expectedOwnerUID, lookup)
 	if err != nil {
 		if os.IsNotExist(rootCause(err)) {
 			return false, nil
@@ -330,21 +466,34 @@ func refreshRootConfigBuildID(path, buildID string, expectedOwnerUID uint32, loo
 		return false, nil
 	}
 	config.ExpectedBuildID = buildID
-	if err := writeRootConfig(path, config, expectedOwnerUID); err != nil {
+	if err := writeRootConfig(location, config, expectedOwnerUID); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-func loadRootConfig(path string, expectedOwnerUID uint32, lookup func(string) (*user.User, error)) (RootConfig, error) {
+func loadRootConfig(location rootConfigLocation, expectedOwnerUID uint32, lookup func(string) (*user.User, error)) (RootConfig, error) {
 	var zero RootConfig
-	payload, err := readTrustedFile(path, expectedOwnerUID, MaxRootConfigBytes, false)
+	if err := validatePrivatePath(location.path); err != nil {
+		return zero, fmt.Errorf("root configuration is not trusted: %w", err)
+	}
+	if err := validateTrustedAncestors(filepath.Dir(location.path), location.trustRoot, expectedOwnerUID); err != nil {
+		return zero, fmt.Errorf("root configuration is not trusted: %w", err)
+	}
+	payload, err := readTrustedFile(location.path, expectedOwnerUID, MaxRootConfigBytes, false)
 	if err != nil {
 		return zero, fmt.Errorf("root configuration is not trusted: %w", err)
 	}
-	cfg, err := helperprotocol.Decode[RootConfig](payload)
+	wire, err := helperprotocol.Decode[rootConfigWire](payload)
 	if err != nil {
 		return zero, fmt.Errorf("decode root configuration: %w", err)
+	}
+	cfg := RootConfig(wire)
+	if err := cfg.ValidateFor(location.instance); err != nil {
+		return zero, fmt.Errorf("decode root configuration: %w", err)
+	}
+	if !instance.IsDefault(location.instance) {
+		cfg.instance = location.instance
 	}
 	account, err := lookup(cfg.AgentUser)
 	if err != nil {
@@ -423,6 +572,24 @@ func loadOrCreateAttestationKey(path string, expectedOwnerUID uint32) (ed25519.P
 		return nil, fmt.Errorf("attestation private key has invalid size")
 	}
 	return ed25519.PrivateKey(append([]byte(nil), payload...)), nil
+}
+
+// validateTrustedAncestors checks every directory from dir up to and
+// including trustRoot: each must be a real directory (no symlink) owned by
+// expectedOwnerUID and not group- or world-writable. Otherwise whoever may
+// write to an intermediate directory could swap the configuration's parent.
+func validateTrustedAncestors(dir, trustRoot string, expectedOwnerUID uint32) error {
+	if validatePrivatePath(dir) != nil || validatePrivatePath(trustRoot) != nil || !pathWithinAny(dir, []string{trustRoot}) {
+		return fmt.Errorf("directory %s is not within the trusted root %s", dir, trustRoot)
+	}
+	for current := dir; ; current = filepath.Dir(current) {
+		if err := validateTrustedDirectory(current, expectedOwnerUID); err != nil {
+			return fmt.Errorf("%s: %w", current, err)
+		}
+		if current == trustRoot {
+			return nil
+		}
+	}
 }
 
 func validConfigID(value string) bool {
