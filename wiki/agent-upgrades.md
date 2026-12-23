@@ -73,7 +73,7 @@ Self-update refuses, and says so on the agent page, when:
 | Install | Why | Upgrade instead with |
 |---|---|---|
 | `.deb` / `.rpm` package | overwriting a package-owned file breaks the package database | `apt upgrade` / `dnf upgrade` |
-| AUR (`nurproxy-agent-bin`) | same | your AUR helper |
+| AUR (`nurproxy-agent-bin`) | same | your AUR helper, then `sudo nurproxy-agent helper-refresh-build` and restart the agents ([Agent instances](agent-instances#aur)) |
 | Homebrew | same | `brew upgrade nurproxy-agent` |
 | Any binary in `/usr/bin` | that directory belongs to the package manager | the package manager |
 | Named agent instance (`nurproxy-agent@NAME`) | it always runs the package's `/usr/bin/nurproxy-agent` | the package manager ([Agent instances](agent-instances#updates)) |
