@@ -37,6 +37,9 @@ type fixture struct {
 	ensureErrs int // Ensure fails this many more times
 	ups        int
 	changes    int
+	// reported is the proxy state a heartbeat sent by each OnChange would
+	// carry, in order.
+	reported []bool
 }
 
 func newFixture(running bool) *fixture {
@@ -52,9 +55,13 @@ func newFixture(running bool) *fixture {
 			}
 			return nil
 		},
-		OnUp:     func(context.Context) { f.ups++ },
-		OnChange: func() { f.changes++ },
-		now:      func() time.Time { return f.clock },
+		OnUp: func(context.Context) { f.ups++ },
+		OnChange: func() {
+			f.changes++
+			running, _ := f.hs.Snapshot()
+			f.reported = append(f.reported, running)
+		},
+		now: func() time.Time { return f.clock },
 	}
 	return f
 }
@@ -188,4 +195,76 @@ func TestSupervisor_inactiveModeNeverStarts(t *testing.T) {
 	if f.proc.starts != 0 || f.sup.Status() != nil {
 		t.Fatalf("starts=%d status=%+v, want untouched", f.proc.starts, f.sup.Status())
 	}
+}
+
+// A proxy that exits and comes back within one tick must still be reported as
+// stopped: OnChange runs once for the stop, before the restart, and once for
+// the start.
+func TestSupervisor_reportsTheStopBeforeAQuickRestart(t *testing.T) {
+	f := newFixture(true)
+	f.tick(CheckInterval)
+	f.proc.running = false // exited while reported as serving
+
+	f.tick(CheckInterval)
+	if f.proc.starts != 1 || f.ups != 1 {
+		t.Fatalf("starts=%d ups=%d, want the restart in the same tick", f.proc.starts, f.ups)
+	}
+	if want := []bool{false, true}; !equalBools(f.reported, want) {
+		t.Fatalf("reported %v, want %v", f.reported, want)
+	}
+}
+
+// While starts keep failing, the stop is reported once and every further
+// report comes from a start attempt, which the backoff spaces out.
+func TestSupervisor_reportsTheStopOnceWhileRetrying(t *testing.T) {
+	f := newFixture(true)
+	f.proc.running = false
+	f.proc.failStarts = 2
+
+	f.tick(CheckInterval) // stop + attempt 1 fails
+	f.tick(CheckInterval) // waiting
+	f.tick(FirstBackoff)  // attempt 2 fails
+	f.tick(CheckInterval) // waiting
+	f.tick(backoff(2))    // attempt 3 starts it
+	if want := []bool{false, false, false, true}; !equalBools(f.reported, want) {
+		t.Fatalf("reported %v, want %v", f.reported, want)
+	}
+}
+
+// A proxy that dies again right after each restart sends at most one stop
+// report per DownReportInterval, so the orchestrator is not flooded with
+// stop and start notifications.
+func TestSupervisor_crashLoopReportsTheStopAtMostOncePerInterval(t *testing.T) {
+	f := newFixture(true)
+	downs := 0
+	for elapsed := time.Duration(0); elapsed < 60*time.Second; elapsed += CheckInterval {
+		f.proc.running = false
+		before := len(f.reported)
+		f.tick(CheckInterval)
+		for _, r := range f.reported[before:] {
+			if !r {
+				downs++
+			}
+		}
+	}
+	if downs != 1 {
+		t.Fatalf("%d stop reports within %s, want 1", downs, 60*time.Second)
+	}
+	f.proc.running = false
+	f.tick(CheckInterval)
+	if f.reported[len(f.reported)-2] {
+		t.Fatalf("no stop report once %s passed: %v", DownReportInterval, f.reported)
+	}
+}
+
+func equalBools(a, b []bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
