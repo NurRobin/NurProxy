@@ -135,6 +135,14 @@ error page*), which replaces the global one for this domain. An error the
 backend sends itself passes through. Limits, the per-backend details and the
 API are on [Error pages](error-pages).
 
+## Maintenance mode
+
+**General** tab → *Maintenance mode* takes the domain off the air on purpose:
+visitors get a maintenance page with `503`, optionally with an end time
+(`Retry-After`) and a list of addresses that still reach the backend. The
+built-in Caddy serves it; nginx and Apache follow later. Details are on
+[Maintenance mode](maintenance).
+
 ## Path routes
 
 A domain normally sends every request to its server and port. The **Paths** tab

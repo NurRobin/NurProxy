@@ -49,18 +49,31 @@ func TestGenerateRoute_golden(t *testing.T) {
 		r.ClientIP = &proxymodel.ClientIP{Source: source}
 		return r
 	}
+	withMaintenance := func(r proxymodel.Route) proxymodel.Route {
+		r.Maintenance = &proxymodel.Maintenance{
+			PageDigest: proxymodel.ErrorPageDigest("<p>maintenance</p>"),
+			RetryAfter: "Thu, 24 Dec 2026 17:00:00 GMT",
+			Allow:      []string{"192.0.2.7", "2001:db8::/32"},
+		}
+		return r
+	}
 	pageOpts := RouteOptions{ErrorPagePath: "/var/lib/nurproxy-agent/errorpages/errorpage-app.example.com.html"}
+	maintenanceOpts := pageOpts
+	maintenanceOpts.MaintenancePagePath = "/var/lib/nurproxy-agent/errorpages/errorpage-maintenance.html"
 	type goldenCase struct {
 		route proxymodel.Route
 		opts  RouteOptions
 	}
 	for name, tc := range map[string]goldenCase{
-		"full":                        {route: goldenFullRoute()},
-		"full_path_routes":            {route: withPaths},
-		"full_error_page":             {route: withErrorPage(goldenFullRoute()), opts: pageOpts},
-		"full_path_routes_error_page": {route: withErrorPage(withPaths), opts: pageOpts},
-		"full_client_ip_cloudflare":   {route: withClientIP(goldenFullRoute(), proxymodel.ClientIPSourceCloudflare)},
-		"full_client_ip_tunnel":       {route: withClientIP(goldenFullRoute(), proxymodel.ClientIPSourceTunnel)},
+		"full":                         {route: goldenFullRoute()},
+		"full_path_routes":             {route: withPaths},
+		"full_error_page":              {route: withErrorPage(goldenFullRoute()), opts: pageOpts},
+		"full_path_routes_error_page":  {route: withErrorPage(withPaths), opts: pageOpts},
+		"full_client_ip_cloudflare":    {route: withClientIP(goldenFullRoute(), proxymodel.ClientIPSourceCloudflare)},
+		"full_client_ip_tunnel":        {route: withClientIP(goldenFullRoute(), proxymodel.ClientIPSourceTunnel)},
+		"full_maintenance":             {route: withMaintenance(withErrorPage(goldenFullRoute())), opts: maintenanceOpts},
+		"full_path_routes_maintenance": {route: withMaintenance(withPaths), opts: maintenanceOpts},
+		"full_client_ip_maintenance":   {route: withMaintenance(withClientIP(goldenFullRoute(), proxymodel.ClientIPSourceCloudflare)), opts: maintenanceOpts},
 	} {
 		t.Run(name, func(t *testing.T) {
 			raw, err := GenerateRouteWith(tc.route, tc.opts)
