@@ -6,6 +6,8 @@ import { api } from '../lib/api';
 import { formatDateTime, formatRelativeTime } from '../lib/utils';
 import { diagnosticBreaker, diagnosticHostPath, diagnosticLocation, diagnosticResolutionLabelKey, diagnosticStateLabelKey, hardPlanAvailability, helperBootstrapCommand, helperEnrollmentNeeded, newestHardPlan, openDiagnostics, parseHelperHello, recoveryErrorCode, recoveryHistory, RecoveryHistoryCardSummary, recoveryOperationTerminal, recoveryPollMs, repairAvailability, type RecoveryErrorKind } from '../lib/recovery-ui';
 import { usePolling } from '../lib/usePolling';
+import { agentOrchestratorUrl } from '../lib/install';
+import { useAgentUrl } from '../lib/useAgentUrl';
 import { useToast, errMessage } from './toast-context';
 import Button from './Button';
 import Callout from './Callout';
@@ -92,6 +94,9 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
   const [helperHello, setHelperHello] = useState('');
   const [helperEnrolling, setHelperEnrolling] = useState(false);
   const [enrollOpen, setEnrollOpen] = useState(false);
+  // Settings → Address for agents, loaded once a helper could be enrolled so
+  // the bootstrap command is ready by the time its card opens.
+  const agentUrl = useAgentUrl(!!helperStatus && !helperStatus.enrolled);
   const [helloError, setHelloError] = useState('');
   const [policyOpen, setPolicyOpen] = useState(false);
 
@@ -463,7 +468,7 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
               ) : (
                 <div className="mt-3 space-y-3">
                   <CommandBlock
-                    text={helperBootstrapCommand(window.location.origin, helperKind)}
+                    text={helperBootstrapCommand(agentOrchestratorUrl(agentUrl, window.location.origin), helperKind)}
                     label={t('recovery.helperBootstrapLabel')}
                     explanation={t('recovery.helperEnrollmentBody')}
                   />

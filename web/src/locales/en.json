@@ -1600,6 +1600,15 @@
       "savedOff": "Error page turned off.",
       "loadFailed": "Could not load the error page setting."
     },
+    "agentUrl": {
+      "title": "Address for agents",
+      "description": "The orchestrator address that agent install commands and the recovery helper's bootstrap command contain. Set it when agents reach the orchestrator another way than your browser does, for example behind a reverse proxy, over a VPN or through an SSH tunnel.",
+      "label": "Orchestrator URL for agents",
+      "hint": "http:// or https://, host and optional port, no path. Empty: the address this dashboard is open at ({{origin}}). Agents already installed keep their address.",
+      "invalid": "Enter an http:// or https:// address without a path, like https://proxy.example.com:8443.",
+      "saved": "Address for agents saved. New install commands use it.",
+      "learnMore": "When to set an address for agents"
+    },
     "auditRetention": {
       "title": "Activity log",
       "label": "Keep entries for",
@@ -2585,6 +2594,7 @@
       "secure_cookies": "Secure cookies",
       "acme_email": "Let's Encrypt email",
       "acme_directory": "Certificate authority",
+      "agent_url": "Address for agents",
       "webhook_url": "Notification URL",
       "webhook_secret": "Notification secret",
       "webhook_format": "Notification format",

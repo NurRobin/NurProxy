@@ -466,6 +466,8 @@ export const api = {
     return request<AuditLogResponse>(`/audit-log${qs}`);
   },
   getSettings: () => request<Setting[]>('/settings'),
+  /** The stored "Address for agents" (setting agent_url); '' when none is set. */
+  getAgentUrl: () => request<Setting[]>('/settings').then((s) => s.find((st) => st.key === 'agent_url')?.value ?? ''),
   updateSetting: (key: string, value: string) =>
     request<{ key: string; value: string }>(`/settings/${key}`, { method: 'PUT', body: JSON.stringify({ value }) }),
   getErrorPage: () => request<ErrorPageView>('/settings/error-page'),

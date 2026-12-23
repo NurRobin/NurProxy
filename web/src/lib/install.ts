@@ -58,6 +58,37 @@ export function agentInstallPlaceholders(orchestratorUrl: string, fqdn: string):
   return missing;
 }
 
+// The server setting (Settings → Address for agents) that install and helper
+// bootstrap commands are prefilled with.
+export const AGENT_URL_SETTING = 'agent_url';
+
+// agentOrchestratorUrl is the address the commands hand to an agent: the
+// stored agent_url when one is set, otherwise the address the dashboard is
+// open at.
+export function agentOrchestratorUrl(stored: string | null | undefined, origin: string): string {
+  const v = (stored ?? '').trim().replace(/\/+$/, '');
+  return v || origin;
+}
+
+// agentUrlInvalid mirrors the server's agent_url rule: empty, or an http(s)
+// address with host and optional port and nothing after it.
+export function agentUrlInvalid(value: string): boolean {
+  const v = value.trim();
+  if (!v) return false;
+  // Goes unquoted into shell commands: only URL characters a shell leaves alone.
+  if (!/^[A-Za-z0-9:/._[\]-]+$/.test(v)) return true;
+  // Scheme, host and port, at most one trailing slash. Checked on the raw text
+  // because URL() turns 'host:' and 'host/.' into a bare origin the server refuses.
+  if (!/^https?:\/\/[^/]*[^/:]\/?$/i.test(v)) return true;
+  try {
+    const u = new URL(v);
+    return !/^https?:\/\//i.test(v) || !/^https?:$/.test(u.protocol) || !u.hostname
+      || u.username !== '' || u.password !== '' || u.pathname !== '/' || u.port === '0';
+  } catch {
+    return true;
+  }
+}
+
 // localHostname returns the hostname when the URL points at the local machine,
 // which an agent on a separate edge server cannot reach.
 export function localHostname(url: string): string | null {
