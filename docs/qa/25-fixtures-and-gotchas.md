@@ -196,7 +196,7 @@
 - **Pitfalls:**
   - `--password` (or `NP_API_PASSWORD`) is **required** for `auth setup` and `apikey create` (`cli_commands.go:1493`).
   - `auth setup` also needs the orchestrator's one-time **setup token** (`cli_commands.go:1484-1497`): `--setup-token`, then `NP_SETUP_TOKEN`, then `<data-dir>/setup-token` (`--data-dir`, `NP_DATA_DIR`, `./data`). The file is mode 0600 and deleted once setup is done. A raw `POST /api/v1/auth/setup` needs it as `setup_token` in the body, or answers 403 (`setup_token_required` / `setup_token_invalid`).
-  - The key is shown **once** — capture it. The `dev-sandbox.sh` pattern greps it: `... apikey create --password "$PASSWORD" | grep -oE 'np_ak_[a-f0-9]+'` (`dev-sandbox.sh:207`).
+  - The key is shown **once** — capture it. The `dev-sandbox.sh` pattern greps it: `... apikey create --password "$PASSWORD" | grep -oE 'np_ak_[a-f0-9]+'` (`dev-sandbox.sh:208`).
   - **Revoke test keys when done** (`apikey revoke` / `DELETE /api/v1/api-key`) — they end up in transcripts.
 
 ### bcrypt one-liner (for `basic_auth`)

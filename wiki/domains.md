@@ -100,15 +100,6 @@ A field shows its error once you leave it, or when you press **Save**. An error
 on another tab marks that tab red, the footer says *Fix 1 error in Access*, and
 **Save** goes to the first error instead of saving.
 
-## Error page
-
-When the backend is down or too slow, the proxy answers with an error page
-instead of a bare 502, 503 or 504, if one is set: the global page from
-**Settings → Error page**, or the domain's own page (**Advanced** tab → *Own
-error page*), which replaces the global one for this domain. An error the
-backend sends itself passes through. Limits, the per-backend details and the
-API are on [Error pages](error-pages).
-
 ### API fields
 
 The same settings are `proxy_config` keys of `POST /api/v1/domains` and
@@ -134,6 +125,15 @@ the message and the field it is about:
 ```json
 {"error": "IP allowlist: \"10.0.0.300\" is not an IP address or CIDR range like 192.168.1.0/24", "field": "ip_allowlist"}
 ```
+
+## Error page
+
+When the backend is down or too slow, the proxy answers with an error page
+instead of a bare 502, 503 or 504, if one is set: the global page from
+**Settings → Error page**, or the domain's own page (**Advanced** tab → *Own
+error page*), which replaces the global one for this domain. An error the
+backend sends itself passes through. Limits, the per-backend details and the
+API are on [Error pages](error-pages).
 
 ## Path routes
 

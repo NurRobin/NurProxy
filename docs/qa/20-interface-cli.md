@@ -25,7 +25,7 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
 - For most subcommands you need credentials (admin API key or password). Bootstrap
   with `auth setup` + `apikey create` (see the `auth` and `apikey` tests below), or
   bring the whole seeded stack up with `make dev-sandbox` (its launcher
-  `scripts/dev-sandbox.sh:197-207` runs `auth setup --data-dir <orch dir>` then
+  `scripts/dev-sandbox.sh:197-208` runs `auth setup --data-dir <orch dir>` then
   `apikey create` and exports `NP_API_URL` / `API_KEY` for you). `auth setup`
   needs the orchestrator's one-time setup token; on the same host it reads
   `<data-dir>/setup-token` itself, so pass the instance's `--data-dir`.
@@ -453,8 +453,8 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
 - **Must:** bootstraps the admin password on a fresh install. Needs **no
   credentials** — it bypasses the normal auth flow via an unauthenticated POST
   (`postNoAuth`, `cli_commands.go:1560`). The password comes from the shared
-  `--password` / `NP_API_PASSWORD`. It always sends the one-time **setup token**
-  (`setup_token` in the body), resolved in this order (`cli_commands.go:1484-1497`,
+  `--password` / `NP_API_PASSWORD`. It sends the one-time **setup token**
+  (`setup_token` in the body) when it finds one, resolved in this order (`cli_commands.go:1484-1497`,
   `resolveSetupToken`): `--setup-token`, then `NP_SETUP_TOKEN`, then the file
   `setup-token` in the data dir named by `--data-dir`, then `NP_DATA_DIR`, then `./data`.
 - **Access:** `nurproxy auth setup --password <pw> [--setup-token T | --data-dir DIR]`

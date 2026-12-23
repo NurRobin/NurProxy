@@ -8,7 +8,7 @@
 - A running orchestrator. The cheapest setup is the dry sandbox (`make dev-sandbox`),
   which on default port **8099** runs `auth setup` (password `sandbox123`) and creates
   an admin API key via `nurproxy apikey create`, printing the first 14 chars
-  (`scripts/dev-sandbox.sh:197-207`; `auth setup` reads the one-time setup token from
+  (`scripts/dev-sandbox.sh:197-208`; `auth setup` reads the one-time setup token from
   the orchestrator's data dir via `--data-dir`). Capture the **full** key — you need it as the Bearer token.
 - The MCP endpoint shares the orchestrator's HTTP listener at `/mcp` and `/mcp/`
   (`cmd/nurproxy/main.go:160-161`). It is **off by default**; the tests below enable it.
