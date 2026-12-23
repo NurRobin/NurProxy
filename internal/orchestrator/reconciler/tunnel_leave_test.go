@@ -2,11 +2,14 @@ package reconciler
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/shared/models"
+	"github.com/NurRobin/NurProxy/internal/tunnel"
 	tunneldry "github.com/NurRobin/NurProxy/internal/tunnel/dryrun"
 )
 
@@ -96,6 +99,112 @@ func TestTunnelRemoveLeftRechecksUnderLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.assertTunnelKept(t, row)
+}
+
+// blockingDeleteTunnel is the dry Cloudflare tunnel type under its own ID,
+// whose first DeleteTunnel reports on started and waits for release before
+// it deletes.
+type blockingDeleteTunnel struct {
+	tunnel.Provider
+	id      string
+	once    sync.Once
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingDeleteTunnel) Info() tunnel.Info {
+	info := b.Provider.Info()
+	info.ID = b.id
+	return info
+}
+
+func (b *blockingDeleteTunnel) DeleteTunnel(ctx context.Context, config json.RawMessage, id string) error {
+	b.once.Do(func() {
+		close(b.started)
+		<-b.release
+	})
+	return b.Provider.DeleteTunnel(ctx, config, id)
+}
+
+// TestTunnelReEnterDuringProviderDeleteGetsNewTunnel: the leave pass holds
+// the tunnel lock and is deleting the tunnel at the provider when the agent
+// becomes a tunnel edge again with the same access (AssignAgentTunnel keeps
+// the row and takes no lock). The tunnel is gone at the provider by then, so
+// the pass must not delete the row either: it resets it to pending, and the
+// re-entry pass creates a new tunnel and points the domain at it.
+func TestTunnelReEnterDuringProviderDeleteGetsNewTunnel(t *testing.T) {
+	f := newTunnelFixture(t)
+	cf, err := tunnel.Get("cloudflare")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := tunneldry.NewStore("")
+	blk := &blockingDeleteTunnel{
+		Provider: tunneldry.Wrap(cf, store),
+		id:       "cloudflare-blockdel-test",
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	tunnel.Register(blk)
+	f.r.SetDryRunTunnel(false)
+	if err := f.d.CreateTunnelProvider(&models.TunnelProvider{ID: "tp-blk", Type: blk.id, Name: "blocking", Config: `{"account_id":"0123456789abcdef0123456789abcdef","api_token":"blk"}`}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.AssignAgentTunnel(f.agent.ID, "tp-blk"); err != nil {
+		t.Fatal(err)
+	}
+	f.r.TunnelModeEntered(f.agent.ID)
+	before, err := f.d.GetAgentTunnel(f.agent.ID)
+	if err != nil || before.ExternalID == "" {
+		t.Fatalf("setup: row = %+v, err = %v", before, err)
+	}
+
+	if err := f.d.SetAgentDNSMode(f.agent.ID, models.DNSModeStatic); err != nil {
+		t.Fatal(err)
+	}
+	left := make(chan struct{})
+	go func() {
+		defer close(left)
+		f.r.TunnelModeLeft(f.agent.ID)
+	}()
+	select {
+	case <-blk.started:
+	case <-time.After(10 * time.Second):
+		close(blk.release)
+		t.Fatal("the leave pass never deleted the tunnel")
+	}
+	if _, err := f.d.AssignAgentTunnel(f.agent.ID, "tp-blk"); err != nil {
+		close(blk.release)
+		t.Fatal(err)
+	}
+	close(blk.release)
+	<-left
+
+	row, err := f.d.GetAgentTunnel(f.agent.ID)
+	if err != nil {
+		t.Fatalf("tunnel row deleted although the agent is a tunnel edge again: %v", err)
+	}
+	if row.ExternalID != "" || row.Target != "" || row.Token != "" || row.Status != models.AgentTunnelPending {
+		t.Fatalf("row = %+v, want it reset to pending", row)
+	}
+	if store.Routes(before.ExternalID) != nil {
+		t.Fatal("old tunnel still at the provider")
+	}
+
+	f.r.TunnelModeEntered(f.agent.ID)
+	row, err = f.d.GetAgentTunnel(f.agent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.ExternalID == "" || row.ExternalID == before.ExternalID {
+		t.Fatalf("row = %+v, want a new tunnel instead of %s", row, before.ExternalID)
+	}
+	if store.Routes(row.ExternalID) == nil {
+		t.Fatal("new tunnel has no routes")
+	}
+	if rec := f.domainRecord(t); rec.Content != row.Target {
+		t.Fatalf("record = %+v, want CNAME on %s", rec, row.Target)
+	}
 }
 
 // TestTunnelAgentDeleteRemovesTunnelInTunnelMode: the agent delete path stays

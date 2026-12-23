@@ -428,14 +428,17 @@ func (r *Reconciler) RemoveAgentTunnel(ctx context.Context, agentID string) erro
 	lk := r.agentTunnelLock(agentID)
 	lk.Lock()
 	defer lk.Unlock()
-	return r.removeAgentTunnelLocked(ctx, agentID)
+	return r.removeAgentTunnelLocked(ctx, agentID, false)
 }
 
 // removeLeftAgentTunnel is RemoveAgentTunnel for an agent that left tunnel
 // mode. Under the tunnel lock it reads the agent again and keeps the tunnel
 // when the agent is a tunnel edge once more: a re-entry with the same tunnel
 // access keeps the row, and deleting it then would leave a tunnel edge
-// without a tunnel that no pass creates again.
+// without a tunnel that no pass creates again. A re-entry while the tunnel
+// is being deleted at the provider (it does not take the lock) is caught
+// when the row is released: the row is then reset to pending, and the next
+// tunnel pass creates a new tunnel.
 func (r *Reconciler) removeLeftAgentTunnel(ctx context.Context, agentID string) error {
 	lk := r.agentTunnelLock(agentID)
 	lk.Lock()
@@ -447,12 +450,14 @@ func (r *Reconciler) removeLeftAgentTunnel(ctx context.Context, agentID string) 
 	if agent.DNSMode == models.DNSModeTunnel {
 		return nil
 	}
-	return r.removeAgentTunnelLocked(ctx, agentID)
+	return r.removeAgentTunnelLocked(ctx, agentID, true)
 }
 
 // removeAgentTunnelLocked does the work of RemoveAgentTunnel. Callers hold
-// the agent's tunnel lock.
-func (r *Reconciler) removeAgentTunnelLocked(ctx context.Context, agentID string) error {
+// the agent's tunnel lock. With left set the row is released
+// (db.ReleaseAgentTunnel) instead of deleted, so an agent that became a
+// tunnel edge again meanwhile keeps a row to get a new tunnel from.
+func (r *Reconciler) removeAgentTunnelLocked(ctx context.Context, agentID string, left bool) error {
 	row, err := r.db.GetAgentTunnel(agentID)
 	if errors.Is(err, db.ErrAgentTunnelNotFound) {
 		return nil
@@ -481,7 +486,15 @@ func (r *Reconciler) removeAgentTunnelLocked(ctx context.Context, agentID string
 		}
 		r.audit("agent", agentID, "tunnel_deleted", fmt.Sprintf("tunnel %s deleted at %s; its connector token no longer works", row.ExternalID, ta.access.Name))
 	}
-	if err := r.db.DeleteAgentTunnel(agentID); err != nil && !errors.Is(err, db.ErrAgentTunnelNotFound) {
+	if left {
+		kept, err := r.db.ReleaseAgentTunnel(agentID)
+		if err != nil && !errors.Is(err, db.ErrAgentTunnelNotFound) {
+			return err
+		}
+		if kept {
+			r.audit("agent", agentID, "tunnel_reset", "the agent became a tunnel edge again while its tunnel was deleted; a new tunnel is created")
+		}
+	} else if err := r.db.DeleteAgentTunnel(agentID); err != nil && !errors.Is(err, db.ErrAgentTunnelNotFound) {
 		return err
 	}
 	r.forgetTunnelRoutes(agentID)

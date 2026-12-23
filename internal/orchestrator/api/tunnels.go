@@ -222,6 +222,7 @@ func (s *Server) handleUpdateTunnelProvider(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var changes []string
+	var accountField string
 	if req.Name != nil {
 		name := strings.TrimSpace(*req.Name)
 		if name == "" {
@@ -245,18 +246,17 @@ func (s *Server) handleUpdateTunnelProvider(w http.ResponseWriter, r *http.Reque
 			writeTunnelConfigError(w, err)
 			return
 		}
-		if field := changedAccountField(tp.Info(), json.RawMessage(existing.Config), cfg); field != "" {
+		accountField = changedAccountField(tp.Info(), json.RawMessage(existing.Config), cfg)
+		if accountField != "" {
+			// Refused early, before the remote credential check; the
+			// conditional update below closes the window after it.
 			counts, err := s.db.CountAgentTunnelsByProvider()
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, "failed to count tunnels")
 				return
 			}
 			if counts[id] > 0 {
-				writeJSON(w, http.StatusConflict, map[string]any{
-					"error": "the account of a tunnel access that carries agent tunnels cannot change: those tunnels live in the old account. Switch the agents off tunnel mode first, or add a second tunnel access for the other account",
-					"code":  "tunnel_provider_account_in_use",
-					"field": field,
-				})
+				writeAccountInUse(w, accountField)
 				return
 			}
 		}
@@ -267,7 +267,15 @@ func (s *Server) handleUpdateTunnelProvider(w http.ResponseWriter, r *http.Reque
 		changes = append(changes, configChanges(form, json.RawMessage(existing.Config), cfg)...)
 		existing.Config = string(cfg)
 	}
-	if err := s.db.UpdateTunnelProvider(existing); err != nil {
+	update := s.db.UpdateTunnelProvider
+	if accountField != "" {
+		update = s.db.UpdateTunnelProviderUnused
+	}
+	if err := update(existing); err != nil {
+		if errors.Is(err, db.ErrTunnelProviderInUse) {
+			writeAccountInUse(w, accountField)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to update tunnel provider")
 		return
 	}
@@ -277,15 +285,40 @@ func (s *Server) handleUpdateTunnelProvider(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]string{"message": "tunnel provider updated"})
 }
 
+// writeAccountInUse answers a refused account change of a tunnel access
+// that carries agent tunnels.
+func writeAccountInUse(w http.ResponseWriter, field string) {
+	writeJSON(w, http.StatusConflict, map[string]any{
+		"error": "the account of a tunnel access that carries agent tunnels cannot change: those tunnels live in the old account. Switch the agents off tunnel mode first, or add a second tunnel access for the other account",
+		"code":  "tunnel_provider_account_in_use",
+		"field": field,
+	})
+}
+
 // changedAccountField returns the first of info's account fields whose value
 // differs between the stored and the next config, "" when none does.
-// Surrounding blanks do not count as a change.
+// Surrounding blanks and letter case do not count as a change (account IDs
+// are hex, compared case-insensitively by the provider too). A field the next
+// config leaves out or empty is not a change either: the config check that
+// follows refuses it as missing.
 func changedAccountField(info tunnel.Info, stored, next json.RawMessage) string {
 	var a, b map[string]any
 	_ = json.Unmarshal(stored, &a)
 	_ = json.Unmarshal(next, &b)
 	for _, key := range info.AccountFields {
-		if strings.TrimSpace(fmt.Sprint(a[key])) != strings.TrimSpace(fmt.Sprint(b[key])) {
+		nv, ok := b[key]
+		if !ok || nv == nil {
+			continue
+		}
+		nextVal := strings.TrimSpace(fmt.Sprint(nv))
+		if nextVal == "" {
+			continue
+		}
+		storedVal := ""
+		if sv, ok := a[key]; ok && sv != nil {
+			storedVal = strings.TrimSpace(fmt.Sprint(sv))
+		}
+		if !strings.EqualFold(storedVal, nextVal) {
 			return key
 		}
 	}

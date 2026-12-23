@@ -313,6 +313,23 @@ func TestTunnelProviderAccountChangeInUse(t *testing.T) {
 		t.Fatalf("token not replaced: %s", stored.Config)
 	}
 
+	// The same account in upper case is the same account.
+	w = doRequest(t, h, http.MethodPut, "/api/v1/tunnel-providers/"+c.ID, map[string]any{
+		"config": map[string]string{"account_id": strings.ToUpper(tunnelTestAccount), "api_token": ""},
+	}, cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("account in other case: %d %s", w.Code, w.Body.String())
+	}
+
+	// A config without the account is a missing field (400), not an account
+	// change (409).
+	w = doRequest(t, h, http.MethodPut, "/api/v1/tunnel-providers/"+c.ID, map[string]any{
+		"config": map[string]string{"api_token": "rotated-again"},
+	}, cookie)
+	if w.Code != http.StatusBadRequest || strings.Contains(w.Body.String(), "tunnel_provider_account_in_use") {
+		t.Fatalf("account left out: %d %s", w.Code, w.Body.String())
+	}
+
 	// Without tunnels the account may change.
 	if err := database.DeleteAgentTunnel("a1"); err != nil {
 		t.Fatal(err)
