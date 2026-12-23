@@ -1892,6 +1892,7 @@
     "driftedBody": "Someone edited this on {{agent}} outside NurProxy. NurProxy pushes nothing to this route until you decide.",
     "driftDiff": "Change on the host",
     "driftChecksumOnly": "{{agent}} reported a different checksum but has not sent the changed content, so there is nothing to keep yet. You can put version {{n}} back now.",
+    "driftChecksumOnlyHostOnly": "{{agent}} reported a different checksum but has not sent the changed content yet. Once the host sends it, you can keep it.",
     "acceptFailed": "Couldn’t keep the host change.",
     "rejectFailed": "Couldn’t overwrite the host change.",
     "bulkBannerTitle": "{{count}} configs changed on the host",

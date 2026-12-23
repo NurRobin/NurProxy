@@ -1892,6 +1892,7 @@
     "driftedBody": "Jemand hat das auf {{agent}} außerhalb von NurProxy bearbeitet. NurProxy überträgt nichts an diese Route, bis du entscheidest.",
     "driftDiff": "Änderung auf dem Host",
     "driftChecksumOnly": "{{agent}} meldet eine andere Prüfsumme, hat den geänderten Inhalt aber noch nicht geschickt. Es gibt also noch nichts zu übernehmen. Du kannst jetzt Version {{n}} zurückspielen.",
+    "driftChecksumOnlyHostOnly": "{{agent}} meldet eine andere Prüfsumme, hat den geänderten Inhalt aber noch nicht geschickt. Sobald der Host den Inhalt schickt, kannst du ihn übernehmen.",
     "acceptFailed": "Host-Änderung konnte nicht übernommen werden.",
     "rejectFailed": "Host-Änderung konnte nicht überschrieben werden.",
     "bulkBannerTitle": "{{count}} Konfigurationen auf dem Host geändert",

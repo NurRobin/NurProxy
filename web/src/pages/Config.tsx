@@ -994,7 +994,7 @@ function ArtifactDetail({
               />
             </div>
           ) : (
-            <Callout tone="neutral">{t('config.driftChecksumOnly', { agent: agentName, n: artifact.live_version })}</Callout>
+            <Callout tone="neutral">{hostOnly ? t('config.driftChecksumOnlyHostOnly', { agent: agentName }) : t('config.driftChecksumOnly', { agent: agentName, n: artifact.live_version })}</Callout>
           )}
           <div className="flex flex-wrap justify-end gap-3">
             {!hostOnly && <Button variant="danger-ghost" onClick={askOverwrite}>{t('config.overwriteHostChange')}</Button>}
