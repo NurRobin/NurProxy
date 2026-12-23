@@ -16,15 +16,16 @@ const Default = "default"
 
 var nameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
 
-// reserved are names that pass nameRe but must never name an instance:
-//   - "helper" would map an instance path onto the default instance's: the
-//     named helper socket NAME.sock shares its directory with the default
-//     helper.sock.
-//   - "locks" would make the instance's user and group nurproxy-locks, the
-//     group every agent unit gets as a supplementary group for the config dir
-//     lock dir (install.AgentLockGroup). Every agent could then write that
-//     instance's helper-staging and include dirs and open its helper socket.
-var reserved = map[string]bool{"helper": true, "locks": true}
+// reserved are names that pass nameRe but would collide with something the
+// host already has, mapped to why they are refused.
+var reserved = map[string]string{
+	// The named helper socket NAME.sock shares its directory with the
+	// default instance's helper.sock.
+	"helper": "its paths would collide with the default instance's",
+	// The instance user and group are nurproxy-NAME, and nurproxy-locks is
+	// the group that owns the lock directory every agent on the host shares.
+	"locks": "its user and group would be the shared lock group nurproxy-locks",
+}
 
 // Validate accepts "" and Default, and otherwise 1 to 32 lowercase letters,
 // digits and inner dashes, so a name is safe in paths, unit names and
@@ -33,8 +34,8 @@ func Validate(name string) error {
 	if IsDefault(name) {
 		return nil
 	}
-	if reserved[name] {
-		return fmt.Errorf("instance name %q is reserved (its paths or its group would collide with those of the default instance or of every agent)", name)
+	if why, ok := reserved[name]; ok {
+		return fmt.Errorf("instance name %q is reserved (%s)", name, why)
 	}
 	if nameRe.MatchString(name) {
 		return nil
