@@ -118,11 +118,19 @@ func (p *Process) Start(ctx context.Context) error {
 // Caddy gets the agent's environment minus the proxy variables: --proxy is for
 // the agent's own outbound calls, but Caddy's reverse_proxy transport reads
 // HTTP(S)_PROXY too and would send every visitor request for a backend
-// through the outbound proxy instead of straight to it.
+// through the outbound proxy instead of straight to it. This also applies to
+// Caddy's own ACME client (self-ACME hosts), which therefore connects directly;
+// a log line names the removed variables so a failing self-ACME issuance on an
+// egress-restricted host points at the cause.
 func caddyCommand(ctx context.Context, caddyPath string, config []byte) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, caddyPath, "run", "--config", "-", "--adapter", "")
 	cmd.Stdin = bytes.NewReader(config)
-	cmd.Env = proxyenv.Strip(os.Environ())
+	environ := os.Environ()
+	if names := proxyenv.Present(environ); len(names) > 0 {
+		log.Printf("Caddy runs without the proxy variables %s: backend traffic and Caddy's own ACME requests connect directly",
+			strings.Join(names, ", "))
+	}
+	cmd.Env = proxyenv.Strip(environ)
 	return cmd
 }
 

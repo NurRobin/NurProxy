@@ -206,3 +206,34 @@ func TestUninstallServicePurgesEnvFileWithoutPackage(t *testing.T) {
 		t.Errorf("packaged install: EnvFile = %q, want it left to the package", got)
 	}
 }
+
+// TestInstalledUnitPathFollowsSystemdPrecedence guards that setup checks the
+// unit systemd actually loads: one in /etc/systemd/system shadows the packaged
+// unit, so a proxy check against the packaged one would pass while the running
+// unit never reads agent.env.
+func TestInstalledUnitPathFollowsSystemdPrecedence(t *testing.T) {
+	if unitSearchPaths[0] != "/etc/systemd/system/nurproxy-agent.service" {
+		t.Fatalf("unitSearchPaths starts with %s, want the /etc/systemd/system unit", unitSearchPaths[0])
+	}
+	dir := t.TempDir()
+	etc := filepath.Join(dir, "etc.service")
+	pkg := filepath.Join(dir, "pkg.service")
+	paths := []string{etc, pkg}
+	if got := firstExisting(paths); got != "" {
+		t.Errorf("firstExisting with no files = %q, want empty", got)
+	}
+	for _, p := range []string{pkg, etc} {
+		if err := os.WriteFile(p, []byte("[Service]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := firstExisting(paths); got != etc {
+		t.Errorf("firstExisting = %q, want the shadowing unit %q", got, etc)
+	}
+	if err := os.Remove(etc); err != nil {
+		t.Fatal(err)
+	}
+	if got := firstExisting(paths); got != pkg {
+		t.Errorf("firstExisting = %q, want the packaged unit %q", got, pkg)
+	}
+}

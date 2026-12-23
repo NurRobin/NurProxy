@@ -240,3 +240,40 @@ func TestRenderEnvWithProxy(t *testing.T) {
 		t.Errorf("RenderEnv = %q, want %q", got, want)
 	}
 }
+
+// TestCheckEnvExposure guards that a credentialed --proxy is only accepted
+// where it lands in a root-only file: systemd's 0640 EnvironmentFile. OpenRC,
+// rc.d and launchd write the environment into world-readable files.
+func TestCheckEnvExposure(t *testing.T) {
+	withCreds, err := ProxyEnv("http://user:pw@proxy.example.com:3128")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := ProxyEnv("http://proxy.example.com:3128")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		manager string
+		env     map[string]string
+		wantErr bool
+	}{
+		{"systemd", withCreds, false},
+		{"none", withCreds, false},
+		{"openrc", withCreds, true},
+		{"rc.d", withCreds, true},
+		{"launchd", withCreds, true},
+		{"openrc", plain, false},
+		{"rc.d", plain, false},
+		{"launchd", plain, false},
+		{"openrc", map[string]string{"NP_PORT": "8080"}, false},
+	} {
+		err := checkEnvExposure(tc.manager, Service{Name: "x", Env: tc.env})
+		if (err != nil) != tc.wantErr {
+			t.Errorf("checkEnvExposure(%s, %v) = %v, wantErr %v", tc.manager, tc.env, err, tc.wantErr)
+		}
+		if err != nil && strings.Contains(err.Error(), "pw") {
+			t.Errorf("error leaks the password: %v", err)
+		}
+	}
+}

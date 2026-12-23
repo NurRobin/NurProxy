@@ -180,11 +180,25 @@ var packagedUnitPaths = []string{
 	"/lib/systemd/system/nurproxy-agent.service",
 }
 
-// installedUnitPath returns the path of an existing nurproxy-agent service unit
-// (from the .deb/.rpm, or written by an earlier install/setup), or "" when there
-// is none, so setup can configure it instead of writing one.
+// unitSearchPaths are the agent unit locations in systemd's precedence order:
+// a unit in /etc/systemd/system (from `nurproxy-agent install` or setup)
+// shadows the packaged one, so it is the one that runs.
+var unitSearchPaths = []string{
+	"/etc/systemd/system/nurproxy-agent.service",
+	packagedUnitPaths[0],
+	packagedUnitPaths[1],
+}
+
+// installedUnitPath returns the path of the nurproxy-agent service unit systemd
+// loads (from the .deb/.rpm, or written by an earlier install/setup), or ""
+// when there is none, so setup can configure it instead of writing one.
 func installedUnitPath() string {
-	for _, p := range []string{packagedUnitPaths[0], packagedUnitPaths[1], "/etc/systemd/system/nurproxy-agent.service"} {
+	return firstExisting(unitSearchPaths)
+}
+
+// firstExisting returns the first of paths that exists, or "".
+func firstExisting(paths []string) string {
+	for _, p := range paths {
 		if _, err := os.Stat(p); err == nil {
 			return p
 		}

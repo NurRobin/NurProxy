@@ -48,3 +48,13 @@ func TestDirectClientIgnoresProxy(t *testing.T) {
 	}
 
 }
+
+func TestPresent(t *testing.T) {
+	in := []string{"PATH=/usr/bin", "https_proxy=http://u:pw@proxy.example.test:3128", "NO_PROXY=localhost", "NP_PROXY_MODE=builtin"}
+	if got, want := Present(in), []string{"https_proxy", "NO_PROXY"}; !slices.Equal(got, want) {
+		t.Errorf("Present = %v, want %v", got, want)
+	}
+	if got := Present([]string{"PATH=/usr/bin"}); got != nil {
+		t.Errorf("Present without proxy vars = %v, want nil", got)
+	}
+}

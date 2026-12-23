@@ -44,6 +44,20 @@ func Strip(environ []string) []string {
 	return out
 }
 
+// Present returns the names of the proxy variables set in environ, in order,
+// for a log line saying what Strip removed. Values are left out on purpose:
+// a proxy URL may carry a password.
+func Present(environ []string) []string {
+	var names []string
+	for _, kv := range environ {
+		name, _, _ := strings.Cut(kv, "=")
+		if IsProxyVar(name) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 // DirectClient returns an HTTP client that never uses a proxy, whatever the
 // environment says. Use it where going through a proxy gives a wrong answer
 // rather than just a slower one, such as public IP detection.
