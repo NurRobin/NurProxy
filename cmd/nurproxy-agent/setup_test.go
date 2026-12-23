@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -309,7 +310,9 @@ type instanceHost struct {
 	owners   fakeOwners
 	calls    []string
 	testErr  error
-	busy     map[int]bool
+	// restartErr fails systemctl try-restart.
+	restartErr error
+	busy       map[int]bool
 }
 
 const testNginxConf = "user www-data;\nevents {\n    worker_connections 768;\n}\n\nhttp {\n    include /etc/nginx/conf.d/*.conf;\n    include /etc/nginx/sites-enabled/*;\n}\n"
@@ -377,6 +380,10 @@ func (h *instanceHost) run(name string, args ...string) error {
 		h.accounts.users[args[1]] = u
 	case "nginx", "apache2ctl", "apachectl":
 		return h.testErr
+	case "systemctl":
+		if args[0] == "try-restart" {
+			return h.restartErr
+		}
 	}
 	return nil
 }
@@ -546,7 +553,7 @@ func TestInstanceSetupNeedsTemplateUnit(t *testing.T) {
 }
 
 func TestInstanceSetupRefusesDefaultName(t *testing.T) {
-	for _, name := range []string{"", "default", "helper", "Bad"} {
+	for _, name := range []string{"", "default", "helper", "locks", "Bad"} {
 		h := newInstanceHost(t)
 		if err := h.setup(name).apply(); err == nil {
 			t.Errorf("apply() with name %q succeeded", name)
@@ -689,7 +696,7 @@ func TestInstanceSetupRefusesDefaultPrimaryGroup(t *testing.T) {
 		t.Fatalf("apply() = %v, want the primary group nurproxy refused", err)
 	}
 	for _, c := range h.calls {
-		if strings.HasPrefix(c, "systemctl") {
+		if strings.HasPrefix(c, "systemctl") || strings.HasPrefix(c, "usermod") || strings.HasPrefix(c, "gpasswd") {
 			t.Errorf("setup went on to %q", c)
 		}
 	}
@@ -723,22 +730,24 @@ func TestInstanceSetupRestartsOnChangedAnswers(t *testing.T) {
 // TestInstanceSetupRestartsOnChangedGroups guards that a group change reaches
 // a running agent: a process keeps the supplementary groups it started with,
 // so an agent still in group nurproxy (or not yet in nurproxy-locks) would
-// keep that access until its next restart even with agent.env unchanged.
+// keep that access until its next restart even with agent.env and the include
+// unchanged. The restart follows the group change directly.
 func TestInstanceSetupRestartsOnChangedGroups(t *testing.T) {
 	tests := []struct {
 		name    string
 		prepare func(h *instanceHost)
+		change  string
 	}{
 		{name: "taken out of nurproxy", prepare: func(h *instanceHost) {
 			u := h.accounts.users["nurproxy-dwl"]
 			u.groups = append(u.groups, "nurproxy")
 			h.accounts.users["nurproxy-dwl"] = u
-		}},
+		}, change: "gpasswd --delete nurproxy-dwl nurproxy"},
 		{name: "added to nurproxy-locks", prepare: func(h *instanceHost) {
 			u := h.accounts.users["nurproxy-dwl"]
 			u.groups = slices.DeleteFunc(slices.Clone(u.groups), func(g string) bool { return g == "nurproxy-locks" })
 			h.accounts.users["nurproxy-dwl"] = u
-		}},
+		}, change: "usermod --append --groups nurproxy-locks nurproxy-dwl"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -753,10 +762,102 @@ func TestInstanceSetupRestartsOnChangedGroups(t *testing.T) {
 			if err := h.setup("dwl").apply(); err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Contains(h.calls, "systemctl try-restart nurproxy-agent@dwl.service") {
-				t.Errorf("second run ran %q, want a try-restart of the running agent", h.calls)
+			want := []string{tt.change, "systemctl try-restart nurproxy-agent@dwl.service",
+				"systemctl daemon-reload", "systemctl enable --now nurproxy-agent@dwl.service"}
+			if !slices.Equal(h.calls, want) {
+				t.Errorf("second run ran %q, want %q", h.calls, want)
+			}
+			if _, err := os.Lstat(h.setup("dwl").restartMarker()); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("restart marker left behind after a successful restart: %v", err)
 			}
 		})
+	}
+}
+
+// TestInstanceSetupRestartsBeforeLaterStepsFail guards that the restart after
+// a group change does not depend on the steps after it: an agent taken out of
+// group nurproxy must lose that access even when setup then stops.
+func TestInstanceSetupRestartsBeforeLaterStepsFail(t *testing.T) {
+	h := newInstanceHost(t)
+	h.accounts.groups["nurproxy"] = 900
+	if err := h.setup("dwl").apply(); err != nil {
+		t.Fatal(err)
+	}
+	u := h.accounts.users["nurproxy-dwl"]
+	u.groups = append(u.groups, "nurproxy")
+	h.accounts.users["nurproxy-dwl"] = u
+	// ensureDirs now refuses the certs directory.
+	certs := filepath.Join(h.root, "var/lib/nurproxy-agent/instances/dwl/certs")
+	if err := os.Remove(certs); err != nil {
+		t.Fatal(err)
+	}
+	h.write("var/lib/nurproxy-agent/instances/dwl/certs", "")
+	h.calls = nil
+	h.busy[8781] = true
+	err := h.setup("dwl").apply()
+	if err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("apply() = %v, want ensureDirs to fail", err)
+	}
+	want := []string{"gpasswd --delete nurproxy-dwl nurproxy", "systemctl try-restart nurproxy-agent@dwl.service"}
+	if !slices.Equal(h.calls, want) {
+		t.Errorf("ran %q, want %q", h.calls, want)
+	}
+}
+
+// TestInstanceSetupRetriesFailedRestart guards that a restart after a group
+// change that failed is not lost: the group is already gone, so only the
+// marker tells the next run that the running agent still holds it.
+func TestInstanceSetupRetriesFailedRestart(t *testing.T) {
+	h := newInstanceHost(t)
+	h.accounts.groups["nurproxy"] = 900
+	if err := h.setup("dwl").apply(); err != nil {
+		t.Fatal(err)
+	}
+	u := h.accounts.users["nurproxy-dwl"]
+	u.groups = append(u.groups, "nurproxy")
+	h.accounts.users["nurproxy-dwl"] = u
+	h.busy[8781] = true
+
+	h.calls = nil
+	h.restartErr = errors.New("exit status 1")
+	if err := h.setup("dwl").apply(); err == nil || !strings.Contains(err.Error(), "retries") {
+		t.Fatalf("apply() = %v, want the failed restart reported", err)
+	}
+	want := []string{"gpasswd --delete nurproxy-dwl nurproxy", "systemctl try-restart nurproxy-agent@dwl.service"}
+	if !slices.Equal(h.calls, want) {
+		t.Errorf("first run ran %q, want %q", h.calls, want)
+	}
+
+	h.calls = nil
+	h.restartErr = nil
+	if err := h.setup("dwl").apply(); err != nil {
+		t.Fatal(err)
+	}
+	want = []string{"systemctl try-restart nurproxy-agent@dwl.service", "systemctl daemon-reload", "systemctl enable --now nurproxy-agent@dwl.service"}
+	if !slices.Equal(h.calls, want) {
+		t.Errorf("second run ran %q, want the pending restart first: %q", h.calls, want)
+	}
+
+	h.calls = nil
+	if err := h.setup("dwl").apply(); err != nil {
+		t.Fatal(err)
+	}
+	want = []string{"systemctl daemon-reload", "systemctl enable --now nurproxy-agent@dwl.service"}
+	if !slices.Equal(h.calls, want) {
+		t.Errorf("third run ran %q, want no restart: %q", h.calls, want)
+	}
+}
+
+// TestCheckInstanceUser guards that an instance user can never be one of the
+// shared groups, whatever names instance.Validate lets through.
+func TestCheckInstanceUser(t *testing.T) {
+	for _, bad := range []string{"nurproxy-locks", "nurproxy"} {
+		if err := checkInstanceUser(bad); err == nil {
+			t.Errorf("checkInstanceUser(%q) accepted", bad)
+		}
+	}
+	if err := checkInstanceUser("nurproxy-dwl"); err != nil {
+		t.Errorf("checkInstanceUser(nurproxy-dwl) = %v", err)
 	}
 }
 

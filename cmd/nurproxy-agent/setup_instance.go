@@ -134,6 +134,10 @@ func (s *instanceSetup) apply() error {
 	if instance.IsDefault(s.Name) {
 		return fmt.Errorf("setup --instance needs a name other than %q (run setup without --instance for the default agent)", instance.Default)
 	}
+	agentUser := "nurproxy-" + s.Name
+	if err := checkInstanceUser(agentUser); err != nil {
+		return err
+	}
 	paths := instance.For(s.Name)
 	if firstExisting(s.rooted(agentTemplateUnitPaths)) == "" {
 		return fmt.Errorf("the template unit nurproxy-agent@.service is not installed (looked in %s); "+
@@ -153,8 +157,14 @@ func (s *instanceSetup) apply() error {
 		return err
 	}
 
-	agentUser := "nurproxy-" + s.Name
-	uid, gid, groupsChanged, err := s.ensureAccounts(agentUser, paths.DataDir)
+	uid, gid, err := s.ensureAccounts(agentUser, paths.DataDir)
+	// A running agent keeps the groups it started with, so a group change
+	// takes effect only through a restart. It runs here, before any later
+	// step can fail, and also when ensureAccounts failed after changing a
+	// group; a restart that fails stays pending for the next run.
+	if rerr := s.restartPending(paths.AgentUnit); rerr != nil {
+		return errors.Join(err, rerr)
+	}
 	if err != nil {
 		return err
 	}
@@ -173,10 +183,10 @@ func (s *instanceSetup) apply() error {
 	if err := s.Run("systemctl", "daemon-reload"); err != nil {
 		return err
 	}
-	// enable --now leaves a running agent alone, so a changed agent.env,
-	// include or group membership only takes effect through a restart;
-	// try-restart does nothing when the unit is not running yet.
-	if includeChanged || envChanged || groupsChanged {
+	// enable --now leaves a running agent alone, so a changed agent.env or
+	// include only takes effect through a restart; try-restart does nothing
+	// when the unit is not running yet.
+	if includeChanged || envChanged {
 		if err := s.Run("systemctl", "try-restart", paths.AgentUnit); err != nil {
 			return err
 		}
@@ -185,6 +195,55 @@ func (s *instanceSetup) apply() error {
 		return err
 	}
 	s.printf("✓ %s enabled and started. Logs: journalctl -u %s -f\n", paths.AgentUnit, paths.AgentUnit)
+	return nil
+}
+
+// checkInstanceUser refuses an instance user that would be one of the shared
+// groups: nurproxy-NAME is the instance's user and group, so it must be
+// neither the default agent's group nor the lock group.
+func checkInstanceUser(agentUser string) error {
+	if agentUser == instanceLocksGroup || agentUser == defaultAgentGroup {
+		return fmt.Errorf("the instance user %s would be the shared group %s; pick another instance name", agentUser, agentUser)
+	}
+	return nil
+}
+
+// restartMarkerDir holds the pending-restart markers. It is below /run on
+// purpose: a reboot restarts every agent with fresh groups and clears them.
+const restartMarkerDir = "/run"
+
+// restartMarker is the root-owned file that says the instance's agent still
+// has to restart because its groups changed.
+func (s *instanceSetup) restartMarker() string {
+	return s.path(filepath.Join(restartMarkerDir, "nurproxy-agent-setup.restart-"+s.Name))
+}
+
+// markRestart records that the instance's agent has to restart. It is set
+// before a group change, so a run that stops between the change and the
+// restart leaves the restart to the next run.
+func (s *instanceSetup) markRestart() error {
+	f, err := os.OpenFile(s.restartMarker(), os.O_WRONLY|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return fmt.Errorf("record the pending restart: %w", err)
+	}
+	return f.Close()
+}
+
+// restartPending restarts a running agent whose restart is still pending and
+// then clears the marker. A failed restart keeps it for the next run.
+func (s *instanceSetup) restartPending(unit string) error {
+	if _, err := os.Lstat(s.restartMarker()); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := s.Run("systemctl", "try-restart", unit); err != nil {
+		return fmt.Errorf("restarting %s after its groups changed: %w (the next setup run retries it)", unit, err)
+	}
+	if err := os.Remove(s.restartMarker()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	s.printf("• restarted %s so its group change takes effect\n", unit)
 	return nil
 }
 
@@ -332,81 +391,98 @@ func (s *instanceSetup) takenAPIPorts() map[int]string {
 // ensureAccounts creates the groups nurproxy-locks and nurproxy-NAME and the
 // system user nurproxy-NAME (supplementary group nurproxy-locks) when they are
 // missing, takes an existing instance user out of the default agent's group
-// nurproxy, and returns the user's uid and its group's gid. groupsChanged
-// reports that an existing user's supplementary groups changed: a running
-// agent keeps the groups it started with until it restarts.
-func (s *instanceSetup) ensureAccounts(agentUser, home string) (uid, gid int, groupsChanged bool, err error) {
+// nurproxy, and returns the user's uid and its group's gid. Before it changes
+// an existing user's groups it marks the agent for a restart.
+func (s *instanceSetup) ensureAccounts(agentUser, home string) (uid, gid int, err error) {
 	for _, group := range []string{instanceLocksGroup, agentUser} {
 		_, ok, err := s.Accounts.Group(group)
 		if err != nil {
-			return 0, 0, false, err
+			return 0, 0, err
 		}
 		if !ok {
 			if err := s.Run("groupadd", "--system", group); err != nil {
-				return 0, 0, false, err
+				return 0, 0, err
 			}
 		}
 	}
 	gid, ok, err := s.Accounts.Group(agentUser)
 	if err != nil || !ok {
-		return 0, 0, false, fmt.Errorf("group %s is missing after groupadd: %v", agentUser, err)
+		return 0, 0, fmt.Errorf("group %s is missing after groupadd: %v", agentUser, err)
 	}
-	if _, _, ok, err := s.Accounts.User(agentUser); err != nil {
-		return 0, 0, false, err
+	if _, primary, ok, err := s.Accounts.User(agentUser); err != nil {
+		return 0, 0, err
 	} else if !ok {
 		if err := s.Run("useradd", "--system", "--gid", agentUser, "--groups", instanceLocksGroup,
 			"--home-dir", home, "--no-create-home", "--shell", s.Nologin, agentUser); err != nil {
-			return 0, 0, false, err
+			return 0, 0, err
 		}
+	} else if err := s.checkPrimaryGroup(agentUser, primary); err != nil {
+		// Refused before any of the user's groups change.
+		return 0, 0, err
 	} else if member, err := s.Accounts.InGroup(agentUser, instanceLocksGroup); err != nil {
-		return 0, 0, false, err
+		return 0, 0, err
 	} else if !member {
-		if err := s.Run("usermod", "--append", "--groups", instanceLocksGroup, agentUser); err != nil {
-			return 0, 0, false, err
+		if err := s.markRestart(); err != nil {
+			return 0, 0, err
 		}
-		groupsChanged = true
+		if err := s.Run("usermod", "--append", "--groups", instanceLocksGroup, agentUser); err != nil {
+			return 0, 0, err
+		}
 	}
 	uid, primary, ok, err := s.Accounts.User(agentUser)
 	if err != nil || !ok {
-		return 0, 0, false, fmt.Errorf("user %s is missing after useradd: %v", agentUser, err)
+		return 0, 0, fmt.Errorf("user %s is missing after useradd: %v", agentUser, err)
 	}
 	if uid == s.RootUID {
-		return 0, 0, false, fmt.Errorf("user %s is root; refusing to run an instance as root", agentUser)
+		return 0, 0, fmt.Errorf("user %s is root; refusing to run an instance as root", agentUser)
 	}
-	left, err := s.leaveDefaultGroup(agentUser, primary)
-	if err != nil {
-		return 0, 0, false, err
+	if err := s.leaveDefaultGroup(agentUser, primary); err != nil {
+		return 0, 0, err
 	}
-	return uid, gid, groupsChanged || left, nil
+	return uid, gid, nil
 }
 
 // leaveDefaultGroup makes sure the instance user is not in the default
 // agent's group: a supplementary membership is removed, a primary one refuses
 // the setup, because changing a user's primary group is not setup's call.
-// removed reports that gpasswd took the user out.
-func (s *instanceSetup) leaveDefaultGroup(agentUser string, primary int) (removed bool, err error) {
-	defaultGID, ok, err := s.Accounts.Group(defaultAgentGroup)
-	if err != nil || !ok {
-		return false, err
+func (s *instanceSetup) leaveDefaultGroup(agentUser string, primary int) error {
+	if err := s.checkPrimaryGroup(agentUser, primary); err != nil {
+		return err
 	}
-	if primary == defaultGID {
-		return false, fmt.Errorf("user %s has %s as its primary group, which opens the default agent's files; "+
-			"change it to %s (usermod --gid %s %s) and run setup again", agentUser, defaultAgentGroup, agentUser, agentUser, agentUser)
+	if _, ok, err := s.Accounts.Group(defaultAgentGroup); err != nil || !ok {
+		return err
 	}
 	member, err := s.Accounts.InGroup(agentUser, defaultAgentGroup)
 	if err != nil || !member {
-		return false, err
+		return err
+	}
+	if err := s.markRestart(); err != nil {
+		return err
 	}
 	if err := s.Run("gpasswd", "--delete", agentUser, defaultAgentGroup); err != nil {
-		return false, err
+		return err
 	}
 	if member, err := s.Accounts.InGroup(agentUser, defaultAgentGroup); err != nil {
-		return true, err
+		return err
 	} else if member {
-		return true, fmt.Errorf("user %s is still in group %s after gpasswd; remove it by hand", agentUser, defaultAgentGroup)
+		return fmt.Errorf("user %s is still in group %s after gpasswd; remove it by hand", agentUser, defaultAgentGroup)
 	}
 	s.printf("• removed %s from group %s\n", agentUser, defaultAgentGroup)
-	return true, nil
+	return nil
+}
+
+// checkPrimaryGroup refuses an instance user whose primary group is the
+// default agent's group.
+func (s *instanceSetup) checkPrimaryGroup(agentUser string, primary int) error {
+	defaultGID, ok, err := s.Accounts.Group(defaultAgentGroup)
+	if err != nil || !ok {
+		return err
+	}
+	if primary == defaultGID {
+		return fmt.Errorf("user %s has %s as its primary group, which opens the default agent's files; "+
+			"change it to %s (usermod --gid %s %s) and run setup again", agentUser, defaultAgentGroup, agentUser, agentUser, agentUser)
+	}
+	return nil
 }
 
 // setupDir is one directory setup --instance owns.
