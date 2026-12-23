@@ -33,7 +33,8 @@
 #   --component <c>   deprecated alias for the positional component
 #   -h, --help        show this help
 #
-# Env overrides: REPO, VERSION, CHANNEL, INSTALL_DIR.
+# Env overrides: REPO, VERSION, CHANNEL, INSTALL_DIR. Behind a proxy set
+# HTTPS_PROXY; curl uses it for every download.
 
 set -eu
 
@@ -117,50 +118,78 @@ case "$(uname -m)" in
   *) err "unsupported architecture: $(uname -m)" ;;
 esac
 
-# --- resolve release -------------------------------------------------------
-if [ "$CHANNEL" = "nightly" ]; then
-  # The releases list is newest first; nightly tags carry "-nightly.".
-  info "looking up the newest nightly of ${REPO}"
-  VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=50" \
-    | grep -o '"tag_name": *"[^"]*-nightly\.[^"]*"' \
-    | head -n1 \
-    | sed -E 's/.*"([^"]*)"$/\1/')" || true
-  [ -n "$VERSION" ] || err "no nightly release found for ${REPO}"
-fi
-if [ "$VERSION" = "latest" ]; then
-  api="https://api.github.com/repos/${REPO}/releases/latest"
-else
-  api="https://api.github.com/repos/${REPO}/releases/tags/${VERSION}"
-fi
-info "fetching release metadata (${VERSION}) for ${REPO}"
-release_json="$(curl -fsSL "$api")" || err "could not fetch release metadata"
-
-# sudo for writing INSTALL_DIR if we can't ourselves.
-SUDO=""
-if [ ! -w "$INSTALL_DIR" ] && [ ! -w "$(dirname "$INSTALL_DIR")" ]; then
-  if command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else err "cannot write to ${INSTALL_DIR} and sudo not found"; fi
-fi
-$SUDO mkdir -p "$INSTALL_DIR"
-
-# sudo for the (root-only) service install step.
-RUNROOT=""
-if [ "$(id -u)" -ne 0 ]; then
-  if command -v sudo >/dev/null 2>&1; then RUNROOT="sudo"; fi
-fi
-
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+
+# fetch <url> <outfile> [curl-options] — runs curl and, when it fails, says
+# why in plain words (DNS, connection, timeout, TLS, HTTP status) and exits.
+# On success FETCH_REDIRECT holds the Location of an unfollowed redirect.
+fetch() {
+  f_url="$1"; f_out="$2"; shift 2
+  f_rc=0
+  f_meta="$(curl -fs --connect-timeout 30 -w '%{http_code} %{redirect_url}' -o "$f_out" "$@" "$f_url")" || f_rc=$?
+  f_code="${f_meta%% *}"
+  FETCH_REDIRECT=""
+  case "$f_meta" in *" "*) FETCH_REDIRECT="${f_meta#* }" ;; esac
+  [ "$f_rc" -eq 0 ] && return 0
+  f_host="${f_url#*://}"; f_host="${f_host%%/*}"
+  case "$f_rc" in
+    5)  f_why="could not resolve the proxy host (curl exit 5)" ;;
+    6)  f_why="could not resolve ${f_host}: DNS lookup failed (curl exit 6)" ;;
+    7)  f_why="could not connect to ${f_host}: connection refused or no route (curl exit 7)" ;;
+    28) f_why="timed out talking to ${f_host} (curl exit 28)" ;;
+    35|51|58|60) f_why="TLS handshake or certificate check with ${f_host} failed (curl exit ${f_rc}); a TLS-intercepting proxy or missing CA certificates?" ;;
+    22) f_why="${f_url} answered HTTP ${f_code}"
+        if [ "$f_code" = "404" ]; then
+          f_why="${f_why} (not found: wrong --version or --repo, or no asset for this platform?)"
+        fi ;;
+    *)  f_why="request to ${f_url} failed (curl exit ${f_rc})" ;;
+  esac
+  echo "error: ${f_why}" >&2
+  if [ -n "${HTTPS_PROXY:-}${https_proxy:-}" ]; then
+    echo "hint: HTTPS_PROXY is set; check that the proxy is reachable and allows ${f_host}" >&2
+  else
+    echo "hint: behind a proxy? set HTTPS_PROXY=http://<proxy>:<port> (curl honours it) and run again" >&2
+  fi
+  exit 1
+}
+
+# resolve_release — sets TAG (the git tag, e.g. v0.8.0) and REL_VERSION (the
+# version inside asset names, e.g. 0.8.0) without the GitHub REST API, which
+# has a low anonymous rate limit and is blocked on some networks.
+resolve_release() {
+  if [ "$CHANNEL" = "nightly" ]; then
+    # Nightly still looks its tag up through api.github.com: plain github.com
+    # has no "newest pre-release" redirect. The downloads below do not use
+    # the API. Kept until there is a decision on how nightly should resolve.
+    info "looking up the newest nightly of ${REPO}"
+    fetch "https://api.github.com/repos/${REPO}/releases?per_page=50" "${tmp}/releases.json" -L
+    # The releases list is newest first; nightly tags carry "-nightly.".
+    VERSION="$(grep -o '"tag_name": *"[^"]*-nightly\.[^"]*"' "${tmp}/releases.json" \
+      | head -n1 \
+      | sed -E 's/.*"([^"]*)"$/\1/')" || true
+    [ -n "$VERSION" ] || err "no nightly release found for ${REPO}"
+  fi
+  if [ "$VERSION" = "latest" ]; then
+    info "looking up the latest release of ${REPO}"
+    # github.com answers /releases/latest with a redirect to /releases/tag/<tag>.
+    fetch "https://github.com/${REPO}/releases/latest" /dev/null -I
+    case "$FETCH_REDIRECT" in
+      */releases/tag/?*) TAG="${FETCH_REDIRECT##*/releases/tag/}" ;;
+      *) err "could not determine the latest release of ${REPO} (no release published yet?)" ;;
+    esac
+    case "$TAG" in */*|*"?"*|*" "*) err "unexpected latest-release redirect: ${FETCH_REDIRECT}" ;; esac
+  else
+    TAG="v${VERSION#v}"
+  fi
+  REL_VERSION="${TAG#v}"
+  RELEASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+}
 
 # fetch_checksums — downloads the release's checksums.txt into $tmp (once).
 fetch_checksums() {
   [ -f "${tmp}/checksums.txt" ] && return 0
-  sums_url="$(printf '%s' "$release_json" \
-    | grep -o '"browser_download_url": *"[^"]*"' \
-    | sed -E 's/.*"(https[^"]*)".*/\1/' \
-    | grep -E '/checksums\.txt$' \
-    | head -n1)"
-  [ -n "$sums_url" ] || err "release ${VERSION} publishes no checksums.txt — cannot verify downloads"
-  curl -fsSL "$sums_url" -o "${tmp}/checksums.txt" || err "could not download checksums.txt"
+  fetch "${RELEASE_URL}/checksums.txt" "${tmp}/checksums.txt" -L
 }
 
 # verify_checksum <asset-filename> — checks the downloaded asset in $tmp against
@@ -180,18 +209,13 @@ verify_checksum() {
 }
 
 # install_binary <comp-asset-name> — downloads, verifies, and installs that binary.
+# Asset names follow the goreleaser archive template: <comp>_<version>_<os>_<arch>.
 install_binary() {
   comp="$1"
-  url="$(printf '%s' "$release_json" \
-    | grep -o '"browser_download_url": *"[^"]*"' \
-    | sed -E 's/.*"(https[^"]*)".*/\1/' \
-    | grep -E "/${comp}_[^/]*_${os}_${arch}\.tar\.gz$" \
-    | head -n1)"
-  [ -n "$url" ] || err "no ${comp} asset for ${os}/${arch} in release ${VERSION}"
-  asset="${url##*/}"
+  asset="${comp}_${REL_VERSION}_${os}_${arch}.tar.gz"
 
-  info "downloading ${comp} (${os}/${arch})"
-  curl -fsSL "$url" -o "${tmp}/${asset}" || err "download failed: $url"
+  info "downloading ${comp} ${TAG} (${os}/${arch})"
+  fetch "${RELEASE_URL}/${asset}" "${tmp}/${asset}" -L
   verify_checksum "$asset"
   tar -xzf "${tmp}/${asset}" -C "$tmp" "$comp" || err "could not extract ${comp}"
 
@@ -211,6 +235,21 @@ run_service_install() {
   IFS="$oldifs"
   $RUNROOT "$bin" install "$@"
 }
+
+resolve_release
+
+# sudo for writing INSTALL_DIR if we can't ourselves.
+SUDO=""
+if [ ! -w "$INSTALL_DIR" ] && [ ! -w "$(dirname "$INSTALL_DIR")" ]; then
+  if command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else err "cannot write to ${INSTALL_DIR} and sudo not found"; fi
+fi
+$SUDO mkdir -p "$INSTALL_DIR"
+
+# sudo for the (root-only) service install step.
+RUNROOT=""
+if [ "$(id -u)" -ne 0 ]; then
+  if command -v sudo >/dev/null 2>&1; then RUNROOT="sudo"; fi
+fi
 
 case "$COMPONENT" in
   orchestrator)
