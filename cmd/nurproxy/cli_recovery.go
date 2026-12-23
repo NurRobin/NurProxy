@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -16,6 +18,24 @@ import (
 )
 
 // --- config --------------------------------------------------------------
+
+// configChangeError is the message for a failed rollback or overwrite. The API
+// refuses both with 409 "no_domain" for a config that belongs to no domain,
+// because NurProxy never pushes such a file to the host; say what to do
+// instead of printing the bare API answer.
+func configChangeError(cmd, id string, err error) string {
+	var se *apiStatusError
+	if errors.As(err, &se) && se.Status == http.StatusConflict {
+		var body struct {
+			Reason string `json:"reason"`
+		}
+		if json.Unmarshal(se.Body, &body) == nil && body.Reason == "no_domain" {
+			return fmt.Sprintf("%s: %s belongs to no domain, so NurProxy cannot change it on the host. "+
+				"Edit the file on the host instead; nurproxy config accept %s then keeps the host's version", cmd, id, id)
+		}
+	}
+	return err.Error()
+}
 
 // The config commands reach the stored proxy configs (artifacts) from the
 // host when the dashboard is unavailable: list them, read a version, roll
@@ -132,7 +152,7 @@ func cmdConfig(args []string) {
 		art := resolveArtifact(c, pos[0])
 		raw, err := c.do(http.MethodPost, "/api/v1/artifacts/"+url.PathEscape(art.ID)+"/rollback", map[string]int{"version": version})
 		if err != nil {
-			fatalf("%v", err)
+			fatalf("%s", configChangeError("config rollback", art.ID, err))
 		}
 		msg := fmt.Sprintf("%s: version %d restored as version %s; pushing to the agent", art.ID, version, gjson(raw, "version"))
 		if art.DomainID != nil {
@@ -160,7 +180,7 @@ func cmdConfig(args []string) {
 		}
 		raw, err := c.do(http.MethodPost, "/api/v1/artifacts/"+url.PathEscape(art.ID)+"/reject", nil)
 		if err != nil {
-			fatalf("%v", err)
+			fatalf("%s", configChangeError("config overwrite", art.ID, err))
 		}
 		c.emit(raw, fmt.Sprintf("%s: host change overwritten with version %d; pushing to the agent", art.ID, art.LiveVersion))
 

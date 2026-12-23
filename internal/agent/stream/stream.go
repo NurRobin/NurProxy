@@ -831,6 +831,13 @@ func (c *Client) applyManagedIntentsRev(ctx context.Context, envelope helperprot
 	if c.health != nil {
 		c.health.SetError("")
 	}
+	if c.recovery != nil {
+		// No inspection here: the helper's certificate directory is root-only
+		// and the coordinator holds no desired state for managed files, so an
+		// inspection would fail or take every managed vhost for an orphan.
+		c.recovery.ApplySucceeded()
+		c.syncRecoveryHealth()
+	}
 	c.sendManagedAck(ctx, envelope.IntentSet, "", receipt.Envelope.Payload.ManagedArtifacts, rev)
 }
 
@@ -1552,8 +1559,8 @@ func (c *Client) apply(ctx context.Context, set proxymodel.IntentSet, rev string
 	c.lastFullApply = time.Now()
 	c.applyStateMu.Unlock()
 	if clean && c.recovery != nil && !stored {
-		if err := c.recovery.ReconcileSucceeded(ctx); err != nil {
-			log.Printf("Stream: post-reconcile recovery inspection failed: %v", err)
+		if err := c.recovery.ReconcileSucceeded(ctx, reportsClean(reports)); err != nil {
+			log.Printf("Stream: post-reconcile recovery inspection failed, reported the apply's own outcome instead: %v", err)
 		}
 		c.syncRecoveryHealth()
 	}

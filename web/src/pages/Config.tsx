@@ -74,6 +74,11 @@ function isPinned(a: ConfigArtifact): boolean {
   return a.source === 'manual' && a.domain_id != null;
 }
 
+/** isNoDomain: the API refused a change because the file belongs to no domain. */
+function isNoDomain(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 409 && (err.data as { reason?: string } | undefined)?.reason === 'no_domain';
+}
+
 function sourceLabelKey(a: ConfigArtifact): string {
   return isPinned(a) ? 'config.source.pinned' : `config.source.${a.source}`;
 }
@@ -656,6 +661,10 @@ function ArtifactDetail({
   // §6 mask: toggle between the structured Form view and the Raw text. Only
   // nginx has a structured view; the toggle is hidden for other backends.
   const hasForm = artifact.backend === 'nginx';
+  // A file without a domain is never pushed to the host: NurProxy can only
+  // keep what the host runs, so edit, overwrite and restore are not offered
+  // (the API refuses them with 409 "no_domain").
+  const hostOnly = artifact.domain_id == null;
   const [view, setView] = useState<'form' | 'raw'>('raw');
   const [mask, setMask] = useState<ArtifactMask | null>(null);
   const [maskLoading, setMaskLoading] = useState(false);
@@ -719,7 +728,7 @@ function ArtifactDetail({
   // Declared after the reset above, so a link that asks for the editor wins.
   useEffect(() => {
     if (!startInEditor) return;
-    if (!artifact.drifted) startEditing();
+    if (!artifact.drifted && !hostOnly) startEditing();
     onEditStarted?.();
     // Only when the link asks for it, not on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -776,7 +785,7 @@ function ArtifactDetail({
       // A 400 is the server's syntax check: show it at the editor, where it
       // can be fixed, not in a toast that disappears.
       if (err instanceof ApiError && err.status === 400) setSaveError(errMessage(err, t('config.saveFailed')));
-      else toast.error(errMessage(err, t('config.saveFailed')));
+      else toast.error(isNoDomain(err) ? t('config.hostOnly') : errMessage(err, t('config.saveFailed')));
     } finally {
       setBusy(false);
     }
@@ -819,7 +828,7 @@ function ArtifactDetail({
           void refreshAttention();
         } catch (err) {
           const same = err instanceof ApiError && (err.data as { reason?: string } | undefined)?.reason === 'already_current';
-          toast.error(same ? t('config.restoreSame') : errMessage(err, t('config.rollbackFailed')));
+          toast.error(same ? t('config.restoreSame') : isNoDomain(err) ? t('config.hostOnly') : errMessage(err, t('config.rollbackFailed')));
         }
       },
     });
@@ -868,7 +877,7 @@ function ArtifactDetail({
           onChanged();
           void refreshAttention();
         } catch (err) {
-          toast.error(errMessage(err, t('config.rejectFailed')));
+          toast.error(isNoDomain(err) ? t('config.hostOnly') : errMessage(err, t('config.rejectFailed')));
         }
       },
     });
@@ -947,12 +956,18 @@ function ArtifactDetail({
         </div>
       )}
 
+      {hostOnly && (
+        <div className="mt-4">
+          <Callout tone="neutral">{t('config.hostOnly')}</Callout>
+        </div>
+      )}
+
       {/* apply_failed → surface the last error prominently (§15 cross-cutting). */}
       {artifact.apply_state === 'apply_failed' && (
         <div className="mt-4">
           <Callout tone="danger" title={t('config.applyFailed')}>
             {artifact.last_error && <p className="[overflow-wrap:anywhere]">{artifact.last_error}</p>}
-            {previous && (
+            {previous && !hostOnly && (
               <div className="mt-2">
                 <Button size="sm" variant="secondary" onClick={() => askRestore(previous)}>
                   <RotateCcw className="h-3.5 w-3.5" />
@@ -979,10 +994,10 @@ function ArtifactDetail({
               />
             </div>
           ) : (
-            <Callout tone="neutral">{t('config.driftChecksumOnly', { agent: agentName, n: artifact.live_version })}</Callout>
+            <Callout tone="neutral">{hostOnly ? t('config.driftChecksumOnlyHostOnly', { agent: agentName }) : t('config.driftChecksumOnly', { agent: agentName, n: artifact.live_version })}</Callout>
           )}
           <div className="flex flex-wrap justify-end gap-3">
-            <Button variant="danger-ghost" onClick={askOverwrite}>{t('config.overwriteHostChange')}</Button>
+            {!hostOnly && <Button variant="danger-ghost" onClick={askOverwrite}>{t('config.overwriteHostChange')}</Button>}
             <Button
               onClick={askKeep}
               disabled={!onDiskCaptured}
@@ -1013,7 +1028,7 @@ function ArtifactDetail({
             ) : (
               <h3 className={eyebrow}>{t('config.content')}</h3>
             )}
-            {!editing && view === 'raw' && (
+            {!editing && view === 'raw' && !hostOnly && (
               <Button variant="secondary" size="sm" onClick={startEditing}>
                 <Pencil className="h-3.5 w-3.5" />
                 {t('config.editRaw')}
@@ -1120,7 +1135,7 @@ function ArtifactDetail({
           liveVersion={artifact.live_version}
           liveContent={artifact.content}
           agentNameById={agentNameById}
-          onRestore={askRestore}
+          onRestore={hostOnly ? undefined : askRestore}
         />
       </Modal>
 
@@ -1186,6 +1201,10 @@ function BulkReview({
   }, [open]);
 
   const chosen = drifted.filter((a) => picked.has(a.id));
+  // Only a domain's config can be overwritten: a file without a domain is never
+  // pushed to the host, so the API skips it (skipped_no_domain).
+  const overwritable = chosen.filter((a) => a.domain_id != null);
+  const hostOnlyCount = chosen.length - overwritable.length;
   const keepable = chosen.filter((a) => (a.drift_content ?? '') !== '');
   // Generated routes of a domain: keeping the host's version pins the domain.
   const pinning = keepable.filter((a) => a.source === 'generated' && a.domain_id != null);
@@ -1214,10 +1233,10 @@ function BulkReview({
     const titles = list.map((a) => labelFor(a).title);
     return titles.length <= 3 ? titles.join(', ') : t('config.bulkNamesMore', { names: titles.slice(0, 3).join(', '), count: titles.length - 3 });
   };
-  const hosts = [...new Set(chosen.map((a) => agentName(a.agent_id)))].join(', ');
+  const hosts = [...new Set(overwritable.map((a) => agentName(a.agent_id)))].join(', ');
 
   async function run(action: 'accept' | 'reject') {
-    const list = action === 'accept' ? keepable : chosen;
+    const list = action === 'accept' ? keepable : overwritable;
     if (list.length === 0) return;
     setBusy(action);
     try {
@@ -1240,18 +1259,18 @@ function BulkReview({
 
   if (step) {
     const overwrite = step === 'overwrite';
-    const list = overwrite ? chosen : keepable;
+    const list = overwrite ? overwritable : keepable;
     return (
       <Modal
         open={open}
         onClose={() => { if (!busy) setStep(null); }}
-        title={overwrite ? t('config.bulkOverwriteTitle', { count: chosen.length }) : t('config.bulkKeepTitle', { count: keepable.length })}
+        title={overwrite ? t('config.bulkOverwriteTitle', { count: overwritable.length }) : t('config.bulkKeepTitle', { count: keepable.length })}
         footer={
           <>
             <Button variant="secondary" onClick={() => setStep(null)} disabled={busy !== null}>{t('common.back')}</Button>
             {overwrite ? (
               <Button variant="danger" onClick={() => run('reject')} loading={busy === 'reject'} data-autofocus>
-                {t('config.bulkOverwriteConfirm', { count: chosen.length })}
+                {t('config.bulkOverwriteConfirm', { count: overwritable.length })}
               </Button>
             ) : (
               <Button onClick={() => run('accept')} loading={busy === 'accept'} data-autofocus>
@@ -1264,9 +1283,10 @@ function BulkReview({
         <div className="space-y-3 text-sm leading-relaxed text-fg-muted">
           <p>
             {overwrite
-              ? t('config.bulkOverwriteBody', { count: chosen.length, hosts })
+              ? t('config.bulkOverwriteBody', { count: overwritable.length, hosts })
               : t('config.bulkKeepPins', { count: pinning.length, domains: names(pinning) })}
           </p>
+          {overwrite && hostOnlyCount > 0 && <p>{t('config.bulkHostOnlySkipped', { count: hostOnlyCount })}</p>}
           <ul className="space-y-1">
             {list.map((a) => {
               const l = labelFor(a);
@@ -1294,8 +1314,14 @@ function BulkReview({
       wide
       footer={
         <>
-          <Button variant="danger-ghost" className="mr-auto" onClick={() => setStep('overwrite')} disabled={chosen.length === 0 || busy !== null}>
-            {t('config.bulkOverwrite', { count: chosen.length })}
+          <Button
+            variant="danger-ghost"
+            className="mr-auto"
+            onClick={() => setStep('overwrite')}
+            disabled={overwritable.length === 0 || busy !== null}
+            title={hostOnlyCount > 0 ? t('config.bulkHostOnlySkipped', { count: hostOnlyCount }) : undefined}
+          >
+            {t('config.bulkOverwrite', { count: overwritable.length })}
           </Button>
           <Button variant="secondary" onClick={onClose} disabled={busy !== null}>{t('common.cancel')}</Button>
           <Button
@@ -1443,7 +1469,8 @@ function VersionHistory({
   /** The config in effect; a version equal to it has nothing to restore. */
   liveContent: string;
   agentNameById: (id: string) => string;
-  onRestore: (version: ConfigArtifactVersion) => void;
+  /** Restores a version; without it (a file without a domain) no restore is offered. */
+  onRestore?: (version: ConfigArtifactVersion) => void;
 }) {
   const { t } = useTranslation();
   // Default the diff to the two most recent versions.
@@ -1508,7 +1535,7 @@ function VersionHistory({
                       {t('config.diffCompare')}
                     </button>
                   </div>
-                  {isLive ? (
+                  {!onRestore ? null : isLive ? (
                     // Holds the column so the pickers line up across rows.
                     <span aria-hidden="true" className="invisible hidden sm:inline-flex">
                       <Button variant="secondary" size="sm" tabIndex={-1}>

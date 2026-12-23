@@ -130,3 +130,85 @@ func TestAgentTunnels(t *testing.T) {
 		t.Fatalf("delete access after tunnel is gone: %v", err)
 	}
 }
+
+// TestReleaseAgentTunnel: an agent that left tunnel mode loses its row; one
+// that became a tunnel edge again keeps it, reset to pending without the
+// deleted tunnel's ID, target and token.
+func TestReleaseAgentTunnel(t *testing.T) {
+	d := testDB(t)
+	if err := d.CreateAgent(&models.Agent{ID: "a1", Name: "A", FQDN: "a.example.com", DNSMode: models.DNSModeStatic}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.CreateTunnelProvider(&models.TunnelProvider{ID: "tp1", Type: "cloudflare", Name: "CF", Config: `{}`}); err != nil {
+		t.Fatal(err)
+	}
+	full := &models.AgentTunnel{AgentID: "a1", TunnelProviderID: "tp1", ExternalID: "tid", Target: "tid.cfargotunnel.com",
+		Token: "connector-token-not-real", Status: models.AgentTunnelActive, Connections: 2}
+
+	if err := d.UpsertAgentTunnel(full); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.AssignAgentTunnel("a1", "tp1"); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := d.ReleaseAgentTunnel("a1")
+	if err != nil || !kept {
+		t.Fatalf("tunnel edge: kept = %v, err = %v", kept, err)
+	}
+	got, err := d.GetAgentTunnel("a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ExternalID != "" || got.Target != "" || got.Token != "" || got.Status != models.AgentTunnelPending ||
+		got.Connections != 0 || got.TunnelProviderID != "tp1" {
+		t.Fatalf("reset row = %+v", got)
+	}
+
+	if err := d.SetAgentDNSMode("a1", models.DNSModeStatic); err != nil {
+		t.Fatal(err)
+	}
+	if kept, err := d.ReleaseAgentTunnel("a1"); err != nil || kept {
+		t.Fatalf("left: kept = %v, err = %v", kept, err)
+	}
+	if _, err := d.GetAgentTunnel("a1"); !errors.Is(err, ErrAgentTunnelNotFound) {
+		t.Fatalf("row kept after leaving: %v", err)
+	}
+	if _, err := d.ReleaseAgentTunnel("a1"); !errors.Is(err, ErrAgentTunnelNotFound) {
+		t.Fatalf("second release: %v", err)
+	}
+}
+
+// TestUpdateTunnelProviderUnused: the conditional update refuses while an
+// agent tunnel uses the access and writes once none does.
+func TestUpdateTunnelProviderUnused(t *testing.T) {
+	d := testDB(t)
+	if err := d.CreateAgent(&models.Agent{ID: "a1", Name: "A", FQDN: "a.example.com", DNSMode: models.DNSModeStatic}); err != nil {
+		t.Fatal(err)
+	}
+	p := &models.TunnelProvider{ID: "tp1", Type: "cloudflare", Name: "CF", Config: `{"account_id":"old"}`}
+	if err := d.CreateTunnelProvider(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.AssignAgentTunnel("a1", "tp1"); err != nil {
+		t.Fatal(err)
+	}
+	p.Config = `{"account_id":"new"}`
+	if err := d.UpdateTunnelProviderUnused(p); !errors.Is(err, ErrTunnelProviderInUse) {
+		t.Fatalf("in use: %v", err)
+	}
+	if got, _ := d.GetTunnelProvider("tp1"); got.Config != `{"account_id":"old"}` {
+		t.Fatalf("config written while in use: %s", got.Config)
+	}
+	if err := d.DeleteAgentTunnel("a1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateTunnelProviderUnused(p); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := d.GetTunnelProvider("tp1"); got.Config != `{"account_id":"new"}` {
+		t.Fatalf("config = %s", got.Config)
+	}
+	if err := d.UpdateTunnelProviderUnused(&models.TunnelProvider{ID: "nope", Config: `{}`}); !errors.Is(err, ErrTunnelProviderNotFound) {
+		t.Fatalf("missing: %v", err)
+	}
+}
