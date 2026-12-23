@@ -62,7 +62,7 @@ func TestPackagedAgentUnitMatchesRenderUnit(t *testing.T) {
 		User: "nurproxy", Group: "nurproxy", DataDir: "/var/lib/nurproxy-agent/state", EnvFile: "/etc/nurproxy-agent/agent.env",
 		AfterUnits:   []string{"nurproxy-agent-helper.socket"},
 		WantsUnits:   []string{"nurproxy-agent-helper.socket"},
-		WritePaths:   []string{"/var/lib/nurproxy-agent/helper-staging"},
+		WritePaths:   []string{"/var/lib/nurproxy-agent/helper-staging", "-" + AgentLockDir},
 		Capabilities: AgentCapabilities,
 	}
 	assertPackagedUnit(t, "nurproxy-agent.service", svc)
@@ -139,5 +139,51 @@ func assertPackagedUnit(t *testing.T, file string, svc Service) {
 	}
 	if want := RenderUnit(svc); string(got) != want {
 		t.Errorf("packaged %s drifted from RenderUnit — regenerate it.\n--- packaged ---\n%s\n--- RenderUnit ---\n%s", file, got, want)
+	}
+}
+
+// The agents lock the config dir they manage in AgentLockDir; every package
+// must create it (root:nurproxy, setgid + sticky) and the postinstall must
+// create it right away, after the group exists.
+func TestAgentLockDirShipsInEveryPackage(t *testing.T) {
+	root := filepath.Join("..", "..", "..")
+	tmpfiles, err := os.ReadFile(filepath.Join(root, "deploy", "packaging", "nurproxy-agent.tmpfiles"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(tmpfiles), "\nd "+AgentLockDir+" 3770 root nurproxy -\n") {
+		t.Errorf("tmpfiles entry does not create %s as root:nurproxy 3770:\n%s", AgentLockDir, tmpfiles)
+	}
+	goreleaser, err := os.ReadFile(filepath.Join(root, ".goreleaser.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"      - src: deploy/packaging/nurproxy-agent.tmpfiles\n        strip_parent: true\n",
+		"      - src: deploy/packaging/nurproxy-agent.tmpfiles\n        dst: /usr/lib/tmpfiles.d/nurproxy-agent.conf\n",
+		`install -Dm644 "./nurproxy-agent.tmpfiles" "${pkgdir}/usr/lib/tmpfiles.d/nurproxy-agent.conf"`,
+	} {
+		if !strings.Contains(string(goreleaser), want) {
+			t.Errorf(".goreleaser.yml does not ship the tmpfiles entry: %q", want)
+		}
+	}
+	post, err := os.ReadFile(filepath.Join(root, "deploy", "packaging", "postinstall-agent.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(post)
+	group := strings.Index(script, "groupadd --system nurproxy")
+	create := strings.Index(script, "systemd-tmpfiles --create /usr/lib/tmpfiles.d/nurproxy-agent.conf")
+	if group < 0 || create < group {
+		t.Error("postinstall must create the lock dir after the nurproxy group")
+	}
+	for _, unit := range []string{"nurproxy-agent.service", "nurproxy-agent@.service"} {
+		payload, err := os.ReadFile(filepath.Join(root, "deploy", "packaging", unit))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(payload), " -"+AgentLockDir+"\n") {
+			t.Errorf("%s does not make %s writable", unit, AgentLockDir)
+		}
 	}
 }

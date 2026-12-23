@@ -60,7 +60,7 @@ func TestSystemdInstanceTemplatesUseInstancePaths(t *testing.T) {
 		"Environment=NP_INSTANCE="+name,
 		"ExecStart=/usr/bin/nurproxy-agent --instance "+name+" --data-dir "+paths.DataDir,
 		"ReadWritePaths="+paths.DataDir,
-		"ReadWritePaths=-"+paths.HelperStagingDir,
+		"ReadWritePaths=-"+paths.HelperStagingDir+" -"+AgentLockDir,
 		"After=network-online.target "+paths.HelperSocketUnit,
 		"Wants=network-online.target "+paths.HelperSocketUnit,
 		"NoNewPrivileges=true",

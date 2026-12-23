@@ -67,6 +67,13 @@ type Holder struct {
 	// instance is the agent's instance name ("" for the default instance). The
 	// permission remediation names that instance's group and sudoers file.
 	instance string
+
+	// reconfMu serializes Reconfigure calls (startup and the local API), so
+	// the config dir lock below changes hands in one place at a time.
+	reconfMu sync.Mutex
+	// dirLock is the lock on the config dir the current existing-mode backend
+	// manages; nil in built-in mode or when the host offers no lock dir.
+	dirLock *dirLock
 }
 
 // WithInstance records the agent's instance name and returns the receiver for
@@ -430,6 +437,13 @@ type ReconfigureDeps struct {
 	// CertKey is the agent-local AES-256 key the file backend uses to encrypt cert
 	// private keys at rest (paired with CertDir). Empty stores keys as plaintext.
 	CertKey []byte
+	// LockDir is where the agent takes an exclusive lock on the config dir it
+	// manages in existing mode, so two agents on one host can never manage the
+	// same dir (install.AgentLockDir in production, created by the packages'
+	// tmpfiles.d entry as root:nurproxy 3770, so only root and agent users
+	// can create or hold lock files there). Empty disables the
+	// lock; a LockDir missing on the host only logs a warning.
+	LockDir string
 	// Detection is the startup proxy-detection result. When a reconfigure request
 	// carries no ConfigDir override and the detected proxy matches the requested
 	// type, its resolved config dir fills the gap — this is what makes "empty =
@@ -495,6 +509,8 @@ func extractRunner(be Proxy) permcheck.TestRunner {
 // in-flight forwarded call either sees the old or the new backend, never a torn
 // state.
 func (h *Holder) Reconfigure(ctx context.Context, req ReconfigureRequest, deps ReconfigureDeps) ReconfigureResult {
+	h.reconfMu.Lock()
+	defer h.reconfMu.Unlock()
 	// Reconfigure requests arrive over the network (an admin op applied via the
 	// CLI, the agent's local API) and their overrides are later executed —
 	// elevated via scoped sudo when the agent is unprivileged. Gate them against
@@ -605,6 +621,27 @@ func (h *Holder) reconfigureExisting(ctx context.Context, req ReconfigureRequest
 		return ReconfigureResult{OK: false, Message: msg}
 	}
 
+	// Take the lock on the dir this backend will manage before anything on the
+	// host changes: a refusal leaves the current backend (and its lock) as is.
+	lock, lockNote, err := h.lockConfigDir(deps.LockDir, lockTarget(req.ConfigDir, be))
+	if err != nil {
+		msg := fmt.Sprintf("reconfigure rejected: this %s %v — give each agent on this host its own NP_PROXY_CONFIG_DIR", req.Type, err)
+		if !errors.Is(err, errConfigDirLocked) {
+			msg = fmt.Sprintf("reconfigure rejected: cannot take the config dir lock: %v — the agent's user needs the group nurproxy and write access to %s", err, deps.LockDir)
+		}
+		log.Printf("WARNING: %s", msg)
+		if deps.Health != nil {
+			deps.Health.SetError(msg)
+		}
+		return ReconfigureResult{OK: false, Message: msg}
+	}
+	swapped := false
+	defer func() {
+		if !swapped && lock != h.dirLock {
+			lock.release()
+		}
+	}()
+
 	probe := permcheck.Result{CanWrite: true, CanReload: true}
 	var rem *permcheck.Remediation
 	if !deps.HelperManagedApply {
@@ -628,13 +665,19 @@ func (h *Holder) reconfigureExisting(ctx context.Context, req ReconfigureRequest
 	h.current = be
 	h.mode = "existing"
 	h.mu.Unlock()
+	swapped = true
+	// The old dir (if any) is no longer managed by this agent.
+	if h.dirLock != lock {
+		h.dirLock.release()
+	}
+	h.dirLock = lock
 	// The bundled Caddy subprocess is stopped; it is no longer "running" in the
 	// built-in sense. Health is now governed by the file backend's probe.
 	if deps.Health != nil {
 		deps.Health.SetCaddyRunning(false)
 	}
 	if deps.HelperManagedApply {
-		msg := fmt.Sprintf("switched to existing %s — exact managed mutations use the verified privileged helper; shared backend directories remain read-only", req.Type)
+		msg := fmt.Sprintf("switched to existing %s — exact managed mutations use the verified privileged helper; shared backend directories remain read-only", req.Type) + lockNote
 		log.Printf("reconfigure: %s", msg)
 		if deps.Health != nil {
 			deps.Health.SetError("")
@@ -643,7 +686,7 @@ func (h *Holder) reconfigureExisting(ctx context.Context, req ReconfigureRequest
 	}
 
 	if probe.OK() {
-		msg := fmt.Sprintf("switched to existing %s — config is writable and reloadable", req.Type)
+		msg := fmt.Sprintf("switched to existing %s — config is writable and reloadable", req.Type) + lockNote
 		log.Printf("reconfigure: %s", msg)
 		if deps.Health != nil {
 			deps.Health.SetError("")
@@ -653,7 +696,7 @@ func (h *Holder) reconfigureExisting(ctx context.Context, req ReconfigureRequest
 
 	// Applied-with-warnings: the backend is live but a grant is missing. Surface the
 	// actionable health error + the exact remediation (§19), never crash.
-	msg := probe.HealthError()
+	msg := probe.HealthError() + lockNote
 	log.Printf("WARNING: reconfigure: switched to existing %s but permission probe failed: %s", req.Type, msg)
 	if deps.Health != nil {
 		deps.Health.SetError(msg)
@@ -756,6 +799,9 @@ func (h *Holder) reconfigureBuiltIn(deps ReconfigureDeps) ReconfigureResult {
 	h.current = be
 	h.mode = "built-in"
 	h.mu.Unlock()
+	// The bundled Caddy manages no host config dir: let another agent take it.
+	h.dirLock.release()
+	h.dirLock = nil
 
 	// The Holder cannot restart the Caddy subprocess; note that to the operator so
 	// they know a process restart is required for built-in to actually serve.
@@ -765,4 +811,39 @@ func (h *Holder) reconfigureBuiltIn(deps ReconfigureDeps) ReconfigureResult {
 		deps.Health.SetError(msg)
 	}
 	return ReconfigureResult{OK: true, Message: msg}
+}
+
+// lockTarget is the dir an existing-mode backend manages: for a file backend
+// the dir its managed files live in (nginx/apache "available"), which maps
+// "/etc/nginx", "" and ".../sites-available" to the same dir; otherwise the
+// requested config dir, if any.
+func lockTarget(configDir string, be Proxy) string {
+	if fb, ok := be.(fileBackend); ok {
+		if dirs := fb.ProbeDirs(); len(dirs) > 0 && dirs[0] != "" {
+			return dirs[0]
+		}
+	}
+	return configDir
+}
+
+// lockConfigDir returns the lock for dir, reusing the one this Holder already
+// holds for the same dir. A host without a lock dir yields no lock and a note
+// for the result message; any other failure, above all a lock held by another
+// agent, is an error that refuses the switch.
+func (h *Holder) lockConfigDir(lockDir, dir string) (*dirLock, string, error) {
+	if lockDir == "" || dir == "" {
+		return nil, "", nil
+	}
+	if _, key := dirLockKey(dir); h.dirLock != nil && h.dirLock.key == key {
+		return h.dirLock, "", nil
+	}
+	lock, err := acquireDirLock(lockDir, dir)
+	if errors.Is(err, errDirLockUnavailable) {
+		log.Printf("WARNING: reconfigure: %v — cannot guard %s against a second agent on this host", err, dir)
+		return nil, fmt.Sprintf(" (warning: %v, so a second agent on the same config dir is not detected)", err), nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	return lock, "", nil
 }

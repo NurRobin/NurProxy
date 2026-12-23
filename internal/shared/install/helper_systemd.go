@@ -62,6 +62,11 @@ func RenderRootHelperTemplateSocket() string {
 	return renderRootHelperSocket(templateRootHelperUnitNames)
 }
 
+// AgentLockDir is the tmpfiles.d lock dir (deploy/packaging/nurproxy-agent.tmpfiles)
+// where agents lock the proxy config dir they manage. The packaged agent units
+// make it writable under ProtectSystem=strict; "-" skips it when absent.
+const AgentLockDir = "/run/nurproxy-agent-locks"
+
 // AgentTemplateService is the agent of a named instance as the template unit
 // nurproxy-agent@.service: the same hardening as the default agent, with
 // every path, the user and the helper socket taken from the instance name.
@@ -83,7 +88,7 @@ func AgentTemplateService(binaryPath string) Service {
 		WantsUnits:      []string{templateRootHelperUnitNames.socketUnit},
 		// helper-bootstrap creates the staging directory; an instance that
 		// runs without a root helper does not have it.
-		WritePaths:   []string{"-" + root + "/helper-staging"},
+		WritePaths:   []string{"-" + root + "/helper-staging", "-" + AgentLockDir},
 		Capabilities: AgentCapabilities,
 	}
 }

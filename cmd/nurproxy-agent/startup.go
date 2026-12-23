@@ -35,6 +35,7 @@ import (
 	"github.com/NurRobin/NurProxy/internal/agent/tunnel"
 	"github.com/NurRobin/NurProxy/internal/shared/auth"
 	"github.com/NurRobin/NurProxy/internal/shared/crypto"
+	"github.com/NurRobin/NurProxy/internal/shared/install"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 	"github.com/NurRobin/NurProxy/internal/shared/recoverymodel"
@@ -477,6 +478,7 @@ func (a *agentRun) startProxy(ctx context.Context) {
 		HelperManagedApply: helperManagedApplyEnabled(a.env),
 		CertDir:            a.certDir,
 		CertKey:            a.certKey,
+		LockDir:            install.AgentLockDir,
 		Detection:          a.rawDetection,
 		CaddyFactory: func() proxy.Proxy {
 			b := caddybackend.New(caddy.NewClient(cfg.CaddyAdminPort).

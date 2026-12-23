@@ -1,0 +1,196 @@
+//go:build linux || darwin || freebsd || openbsd || netbsd || dragonfly
+
+package proxy_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/NurRobin/NurProxy/internal/agent/proxy"
+)
+
+// lockDeps are the deps of one agent on a host whose agents share lockDir.
+// HelperManagedApply skips the permission probe, which is not under test here.
+func lockDeps(lockDir string) (proxy.ReconfigureDeps, *fakeHealth) {
+	hs := &fakeHealth{}
+	return proxy.ReconfigureDeps{
+		Health:             hs,
+		HelperManagedApply: true,
+		LockDir:            lockDir,
+		CaddyFactory:       func() proxy.Proxy { return seedBackend{} },
+	}, hs
+}
+
+func switchExisting(h *proxy.Holder, dir string, deps proxy.ReconfigureDeps) proxy.ReconfigureResult {
+	return h.Reconfigure(context.Background(), proxy.ReconfigureRequest{Mode: "existing", Type: "nginx", ConfigDir: dir}, deps)
+}
+
+func mustSwitch(t *testing.T, h *proxy.Holder, dir string, deps proxy.ReconfigureDeps) {
+	t.Helper()
+	if res := switchExisting(h, dir, deps); !res.OK || h.Mode() != "existing" {
+		t.Fatalf("switch to %s: %+v (mode %s)", dir, res, h.Mode())
+	}
+}
+
+func mustRefuse(t *testing.T, h *proxy.Holder, dir string, deps proxy.ReconfigureDeps, hs *fakeHealth) {
+	t.Helper()
+	res := switchExisting(h, dir, deps)
+	if res.OK || !strings.Contains(res.Message, "is managed by another agent") {
+		t.Fatalf("switch to %s should be refused: %+v", dir, res)
+	}
+	if msg, _, _ := hs.snapshot(); !strings.Contains(msg, "reconfigure rejected") {
+		t.Fatalf("health = %q", msg)
+	}
+	if h.Mode() != "built-in" || h.Current().Info().Kind != "caddy" {
+		t.Fatalf("refused switch changed the backend: mode %s kind %s", h.Mode(), h.Current().Info().Kind)
+	}
+}
+
+func TestDirLockRefusesSecondAgentOnSameConfigDir(t *testing.T) {
+	lockDir, dir := t.TempDir(), nginxLayoutTempDir(t)
+	depsA, _ := lockDeps(lockDir)
+	depsB, hsB := lockDeps(lockDir)
+	a, b := proxy.NewHolder(seedBackend{}, "built-in"), proxy.NewHolder(seedBackend{}, "built-in")
+
+	mustSwitch(t, a, dir, depsA)
+	mustRefuse(t, b, dir, depsB, hsB)
+	// The holder of the lock may reconfigure its own dir again.
+	mustSwitch(t, a, dir, depsA)
+	mustRefuse(t, b, dir, depsB, hsB)
+}
+
+func TestDirLockRefusesSymlinkToSameConfigDir(t *testing.T) {
+	lockDir, dir := t.TempDir(), nginxLayoutTempDir(t)
+	link := filepath.Join(t.TempDir(), "nginx")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	depsA, _ := lockDeps(lockDir)
+	depsB, hsB := lockDeps(lockDir)
+	a, b := proxy.NewHolder(seedBackend{}, "built-in"), proxy.NewHolder(seedBackend{}, "built-in")
+
+	mustSwitch(t, a, dir, depsA)
+	mustRefuse(t, b, link, depsB, hsB)
+	mustRefuse(t, b, filepath.Join(link, "sites-available"), depsB, hsB)
+}
+
+func TestDirLockReleasedOnSwitchBackAndToOtherDir(t *testing.T) {
+	lockDir, dir, other := t.TempDir(), nginxLayoutTempDir(t), nginxLayoutTempDir(t)
+	depsA, _ := lockDeps(lockDir)
+	depsB, hsB := lockDeps(lockDir)
+	a, b := proxy.NewHolder(seedBackend{}, "built-in"), proxy.NewHolder(seedBackend{}, "built-in")
+
+	mustSwitch(t, a, dir, depsA)
+	mustRefuse(t, b, dir, depsB, hsB)
+	if res := a.Reconfigure(context.Background(), proxy.ReconfigureRequest{Mode: "built-in"}, depsA); !res.OK {
+		t.Fatalf("switch back to built-in: %+v", res)
+	}
+	mustSwitch(t, b, dir, depsB)
+
+	// A moving to another dir frees the one it left.
+	_, hsA := lockDeps(lockDir)
+	depsA.Health = hsA
+	mustSwitch(t, a, other, depsA)
+	if res := b.Reconfigure(context.Background(), proxy.ReconfigureRequest{Mode: "built-in"}, depsB); !res.OK {
+		t.Fatalf("b back to built-in: %+v", res)
+	}
+	mustSwitch(t, a, dir, depsA)
+	mustRefuse(t, b, dir, depsB, hsB)
+	mustSwitch(t, b, other, depsB)
+}
+
+// A refused switch must keep the lock the agent already holds.
+func TestDirLockKeptWhenSwitchIsRefused(t *testing.T) {
+	lockDir, dirA, dirB := t.TempDir(), nginxLayoutTempDir(t), nginxLayoutTempDir(t)
+	depsA, hsA := lockDeps(lockDir)
+	depsB, _ := lockDeps(lockDir)
+	depsC, hsC := lockDeps(lockDir)
+	a, b, c := proxy.NewHolder(seedBackend{}, "built-in"), proxy.NewHolder(seedBackend{}, "built-in"), proxy.NewHolder(seedBackend{}, "built-in")
+
+	mustSwitch(t, a, dirA, depsA)
+	mustSwitch(t, b, dirB, depsB)
+	if res := switchExisting(a, dirB, depsA); res.OK {
+		t.Fatalf("a took b's dir: %+v", res)
+	}
+	if msg, _, _ := hsA.snapshot(); !strings.Contains(msg, "is managed by another agent") {
+		t.Fatalf("health = %q", msg)
+	}
+	mustRefuse(t, c, dirA, depsC, hsC)
+}
+
+// The default instance must not get onto a named instance's dir, even when
+// it names the dir differently ("/etc/nginx" vs ".../sites-available").
+func TestDirLockKeepsDefaultInstanceOffNamedInstanceDir(t *testing.T) {
+	lockDir, root := t.TempDir(), nginxLayoutTempDir(t)
+	available := filepath.Join(root, "sites-available")
+	named, _ := lockDeps(lockDir)
+	named.NamedInstance, named.PinnedConfigDir = true, available
+	def, hsDef := lockDeps(lockDir)
+	n := proxy.NewHolder(seedBackend{}, "built-in").WithInstance("dwl")
+	d := proxy.NewHolder(seedBackend{}, "built-in")
+
+	mustSwitch(t, n, available, named)
+	mustRefuse(t, d, root, def, hsDef)
+	mustRefuse(t, d, filepath.Join(root, "sites-enabled"), def, hsDef)
+}
+
+func TestDirLockMissingLockDirOnlyWarns(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "absent")
+	dir := nginxLayoutTempDir(t)
+	depsA, _ := lockDeps(missing)
+	depsB, _ := lockDeps(missing)
+	a, b := proxy.NewHolder(seedBackend{}, "built-in"), proxy.NewHolder(seedBackend{}, "built-in")
+
+	res := switchExisting(a, dir, depsA)
+	if !res.OK || !strings.Contains(res.Message, "warning") || !strings.Contains(res.Message, "absent") {
+		t.Fatalf("missing lock dir should warn, not refuse: %+v", res)
+	}
+	mustSwitch(t, b, dir, depsB)
+}
+
+func lockFileFor(t *testing.T, lockDir, dir string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(resolved))
+	return filepath.Join(lockDir, hex.EncodeToString(sum[:])+".lock")
+}
+
+func TestDirLockFileIsGroupReadableAndNotTheConfigDir(t *testing.T) {
+	lockDir, root := t.TempDir(), nginxLayoutTempDir(t)
+	deps, _ := lockDeps(lockDir)
+	mustSwitch(t, proxy.NewHolder(seedBackend{}, "built-in"), root, deps)
+
+	fi, err := os.Lstat(lockFileFor(t, lockDir, filepath.Join(root, "sites-available")))
+	if err != nil {
+		t.Fatalf("lock file for the managed dir: %v", err)
+	}
+	if !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o640 {
+		t.Fatalf("lock file mode = %v, want regular 0640", fi.Mode())
+	}
+}
+
+// A symlink planted as the lock file is not followed.
+func TestDirLockRefusesSymlinkedLockFile(t *testing.T) {
+	lockDir, root := t.TempDir(), nginxLayoutTempDir(t)
+	target := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, lockFileFor(t, lockDir, filepath.Join(root, "sites-available"))); err != nil {
+		t.Fatal(err)
+	}
+	deps, _ := lockDeps(lockDir)
+	h := proxy.NewHolder(seedBackend{}, "built-in")
+	res := switchExisting(h, root, deps)
+	if res.OK || !strings.Contains(res.Message, "cannot take the config dir lock") || h.Mode() != "built-in" {
+		t.Fatalf("symlinked lock file must refuse the switch: %+v", res)
+	}
+}

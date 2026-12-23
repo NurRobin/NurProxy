@@ -1,0 +1,4 @@
+# NurProxy agent: lock directory for the proxy config dir each agent manages.
+# setgid keeps lock files in group nurproxy, sticky keeps one agent from
+# removing another's lock. Every agent user needs the group nurproxy.
+d /run/nurproxy-agent-locks 3770 root nurproxy -

@@ -159,6 +159,10 @@ if ! id -u nurproxy >/dev/null 2>&1; then
   nologin_shell=$(command -v nologin || printf '%s' /usr/sbin/nologin)
   useradd --system --gid nurproxy --home-dir /var/lib/nurproxy-agent/state --shell "$nologin_shell" nurproxy
 fi
+# The config dir lock dir needs the group; tmpfiles.d recreates it on boot.
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+  systemd-tmpfiles --create /usr/lib/tmpfiles.d/nurproxy-agent.conf
+fi
 
 legacy_dropin_backup=/var/backups/nurproxy-agent/legacy-dropins
 install -d -o root -g root -m 0700 "$legacy_dropin_backup"
