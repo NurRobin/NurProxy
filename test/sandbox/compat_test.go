@@ -28,11 +28,16 @@ const compatDefaultRef = "v0.7.0-rc.2"
 // earlier release (default v0.7.0-rc.2), built from its git tag:
 //
 //  1. old orchestrator + new agent: registration, adoption, push and ACK,
-//     heartbeats (new fields included) accepted without a 4xx;
+//     heartbeats accepted without a 4xx, including the fields the old release
+//     does not know (cert_dir, and instance from a named instance);
 //  2. the old orchestrator's database is migrated by the new orchestrator,
-//     keeps its agent and domain, and the old orchestrator then refuses it;
-//  3. new orchestrator + old agent on that migrated database: the same flow,
-//     and the new orchestrator sends the old agent no event it does not know.
+//     keeps its agent and domain, and the agent's cert_dir and instance land
+//     in the migrated columns; the old orchestrator then refuses the database;
+//  3. new orchestrator + old agent on that migrated database: the same flow.
+//     Detection, a reachability check and a tunnel assignment are then
+//     requested for the old agent, so the feature-gated events (detect_now,
+//     reach_probe, tunnel) are really considered for it, and it must not
+//     receive one it does not know.
 //
 // It needs the tag in the local clone (CI checks out with fetch-depth 0) and
 // runs only with -tags 'sandbox compat', outside the normal CI run.
@@ -51,7 +56,8 @@ func TestCompatRelease070(t *testing.T) {
 
 	// --- 1. old orchestrator + new agent ------------------------------------
 	stack, orch := startDryOrchestratorEnv(t, binaries{orch: oldOrch}, dataRoot, "NP_LOG_REQUESTS=all")
-	newAgent := startCompatAgent(t, cur.agent, stack.base, dataRoot, "edge-new")
+	// A named instance, so its heartbeats carry "instance" as well as cert_dir.
+	newAgent := startCompatAgent(t, cur.agent, stack.base, dataRoot, "edge-new", "-instance", compatInstance)
 	newID := stack.adoptAgent(t, "edge-new.sandbox.test", "edge-new")
 	newDomain := compatDomain(t, stack, newID, "app-new")
 	assertAgentTalks(t, orch.logs, newID, newAgent, ref+" orchestrator + current agent", true)
@@ -77,11 +83,11 @@ func TestCompatRelease070(t *testing.T) {
 	wantCertDir := filepath.Join(dataRoot, "edge-new", "certs")
 	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
 		a := compatAgentView(t, stack, newID)
-		if a.CertDir == wantCertDir {
+		if a.CertDir == wantCertDir && a.Instance == compatInstance {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("current agent after the upgrade: cert_dir %q, want %s", a.CertDir, wantCertDir)
+			t.Fatalf("current agent after the upgrade: cert_dir %q instance %q, want %s and %s", a.CertDir, a.Instance, wantCertDir, compatInstance)
 		}
 	}
 
@@ -101,13 +107,91 @@ func TestCompatRelease070(t *testing.T) {
 	oldAgentProc := startCompatAgent(t, oldAgent, stack.base, dataRoot, "edge-old")
 	oldID := stack.adoptAgent(t, "edge-old.sandbox.test", "edge-old")
 	compatDomain(t, stack, oldID, "app-old")
+	triggerFeatureEvents(t, stack, oldID, oldAgentProc)
 	assertAgentTalks(t, orch.logs[len(orch.logs)-1:], oldID, oldAgentProc, "current orchestrator + "+ref+" agent", true)
 	// The upgraded orchestrator pushes the agent from step 1 only if its
 	// desired revision changed, so no ACK is required here.
 	assertAgentTalks(t, orch.logs[1:], newID, newAgent, "current orchestrator + current agent after the upgrade", false)
-	if a := compatAgentView(t, stack, oldID); a.CertDir != "" {
-		t.Fatalf("%s agent shows cert_dir %q; it never reports one", ref, a.CertDir)
+	if a := compatAgentView(t, stack, oldID); a.CertDir != "" || a.Instance != "" {
+		t.Fatalf("%s agent shows cert_dir %q instance %q; it reports neither", ref, a.CertDir, a.Instance)
 	}
+}
+
+// compatOperatorPath lists the operator endpoints under /api/v1/agents/{id}/
+// this test calls; their refusals are no agent request being rejected.
+var compatOperatorPath = map[string]bool{
+	"detect": true, "reachability": true, "reachability/check": true, "tunnel": true,
+}
+
+// compatInstance is the instance name of the current agent in step 1.
+const compatInstance = "blue"
+
+// triggerFeatureEvents makes the orchestrator consider each feature-gated
+// stream event for the old agent: detect_now (the old release knows it),
+// reach_probe (a reachability check) and tunnel (a tunnel assignment). Each
+// must be withheld from or understood by the agent; assertAgentTalks then
+// finds any "ignoring unknown event" in its log. These operator calls are
+// not counted there as rejected agent requests (compatOperatorPath).
+func triggerFeatureEvents(t *testing.T, s *sandboxStack, agentID string, agent *process) {
+	t.Helper()
+	// The orchestrator knows the agent's features from its last heartbeat;
+	// until one carrying them arrived, detection is refused as unsupported.
+	var code int
+	var body []byte
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(500 * time.Millisecond) {
+		if code, body = rawCall(t, s.api, "POST", "/api/v1/agents/"+agentID+"/detect", nil); code == 202 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("detect on agent %s: %d %s\n%s", agentID, code, body, agent.logTail(3000))
+		}
+	}
+
+	// The check asks the agent for a probe route only when it reported a
+	// public address. The old dry agent looks its address up for real, so
+	// without network access there is none and the check ends right away.
+	s.api.post("/api/v1/agents/"+agentID+"/reachability/check", nil, nil)
+	deadline := time.Now().Add(45 * time.Second)
+	for {
+		a := compatAgentView(t, s, agentID)
+		hasAddr := a.PublicIP != "" || a.PublicIP6 != ""
+		var view reachView
+		s.api.get("/api/v1/agents/"+agentID+"/reachability", &view)
+		if !view.Checking && (!hasAddr || len(view.Results) > 0) {
+			if !hasAddr {
+				t.Logf("agent %s reported no public address; the reach_probe path was not exercised", agentID)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("reachability check of agent %s did not finish: %+v\n%s", agentID, view, agent.logTail(3000))
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+
+	// The old release has no tunnel connector: the assignment is stored and
+	// the tunnel created, but the agent never gets the event.
+	var access struct {
+		ID string `json:"id"`
+	}
+	s.api.post("/api/v1/tunnel-providers", map[string]any{
+		"type": "cloudflare", "name": "compat tunnel",
+		"config": map[string]string{"account_id": "0123456789abcdef0123456789abcdef", "api_token": "sandbox-tunnel-token-dummy"},
+	}, &access)
+	var assigned struct {
+		ConnectorMissing bool `json:"connector_missing"`
+	}
+	s.api.put("/api/v1/agents/"+agentID+"/tunnel", map[string]string{"tunnel_provider_id": access.ID}, &assigned)
+	if !assigned.ConnectorMissing {
+		t.Fatalf("tunnel assignment to the old agent %s: connector_missing false", agentID)
+	}
+	waitFor(t, 45*time.Second, func() bool {
+		var tv struct {
+			Target string `json:"target"`
+		}
+		s.api.get("/api/v1/agents/"+agentID+"/tunnel", &tv)
+		return tv.Target != ""
+	})
 }
 
 // buildRelease extracts ref with git archive and builds its headless
@@ -172,15 +256,15 @@ func compatBuild(t *testing.T, dir, bin, tags, version, pkg string) string {
 }
 
 // startCompatAgent starts a dry-run built-in agent <name>.sandbox.test with
-// the flags every release since 0.7.0 understands.
-func startCompatAgent(t *testing.T, bin, base, dataRoot, name string) *process {
+// the flags every release since 0.7.0 understands, plus extra.
+func startCompatAgent(t *testing.T, bin, base, dataRoot, name string, extra ...string) *process {
 	t.Helper()
-	p := startProcess(t, bin, []string{
+	p := startProcess(t, bin, append([]string{
 		"-dry-run", "-orchestrator", base,
 		"-fqdn", name + ".sandbox.test",
 		"-api-port", fmt.Sprint(freePort(t)),
 		"-data-dir", filepath.Join(dataRoot, name),
-	}, "NP_DRY_RUN_HEARTBEAT_INTERVAL=3s")
+	}, extra...), "NP_DRY_RUN_HEARTBEAT_INTERVAL=3s")
 	t.Cleanup(p.stop)
 	return p
 }
@@ -204,8 +288,12 @@ func compatDomain(t *testing.T, s *sandboxStack, agentID, sub string) int {
 }
 
 type compatAgent struct {
-	ID      string `json:"id"`
-	CertDir string `json:"cert_dir"`
+	ID       string `json:"id"`
+	CertDir  string `json:"cert_dir"`
+	Instance string `json:"instance"`
+	// PublicIP and PublicIP6 are what the agent reported as its addresses.
+	PublicIP  string `json:"public_ip"`
+	PublicIP6 string `json:"public_ip6"`
 }
 
 func compatAgentView(t *testing.T, s *sandboxStack, id string) compatAgent {
@@ -239,7 +327,7 @@ func assertAgentTalks(t *testing.T, orchLogs []string, agentID string, agent *pr
 	// Before it registers, an agent asks for its status with a token the
 	// orchestrator does not know yet (RegisterIfUnknown) and gets a 401; only
 	// rejections after its first accepted request count.
-	agentPath := `(GET|POST|PUT|DELETE) /api/v1/agents/` + regexp.QuoteMeta(agentID) + `/\S+ `
+	agentPath := `(GET|POST|PUT|DELETE) /api/v1/agents/` + regexp.QuoteMeta(agentID) + `/(\S+) `
 	accepted := regexp.MustCompile(agentPath + `2\d\d `)
 	rejected := regexp.MustCompile(agentPath + `[45]\d\d `)
 	for _, p := range orchLogs {
@@ -247,8 +335,14 @@ func assertAgentTalks(t *testing.T, orchLogs []string, agentID string, agent *pr
 		if loc := accepted.FindIndex(data); loc != nil {
 			data = data[loc[0]:]
 		}
-		if m := rejected.FindAll(data, 5); len(m) > 0 {
-			t.Fatalf("%s: orchestrator rejected agent requests:\n%s\nagent log:\n%s", label, bytes.Join(m, []byte("\n")), agent.logTail(4000))
+		var bad [][]byte
+		for _, m := range rejected.FindAllSubmatch(data, -1) {
+			if !compatOperatorPath[string(m[2])] && len(bad) < 5 {
+				bad = append(bad, m[0])
+			}
+		}
+		if len(bad) > 0 {
+			t.Fatalf("%s: orchestrator rejected agent requests:\n%s\nagent log:\n%s", label, bytes.Join(bad, []byte("\n")), agent.logTail(4000))
 		}
 	}
 	if n := countLines([]string{agent.logPath}, "ignoring unknown event"); n > 0 {
