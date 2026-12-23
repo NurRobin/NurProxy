@@ -213,7 +213,11 @@ orchestrator (for example a private one and a company one). Rules:
   holds the lock. The lock is released when the
   agent switches to built-in or to another directory, or stops. The group
   `nurproxy-locks` owns only that directory; the packaged units add it with
-  `SupplementaryGroups=nurproxy-locks`. Never add an instance user to the
+  `SupplementaryGroups=nurproxy-locks`, and systemd does not start them
+  without it. The packages create it through sysusers.d
+  (`/usr/lib/sysusers.d/nurproxy-agent.conf`); if it is gone, run
+  `systemd-sysusers`. For the same reason no instance may be called `locks`.
+  Never add an instance user to the
   group `nurproxy` instead: that group opens the default agent's root helper
   socket and its `agent.env`. Without the directory (an `install.sh` host), or
   when the agent may not write it, the agent only logs a warning.

@@ -462,6 +462,10 @@ type ReconfigureResult struct {
 	// with a non-nil Remediation is the "applied-with-warnings" state (§19): the
 	// backend was swapped, but the operator must grant the listed rights.
 	OK bool
+	// Swapped reports whether the live backend was replaced. It is true for
+	// the applied-with-warnings state too (OK false, backend swapped) and
+	// false for every refusal, which leaves the previous backend in place.
+	Swapped bool
 	// Message is the human-readable outcome for the dashboard/CLI.
 	Message string
 	// Remediation lists the least-privilege grants to run when an Existing-mode
@@ -710,7 +714,7 @@ func (h *Holder) reconfigureExisting(ctx context.Context, req ReconfigureRequest
 		if deps.Health != nil {
 			deps.Health.SetError(lockWarning)
 		}
-		return ReconfigureResult{OK: true, Message: msg, lockWarning: lockWarning}
+		return ReconfigureResult{OK: true, Swapped: true, Message: msg, lockWarning: lockWarning}
 	}
 
 	if probe.OK() {
@@ -719,7 +723,7 @@ func (h *Holder) reconfigureExisting(ctx context.Context, req ReconfigureRequest
 		if deps.Health != nil {
 			deps.Health.SetError(lockWarning)
 		}
-		return ReconfigureResult{OK: true, Message: msg, lockWarning: lockWarning}
+		return ReconfigureResult{OK: true, Swapped: true, Message: msg, lockWarning: lockWarning}
 	}
 
 	// Applied-with-warnings: the backend is live but a grant is missing. Surface the
@@ -729,7 +733,7 @@ func (h *Holder) reconfigureExisting(ctx context.Context, req ReconfigureRequest
 	if deps.Health != nil {
 		deps.Health.SetError(msg)
 	}
-	return ReconfigureResult{OK: false, Message: msg, Remediation: rem}
+	return ReconfigureResult{OK: false, Swapped: true, Message: msg, Remediation: rem}
 }
 
 // ProbePermissions runs the §12 permission self-test against the CURRENT backend
@@ -838,7 +842,7 @@ func (h *Holder) reconfigureBuiltIn(deps ReconfigureDeps) ReconfigureResult {
 	if deps.Health != nil {
 		deps.Health.SetError(msg)
 	}
-	return ReconfigureResult{OK: true, Message: msg}
+	return ReconfigureResult{OK: true, Swapped: true, Message: msg}
 }
 
 // lockTarget is the dir an existing-mode backend manages: for a file backend

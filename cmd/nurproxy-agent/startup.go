@@ -548,13 +548,19 @@ func (a *agentRun) startProxy(ctx context.Context) {
 // refused switch leaves the Holder on the dormant bundled Caddy, which
 // manages nothing, so its message must outlast the SetError("") a later
 // route apply on that Caddy sends: it is kept until a reconfigure succeeds.
+// A switch that went through but whose permission probe failed is no
+// refusal: the agent runs in existing mode, and the probe's health message
+// is refreshed by the heartbeat's own probe.
 func reportStartupReconfigure(hs *health.State, res proxy.ReconfigureResult) {
-	if !res.OK {
+	switch {
+	case !res.Swapped:
 		log.Printf("WARNING: existing mode could not be honored at startup: %s", res.Message)
 		hs.SetProxyRefusal(res.Message)
-		return
+	case !res.OK:
+		log.Printf("WARNING: existing mode honored at startup with missing permissions: %s", res.Message)
+	default:
+		log.Printf("Existing mode honored at startup: %s", res.Message)
 	}
-	log.Printf("Existing mode honored at startup: %s", res.Message)
 }
 
 // wire builds the stream client, self-update, recovery, heartbeat, probes and

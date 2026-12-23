@@ -35,7 +35,7 @@ func TestRefusedStartupReconfigureStaysInHealth(t *testing.T) {
 	h := proxy.NewHolder(caddybackend.New(caddy.NewMockClient()), "existing")
 	res := h.Reconfigure(context.Background(), proxy.ReconfigureRequest{Mode: "existing", Type: "nginx", ConfigDir: dir},
 		proxy.ReconfigureDeps{Health: hs, HelperManagedApply: true})
-	if !res.OK {
+	if !res.OK || !res.Swapped {
 		t.Fatalf("reconfigure: %+v", res)
 	}
 	if _, msg := hs.Snapshot(); msg != "" {
@@ -45,8 +45,20 @@ func TestRefusedStartupReconfigureStaysInHealth(t *testing.T) {
 
 func TestHonoredStartupReconfigureSetsNoRefusal(t *testing.T) {
 	hs := health.New()
-	reportStartupReconfigure(hs, proxy.ReconfigureResult{OK: true, Message: "switched"})
+	reportStartupReconfigure(hs, proxy.ReconfigureResult{OK: true, Swapped: true, Message: "switched"})
 	if _, msg := hs.Snapshot(); msg != "" {
 		t.Fatalf("health = %q, want none", msg)
+	}
+}
+
+// A switch that went through but whose permission probe failed runs in
+// existing mode: it is not a refusal, so a later SetError("") clears it.
+func TestSwappedStartupReconfigureWithFailedProbeIsNoRefusal(t *testing.T) {
+	hs := health.New()
+	hs.SetError("missing write permission")
+	reportStartupReconfigure(hs, proxy.ReconfigureResult{OK: false, Swapped: true, Message: "missing write permission"})
+	hs.SetError("")
+	if _, msg := hs.Snapshot(); msg != "" {
+		t.Fatalf("health = %q, want none: the switch went through", msg)
 	}
 }

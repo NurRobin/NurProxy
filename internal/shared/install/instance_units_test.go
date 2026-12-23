@@ -571,3 +571,24 @@ func TestAgentPostinstallRefusesLinkedDirectories(t *testing.T) {
 		rest = rest[at+len(step):]
 	}
 }
+
+// AgentLockGroup is a supplementary group of every agent unit. An instance
+// whose own user or group (nurproxy-%i) were that group would hand every
+// agent its helper-staging, include dirs and helper socket, so no valid
+// instance name may map onto it.
+func TestNoInstanceMapsToTheLockGroup(t *testing.T) {
+	unit := AgentTemplateService("/usr/bin/nurproxy-agent")
+	for _, pattern := range []string{unit.User, unit.Group} {
+		prefix, suffix, ok := strings.Cut(pattern, "%i")
+		if !ok {
+			t.Fatalf("template user/group %q has no %%i", pattern)
+		}
+		if !strings.HasPrefix(AgentLockGroup, prefix) || !strings.HasSuffix(AgentLockGroup, suffix) {
+			continue
+		}
+		name := strings.TrimSuffix(strings.TrimPrefix(AgentLockGroup, prefix), suffix)
+		if instance.Validate(name) == nil && !instance.IsDefault(name) {
+			t.Errorf("instance %q is valid and its unit would run as %s, the lock group", name, AgentLockGroup)
+		}
+	}
+}

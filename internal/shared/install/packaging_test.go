@@ -167,6 +167,24 @@ func TestAgentLockDirShipsInEveryPackage(t *testing.T) {
 			t.Errorf(".goreleaser.yml does not ship the tmpfiles entry: %q", want)
 		}
 	}
+	// The units do not start without the group, and only the deb/rpm
+	// postinstall runs groupadd: sysusers.d creates it everywhere else.
+	sysusers, err := os.ReadFile(filepath.Join(root, "deploy", "packaging", "nurproxy-agent.sysusers"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(sysusers), "\ng "+AgentLockGroup+" - -\n") {
+		t.Errorf("sysusers entry does not create the group %s:\n%s", AgentLockGroup, sysusers)
+	}
+	for _, want := range []string{
+		"      - src: deploy/packaging/nurproxy-agent.sysusers\n        strip_parent: true\n",
+		"      - src: deploy/packaging/nurproxy-agent.sysusers\n        dst: /usr/lib/sysusers.d/nurproxy-agent.conf\n",
+		`install -Dm644 "./nurproxy-agent.sysusers" "${pkgdir}/usr/lib/sysusers.d/nurproxy-agent.conf"`,
+	} {
+		if !strings.Contains(string(goreleaser), want) {
+			t.Errorf(".goreleaser.yml does not ship the sysusers entry: %q", want)
+		}
+	}
 	post, err := os.ReadFile(filepath.Join(root, "deploy", "packaging", "postinstall-agent.sh"))
 	if err != nil {
 		t.Fatal(err)
