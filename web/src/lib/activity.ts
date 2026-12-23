@@ -106,6 +106,7 @@ const RESOLVED_BY: Record<string, string[]> = {
  */
 export function effectiveAction(e: Pick<AuditLogEntry, 'action' | 'details'>): string {
   if (e.action === 'cert_downloaded' && /private key/i.test(e.details ?? '')) return 'cert_key_downloaded';
+  if (e.action === 'cert_exported' && /private key included/i.test(e.details ?? '')) return 'cert_key_exported';
   if (e.action === 'status_change') return /offline/i.test(e.details ?? '') ? 'went_offline' : 'back_online';
   if (e.action === 'caddy_state') return /=false/.test(e.details ?? '') ? 'proxy_stopped' : 'proxy_running';
   return e.action;
@@ -146,8 +147,11 @@ const RATE_LIMIT_PAIR = new Set(['cert_rate_limited', 'renew_failed', 'issue_fai
 const RATE_LIMIT_PAIR_MS = 10_000;
 
 // A user action on a certificate that is its own line and takes nothing in:
-// a download (above all of the private key), an upload, keeping an upload.
-const SEALED = new Set(['cert_downloaded', 'cert_imported', 'cert_keep', 'cert_keep_released']);
+// a download or export (above all of the private key), an upload, keeping an upload.
+const SEALED = new Set(['cert_downloaded', 'cert_exported', 'cert_imported', 'cert_keep', 'cert_keep_released']);
+
+/** Actions that handed out a private key: they read as a warning. */
+export const KEY_HANDED_OUT = new Set(['cert_key_downloaded', 'cert_key_exported']);
 
 // Entries that only complete the headline action and say nothing new: the
 // teardown's "removed" after a "delete", an agent's registration before its approval.
@@ -307,7 +311,7 @@ export function groupActivity(all: AuditLogEntry[]): ActivityGroup[] {
     const sameProblem = (e: AuditLogEntry) => severityOf(primary) !== 'info' && RATE_LIMIT_PAIR.has(e.action) && RATE_LIMIT_PAIR.has(primary.action);
     const extra = repeats ? 0 : others.filter((e) => !partOf(e) && !completes.includes(e.action) && !sameProblem(e)
       && !(e.action === primary.action && e.details === primary.details)).length;
-    const tone = severity === 'info' && effectiveAction(primary) === 'cert_key_downloaded' ? 'warn' : severity;
+    const tone = severity === 'info' && KEY_HANDED_OUT.has(effectiveAction(primary)) ? 'warn' : severity;
     return {
       key, object, entries: es, primary, severity, tone, at: es[0].created_at, name: groupName(es, primary), parts,
       extra, repeats, link: linkFor(primary, es),

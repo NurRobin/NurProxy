@@ -87,6 +87,13 @@ server or NAS. The private key is a separate download behind a confirmation.
 Both downloads are logged (`cert_downloaded`). On the host:
 `nurproxy cert download <host> [--private-key]`.
 
+**Download ZIP** saves everything in the certbot layout in one archive:
+`cert.pem` (the certificate), `chain.pem` (the intermediates; empty for a
+self-signed certificate) and `fullchain.pem`. **ZIP with private key** adds
+`privkey.pem`, again behind a confirmation. Exports are logged as
+`cert_exported`, with whether the key was in it. On the host:
+`nurproxy cert export <host> --zip [--private-key]`.
+
 Certificates an agent finds on its
 host (certbot, acme.sh, existing nginx config) are listed under **Found on
 agents**; **Use this certificate** copies it over. Expired or soon-to-expire
@@ -118,6 +125,7 @@ web server at those files; NurProxy keeps them current.
 | PUT | `/api/v1/domains/{id}/certificate` | Upload: `{"cert_pem": "...", "key_pem": "...", "keep": true}`. `keep` is optional: `true` keeps it, `false` hands it to renewal, left out keeps the host's earlier choice. The answer has `expires_at`, `keep` and, when not kept, `renewal_after`. |
 | PUT | `/api/v1/domains/{id}/certificate/keep` | `{"keep": true}` keeps the uploaded or adopted certificate (renewal skips it); `false` hands it back to renewal. `409` for a certificate NurProxy ordered. Logged as `cert_keep` / `cert_keep_released`. |
 | GET | `/api/v1/domains/{id}/certificate/download?part=fullchain\|key` | The PEM serving the domain as a file download (`fullchain` is the default; a wildcard domain gets the shared certificate). `404` without a certificate. Logged as `cert_downloaded`. |
+| POST | `/api/v1/domains/{id}/certificate/export` | Body `{"format": "zip", "include_key": false}`. A ZIP with `cert.pem`, `chain.pem`, `fullchain.pem` and, only with `include_key`, `privkey.pem` (a wildcard domain gets the shared certificate). `format: "pfx"` answers `400` (not supported yet). `404` without a certificate. Logged as `cert_exported`. |
 | GET | `/api/v1/domains/{id}/certificate/candidates` | Certificates agents found on disk for the domain. |
 | POST | `/api/v1/domains/{id}/certificate/adopt` | `{"fingerprint": "...", "agent_id": "..."}` uses one of them. |
 

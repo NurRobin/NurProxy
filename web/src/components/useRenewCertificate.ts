@@ -125,19 +125,25 @@ function saveBlob(blob: Blob, filename: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+/** What the certificate download offers: the PEM full chain or key, or a ZIP without or with the key. */
+export type CertificateDownloadPart = 'fullchain' | 'key' | 'zip' | 'zip-key';
+
 /**
- * Download of the PEM serving a domain. The full chain saves right away; the
- * private key only after a confirmation. Render dialog once.
+ * Download of the certificate serving a domain. The full chain and the ZIP
+ * without key save right away; anything with the private key only after a
+ * confirmation. Render dialog once.
  */
 export function useCertificateDownload() {
   const { t } = useTranslation();
   const toast = useToast();
-  const [keyFor, setKeyFor] = useState<{ domainId: number; host: string } | null>(null);
+  const [keyFor, setKeyFor] = useState<{ domainId: number; host: string; part: 'key' | 'zip-key' } | null>(null);
   const [loading, setLoading] = useState(false);
 
-  const fetchAndSave = useCallback(async (domainId: number, part: 'fullchain' | 'key') => {
+  const fetchAndSave = useCallback(async (domainId: number, part: CertificateDownloadPart) => {
     try {
-      const { blob, filename } = await api.downloadDomainCertificate(domainId, part);
+      const { blob, filename } = part === 'zip' || part === 'zip-key'
+        ? await api.exportDomainCertificateZip(domainId, part === 'zip-key')
+        : await api.downloadDomainCertificate(domainId, part);
       saveBlob(blob, filename);
     } catch (err) {
       const msg = errMessage(err, '');
@@ -145,24 +151,25 @@ export function useCertificateDownload() {
     }
   }, [t, toast]);
 
-  const download = useCallback((domainId: number, host: string, part: 'fullchain' | 'key') => {
-    if (part === 'key') setKeyFor({ domainId, host });
-    else void fetchAndSave(domainId, 'fullchain');
+  const download = useCallback((domainId: number, host: string, part: CertificateDownloadPart) => {
+    if (part === 'key' || part === 'zip-key') setKeyFor({ domainId, host, part });
+    else void fetchAndSave(domainId, part);
   }, [fetchAndSave]);
 
+  const zip = keyFor?.part === 'zip-key';
   const dialog = createElement(ConfirmDialog, {
     open: keyFor !== null,
     onClose: () => setKeyFor(null),
     onConfirm: async () => {
       if (!keyFor) return;
       setLoading(true);
-      await fetchAndSave(keyFor.domainId, 'key');
+      await fetchAndSave(keyFor.domainId, keyFor.part);
       setLoading(false);
       setKeyFor(null);
     },
-    title: t('certs.downloadKeyTitle'),
+    title: zip ? t('certs.exportZipKeyTitle') : t('certs.downloadKeyTitle'),
     message: t('certs.downloadKeyText', { host: keyFor?.host ?? '' }),
-    confirmLabel: t('certs.downloadKeyConfirm'),
+    confirmLabel: zip ? t('certs.exportZipKeyConfirm') : t('certs.downloadKeyConfirm'),
     loading,
   });
 

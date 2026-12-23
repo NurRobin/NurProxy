@@ -315,3 +315,16 @@ test('object links and API key names', () => {
   assert.equal(apiKeyName({ source: 'ui', actor: 'api_key:ci' }), undefined);
   assert.equal(apiKeyName({ source: 'api', actor: 'admin' }), undefined);
 });
+
+test('a ZIP export with the private key is its own warning line, one without the key is not', () => {
+  const host = 'z.test';
+  const g = groupActivity([
+    e(40, 'certificate', host, 'cert_exported', { entity_name: host, source: 'ui', details: `zip export, private key included, via domain ${host}` }),
+    e(35, 'certificate', host, 'cert_exported', { entity_name: host, source: 'ui', details: `zip export, no private key, via domain ${host}` }),
+    e(0, 'domain', '5', 'create', { entity_name: host, source: 'ui' }),
+  ]);
+  assert.deepEqual(g.map((x) => effectiveAction(x.primary)), ['cert_key_exported', 'cert_exported', 'create']);
+  assert.equal(g[0].tone, 'warn');
+  assert.equal(g[0].severity, 'info', 'a key export is not a problem');
+  assert.equal(g[1].tone, 'info');
+});

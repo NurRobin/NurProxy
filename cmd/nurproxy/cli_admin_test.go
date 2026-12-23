@@ -190,6 +190,9 @@ func TestDownloadName(t *testing.T) {
 		{`attachment; filename="../../etc/passwd"`, "app.test", "key", "passwd"},
 		{"", "app.test", "fullchain", "app.test-fullchain.pem"},
 		{"", "*.test", "key", "_wildcard.test-privkey.pem"},
+		{"", "app.test", "zip", "app.test-certificate.zip"},
+		{"", "*.test", "zip", "_wildcard.test-certificate.zip"},
+		{`attachment; filename="app.test-certificate.zip"`, "app.test", "zip", "app.test-certificate.zip"},
 	}
 	for _, tc := range tests {
 		if got := downloadName(tc.disposition, tc.host, tc.part); got != tc.want {
