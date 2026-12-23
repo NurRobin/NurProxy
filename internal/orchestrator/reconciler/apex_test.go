@@ -3,8 +3,10 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -385,5 +387,134 @@ func TestApexFollowsFailover(t *testing.T) {
 	// the agent that is down.
 	if got := apexContents(t, fake, "AAAA"); len(got) != 0 {
 		t.Fatalf("AAAA after failover = %v", got)
+	}
+}
+
+// readbackFailDNS is the fake whose first record listing after an update
+// fails, like a provider that rate-limits the read right after a write.
+type readbackFailDNS struct {
+	*fakedns.Provider
+	mu    sync.Mutex
+	on    bool
+	armed bool
+}
+
+func (p *readbackFailDNS) UpdateRecord(ctx context.Context, raw json.RawMessage, id string, rec provider.Record) error {
+	if err := p.Provider.UpdateRecord(ctx, raw, id, rec); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.armed = p.on
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *readbackFailDNS) ListRecords(ctx context.Context, raw json.RawMessage, name, typ string) ([]provider.Record, error) {
+	p.mu.Lock()
+	armed := p.armed
+	p.armed = false
+	p.mu.Unlock()
+	if armed {
+		return nil, errors.New("fakedns: too many requests")
+	}
+	return p.Provider.ListRecords(ctx, raw, name, typ)
+}
+
+func (p *readbackFailDNS) failReadback(on bool) {
+	p.mu.Lock()
+	p.on = on
+	p.mu.Unlock()
+}
+
+// setupApexReadbackFail is setupApex with readbackFailDNS in front of the
+// fake, the A record created and a later read-back after an update failing.
+func setupApexReadbackFail(t *testing.T, d *db.DB) (*readbackFailDNS, *models.Domain, *models.Agent, *Reconciler) {
+	t.Helper()
+	fake, dom, agent := setupApex(t, d)
+	wrapped := &readbackFailDNS{Provider: fake}
+	provider.Register(wrapped)
+	r := New(d, newMockAgentClient(), time.Minute)
+	r.reconcileDomainDNSByID(context.Background(), dom.ID)
+	wrapped.failReadback(true)
+	updateAgent(t, d, agent.ID, func(a *models.Agent) { a.PublicIP = "203.0.113.11" })
+	r.reconcileDomainDNSByID(context.Background(), dom.ID)
+	wrapped.failReadback(false)
+	if got := apexContents(t, fake, "A"); !slices.Equal(got, []string{"203.0.113.11"}) {
+		t.Fatalf("A after the update = %v", got)
+	}
+	return wrapped, dom, agent, r
+}
+
+// TestApexUnreadUpdateFollowsNextMove: when the id of an updated record set
+// cannot be read back and the agent's address moves again before a pass
+// heals the stale id, the record is still the domain's: it is updated, not
+// reported as a foreign record in the way.
+func TestApexUnreadUpdateFollowsNextMove(t *testing.T) {
+	d := testDB(t)
+	fake, dom, agent, r := setupApexReadbackFail(t, d)
+	updateAgent(t, d, agent.ID, func(a *models.Agent) { a.PublicIP = "203.0.113.12" })
+	r.reconcileDomainDNSByID(context.Background(), dom.ID)
+
+	if msg := domainDNSError(t, d, dom.ID); msg != "" {
+		t.Fatalf("dns_error = %q, want none", msg)
+	}
+	if got := apexContents(t, fake.Provider, "A"); !slices.Equal(got, []string{"203.0.113.12"}) {
+		t.Fatalf("A at the apex = %v, want only the newest address", got)
+	}
+	recs, _ := fake.ListRecords(context.Background(), apexFakeConfig, apexZone, "A")
+	if st := storedApex(t, d, dom.ID); len(recs) != 1 || st["A"].RecordID != recs[0].ID || !st["A"].Managed {
+		t.Fatalf("stored A = %+v, provider has %+v", st["A"], recs)
+	}
+}
+
+// TestApexUnreadUpdateTeardown: a domain deleted while its record's id is
+// stale from an unread update still deletes the record it created.
+func TestApexUnreadUpdateTeardown(t *testing.T) {
+	d := testDB(t)
+	fake, dom, _, r := setupApexReadbackFail(t, d)
+	if err := d.UpdateDomainStatus(dom.ID, models.DomainStatusDeleting, ""); err != nil {
+		t.Fatal(err)
+	}
+	r.TeardownDomainNow(dom.ID)
+	if _, err := d.GetDomain(dom.ID); err == nil {
+		t.Fatal("domain row still there")
+	}
+	for _, typ := range []string{"A", "AAAA"} {
+		if got := apexContents(t, fake.Provider, typ); len(got) != 0 {
+			t.Fatalf("managed %s left at the apex: %v", typ, got)
+		}
+	}
+}
+
+// TestApexStoreAfterRenameKeepsAdopted: an id re-read after an update that
+// meets a rename is queued for deletion only when NurProxy created the
+// record; an adopted record stays the operator's.
+func TestApexStoreAfterRenameKeepsAdopted(t *testing.T) {
+	for _, managed := range []bool{false, true} {
+		d := testDB(t)
+		_, dom, _ := setupApex(t, d)
+		r := New(d, newMockAgentClient(), time.Minute)
+		stale := *dom
+		cur, err := d.GetDomain(dom.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur.Subdomain = "www"
+		if err := d.UpdateDomain(cur); err != nil {
+			t.Fatal(err)
+		}
+		if r.storeApexAddress(&stale, apexZone, apexAddress{"A", apexIP4}, "A|apex.test.|"+apexIP4, managed, false) {
+			t.Fatal("store after the rename reported success")
+		}
+		queued, err := d.ListDomainDNSCleanups()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if managed && (len(queued) != 1 || !queued[0].Owned) {
+			t.Fatalf("managed: cleanup queue = %+v, want the record queued as owned", queued)
+		}
+		if !managed && len(queued) != 0 {
+			t.Fatalf("adopted: cleanup queue = %+v, want nothing queued", queued)
+		}
 	}
 }

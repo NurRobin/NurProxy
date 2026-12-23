@@ -84,6 +84,10 @@ type Reconciler struct {
 	// domain's DNS record (domain id -> int), so one provider hiccup does not
 	// put the domain in error (dnsReadFailureLimit).
 	dnsReadFailures sync.Map
+	// apexUnread holds, per apex record (apexKey), the address an update
+	// wrote whose new record id could not be read back, so the record is
+	// still found as the domain's when its stored id went stale.
+	apexUnread sync.Map
 	// parentDeletionMu serializes finalizePendingParentDeletions, which the
 	// cycle and an immediate domain teardown (TeardownDomainNow) both run, so
 	// two runs never both try to delete the same cascade parent.
