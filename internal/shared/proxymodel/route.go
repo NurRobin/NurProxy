@@ -236,6 +236,12 @@ type Route struct {
 	// keeps the helper intent digest of existing routes unchanged.
 	ClientIP *ClientIP `json:",omitempty"`
 
+	// Maintenance, when set, answers requests with the maintenance page and
+	// MaintenanceStatus instead of proxying them, except for the clients it
+	// allows. Its page travels in IntentSet.ErrorPages. Nil renders exactly as
+	// before and keeps the helper intent digest of existing routes unchanged.
+	Maintenance *Maintenance `json:",omitempty"`
+
 	// Raw is the per-backend escape hatch. When non-zero, renderers for the
 	// matching backend use Raw.Content verbatim and ignore the structured
 	// fields above.
@@ -364,6 +370,11 @@ func (r Route) ValidateOptions() error {
 		if err := r.ErrorPage.Validate(); err != nil {
 			return err
 		}
+	}
+	if err := r.Maintenance.Validate(); err != nil {
+		return err
+	}
+	if r.ErrorPage != nil || r.Maintenance != nil {
 		for _, p := range r.PathRoutes {
 			if p.Path == ErrorPageURI {
 				return fmt.Errorf("path route %s is reserved for the custom error page", p.Path)

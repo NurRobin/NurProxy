@@ -603,6 +603,10 @@ func (r *Reconciler) RunOnce(ctx context.Context) error {
 	// opted out, or moved zones) before the pushes below gather certs.
 	r.pruneUnusedWildcardCerts()
 
+	// Switch off maintenance whose end time passed. The pushes below already
+	// leave such a domain out of maintenance; this makes it show as off.
+	r.expireMaintenance()
+
 	// Reconcile routes for each adopted agent.
 	agents, err := r.db.ListAgentsBrief()
 	if err != nil {
@@ -657,6 +661,19 @@ func (r *Reconciler) RunOnce(ctx context.Context) error {
 		log.Printf("reconciler: cycle finished with %d failed phase(s)", failed)
 	}
 	return nil
+}
+
+// expireMaintenance switches off the maintenance of every domain whose end
+// time passed, at the reconciler's clock, and audits each.
+func (r *Reconciler) expireMaintenance() {
+	ended, err := r.db.ExpireDomainMaintenance(r.clock())
+	if err != nil {
+		log.Printf("reconciler: %v", err)
+		return
+	}
+	for _, e := range ended {
+		r.audit("domain", strconv.FormatInt(e.DomainID, 10), "maintenance_ended", e.Subdomain+": end time reached, maintenance switched off")
+	}
 }
 
 // ---------------------------------------------------------------------------

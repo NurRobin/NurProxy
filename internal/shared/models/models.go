@@ -129,6 +129,11 @@ type ProxyCapabilities struct {
 	// orchestrator sends Route.ClientIP only to such an agent, for the same
 	// strict-helper reason as ErrorPage.
 	ClientIPHeader bool `json:"client_ip_header"`
+	// Maintenance reports that the agent renders Route.Maintenance (503 with
+	// the maintenance page, Retry-After and an allow list). The orchestrator
+	// sends Route.Maintenance and its page only to such an agent, for the same
+	// strict-helper reason as ErrorPage.
+	Maintenance bool `json:"maintenance"`
 	// EngineVersion is the version of the proxy the agent drives (the
 	// built-in Caddy, or the host's nginx/Apache when the backend reports it).
 	// Empty when unknown or from an older agent.
@@ -716,8 +721,12 @@ type Domain struct {
 	// digest, never the HTML), nil when it has none. It lives outside the
 	// domains row and is filled in by the API.
 	ErrorPage *DomainErrorPageInfo `json:"error_page,omitempty"`
-	Status    DomainStatus         `json:"status"`
-	ErrorMsg  string               `json:"error_msg,omitempty"`
+	// Maintenance is the domain's maintenance mode (REQ-775). Only
+	// SetDomainMaintenance and the reconciler's end-time switch-off write it;
+	// CreateDomain and UpdateDomain leave it alone.
+	Maintenance DomainMaintenance `json:"maintenance"`
+	Status      DomainStatus      `json:"status"`
+	ErrorMsg    string            `json:"error_msg,omitempty"`
 	// DNSError is why the domain's public DNS record could not be created,
 	// adopted or corrected in the last DNS pass. While it is set the domain
 	// stays in error with this reason, whatever the route apply reports.

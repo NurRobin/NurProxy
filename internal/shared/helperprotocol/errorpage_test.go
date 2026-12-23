@@ -97,3 +97,49 @@ func TestManagedEnvelopeBindsErrorPages(t *testing.T) {
 		t.Fatal("envelope whose signed pages differ from the stream set accepted")
 	}
 }
+
+// A route in maintenance names its page like an error page: the signed
+// intent carries it, strict decoding accepts it, and without the page the
+// intent is refused.
+func TestApplyIntentMaintenance(t *testing.T) {
+	intent, page := errorPageApplyIntent(t)
+	intent.Routes[0].Route.ErrorPage = nil
+	intent.Routes[0].Route.Maintenance = &proxymodel.Maintenance{
+		PageDigest: page.Digest,
+		RetryAfter: proxymodel.RetryAfterValue(time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)),
+		Allow:      []string{"192.0.2.0/24"},
+	}
+	if err := intent.Validate(); err != nil {
+		t.Fatalf("intent with maintenance rejected: %v", err)
+	}
+	payload, err := CanonicalBytes(intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := Decode[ApplyIntent](payload)
+	if err != nil {
+		t.Fatalf("strict decode of an intent with maintenance failed: %v", err)
+	}
+	if m := decoded.Routes[0].Route.Maintenance; m == nil || m.PageDigest != page.Digest || len(m.Allow) != 1 {
+		t.Fatalf("decoded maintenance = %+v", m)
+	}
+	missing := intent
+	missing.ErrorPages = nil
+	if err := missing.Validate(); err == nil {
+		t.Fatal("route in maintenance without its page accepted")
+	}
+}
+
+// TestApplyIntentWithoutMaintenanceKeepsItsBytes: an intent without
+// maintenance encodes exactly as before the field existed, so a helper that
+// predates maintenance still decodes it.
+func TestApplyIntentWithoutMaintenanceKeepsItsBytes(t *testing.T) {
+	intent, _ := errorPageApplyIntent(t)
+	payload, err := CanonicalBytes(intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.ToLower(string(payload)), "maintenance") {
+		t.Fatalf("intent without maintenance names it: %s", payload)
+	}
+}

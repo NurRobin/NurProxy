@@ -343,6 +343,8 @@
       "tls_wildcard_set": "Wildcard-Zertifikat geändert",
       "error_page_set": "Eigene Fehlerseite gesetzt",
       "error_page_removed": "Eigene Fehlerseite entfernt",
+      "maintenance_set": "Wartungsmodus geändert",
+      "maintenance_ended": "Wartung zur Endzeit beendet",
       "unmanaged_route": "Route auf dem Host, die NurProxy nicht verwaltet",
       "update_config": "Konfiguration auf manuell gestellt",
       "upgrade_done": "Update abgeschlossen",
@@ -2656,6 +2658,8 @@
       "tls_wildcard_set": "{{name}}: Wildcard-Zertifikat geändert",
       "error_page_set": "{{name}}: eigene Fehlerseite gesetzt",
       "error_page_removed": "{{name}}: eigene Fehlerseite entfernt",
+      "maintenance_set": "{{name}}: Wartungsmodus geändert",
+      "maintenance_ended": "{{name}}: Wartung zur Endzeit beendet",
       "renewed": "{{name}}: Zertifikat erneuert",
       "cert_issued": "{{name}}: Zertifikat ausgestellt",
       "renew_failed": "{{name}}: Zertifikat konnte nicht erneuert werden",
@@ -2903,6 +2907,30 @@
         ]
       }
     }
+  },
+  "maintenance": {
+    "title": "Wartungsmodus",
+    "description": "Ist er an, bekommen Besucher statt des Backends die Wartungsseite mit Status 503. Freigegebene Adressen erreichen das Backend weiterhin.",
+    "enabled": "Domain in Wartung schalten",
+    "enabledHint": "Suchmaschinen und Monitoring sehen 503 und werten den Ausfall als vorübergehend.",
+    "until": "Endzeit",
+    "untilHint": "Optional. Dann schaltet sich die Wartung von selbst ab, und der Header Retry-After sagt Clients, wann sie es wieder versuchen sollen. Ohne Endzeit bleibt sie an, bis du sie abschaltest.",
+    "untilPast": "Die Endzeit muss in der Zukunft liegen.",
+    "allow": "Trotzdem durchlassen",
+    "allowHint": "IP-Adressen oder Bereiche (CIDR), eine pro Zeile, die weiter zum Backend kommen, zum Beispiel deine eigene Adresse zum Testen.",
+    "ownPage": "Eigene Wartungsseite verwenden",
+    "ownPageHint": "Ohne eigene Seite zeigt diese Domain die Standard-Wartungsseite von NurProxy.",
+    "manualConfig": "Diese Domain nutzt eine handgeschriebene Konfiguration, die den Wartungsmodus nicht bekommt.",
+    "unsupported_one": "{{agents}} bedient diese Domain und kann den Wartungsmodus noch nicht; bis zu einem Update des Agents leitet er Besucher weiter ans Backend.",
+    "unsupported_other": "{{count}} Agents bedienen diese Domain und können den Wartungsmodus noch nicht ({{agents}}); bis zu einem Update leiten sie Besucher weiter ans Backend.",
+    "save": "Wartung übernehmen",
+    "saved": "Wartungseinstellungen gespeichert.",
+    "savedOn": "Der Wartungsmodus ist an.",
+    "saveFailed": "Die Wartungseinstellungen konnten nicht gespeichert werden.",
+    "loadFailed": "Der Wartungsmodus dieser Domain konnte nicht geladen werden.",
+    "chip": "Wartung",
+    "chipTitle": "In Wartung: Besucher bekommen die Wartungsseite (503), bis du sie abschaltest.",
+    "chipUntil": "In Wartung bis {{time}}: Besucher bekommen die Wartungsseite (503)."
   },
   "domainErrorPage": {
     "title": "Eigene Fehlerseite",

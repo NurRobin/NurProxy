@@ -183,8 +183,8 @@ func TestMigration_UpgradeFrom14(t *testing.T) {
 	if got := schemaVersion(t, d); got != len(migrations) {
 		t.Fatalf("schema_version = %d, want %d after upgrade", got, len(migrations))
 	}
-	if len(migrations) != 53 {
-		t.Fatalf("this test pins the schema target at 53 migrations; have %d — update the test", len(migrations))
+	if len(migrations) != 54 {
+		t.Fatalf("this test pins the schema target at 54 migrations; have %d — update the test", len(migrations))
 	}
 
 	// --- new columns exist with the declared defaults on pre-existing rows ---
@@ -225,6 +225,33 @@ func TestMigration_UpgradeFrom14(t *testing.T) {
 		}
 		if dnsManaged != 0 {
 			t.Errorf("domains.dns_managed = %d, want 0 (default on pre-existing row)", dnsManaged)
+		}
+	})
+
+	// migration 54: maintenance mode off, no end time, empty allow list, no
+	// own page, and the row reads back as a domain without maintenance.
+	t.Run("domain_maintenance_defaults", func(t *testing.T) {
+		var enabled int
+		var until, allow string
+		if err := d.sql.QueryRow("SELECT maintenance_enabled, maintenance_until, maintenance_allow FROM domains WHERE id=1").Scan(&enabled, &until, &allow); err != nil {
+			t.Fatalf("select maintenance columns: %v", err)
+		}
+		if enabled != 0 || until != "" || allow != "[]" {
+			t.Errorf("maintenance columns = (%d, %q, %q), want (0, \"\", \"[]\")", enabled, until, allow)
+		}
+		var pages int
+		if err := d.sql.QueryRow("SELECT COUNT(*) FROM domain_maintenance_pages").Scan(&pages); err != nil {
+			t.Fatalf("domain_maintenance_pages: %v", err)
+		}
+		if pages != 0 {
+			t.Errorf("domain_maintenance_pages has %d rows, want 0", pages)
+		}
+		dom, err := d.GetDomain(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dom.Maintenance.Enabled || dom.Maintenance.Until != nil || dom.Maintenance.Allow != nil {
+			t.Errorf("migrated domain maintenance = %+v, want off", dom.Maintenance)
 		}
 	})
 

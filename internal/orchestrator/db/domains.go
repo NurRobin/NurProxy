@@ -81,13 +81,15 @@ func scanDomain(sc interface {
 	var proxied sql.NullInt64
 	var lastSynced sql.NullString
 	var createdAt, updatedAt string
+	var maintenanceEnabled int
+	var maintenanceUntil, maintenanceAllow string
 
 	err := sc.Scan(
 		&dom.ID, &dom.Subdomain, &dom.ZoneID, &dom.ServerID, &dom.Port,
 		&pcJSON, &manualConfig, &websocket, &forceHTTPS,
 		&dom.SSLMode, &dom.DNSRecordID, &dom.Status, &dom.ErrorMsg,
 		&lastSynced, &createdAt, &updatedAt, &dnsManaged, &certOnly, &proxied,
-		&dom.DNSError,
+		&dom.DNSError, &maintenanceEnabled, &maintenanceUntil, &maintenanceAllow,
 	)
 	if err != nil {
 		return nil, err
@@ -112,6 +114,7 @@ func scanDomain(sc interface {
 	if err := json.Unmarshal([]byte(pcJSON), &dom.ProxyConfig); err != nil {
 		return nil, fmt.Errorf("unmarshaling proxy config: %w", err)
 	}
+	dom.Maintenance = scanMaintenance(dom.ID, maintenanceEnabled, maintenanceUntil, maintenanceAllow)
 
 	return &dom, nil
 }
@@ -119,7 +122,7 @@ func scanDomain(sc interface {
 const domainColumns = `id, subdomain, zone_id, server_id, port, proxy_config,
 	manual_config, websocket, force_https, ssl_mode, dns_record_id, status,
 	error_msg, last_synced, created_at, updated_at, dns_managed, cert_only, proxied,
-	dns_error`
+	dns_error, maintenance_enabled, maintenance_until, maintenance_allow`
 
 // GetDomain retrieves a domain by its auto-incremented ID.
 func (d *DB) GetDomain(id int64) (*models.Domain, error) {
@@ -497,7 +500,7 @@ func (d *DB) UpdateDomainDNSRecord(id int64, recordID string, managed bool) erro
 const qualifiedDomainColumns = `d.id, d.subdomain, d.zone_id, d.server_id, d.port, d.proxy_config,
 	d.manual_config, d.websocket, d.force_https, d.ssl_mode, d.dns_record_id, d.status,
 	d.error_msg, d.last_synced, d.created_at, d.updated_at, d.dns_managed, d.cert_only, d.proxied,
-	d.dns_error`
+	d.dns_error, d.maintenance_enabled, d.maintenance_until, d.maintenance_allow`
 
 // ListDomainsByAgent returns all domains whose server belongs to the given agent.
 func (d *DB) ListDomainsByAgent(agentID string) ([]models.Domain, error) {
