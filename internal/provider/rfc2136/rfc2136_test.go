@@ -215,6 +215,24 @@ func TestValidateConfig(t *testing.T) {
 	}
 }
 
+// TestValidateConfigRemovesCheckRecordWhenTheWriteFails covers a write
+// whose answer is lost: the server has the check record, the client sees an
+// error, and the record must not stay in the zone.
+func TestValidateConfigRemovesCheckRecordWhenTheWriteFails(t *testing.T) {
+	f := newFixture(t)
+	f.srv.DropUpdateReplies(1)
+	if err := New().ValidateConfig(context.Background(), f.config(t, nil)); err == nil {
+		t.Fatal("ValidateConfig succeeded although the write was not answered")
+	}
+	if got := f.srv.Lookup(checkLabel+"."+zone, "TXT"); len(got) != 0 {
+		t.Errorf("check record left behind: %v", got)
+	}
+	h := f.srv.History()
+	if len(h) != 2 || h[0].Op != "add" || h[1].Op != "del" {
+		t.Errorf("history = %+v, want the check record added and removed", h)
+	}
+}
+
 func TestRecords(t *testing.T) {
 	ctx := context.Background()
 	tests := []struct {

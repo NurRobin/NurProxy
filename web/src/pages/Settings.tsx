@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { useTranslation, Trans } from 'react-i18next';
 import { AlertTriangle, Check, CheckCircle2, Moon, Pencil, Plus, Sun, Trash2, X, XCircle } from 'lucide-react';
@@ -29,7 +29,7 @@ import { ErrorPageSettings } from '../components/ErrorPageSettings';
 import DnsCleanupDetails from '../components/DnsCleanupDetails';
 import { serverErrorText } from '../lib/server-errors';
 import { useUnsavedGuard } from '../lib/useUnsavedGuard';
-import { buildConfig, configChanged, initialValues, missingField, parseZoneNames, type ConfigValues, type ProviderType } from '../lib/provider-form';
+import { addProviderWithZones, buildConfig, configChanged, initialValues, missingField, parseZoneNames, type ConfigValues, type PendingProvider, type ProviderType } from '../lib/provider-form';
 import { ManualZonesInput, ProviderConfigFields, ProviderPermissions, ProviderTypePicker } from '../components/ProviderConfigForm';
 
 // Let's Encrypt staging directory — issued certs are untrusted, but issuance
@@ -110,6 +110,8 @@ export default function Settings() {
   const [provZones, setProvZones] = useState<TestProviderZone[]>([]);
   const [selectedZones, setSelectedZones] = useState<Set<string>>(new Set());
   const [provSaveLoading, setProvSaveLoading] = useState(false);
+  // A provider stored by a failed attempt that could not be removed again.
+  const provPending = useRef<PendingProvider | null>(null);
   const [provModalStep, setProvModalStep] = useState<'token' | 'zones'>('token');
   // Optional; prefilled from the first zone so two accounts don't both read "cloudflare".
   const [provName, setProvName] = useState('');
@@ -328,8 +330,9 @@ export default function Settings() {
     setProvSaveLoading(true);
     try {
       const name = provName.trim() || provChosenZones[0]?.name || provType.id;
-      const provider = await api.createProvider({ type: provType.id, name, config: buildConfig(provType, provValues) });
-      await api.createZonesBatch({ provider_id: provider.id, zones: provChosenZones });
+      const provider = await addProviderWithZones(api, provPending, {
+        type: provType.id, name, config: buildConfig(provType, provValues), zones: provChosenZones,
+      });
       toast.success(t('settings.providerAdded', { name: provider.name || name, count: provChosenZones.length }));
       setShowAddProvider(false);
       resetProviderModal();
