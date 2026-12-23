@@ -13,7 +13,15 @@ import (
 // them.
 func shellFunctions(t *testing.T, script string, names ...string) string {
 	t.Helper()
-	payload, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", "packaging", script))
+	return scriptFunctions(t, filepath.Join("..", "..", "..", "deploy", "packaging", script), names...)
+}
+
+// scriptFunctions cuts the named function definitions out of the shell
+// script at path. Each must start with "name() {" and end with "}" alone on a
+// line.
+func scriptFunctions(t *testing.T, path string, names ...string) string {
+	t.Helper()
+	payload, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -22,11 +30,11 @@ func shellFunctions(t *testing.T, script string, names ...string) string {
 	for _, name := range names {
 		start := strings.Index(text, "\n"+name+"() {\n")
 		if start < 0 {
-			t.Fatalf("%s has no function %s", script, name)
+			t.Fatalf("%s has no function %s", path, name)
 		}
 		end := strings.Index(text[start:], "\n}\n")
 		if end < 0 {
-			t.Fatalf("%s: function %s is not closed", script, name)
+			t.Fatalf("%s: function %s is not closed", path, name)
 		}
 		defs.WriteString(text[start : start+end+3])
 	}
