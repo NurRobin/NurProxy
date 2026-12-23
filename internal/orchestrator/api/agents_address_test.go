@@ -1,9 +1,13 @@
 package api
 
 import (
+	"bytes"
+	"log"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
@@ -31,6 +35,12 @@ func TestAgentAddress(t *testing.T) {
 		{"255.255.255.255", false, false, "", false},
 		{"224.0.0.1", false, false, "", false},
 		{"169.254.10.1", false, false, "", false},
+		{"0.1.2.3", false, false, "", false},
+		{"0.255.255.255", false, true, "", false},
+		{"240.0.0.1", false, false, "", false},
+		{"254.1.2.3", false, false, "", false},
+		{"1.0.0.1", false, false, "1.0.0.1", true},
+		{"239.255.255.255", false, false, "", false},
 		{"2001:db8::1", false, false, "", false},
 		{"::ffff:203.0.113.5", false, false, "", false},
 		{"not-an-ip", false, false, "", false},
@@ -175,5 +185,80 @@ func TestDomainApexRefusedOnAgentName(t *testing.T) {
 	}, cookie)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("subdomain = %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// TestBadAddressLog: a refused address is logged cut to badAddressMax bytes,
+// at most once per badAddressLogEvery for an adopted agent whatever its
+// value, and nothing is remembered for a registration or a pending agent.
+func TestBadAddressLog(t *testing.T) {
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	var l badAddressLog
+	now := time.Now()
+	junk := strings.Repeat("x", 4096)
+	l.note("edge9.example.com", "IPv4", junk, false, now)
+	if strings.Contains(out.String(), strings.Repeat("x", badAddressMax+1)) || !strings.Contains(out.String(), strings.Repeat("x", badAddressMax)) {
+		t.Fatalf("log = %q, want the value cut to %d bytes", out.String(), badAddressMax)
+	}
+	if _, kept := l.last.Load("edge9.example.com"); kept {
+		t.Fatal("a registration's refused address was remembered")
+	}
+
+	count := func() int { return strings.Count(out.String(), "agent agent-1 reported") }
+	l.note("agent-1", "IPv4", "a", true, now)
+	l.note("agent-1", "IPv6", "b", true, now.Add(time.Minute))
+	l.note("agent-1", "IPv4", "c", true, now.Add(2*time.Minute))
+	if n := count(); n != 1 {
+		t.Fatalf("logged %d times within the interval, want 1", n)
+	}
+	l.note("agent-1", "IPv4", "d", true, now.Add(badAddressLogEvery+time.Second))
+	if n := count(); n != 2 {
+		t.Fatalf("logged %d times after the interval, want 2", n)
+	}
+	l.forget("agent-1")
+	if _, kept := l.last.Load("agent-1"); kept {
+		t.Fatal("forget kept the entry")
+	}
+}
+
+// TestBadAddressEntries: register and a pending agent's heartbeat keep no
+// entry, an adopted agent's heartbeat does, and rejecting an agent drops
+// its entry.
+func TestBadAddressEntries(t *testing.T) {
+	registerLimiter.Reset("192.0.2.1")
+	srv, database := testServer(t)
+	h := srv.Handler()
+	cookie := setupAdmin(t, h)
+	w := doRequest(t, h, "POST", "/api/v1/agents/register", map[string]any{
+		"id": "agent-junk", "fqdn": "edge8.example.com", "token": "secret-token",
+		"public_ip": strings.Repeat("9", 2048),
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("register = %d: %s", w.Code, w.Body.String())
+	}
+	n := 0
+	srv.badAddresses.last.Range(func(any, any) bool { n++; return true })
+	if n != 0 {
+		t.Fatalf("%d entries after register, want none", n)
+	}
+
+	seedLiveTopology(t, srv)
+	beatFrom(t, h, "10.0.0.9:1", map[string]any{"public_ip": "0.1.2.3"})
+	if _, kept := srv.badAddresses.last.Load("agent-1"); !kept {
+		t.Fatal("no entry for the adopted agent's refused address")
+	}
+
+	srv.badAddresses.last.Store("agent-junk", time.Now())
+	if w := doRequest(t, h, http.MethodPut, "/api/v1/agents/agent-junk/reject", nil, cookie); w.Code != http.StatusOK {
+		t.Fatalf("reject = %d: %s", w.Code, w.Body.String())
+	}
+	if _, kept := srv.badAddresses.last.Load("agent-junk"); kept {
+		t.Fatal("rejecting the agent kept its entry")
+	}
+	if _, err := database.GetAgent("agent-junk"); err == nil {
+		t.Fatal("agent-junk still there after reject")
 	}
 }

@@ -312,6 +312,7 @@
       "dns_left_adopted": "Remaining DNS record taken over",
       "dns_left_changed": "Remaining DNS record changed elsewhere",
       "dns_left_in_use": "Remaining DNS record left in place, still in use",
+      "dns_address_held": "Apex record keeps its address, the static agent reported a new one",
       "dns_proxied_updated": "Cloudflare proxy setting updated",
       "dns_ttl_updated": "DNS record TTL updated",
       "dns_reclaimed": "DNS record reclaimed",

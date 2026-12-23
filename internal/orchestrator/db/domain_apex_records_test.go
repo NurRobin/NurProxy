@@ -42,16 +42,16 @@ func TestMigrationApexRecordsTable(t *testing.T) {
 func TestDomainApexRecords(t *testing.T) {
 	d := testDB(t)
 	dom := apexDomain(t, d)
-	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "A", "rec-a", true, ""); err != nil {
+	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "A", "rec-a", true, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "A", "rec-a2", true, ""); err != nil {
+	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "A", "rec-a2", true, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if owned, err := d.AdoptDomainApexRecord(dom.ID, "@", "zone-1", "AAAA", "rec-6", false, ""); err != nil || owned {
+	if owned, err := d.AdoptDomainApexRecord(dom.ID, "@", "zone-1", "AAAA", "rec-6", false, "", ""); err != nil || owned {
 		t.Fatalf("adopt = %v, %v", owned, err)
 	}
-	if err := d.SetDomainApexRecordIfNamed(dom.ID, "www", "zone-1", "A", "rec-x", true, ""); !errors.Is(err, ErrDomainRenamed) {
+	if err := d.SetDomainApexRecordIfNamed(dom.ID, "www", "zone-1", "A", "rec-x", true, "", ""); !errors.Is(err, ErrDomainRenamed) {
 		t.Fatalf("store under another name = %v, want ErrDomainRenamed", err)
 	}
 	recs, err := d.ListDomainApexRecords(dom.ID)
@@ -79,10 +79,10 @@ func TestDomainApexRecords(t *testing.T) {
 func TestApexRecordsReleasedOnRename(t *testing.T) {
 	d := testDB(t)
 	dom := apexDomain(t, d)
-	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "A", "rec-a", true, ""); err != nil {
+	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "A", "rec-a", true, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "AAAA", "rec-6", false, ""); err != nil {
+	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "AAAA", "rec-6", false, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	cur, err := d.GetDomain(dom.ID)
@@ -115,7 +115,7 @@ func TestApexRecordsReleasedOnRename(t *testing.T) {
 	if err := d.UpdateDomain(cur); err != nil {
 		t.Fatal(err)
 	}
-	got, err := d.AdoptDomainApexRecord(dom.ID, "@", "zone-1", "A", "rec-a", false, "")
+	got, err := d.AdoptDomainApexRecord(dom.ID, "@", "zone-1", "A", "rec-a", false, "", "")
 	if err != nil || !got {
 		t.Fatalf("taking back the owned record = %v, %v; want it owned", got, err)
 	}
@@ -129,15 +129,15 @@ func TestApexRecordsReleasedOnRename(t *testing.T) {
 func TestDomainApexRecordAgentAndZone(t *testing.T) {
 	d := testDB(t)
 	dom := apexDomain(t, d)
-	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "A", "rec-a", true, "agent-1"); err != nil {
+	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "A", "rec-a", true, "agent-1", "192.0.2.1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.SetDomainApexRecordAgent(dom.ID, "A", "agent-2"); err != nil {
+	if err := d.SetDomainApexRecordAddress(dom.ID, "A", "agent-2", "192.0.2.2"); err != nil {
 		t.Fatal(err)
 	}
 	recs, err := d.ListDomainApexRecords(dom.ID)
-	if err != nil || len(recs) != 1 || recs[0].AgentID != "agent-2" || recs[0].RecordID != "rec-a" {
-		t.Fatalf("records = %+v, %v; want rec-a held for agent-2", recs, err)
+	if err != nil || len(recs) != 1 || recs[0].AgentID != "agent-2" || recs[0].Content != "192.0.2.2" || recs[0].RecordID != "rec-a" {
+		t.Fatalf("records = %+v, %v; want rec-a holding 192.0.2.2 of agent-2", recs, err)
 	}
 	for _, tc := range []struct {
 		zoneID, ext string

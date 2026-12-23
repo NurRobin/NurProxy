@@ -176,7 +176,7 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, ferr.code, ferr.msg)
 		return
 	}
-	req.PublicIP, req.PublicIP6 = s.reportedAddresses(req.FQDN, req.PublicIP, req.PublicIP6)
+	req.PublicIP, req.PublicIP6 = s.reportedAddresses(req.FQDN, false, req.PublicIP, req.PublicIP6)
 
 	// Hash the token before storing
 	tokenHash := auth.HashToken(req.Token)
@@ -330,6 +330,7 @@ func (s *Server) handleRejectAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.badAddresses.forget(id)
 	s.adoptionWaits.wake(id)
 	s.audit(r, "agent", id, "reject", agent.FQDN)
 
@@ -439,6 +440,7 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	s.backends.forget(id)
 	s.ipGone.forget(id)
+	s.badAddresses.forget(id)
 	s.offlineStarts.forget(id)
 	s.adoptionWaits.wake(id)
 	s.audit(r, "agent", id, "delete", "")
@@ -702,7 +704,7 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// life: an agent marked offline is back. Adoption itself is owned by the
 	// operator, so only the offline<->adopted axis flips here.
 	// A refused address counts as not reported: the stored one stays.
-	req.PublicIP, req.PublicIP6 = s.reportedAddresses(id, req.PublicIP, req.PublicIP6)
+	req.PublicIP, req.PublicIP6 = s.reportedAddresses(id, prev.Status != models.AgentStatusPending, req.PublicIP, req.PublicIP6)
 	update := db.HeartbeatUpdate{
 		PublicIP: req.PublicIP, PublicIP6: req.PublicIP6,
 		CaddyRunning: caddyRunning, LastError: req.LastError, ProxyMode: req.ProxyMode,

@@ -88,6 +88,10 @@ type Reconciler struct {
 	// wrote whose new record id could not be read back, so the record is
 	// still found as the domain's when its stored id went stale.
 	apexUnread sync.Map
+	// apexHeld holds, per apex record (apexKey), the new address an agent
+	// outside DDNS mode reported while its record keeps the stored one, so
+	// the hold is audited once per reported address, not on every pass.
+	apexHeld sync.Map
 	// parentDeletionMu serializes finalizePendingParentDeletions, which the
 	// cycle and an immediate domain teardown (TeardownDomainNow) both run, so
 	// two runs never both try to delete the same cascade parent.

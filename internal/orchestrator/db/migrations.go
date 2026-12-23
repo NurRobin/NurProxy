@@ -1154,8 +1154,10 @@ var migrations = []string{
 	// active agent's addresses instead of a CNAME, one record per family,
 	// so it cannot live in the single dns_record_id of the domains row.
 	// managed has the meaning of domains.dns_managed. agent_id is the agent
-	// whose address NurProxy last wrote or adopted ('' = unknown): only a
-	// DDNS agent's own new address moves a record written for it.
+	// whose address NurProxy last wrote or adopted ('' = unknown) and content
+	// that address: only a DDNS agent's own new address moves a record
+	// written for it, and a record that no longer holds content was changed
+	// at the provider.
 	`
 	CREATE TABLE IF NOT EXISTS domain_apex_records (
 		domain_id INTEGER NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
@@ -1163,6 +1165,7 @@ var migrations = []string{
 		record_id TEXT NOT NULL,
 		managed   INTEGER NOT NULL DEFAULT 0,
 		agent_id  TEXT NOT NULL DEFAULT '',
+		content   TEXT NOT NULL DEFAULT '',
 		PRIMARY KEY (domain_id, type)
 	);
 	`,

@@ -674,6 +674,9 @@ type DomainApexRecord struct {
 	// there, "" when that is unknown. A new address an agent outside DDNS
 	// mode reports does not move a record written for it.
 	AgentID string `json:"agent_id,omitempty"`
+	// Content is the address NurProxy last wrote or adopted there, "" when
+	// unknown. A record that holds another one was changed at the provider.
+	Content string `json:"content,omitempty"`
 }
 
 // DNSTakeoverPlan describes what a DNS takeover of one domain does: the

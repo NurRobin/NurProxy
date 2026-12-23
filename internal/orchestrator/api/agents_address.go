@@ -7,6 +7,14 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"time"
+)
+
+// Neither "this network" (0.0.0.0/8) nor the reserved 240.0.0.0/4 can be an
+// edge's public address, though IsGlobalUnicast takes both.
+var (
+	thisNetwork4 = netip.MustParsePrefix("0.0.0.0/8")
+	reserved4    = netip.MustParsePrefix("240.0.0.0/4")
 )
 
 // agentAddress checks an address an agent reported for one family (v6: the
@@ -32,38 +40,55 @@ func agentAddress(raw string, v6, allowLoopback bool) (addr string, ok bool) {
 	if !a.IsGlobalUnicast() && (!allowLoopback || !a.IsLoopback()) {
 		return "", false
 	}
+	if a.Is4() && (thisNetwork4.Contains(a) || reserved4.Contains(a)) {
+		return "", false
+	}
 	return a.String(), true
 }
 
-// badAddressLog remembers, per agent and family, the refused address last
-// logged, so an agent that keeps reporting it does not log on every beat.
+// badAddressMax is how much of a refused address is logged. The value comes
+// from the agent, on registration without any login.
+const badAddressMax = 64
+
+// badAddressLogEvery is how often a refused address of one agent is logged.
+const badAddressLogEvery = 10 * time.Minute
+
+// badAddressLog keeps the log of refused addresses quiet: per adopted agent
+// it remembers when one was last logged, whatever the value, so an agent that
+// keeps reporting changing junk logs once per badAddressLogEvery. Nothing is
+// remembered for a registration or a pending agent, which anyone can create;
+// forget drops an agent's entry when it is rejected or deleted.
 type badAddressLog struct{ last sync.Map }
 
-func (l *badAddressLog) note(agent, family, raw string) {
-	key := agent + "|" + family
-	if prev, seen := l.last.Swap(key, raw); seen && prev.(string) == raw {
-		return
+func (l *badAddressLog) note(agent, family, raw string, remember bool, now time.Time) {
+	if remember {
+		if prev, seen := l.last.Load(agent); seen && now.Sub(prev.(time.Time)) < badAddressLogEvery {
+			return
+		}
+		l.last.Store(agent, now)
+	}
+	if len(raw) > badAddressMax {
+		raw = raw[:badAddressMax] + "..."
 	}
 	log.Printf("agent %s reported %q as its public %s address, which is not a unicast address of that family; ignoring it", agent, raw, family)
 }
 
-func (l *badAddressLog) clear(agent, family string) {
-	l.last.Delete(agent + "|" + family)
+func (l *badAddressLog) forget(agent string) {
+	l.last.Delete(agent)
 }
 
 // reportedAddresses checks both addresses of an agent's report (agentAddress)
-// and logs the refused ones. A refused address counts as not reported.
-func (s *Server) reportedAddresses(agent, ip4, ip6 string) (string, string) {
+// and logs the refused ones; remember is false for a registration or a
+// pending agent (badAddressLog). A refused address counts as not reported.
+func (s *Server) reportedAddresses(agent string, remember bool, ip4, ip6 string) (string, string) {
 	out := [2]string{}
 	for i, f := range []struct {
 		raw, family string
 		v6          bool
 	}{{ip4, "IPv4", false}, {ip6, "IPv6", true}} {
 		addr, ok := agentAddress(f.raw, f.v6, s.dnsDryRun)
-		if ok {
-			s.badAddresses.clear(agent, f.family)
-		} else {
-			s.badAddresses.note(agent, f.family, f.raw)
+		if !ok {
+			s.badAddresses.note(agent, f.family, f.raw, remember, time.Now())
 		}
 		out[i] = addr
 	}

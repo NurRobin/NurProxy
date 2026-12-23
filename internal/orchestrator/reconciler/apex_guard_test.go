@@ -272,3 +272,90 @@ func TestAnchorCleanupLeavesApexRecord(t *testing.T) {
 		t.Fatal("no a_record_left_in_use audit")
 	}
 }
+
+// TestApexDriftCorrectedForStaticAgent: on a provider with stable record ids,
+// an apex record changed at the provider is set back to the address NurProxy
+// stored, also for a static agent and also while that agent's newly reported
+// address is held back. The hold is audited once per reported address.
+func TestApexDriftCorrectedForStaticAgent(t *testing.T) {
+	d := testDB(t)
+	_, dom, agent := setupApex(t, d)
+	mock := newMockDNSProvider()
+	mock.id = "apex-stable-ids"
+	provider.Register(mock)
+	prov, err := d.GetProvider("prov-fake")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov.Type = mock.id
+	if err := d.UpdateProvider(prov); err != nil {
+		t.Fatal(err)
+	}
+	r := New(d, newMockAgentClient(), time.Minute)
+	ctx := context.Background()
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	st := storedApex(t, d, dom.ID)
+	if st["A"].Content != apexIP4 || st["A"].AgentID != agent.ID {
+		t.Fatalf("stored A = %+v, want %s of %s", st["A"], apexIP4, agent.ID)
+	}
+	recordA := func() string {
+		t.Helper()
+		rec, err := mock.GetRecord(ctx, nil, st["A"].RecordID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec.Content
+	}
+	editAtProvider := func(content string) {
+		mock.mu.Lock()
+		rec := mock.records[st["A"].RecordID]
+		rec.Content = content
+		mock.records[st["A"].RecordID] = rec
+		mock.mu.Unlock()
+	}
+
+	// Changed at the provider, the agent's address unchanged: set back.
+	editAtProvider("198.51.100.99")
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	if got := recordA(); got != apexIP4 {
+		t.Fatalf("A after drift = %s, want it set back to %s", got, apexIP4)
+	}
+	if n := auditCount(t, d, "dns_updated"); n != 1 {
+		t.Fatalf("dns_updated audits = %d, want 1", n)
+	}
+
+	// The static agent reports a new address: held, audited once.
+	updateAgent(t, d, agent.ID, func(a *models.Agent) { a.PublicIP = "198.51.100.66" })
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	if got := recordA(); got != apexIP4 {
+		t.Fatalf("A = %s, a static agent's new address must not move it", got)
+	}
+	if n := auditCount(t, d, "dns_address_held"); n != 1 {
+		t.Fatalf("dns_address_held audits = %d, want 1", n)
+	}
+
+	// Changed at the provider while held: set back to the stored address,
+	// not to the agent's new one.
+	editAtProvider("198.51.100.99")
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	if got := recordA(); got != apexIP4 {
+		t.Fatalf("A after drift while held = %s, want %s", got, apexIP4)
+	}
+	if n := auditCount(t, d, "dns_updated"); n != 2 {
+		t.Fatalf("dns_updated audits = %d, want 2", n)
+	}
+	if msg := domainDNSError(t, d, dom.ID); msg != "" {
+		t.Fatalf("dns_error = %q", msg)
+	}
+
+	// In DDNS mode the record follows the new address.
+	updateAgent(t, d, agent.ID, func(a *models.Agent) { a.DNSMode = models.DNSModeDDNS })
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	if got := recordA(); got != "198.51.100.66" {
+		t.Fatalf("A in DDNS mode = %s, want the new address", got)
+	}
+	if st := storedApex(t, d, dom.ID); st["A"].Content != "198.51.100.66" {
+		t.Fatalf("stored A = %+v, want the new address stored", st["A"])
+	}
+}

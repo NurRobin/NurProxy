@@ -171,6 +171,7 @@ func (r *Reconciler) releaseApexRecord(ctx context.Context, dom *models.Domain, 
 		return false
 	}
 	r.apexUnread.Delete(apexKey{dom.ID, rec.Type})
+	r.apexHeld.Delete(apexKey{dom.ID, rec.Type})
 	return true
 }
 
@@ -219,7 +220,7 @@ func (r *Reconciler) ensureApexAddress(ctx context.Context, dom *models.Domain, 
 		if !queued || !owned {
 			continue
 		}
-		if !r.storeApexAddress(dom, fqdn, w, ofType[i].ID, true, true, "") {
+		if !r.storeApexAddress(dom, fqdn, apexAddress{w.recordType, ofType[i].Content}, ofType[i].ID, true, true, "") {
 			return false
 		}
 		r.auditDNS("domain", ref, "dns_reclaimed", fmt.Sprintf("took back queued %s %s -> %s (created by NurProxy)", w.recordType, fqdn, ofType[i].Content))
@@ -264,17 +265,17 @@ func (r *Reconciler) ensureApexAddress(ctx context.Context, dom *models.Domain, 
 	return r.storeApexAddress(dom, fqdn, w, id, true, false, agent.ID)
 }
 
-// storeApexAddress stores the family's record on the domain, holding the
-// address of agentID ("" when unknown). A record found at the apex (found)
+// storeApexAddress stores the family's record on the domain, holding w.ip,
+// the address of agentID ("" when unknown). A record found at the apex (found)
 // goes through the cleanup queue check, so one released earlier leaves the
 // queue; a record created for an apex the domain left meanwhile is queued for
 // cleanup.
 func (r *Reconciler) storeApexAddress(dom *models.Domain, fqdn string, w apexAddress, recordID string, managed, found bool, agentID string) bool {
 	var err error
 	if found {
-		_, err = r.db.AdoptDomainApexRecord(dom.ID, dom.Subdomain, dom.ZoneID, w.recordType, recordID, managed, agentID)
+		_, err = r.db.AdoptDomainApexRecord(dom.ID, dom.Subdomain, dom.ZoneID, w.recordType, recordID, managed, agentID, w.ip)
 	} else {
-		err = r.db.SetDomainApexRecordIfNamed(dom.ID, dom.Subdomain, dom.ZoneID, w.recordType, recordID, managed, agentID)
+		err = r.db.SetDomainApexRecordIfNamed(dom.ID, dom.Subdomain, dom.ZoneID, w.recordType, recordID, managed, agentID, w.ip)
 	}
 	switch {
 	case errors.Is(err, db.ErrDomainRenamed):
@@ -294,63 +295,66 @@ func (r *Reconciler) storeApexAddress(dom *models.Domain, fqdn string, w apexAdd
 }
 
 // updateApexAddress moves the domain's record to agent's current address w
-// and TTL. Like the agent's own anchor, a record that already holds the
-// address of an agent outside DDNS mode keeps it when that agent reports a
-// new one: only DDNS follows an address, while a move to another agent
-// (failover, another server) always takes the record along. The record's id
-// is read again after an address change, since providers that keep record
-// sets derive it from the value.
+// and TTL. Like the agent's own anchor, a record written for an agent outside
+// DDNS mode keeps the address stored with it when that agent reports a new
+// one: only DDNS follows an address, while a move to another agent
+// (failover, another server) always takes the record along. A record that no
+// longer holds the address it should have was changed at the provider and is
+// set back. The record's id is read again after an address change, since
+// providers that keep record sets derive it from the value.
 func (r *Reconciler) updateApexAddress(ctx context.Context, dom *models.Domain, fqdn string, agent *models.Agent, w apexAddress, ttl int, mine *models.DomainApexRecord, rec *provider.Record, p provider.Provider, cfg json.RawMessage) bool {
-	patch := recordTTLPatch(rec, ttl)
-	full := provider.Record{Type: w.recordType, Name: fqdn, Content: w.ip, TTL: ttl}
-	contentDrift := !sameRecordContent(rec.Content, w.ip)
-	held := contentDrift && agent.DNSMode != models.DNSModeDDNS && mine.AgentID == agent.ID
-	if held {
-		contentDrift = false
-		full.Content = rec.Content
-	}
-	if contentDrift {
-		patch.Content = &w.ip
-	}
+	key := apexKey{dom.ID, w.recordType}
 	ref := fmt.Sprintf("%d", dom.ID)
+	target := w.ip
+	held := agent.DNSMode != models.DNSModeDDNS && mine.AgentID == agent.ID && mine.Content != "" && !sameRecordContent(mine.Content, w.ip)
+	if held {
+		target = mine.Content
+		if prev, seen := r.apexHeld.Swap(key, w.ip); !seen || prev.(string) != w.ip {
+			r.auditDNS("domain", ref, "dns_address_held", fmt.Sprintf("agent %s reports %s, %s %s keeps %s: only an agent in DDNS mode moves the record to a new address", agent.Name, w.ip, w.recordType, fqdn, target))
+		}
+	} else {
+		r.apexHeld.Delete(key)
+	}
+	patch := recordTTLPatch(rec, ttl)
+	full := provider.Record{Type: w.recordType, Name: fqdn, Content: target, TTL: ttl}
+	contentDrift := !sameRecordContent(rec.Content, target)
+	if contentDrift {
+		patch.Content = &target
+	}
 	if !patch.Empty() {
 		if err := provider.PatchOrUpdate(ctx, p, cfg, rec.ID, patch, full); err != nil {
 			r.failDomainDNS(dom, fmt.Sprintf("DNS update failed for %s %s: %v", w.recordType, fqdn, err), "dns_update_failed")
 			return false
 		}
 		if contentDrift {
-			r.auditDNS("domain", ref, "dns_updated", fmt.Sprintf("updated %s %s: %s -> %s", w.recordType, fqdn, rec.Content, w.ip))
+			r.auditDNS("domain", ref, "dns_updated", fmt.Sprintf("updated %s %s: %s -> %s", w.recordType, fqdn, rec.Content, target))
 		}
 		if patch.TTL != nil {
 			r.auditDNS("domain", ref, "dns_ttl_updated", fmt.Sprintf("%s %s: TTL %s -> %d s", w.recordType, fqdn, ttlWord(rec.TTL), ttl))
 		}
 	}
-	if held {
-		return true
-	}
-	// The record holds the agent's address now.
-	if mine.AgentID != agent.ID {
-		if err := r.db.SetDomainApexRecordAgent(dom.ID, w.recordType, agent.ID); err != nil {
-			r.failDomainDNS(dom, fmt.Sprintf("could not store the agent of the %s record at %s, retrying next cycle: %v", w.recordType, fqdn, err), "")
+	// The record holds target, the agent's address, now.
+	if mine.AgentID != agent.ID || mine.Content != target {
+		if err := r.db.SetDomainApexRecordAddress(dom.ID, w.recordType, agent.ID, target); err != nil {
+			r.failDomainDNS(dom, fmt.Sprintf("could not store the address of the %s record at %s, retrying next cycle: %v", w.recordType, fqdn, err), "")
 			return false
 		}
 	}
 	if !contentDrift {
 		return true
 	}
-	key := apexKey{dom.ID, w.recordType}
 	after, err := lookupRecordsByName(ctx, p, cfg, fqdn)
 	if err != nil {
 		// The stored id may be stale now. Remember the address written, so
 		// the next pass or the teardown can still tell the record is the
 		// domain's, even if the agent's address moved on meanwhile.
-		r.apexUnread.Store(key, w.ip)
+		r.apexUnread.Store(key, target)
 		log.Printf("reconciler: cannot read back the %s record at %s after the update, resolving it next cycle: %v", w.recordType, fqdn, err)
 		return false
 	}
 	r.apexUnread.Delete(key)
-	if m := matchingRecord(after, w.recordType, w.ip); m != nil && m.ID != mine.RecordID {
-		return r.storeApexAddress(dom, fqdn, w, m.ID, mine.Managed, false, agent.ID)
+	if m := matchingRecord(after, w.recordType, target); m != nil && m.ID != mine.RecordID {
+		return r.storeApexAddress(dom, fqdn, apexAddress{w.recordType, target}, m.ID, mine.Managed, false, agent.ID)
 	}
 	return true
 }
@@ -378,13 +382,14 @@ func (r *Reconciler) unreadApexRecord(dom *models.Domain, fqdn string, w apexAdd
 	if i < 0 {
 		return -1, mine, true
 	}
-	if !r.storeApexAddress(dom, fqdn, w, ofType[i].ID, mine.Managed, true, mine.AgentID) {
+	if !r.storeApexAddress(dom, fqdn, apexAddress{w.recordType, written}, ofType[i].ID, mine.Managed, true, mine.AgentID) {
 		return -1, mine, false
 	}
 	r.apexUnread.Delete(key)
 	log.Printf("reconciler: %s record of domain %d at %s resolved to %s by the address last written", w.recordType, dom.ID, fqdn, ofType[i].ID)
 	resolved := *mine
 	resolved.RecordID = ofType[i].ID
+	resolved.Content = written
 	return i, &resolved, true
 }
 
@@ -620,7 +625,7 @@ func (r *Reconciler) takeoverApexAddresses(ctx context.Context, t *takeoverTarge
 			id = newID
 			created++
 		}
-		if _, sErr := r.db.AdoptDomainApexRecord(dom.ID, dom.Subdomain, dom.ZoneID, w.recordType, id, true, t.addressAgentID); sErr != nil {
+		if _, sErr := r.db.AdoptDomainApexRecord(dom.ID, dom.Subdomain, dom.ZoneID, w.recordType, id, true, t.addressAgentID, w.ip); sErr != nil {
 			if errors.Is(sErr, db.ErrDomainRenamed) {
 				r.queueStaleCreatedRecord(dom, plan.FQDN, w.ip, id, false)
 				return fmt.Errorf("domain %d was renamed or deleted during the takeover; the %s record at %s is queued for cleanup", dom.ID, w.recordType, plan.FQDN)
