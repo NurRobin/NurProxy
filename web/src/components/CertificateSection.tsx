@@ -1,7 +1,7 @@
 import { useCallback, useState, type ChangeEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { Copy, Download, KeyRound, RefreshCw, Upload } from 'lucide-react';
+import { Copy, Download, FileArchive, KeyRound, RefreshCw, Upload } from 'lucide-react';
 import { api } from '../lib/api';
 import {
   canRenew, daysLeft, formatDay, formatWhen, isFuture, isImported, isStagingLeftover, isUntrusted, renewProminent, uploadCertificate, uploadToast,
@@ -318,6 +318,12 @@ export default function CertificateSection({ domainId, onChanged }: { domainId: 
           </Button>
           <Button variant="ghost" size="sm" onClick={() => download(domainId, cert.host, 'key')}>
             <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />{t('certs.downloadKey')}
+          </Button>
+          <Button variant="ghost" size="sm" onClick={() => download(domainId, cert.host, 'zip')}>
+            <FileArchive className="h-3.5 w-3.5" aria-hidden="true" />{t('certs.exportZip')}
+          </Button>
+          <Button variant="ghost" size="sm" onClick={() => download(domainId, cert.host, 'zip-key')}>
+            <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />{t('certs.exportZipKey')}
           </Button>
         </div>
       )}

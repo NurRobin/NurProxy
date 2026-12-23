@@ -110,4 +110,5 @@ Details of a few actions have a fixed shape, so scripts can read them:
 | `zone` / `create`, `delete` | The zone name (`… (with its provider)` when the provider took it along). |
 | `server` / `create`, `update`, `delete` | `<name> (on <agent>)`; a server imported by discovery: `<name> (imported from <source>, <path>)`. |
 | `certificate` / `cert_downloaded` | `private key downloaded via domain <fqdn>` or `full chain downloaded via domain <fqdn>`. |
+| `certificate` / `cert_exported` | `zip export, private key included, via domain <fqdn>` or `zip export, no private key, via domain <fqdn>`. Never the key itself. |
 | `certificate` / `cert_rate_limited` | The CA's message and `(next attempt <RFC 3339>)`. Since this version a rate-limited attempt writes only this entry, no `renew_failed`/`issue_failed` next to it, so a notification goes out once. |

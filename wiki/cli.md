@@ -219,6 +219,7 @@ nurproxy discovery delete <source-id>       # imported servers are kept
 nurproxy cert list                      # every certificate: state, expiry, source, issuer, domains, last error
 nurproxy cert renew <host> [--replace]  # order a new certificate now
 nurproxy cert download <host> [--private-key] [--out FILE|-]
+nurproxy cert export <host> --zip [--private-key] [--out FILE|-]
 nurproxy cert keep <host> [--off]       # keep an uploaded certificate (or hand it back to renewal)
 nurproxy cert reissue-staging           # replace Let's Encrypt staging certificates with trusted ones
 ```
@@ -237,6 +238,10 @@ uploaded or adopted certificate is only replaced with `--replace`.
 `<host>-privkey.pem` (mode 0600) with `--private-key`; it never overwrites a
 file. `--out -` prints to stdout. Both downloads are logged. (`--key` is the
 API key on every command, hence `--private-key`.)
+
+`cert export --zip` writes `<host>-certificate.zip` (mode 0600) with
+`cert.pem`, `chain.pem` and `fullchain.pem`; `--private-key` adds
+`privkey.pem`. It never overwrites a file either, and every export is logged.
 
 ### config
 
