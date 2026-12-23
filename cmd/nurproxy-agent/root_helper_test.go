@@ -1,6 +1,13 @@
 package main
 
-import "testing"
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
 
 func TestValidateRootHelperInvocation(t *testing.T) {
 	for _, test := range []struct {
@@ -55,5 +62,62 @@ func TestValidateHelperRefreshInvocation(t *testing.T) {
 		if err := validateHelperRefreshInvocation(test.args, test.uid, test.build); err == nil {
 			t.Fatalf("unsafe helper refresh accepted: %+v", test)
 		}
+	}
+}
+
+// TestRefreshRootHelperBuildIDsCoversEveryInstance: an upgrade replaces the
+// one binary all instances run, so every helper is re-pinned, not only the
+// default instance's; one failure does not stop the others.
+func TestRefreshRootHelperBuildIDsCoversEveryInstance(t *testing.T) {
+	var calls []string
+	refresh := func(name, buildID string) (bool, error) {
+		if buildID != "v2" {
+			t.Fatalf("buildID = %q", buildID)
+		}
+		calls = append(calls, name)
+		if name == "broken" {
+			return false, errors.New("untrusted")
+		}
+		return name != "current", nil
+	}
+	list := func() ([]string, error) { return []string{"edge2", "current", "broken"}, nil }
+	refreshed, err := refreshRootHelperBuildIDs("v2", list, refresh)
+	if !reflect.DeepEqual(calls, []string{"default", "edge2", "current", "broken"}) {
+		t.Fatalf("refreshed instances = %v", calls)
+	}
+	if !reflect.DeepEqual(refreshed, []string{"default", "edge2"}) {
+		t.Fatalf("changed = %v", refreshed)
+	}
+	if err == nil || !strings.Contains(err.Error(), "broken") {
+		t.Fatalf("err = %v, want the broken instance named", err)
+	}
+}
+
+func TestConfiguredHelperInstancesListsValidDirectories(t *testing.T) {
+	if helperInstancesDir != "/etc/nurproxy-agent/instances" {
+		t.Fatalf("helperInstancesDir = %s", helperInstancesDir)
+	}
+	dir := t.TempDir()
+	old := helperInstancesDir
+	helperInstancesDir = dir
+	t.Cleanup(func() { helperInstancesDir = old })
+	for _, sub := range []string{"edge2", "work", "Bad", "default", "helper"} {
+		if err := os.Mkdir(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "edge2"), filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	names, err := configuredHelperInstances()
+	if err != nil || !reflect.DeepEqual(names, []string{"edge2", "work"}) {
+		t.Fatalf("instances = %v, %v", names, err)
+	}
+	helperInstancesDir = filepath.Join(dir, "missing")
+	if names, err := configuredHelperInstances(); err != nil || names != nil {
+		t.Fatalf("missing dir: %v, %v", names, err)
 	}
 }

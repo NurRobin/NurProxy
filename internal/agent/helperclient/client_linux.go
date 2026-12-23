@@ -25,8 +25,10 @@ type Client struct {
 	verifyPeerExecutable func(int32) error
 }
 
-func New(agentID, buildID string, pin Pin) (*Client, error) {
-	return newClient(DefaultSocketPath, agentID, buildID, pin)
+// New returns a client for the root helper listening on socketPath, which is
+// the helper socket of the agent's instance (instance.For(name).HelperSocket).
+func New(socketPath, agentID, buildID string, pin Pin) (*Client, error) {
+	return newClient(socketPath, agentID, buildID, pin)
 }
 
 func newClient(socketPath, agentID, buildID string, pin Pin) (*Client, error) {

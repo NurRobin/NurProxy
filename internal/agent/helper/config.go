@@ -574,6 +574,42 @@ func loadOrCreateAttestationKey(path string, expectedOwnerUID uint32) (ed25519.P
 	return ed25519.PrivateKey(append([]byte(nil), payload...)), nil
 }
 
+// instanceRuntimeTrustRoot is the directory down from which every ancestor of
+// a named instance's helper store, staging and certificate directories must be
+// root-owned and not group- or world-writable.
+const instanceRuntimeTrustRoot = "/var/lib/nurproxy-agent"
+
+// ValidateInstanceRuntimeRoot checks, for a named instance, that its directory
+// under /var/lib/nurproxy-agent/instances and every ancestor up to
+// /var/lib/nurproxy-agent are root-owned real directories that nobody else may
+// write. The helper store (with the attestation key and journal), staging,
+// certificate, auth and error page directories all sit directly in that
+// directory: if the unprivileged agent could write it, or an ancestor, it
+// could rename them and point the root helper's writes elsewhere. The default
+// instance's directories are laid out by the package and need no check here.
+func ValidateInstanceRuntimeRoot(name string) error {
+	return validateInstanceRuntimeRoot(name, instanceRuntimeTrustRoot, 0)
+}
+
+// validateInstanceRuntimeRoot is ValidateInstanceRuntimeRoot with the instance
+// paths rebased from /var/lib/nurproxy-agent onto trustRoot, for tests.
+func validateInstanceRuntimeRoot(name, trustRoot string, expectedOwnerUID uint32) error {
+	if err := instance.Validate(name); err != nil {
+		return fmt.Errorf("invalid helper instance: %w", err)
+	}
+	if instance.IsDefault(name) {
+		return nil
+	}
+	rel, err := filepath.Rel(instanceRuntimeTrustRoot, instance.For(name).Root)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return fmt.Errorf("instance directory is not below %s", instanceRuntimeTrustRoot)
+	}
+	if err := validateTrustedAncestors(filepath.Join(trustRoot, rel), trustRoot, expectedOwnerUID); err != nil {
+		return fmt.Errorf("instance directory is not trusted: %w", err)
+	}
+	return nil
+}
+
 // validateTrustedAncestors checks every directory from dir up to and
 // including trustRoot: each must be a real directory (no symlink) owned by
 // expectedOwnerUID and not group- or world-writable. Otherwise whoever may

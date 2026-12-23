@@ -20,6 +20,7 @@ import (
 	agentconfig "github.com/NurRobin/NurProxy/internal/agent/config"
 	"github.com/NurRobin/NurProxy/internal/agent/ddns"
 	"github.com/NurRobin/NurProxy/internal/agent/health"
+	"github.com/NurRobin/NurProxy/internal/agent/instance"
 	"github.com/NurRobin/NurProxy/internal/agent/offline"
 	"github.com/NurRobin/NurProxy/internal/agent/proxy"
 	caddybackend "github.com/NurRobin/NurProxy/internal/agent/proxy/caddy"
@@ -407,7 +408,10 @@ func (a *agentRun) startProxy(ctx context.Context) {
 		// Allow the operator's local custom-engine command binaries past cmdguard
 		// (§9). Empty for the native engines, so the built-in allow-list still
 		// governs every network-supplied override.
-		WithAllowedCommands(cfg.ProxyAllowedCommands)
+		WithAllowedCommands(cfg.ProxyAllowedCommands).
+		// The permission remediation names the instance's own group and
+		// sudoers file.
+		WithInstance(cfg.Instance)
 	a.holder = holder
 	// Guard the invariant: the bundled caddy backend must satisfy the admin-API
 	// primitives the Holder forwards, so wrapping it in the Holder is a transparent
@@ -680,7 +684,7 @@ func (a *agentRun) wire(ctx context.Context) {
 	// instance this agent is, so the dashboard shows the real cert paths.
 	certDir := a.certDir
 	hb.SetCertDirFn(func() string {
-		return effectiveCertDir(holder.Mode(), streamClient.ManagedApplyActive(), certDir)
+		return effectiveCertDir(holder.Mode(), streamClient.ManagedApplyActive(), certDir, cfg.Instance)
 	})
 	hb.SetInstance(reportedInstance(cfg.Instance))
 	// Report the §12 permission self-test each beat (existing mode only),
@@ -964,7 +968,8 @@ func (a *agentRun) startOnline(ctx context.Context) {
 	}
 
 	if a.startHardRecovery {
-		go runHardRecoveryControl(ctx, cfg.OrchestratorURL, mgr.AgentID(), mgr.Token(), version, a.recoveryCoordinator, a.streamClient, recoverycontrol.DefaultStagingRoot, a.recoveryLoop)
+		helperPaths := instance.For(cfg.Instance)
+		go runHardRecoveryControl(ctx, cfg.OrchestratorURL, mgr.AgentID(), mgr.Token(), version, helperPaths.HelperSocket, a.recoveryCoordinator, a.streamClient, helperPaths.HelperStagingDir, a.recoveryLoop)
 	}
 	if a.ipFile != nil {
 		go a.ipFile.watch(ctx, 500*time.Millisecond, a.hb.Refresh)

@@ -36,6 +36,9 @@ func RunRootHelper(ctx context.Context, buildID, name string) error {
 	if err != nil {
 		return err
 	}
+	if err := ValidateInstanceRuntimeRoot(name); err != nil {
+		return err
+	}
 	key, err := LoadOrCreateAttestationKey(config.AttestationPrivateKeyFile)
 	if err != nil {
 		return fmt.Errorf("load helper attestation key: %w", err)

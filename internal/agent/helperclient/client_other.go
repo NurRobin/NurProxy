@@ -11,7 +11,7 @@ import (
 
 type Client struct{}
 
-func New(string, string, Pin) (*Client, error) {
+func New(string, string, string, Pin) (*Client, error) {
 	return nil, fmt.Errorf("root helper client is supported only on Linux")
 }
 

@@ -324,3 +324,45 @@ func allCommands(rem Remediation) string {
 	}
 	return sb.String()
 }
+
+// TestBuildRemediation_namedInstance: a named instance's grant uses its own
+// group and sudoers drop-in, so installing it never overwrites the default
+// instance's /etc/sudoers.d/nurproxy-agent or joins the shared group. The
+// default instance and an invalid name keep the shared ones.
+func TestBuildRemediation_namedInstance(t *testing.T) {
+	base := RemediationOptions{
+		Backend:   "nginx",
+		User:      "nurproxy-edge2",
+		Dirs:      []string{"/etc/nginx/nurproxy-edge2/conf.d"},
+		TestCmd:   "/usr/sbin/nginx -t",
+		ReloadCmd: "/usr/sbin/nginx -s reload",
+	}
+	for _, tt := range []struct {
+		instance, group, sudoers string
+	}{
+		{"edge2", "nurproxy-edge2", "/etc/sudoers.d/nurproxy-agent-edge2"},
+		{"", "nurproxy", "/etc/sudoers.d/nurproxy-agent"},
+		{"default", "nurproxy", "/etc/sudoers.d/nurproxy-agent"},
+		{"../evil", "nurproxy", "/etc/sudoers.d/nurproxy-agent"},
+	} {
+		opts := base
+		opts.Instance = tt.instance
+		cmds := allCommands(BuildRemediation(opts))
+		for _, want := range []string{
+			"sudo groupadd -f " + tt.group + "\n",
+			"sudo usermod -aG " + tt.group + " nurproxy-edge2",
+			"sudo chgrp -R " + tt.group + " /etc/nginx/nurproxy-edge2/conf.d",
+			`sudo install -m 0440 -o root -g root "$f" ` + tt.sudoers + "\n",
+		} {
+			if !strings.Contains(cmds+"\n", want) {
+				t.Errorf("instance %q: missing %q in:\n%s", tt.instance, want, cmds)
+			}
+		}
+	}
+	// An explicit group still wins over the instance's.
+	opts := base
+	opts.Instance, opts.Group = "edge2", "webadmins"
+	if cmds := allCommands(BuildRemediation(opts)); !strings.Contains(cmds, "sudo groupadd -f webadmins") {
+		t.Errorf("explicit group ignored:\n%s", cmds)
+	}
+}

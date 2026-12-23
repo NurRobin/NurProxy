@@ -559,3 +559,68 @@ func TestNewEngineValidatesAgainstBoundInstance(t *testing.T) {
 		t.Fatal("engine accepted a configuration bound to another instance")
 	}
 }
+
+// TestValidateInstanceRuntimeRootRequiresTrustedAncestors (KN-6118): a named
+// helper's store, staging and certificate dirs sit directly in
+// instances/NAME. If that dir or an ancestor up to /var/lib/nurproxy-agent is
+// writable by anyone but its owner, the agent could swap them; the helper
+// refuses to start.
+func TestValidateInstanceRuntimeRootRequiresTrustedAncestors(t *testing.T) {
+	current, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid64, err := strconv.ParseUint(current.Uid, 10, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := uint32(uid64)
+	base := t.TempDir()
+	instances := filepath.Join(base, "instances")
+	root := filepath.Join(instances, "edge2")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{base, instances, root} {
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := validateInstanceRuntimeRoot("edge2", base, owner); err != nil {
+		t.Fatalf("trusted layout refused: %v", err)
+	}
+	if err := validateInstanceRuntimeRoot("", base, owner); err != nil {
+		t.Fatalf("default instance: %v", err)
+	}
+	if err := validateInstanceRuntimeRoot("other", base, owner); err == nil {
+		t.Fatal("missing instance dir accepted")
+	}
+	if err := validateInstanceRuntimeRoot("edge2", base, owner+1); err == nil {
+		t.Fatal("instance dir owned by another user accepted")
+	}
+	if err := validateInstanceRuntimeRoot("../x", base, owner); err == nil {
+		t.Fatal("invalid name accepted")
+	}
+	for _, dir := range []string{root, instances, base} {
+		if err := os.Chmod(dir, 0o775); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateInstanceRuntimeRoot("edge2", base, owner); err == nil {
+			t.Fatalf("group-writable %s accepted", dir)
+		}
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A symlinked instance dir is refused too.
+	target := filepath.Join(base, "elsewhere")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(instances, "edge3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateInstanceRuntimeRoot("edge3", base, owner); err == nil {
+		t.Fatal("symlinked instance dir accepted")
+	}
+}

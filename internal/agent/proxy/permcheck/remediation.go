@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"github.com/NurRobin/NurProxy/internal/agent/instance"
 )
 
 // defaultGroup is the OS group NurProxy uses to grant the agent write access to
@@ -15,6 +17,18 @@ const defaultGroup = "nurproxy"
 // to (§19). A dedicated /etc/sudoers.d file keeps the grant auditable and easy
 // to remove, and never touches the main /etc/sudoers.
 const sudoersPath = "/etc/sudoers.d/nurproxy-agent"
+
+// instanceGroupAndSudoers returns the group and sudoers drop-in of the agent
+// instance name. A named instance gets its own (nurproxy-NAME and
+// /etc/sudoers.d/nurproxy-agent-NAME), so installing its grant never
+// overwrites the default instance's file or widens another instance's group.
+// The default instance, and a name that is not valid, keep the shared ones.
+func instanceGroupAndSudoers(name string) (group, sudoers string) {
+	if instance.IsDefault(name) || instance.Validate(name) != nil {
+		return defaultGroup, sudoersPath
+	}
+	return "nurproxy-" + name, sudoersPath + "-" + name
+}
 
 // defaultUnit is the systemd unit the drop-in targets when the agent could not
 // resolve its own unit name.
@@ -46,8 +60,12 @@ type RemediationOptions struct {
 	// is the user added to the owning group and named in the sudoers line.
 	User string
 	// Group owns the config dir so the agent can write without sudo. Defaults to
-	// "nurproxy" when empty.
+	// the instance's group when empty: "nurproxy", or "nurproxy-NAME" for a
+	// named instance.
 	Group string
+	// Instance is the agent's instance name; "" is the default instance. A
+	// named instance's grants use its own group and sudoers drop-in.
+	Instance string
 	// Dirs are the config directories that must be group-writable (a backend's
 	// ProbeDirs). No dirs means the write grant is omitted.
 	Dirs []string
@@ -108,9 +126,10 @@ type Remediation struct {
 //   - TEST+RELOAD via a single scoped, NOPASSWD /etc/sudoers.d/nurproxy-agent
 //     line naming exactly the two commands — never blanket sudo.
 func BuildRemediation(opts RemediationOptions) Remediation {
+	instanceGroup, sudoersFile := instanceGroupAndSudoers(opts.Instance)
 	group := opts.Group
 	if group == "" {
-		group = defaultGroup
+		group = instanceGroup
 	}
 	user := opts.User
 
@@ -179,7 +198,7 @@ func BuildRemediation(opts RemediationOptions) Remediation {
 		install := []string{
 			"f=$(mktemp)",
 			fmt.Sprintf("echo '%s' > \"$f\"", line),
-			fmt.Sprintf("sudo visudo -cf \"$f\" && sudo install -m 0440 -o root -g root \"$f\" %s", sudoersPath),
+			fmt.Sprintf("sudo visudo -cf \"$f\" && sudo install -m 0440 -o root -g root \"$f\" %s", sudoersFile),
 			"rm -f \"$f\"",
 		}
 		// Warn (as a single comment line operators see) if any command path is not

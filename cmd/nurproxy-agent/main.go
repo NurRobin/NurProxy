@@ -39,10 +39,6 @@ var version = "dev"
 // missed beat never flaps the agent offline.
 const heartbeatInterval = 30 * time.Second
 
-// helperCertificateDir is where the root helper materializes certificates for
-// managed vhosts.
-const helperCertificateDir = "/var/lib/nurproxy-agent/certs"
-
 // registerAgentFlags defines the daemon's flags on fs. The defaults shown in
 // -help are the effective defaults from agentconfig; they are not passed to
 // Load, which only sees the flags the operator actually set (configFlags).
@@ -267,13 +263,13 @@ func helperManagedApplyEnabled(env runtimeenv.Env) bool {
 }
 
 // effectiveCertDir is the directory the live proxy loads pushed certificates
-// from: the root helper's certificate directory when an existing proxy is
-// actually applied through a verified helper (helperActive), else the agent's
-// own cert store (certDir). Until the helper is verified, or when it never
-// runs (dry-run), the file backend installs into certDir.
-func effectiveCertDir(mode string, helperActive bool, certDir string) string {
+// from: the certificate directory of the instance's root helper (name) when an
+// existing proxy is actually applied through a verified helper (helperActive),
+// else the agent's own cert store (certDir). Until the helper is verified, or
+// when it never runs (dry-run), the file backend installs into certDir.
+func effectiveCertDir(mode string, helperActive bool, certDir, name string) string {
 	if helperActive && mode == "existing" {
-		return helperCertificateDir
+		return instance.For(name).CertDir
 	}
 	return certDir
 }
@@ -338,8 +334,9 @@ func diskCertScanner(cfg *agentconfig.Config) (certdiscover.Scanner, bool) {
 		}
 		// Vhosts NurProxy rendered reference the certificates it installed, per
 		// FQDN and including copies of zone wildcard certs: under the data dir,
-		// or the root helper's fixed certificate dir. Those are not candidates.
-		s.Exclude = []string{helperCertificateDir}
+		// or the certificate dir of this instance's root helper. Those are not
+		// candidates.
+		s.Exclude = []string{instance.For(cfg.Instance).CertDir}
 		if dataDir, err := filepath.Abs(cfg.DataDir); err == nil && cfg.DataDir != "" {
 			s.Exclude = append(s.Exclude, dataDir)
 		}
@@ -416,7 +413,7 @@ func toRuntimeEnv(env runtimeenv.Env) *models.RuntimeEnv {
 	}
 }
 
-func runHardRecoveryControl(ctx context.Context, orchestratorURL, agentID, token, buildID string, coordinator *recovery.Coordinator, streamClient *stream.Client, stagingRoot string, loop *recoverycontrol.Loop) {
+func runHardRecoveryControl(ctx context.Context, orchestratorURL, agentID, token, buildID, helperSocket string, coordinator *recovery.Coordinator, streamClient *stream.Client, stagingRoot string, loop *recoverycontrol.Loop) {
 	remote, err := recoverycontrol.NewHTTP(orchestratorURL, agentID, token, nil)
 	if err != nil {
 		log.Printf("WARNING: privileged recovery control is unavailable: %v", err)
@@ -428,7 +425,7 @@ func runHardRecoveryControl(ctx context.Context, orchestratorURL, agentID, token
 	for controller == nil {
 		pin, pinErr := remote.HelperPin(ctx)
 		if pinErr == nil {
-			client, clientErr := helperclient.New(agentID, buildID, pin)
+			client, clientErr := helperclient.New(helperSocket, agentID, buildID, pin)
 			if clientErr == nil {
 				_, clientErr = client.Hello(ctx)
 			}
