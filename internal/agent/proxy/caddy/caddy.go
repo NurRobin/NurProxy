@@ -167,6 +167,8 @@ func (b *Backend) Capabilities() proxy.Capabilities {
 		ErrorLogLevel: false,
 		PathRoutes:    true,
 		ErrorPage:     b.errorPageDir != "",
+		// The maintenance page travels and is stored like an error page.
+		Maintenance: b.errorPageDir != "",
 		// The in-memory Caddy of a dry-run agent stands for a current Caddy.
 		ClientIPHeader: b.client.IsMock() || moduleListHas(mods, clientIPMatcherModule),
 		EngineVersion:  b.engineVersion(),
@@ -273,6 +275,15 @@ func (b *Backend) Render(ctx context.Context, route proxymodel.Route) (proxy.Art
 			warnings = append(warnings, "error_page: "+err.Error())
 		}
 		opts.ErrorPagePath = pagePath
+		if m := route.Maintenance; m != nil {
+			// The maintenance page is a pushed page like an error page and
+			// shares its file. Without the file the route still answers 503.
+			pagePath, err := b.errorPages.Sync(b.errorPageDir, &proxymodel.ErrorPageRef{Digest: m.PageDigest})
+			if err != nil {
+				warnings = append(warnings, "maintenance: "+err.Error()+"; answering 503 without the page")
+			}
+			opts.MaintenancePagePath = pagePath
+		}
 	}
 	raw, err := caddygen.GenerateRouteWith(route, opts)
 	if err != nil {
