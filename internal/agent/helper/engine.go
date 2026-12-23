@@ -97,7 +97,7 @@ func (e *Engine) SetManagedApplyHandler(handler ManagedApplyHandler) error {
 }
 
 func NewEngine(config RootConfig, buildID string, journal *Journal, attestationKey ed25519.PrivateKey, actions map[helperprotocol.Action]ActionHandler) (*Engine, error) {
-	if err := config.Validate(); err != nil {
+	if err := config.ValidateFor(config.instance); err != nil {
 		return nil, err
 	}
 	if !validConfigID(buildID) || config.ExpectedBuildID != buildID {

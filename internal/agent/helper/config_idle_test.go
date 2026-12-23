@@ -75,7 +75,7 @@ func TestRootConfigIdleExitSeconds(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			cfg, err := loadRootConfig(path, uid, user.Lookup)
+			cfg, err := loadRootConfig(defaultRootConfigLocation(path), uid, user.Lookup)
 			if (err == nil) != tc.wantLoad {
 				t.Fatalf("load error = %v, want load %v", err, tc.wantLoad)
 			}
@@ -102,13 +102,13 @@ func TestRefreshRootConfigKeepsIdleExitSeconds(t *testing.T) {
 		cfg, dir, uid := idleTestConfig(t)
 		cfg.IdleExitSeconds = value
 		path := filepath.Join(dir, "root-helper.json")
-		if err := writeRootConfig(path, cfg, uid); err != nil {
+		if err := writeRootConfig(defaultRootConfigLocation(path), cfg, uid); err != nil {
 			t.Fatal(err)
 		}
-		if changed, err := refreshRootConfigBuildID(path, "dev-new", uid, user.Lookup); err != nil || !changed {
+		if changed, err := refreshRootConfigBuildID(defaultRootConfigLocation(path), "dev-new", uid, user.Lookup); err != nil || !changed {
 			t.Fatalf("refresh = %v, %v", changed, err)
 		}
-		loaded, err := loadRootConfig(path, uid, user.Lookup)
+		loaded, err := loadRootConfig(defaultRootConfigLocation(path), uid, user.Lookup)
 		if err != nil {
 			t.Fatal(err)
 		}

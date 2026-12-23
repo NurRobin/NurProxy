@@ -96,8 +96,8 @@ type managedApplySnapshot struct {
 	Files []managedFileSnapshot `json:"files"`
 }
 
-func newManagedApplyAction(agentUID uint32, target ProxyTargetConfig, layout ManagedApplyTargetConfig, journal *Journal, host proxyServiceHost) (*managedApplyAction, error) {
-	if agentUID == 0 || target.Validate() != nil || layout.Validate(target.Kind) != nil || journal == nil || host == nil {
+func newManagedApplyAction(instanceName string, agentUID uint32, target ProxyTargetConfig, layout ManagedApplyTargetConfig, journal *Journal, host proxyServiceHost) (*managedApplyAction, error) {
+	if agentUID == 0 || target.Validate() != nil || layout.ValidateFor(instanceName, target.Kind) != nil || journal == nil || host == nil {
 		return nil, fmt.Errorf("managed apply action is not safely configured")
 	}
 	workerGroup := func() (uint32, error) {

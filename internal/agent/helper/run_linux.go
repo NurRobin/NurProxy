@@ -11,21 +11,28 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/NurRobin/NurProxy/internal/agent/instance"
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
 )
 
 const DefaultRootConfigPath = "/etc/nurproxy-agent/root-helper.json"
 
-// RunRootHelper starts only the local socket-activated privileged service. It
+// RunRootHelper starts only the local socket-activated privileged service of
+// the instance name ("" or instance.Default for the default instance). It
 // does not initialize the agent HTTP API, outbound clients, adoption, or DDNS.
-func RunRootHelper(ctx context.Context, buildID string) error {
+func RunRootHelper(ctx context.Context, buildID, name string) error {
+	if err := instance.Validate(name); err != nil {
+		return fmt.Errorf("invalid helper instance: %w", err)
+	}
 	if !validConfigID(buildID) {
 		return fmt.Errorf("invalid helper build identity")
 	}
 	if err := validateSelfExecutable(0); err != nil {
 		return fmt.Errorf("helper executable is not trusted: %w", err)
 	}
-	config, err := LoadRootConfig(DefaultRootConfigPath)
+	// LoadRootConfigFor validates the configuration against the instance's
+	// compiled paths before the key or journal below touch any of them.
+	config, err := LoadRootConfigFor(name)
 	if err != nil {
 		return err
 	}
@@ -41,7 +48,7 @@ func RunRootHelper(ctx context.Context, buildID string) error {
 		return fmt.Errorf("recover helper journal: %w", err)
 	}
 	proxyHost := systemProxyServiceHost{agentUID: config.AgentUID}
-	actions, err := compiledRootActions(config, journal, proxyHost)
+	actions, err := compiledRootActions(name, config, journal, proxyHost)
 	if err != nil {
 		return fmt.Errorf("compile helper actions: %w", err)
 	}
@@ -50,7 +57,7 @@ func RunRootHelper(ctx context.Context, buildID string) error {
 		return fmt.Errorf("initialize helper engine: %w", err)
 	}
 	if config.ManagedApply != nil {
-		managedApply, err := newManagedApplyAction(config.AgentUID, config.ProxyTarget, *config.ManagedApply, journal, proxyHost)
+		managedApply, err := newManagedApplyAction(name, config.AgentUID, config.ProxyTarget, *config.ManagedApply, journal, proxyHost)
 		if err != nil {
 			return fmt.Errorf("compile managed apply action: %w", err)
 		}
@@ -58,7 +65,7 @@ func RunRootHelper(ctx context.Context, buildID string) error {
 			return fmt.Errorf("enable managed apply action: %w", err)
 		}
 	}
-	listener, err := SystemdListener()
+	listener, err := SystemdListenerFor(name)
 	if err != nil {
 		return err
 	}
@@ -81,14 +88,34 @@ func RunRootHelper(ctx context.Context, buildID string) error {
 	}()
 	err = server.Serve(ctx, listener)
 	if errors.Is(err, ErrIdleExit) {
-		slog.Info("helper idle, exiting until the next request", "idle", config.IdleExit())
+		slog.Debug("helper idle, exiting until the next request", "idle", config.IdleExit())
 		return nil
 	}
 	return err
 }
 
-func compiledRootActions(config RootConfig, journal *Journal, proxyHost proxyServiceHost) (map[helperprotocol.Action]ActionHandler, error) {
+// namedInstanceRootActions are the hard actions a named instance's helper
+// offers besides managed apply: reloading the proxy it shares with the other
+// instances after an apply. Installing packages, the firewall and starting or
+// restarting the proxy act on the whole host and stay with the default
+// instance's helper.
+var namedInstanceRootActions = []helperprotocol.Action{helperprotocol.ActionValidateReloadProxy}
+
+func compiledRootActions(name string, config RootConfig, journal *Journal, proxyHost proxyServiceHost) (map[helperprotocol.Action]ActionHandler, error) {
+	if err := instance.Validate(name); err != nil {
+		return nil, fmt.Errorf("invalid helper instance: %w", err)
+	}
 	actions := make(map[helperprotocol.Action]ActionHandler, 7)
+	if !instance.IsDefault(name) {
+		for _, action := range namedInstanceRootActions {
+			handler, err := newProxyServiceAction(action, config.ProxyTarget, journal, proxyHost)
+			if err != nil {
+				return nil, err
+			}
+			actions[action] = handler
+		}
+		return actions, nil
+	}
 	for _, action := range []helperprotocol.Action{
 		helperprotocol.ActionValidateReloadProxy,
 		helperprotocol.ActionStartProxy,

@@ -10,25 +10,42 @@ import (
 	"syscall"
 
 	"github.com/NurRobin/NurProxy/internal/agent/helper"
+	"github.com/NurRobin/NurProxy/internal/agent/instance"
 )
 
-func validateRootHelperInvocation(args []string, effectiveUID int) error {
-	if len(args) != 0 {
-		return fmt.Errorf("root-helper accepts no arguments")
+// validateRootHelperInvocation accepts no arguments (the default instance) or
+// exactly "--instance NAME" with a valid instance name, and returns the
+// instance to serve. Everything else, such as a caller-selected config path,
+// is refused.
+func validateRootHelperInvocation(args []string, effectiveUID int) (string, error) {
+	name := instance.Default
+	switch {
+	case len(args) == 0:
+	case len(args) == 2 && args[0] == "--instance":
+		if args[1] == "" {
+			return "", fmt.Errorf("root-helper --instance requires a name")
+		}
+		if err := instance.Validate(args[1]); err != nil {
+			return "", err
+		}
+		name = args[1]
+	default:
+		return "", fmt.Errorf("root-helper accepts no arguments or exactly --instance NAME")
 	}
 	if effectiveUID != 0 {
-		return fmt.Errorf("root-helper requires effective uid 0")
+		return "", fmt.Errorf("root-helper requires effective uid 0")
 	}
-	return nil
+	return name, nil
 }
 
 func cmdRootHelper(args []string) {
-	if err := validateRootHelperInvocation(args, os.Geteuid()); err != nil {
+	name, err := validateRootHelperInvocation(args, os.Geteuid())
+	if err != nil {
 		log.Fatalf("Root helper invocation refused: %v", err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if err := helper.RunRootHelper(ctx, version); err != nil && !errors.Is(err, context.Canceled) {
+	if err := helper.RunRootHelper(ctx, version, name); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatalf("Root helper failed closed: %v", err)
 	}
 }
