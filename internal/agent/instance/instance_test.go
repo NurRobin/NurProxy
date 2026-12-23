@@ -12,7 +12,7 @@ func TestValidate(t *testing.T) {
 			t.Errorf("Validate(%q) = %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"DWL", "-dwl", "dwl-", "dwl_2", "../x", "a/b", "a b", "a.b", strings.Repeat("a", 33), "dwl@x", "helper"} {
+	for _, bad := range []string{"DWL", "-dwl", "dwl-", "dwl_2", "../x", "a/b", "a b", "a.b", strings.Repeat("a", 33), "dwl@x", "helper", "locks"} {
 		if err := Validate(bad); err == nil {
 			t.Errorf("Validate(%q) accepted", bad)
 		}
