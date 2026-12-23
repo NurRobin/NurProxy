@@ -17,6 +17,27 @@ import (
 // moves the CNAME to edge2, restarting it moves the record back after the
 // failback delay. Timings are shortened through the settings API.
 func TestSandboxFailover(t *testing.T) {
+	sandboxFailover(t, "5", true)
+}
+
+// TestSandboxFailoverTimer runs the failover with a reconcile interval far
+// above the offline timeout: the switch must follow the agent's offline
+// deadline (REQ-777), not the next cycle.
+func TestSandboxFailoverTimer(t *testing.T) {
+	sandboxFailover(t, "60", false)
+}
+
+// sandboxOfflineTimeout and sandboxFailoverSlack bound how long after the
+// primary stops the CNAME may move: the offline timeout (failover_grace is 0)
+// plus a few seconds for the pass and the polling.
+const (
+	sandboxOfflineTimeout = 30 * time.Second
+	sandboxFailoverSlack  = 10 * time.Second
+)
+
+// sandboxFailover runs the scenario with reconciler_interval set to interval
+// seconds. The failback half runs only with failback set.
+func sandboxFailover(t *testing.T, interval string, failback bool) {
 	root := repoRoot(t)
 	bin := buildBinaries(t, root)
 	orchPort := freePort(t)
@@ -39,8 +60,8 @@ func TestSandboxFailover(t *testing.T) {
 	// Short timings. The reconcile interval is read when the orchestrator
 	// starts, so it restarts once with them in place.
 	for key, value := range map[string]string{
-		"reconciler_interval":     "5",
-		"agent_offline_timeout":   "30", // above the 20 s stream keepalive
+		"reconciler_interval":     interval,
+		"agent_offline_timeout":   fmt.Sprintf("%d", int(sandboxOfflineTimeout.Seconds())), // above the 20 s stream keepalive
 		"failover_grace":          "0",
 		"failover_failback_delay": "10",
 		"failover_settle":         "10",
@@ -64,13 +85,17 @@ func TestSandboxFailover(t *testing.T) {
 	}
 	api.post("/api/v1/zones", map[string]string{"provider_id": prov.ID, "name": "sandbox.test"}, &zone)
 
+	// Agents beat well inside the offline timeout. At the default 30 s beat
+	// a healthy backup that started with the primary runs out at the same
+	// moment as the stopped primary, and the domain goes all-down instead of
+	// failing over.
 	startAgent := func(n int) *process {
 		return startProcess(t, bin.agent, []string{
 			"-dry-run", "-orchestrator", base,
 			"-fqdn", fmt.Sprintf("edge%d.sandbox.test", n),
 			"-api-port", fmt.Sprintf("%d", freePort(t)),
 			"-data-dir", filepath.Join(dataRoot, fmt.Sprintf("agent%d", n)),
-		})
+		}, "NP_DRY_RUN_HEARTBEAT_INTERVAL=5s")
 	}
 	adopt := func(n int) string {
 		fqdn := fmt.Sprintf("edge%d.sandbox.test", n)
@@ -115,6 +140,7 @@ func TestSandboxFailover(t *testing.T) {
 	type failoverStatus struct {
 		ActiveServerID string `json:"active_server_id"`
 		Switches       int    `json:"switches"`
+		Settling       bool   `json:"settling"`
 		Candidates     []struct {
 			ServerID string `json:"server_id"`
 			Healthy  bool   `json:"healthy"`
@@ -168,13 +194,40 @@ func TestSandboxFailover(t *testing.T) {
 		return false
 	})
 
-	// Primary down: after the offline timeout the record moves to edge2.
+	// The backup must be able to take over (standby route acknowledged with
+	// its certificate, heartbeat seen) and the start-up settle period over,
+	// so the measurement below covers the offline timeout alone.
+	waitFor(t, 60*time.Second, func() bool {
+		st := status()
+		if st.Settling || len(st.Candidates) != 2 {
+			return false
+		}
+		for _, c := range st.Candidates {
+			if !c.Healthy {
+				return false
+			}
+		}
+		return true
+	})
+
+	// Primary down: after the offline timeout the record moves to edge2. The
+	// wait allows a full cycle on top, so a late switch is measured and
+	// reported rather than timing out.
 	agent1.stop()
-	waitFor(t, 75*time.Second, func() bool {
+	stopped := time.Now()
+	waitFor(t, 2*time.Minute, func() bool {
 		return status().ActiveServerID == srv2.ID && sawAudit("dns_updated", "edge1.sandbox.test -> edge2.sandbox.test")
 	})
+	took := time.Since(stopped).Round(100 * time.Millisecond)
+	t.Logf("reconciler_interval=%ss: CNAME moved to edge2 %s after edge1 stopped (offline timeout %s)", interval, took, sandboxOfflineTimeout)
+	if limit := sandboxOfflineTimeout + sandboxFailoverSlack; took > limit {
+		t.Fatalf("failover took %s, want at most %s", took, limit)
+	}
 	if !sawAudit("failover", "edge2.sandbox.test") {
 		t.Fatal("no failover audit entry")
+	}
+	if !failback {
+		return
 	}
 
 	// Primary back: after the failback delay the record returns to edge1.
