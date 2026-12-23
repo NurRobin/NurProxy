@@ -268,6 +268,12 @@ func TestSandboxLiveTraffic(t *testing.T) {
 // that was set up before) succeeds again on a new Caddy process.
 func liveProxyRestart(t *testing.T, stack *sandboxStack, agent *process, agentID string, adminPort, httpsPort int, serve func() error) {
 	t.Helper()
+	// Finding and killing the agent's Caddy child walks /proc, which only
+	// Linux has; elsewhere (e.g. Homebrew caddy on macOS) skip just this part.
+	if _, err := os.Stat("/proc/self/task"); err != nil {
+		t.Logf("live sandbox: skipping the proxy restart checks, no Linux /proc on this host (%v)", err)
+		return
+	}
 	agentPID := agent.cmd.Process.Pid
 	type agentView struct {
 		ID           string `json:"id"`
