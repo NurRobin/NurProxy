@@ -1559,7 +1559,7 @@ func (c *Client) apply(ctx context.Context, set proxymodel.IntentSet, rev string
 	c.lastFullApply = time.Now()
 	c.applyStateMu.Unlock()
 	if clean && c.recovery != nil && !stored {
-		if err := c.recovery.ReconcileSucceeded(ctx); err != nil {
+		if err := c.recovery.ReconcileSucceeded(ctx, reportsClean(reports)); err != nil {
 			log.Printf("Stream: post-reconcile recovery inspection failed, reported the apply's own outcome instead: %v", err)
 		}
 		c.syncRecoveryHealth()

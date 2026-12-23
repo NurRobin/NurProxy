@@ -149,11 +149,20 @@ func TestManagedApplyAfterRestartResolvesPreviousProcessDiagnosis(t *testing.T) 
 	sink.assertResolved(failed.ID)
 }
 
-// uninspectableBackend fails its first EnsureServer calls and can never be
-// inspected, as when the agent may not read the proxy's directories.
+// uninspectableBackend fails its first EnsureServer calls, fails to render
+// renderFails, and can never be inspected, as when the agent may not read the
+// proxy's directories.
 type uninspectableBackend struct {
 	recoveryStreamBackend
-	ensureErrs []error
+	ensureErrs  []error
+	renderFails string
+}
+
+func (b *uninspectableBackend) Render(_ context.Context, route proxymodel.Route) (proxy.Artifact, error) {
+	if route.Host == b.renderFails {
+		return proxy.Artifact{}, errReadOnly
+	}
+	return proxy.Artifact{}, nil
 }
 
 func (b *uninspectableBackend) InspectRecovery(context.Context, proxy.RecoveryDesired) ([]proxy.RecoveryCandidate, error) {
@@ -193,4 +202,22 @@ func TestApplyAfterRestartResolvesPreviousProcessDiagnosisWhenInspectionFails(t 
 	failed := sink.assertOpen()
 	directAgent(sink, &uninspectableBackend{}).applyIntents(context.Background(), proxymodel.IntentSet{})
 	sink.assertResolved(failed.ID)
+}
+
+func TestApplyWithRenderFailureKeepsDiagnosisWhenInspectionFails(t *testing.T) {
+	sink := newOrchestratorDiagnostics(t)
+	client := directAgent(sink, &uninspectableBackend{renderFails: "broken.example.test"})
+	set := proxymodel.IntentSet{Intents: []proxymodel.RouteIntent{
+		{ArtifactID: "a-1", Backend: "nginx", Route: proxymodel.Route{Host: "broken.example.test"}},
+		{ArtifactID: "a-2", Backend: "nginx", Route: proxymodel.Route{Host: "app.example.test"}},
+	}}
+	client.applyIntents(context.Background(), set)
+	failed := sink.assertOpen()
+	client.applyIntents(context.Background(), set)
+	if d := sink.assertOpen(); d.ID != failed.ID {
+		t.Fatalf("diagnosis %s, want %s still open", d.ID, failed.ID)
+	}
+	if active := client.recovery.ActiveDiagnostics(); len(active) != 1 {
+		t.Fatalf("agent holds %v, want the render diagnosis", active)
+	}
 }

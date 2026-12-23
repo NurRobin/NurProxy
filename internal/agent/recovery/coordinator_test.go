@@ -156,7 +156,7 @@ func TestCoordinatorClearsRecoveredDiagnosticsOnlyAfterFreshInspection(t *testin
 		t.Fatalf("diagnostics=%v", diagnostics)
 	}
 	backend.candidates = nil
-	if err := c.ReconcileSucceeded(context.Background()); err != nil {
+	if err := c.ReconcileSucceeded(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
 	if active := c.ActiveDiagnostics(); len(active) != 0 {
@@ -175,7 +175,7 @@ func TestCoordinatorFreshInspectionDoesNotClearPersistentDiagnosis(t *testing.T)
 	if diagnostics, _ := c.Inspect(context.Background()); len(diagnostics) != 1 {
 		t.Fatalf("diagnostics=%v", diagnostics)
 	}
-	if err := c.ReconcileSucceeded(context.Background()); err != nil {
+	if err := c.ReconcileSucceeded(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
 	if active := c.ActiveDiagnostics(); len(active) != 1 {
@@ -376,7 +376,7 @@ func TestCoordinatorRestartKeepsRollbackFailedDiagnosticLatched(t *testing.T) {
 	if err != nil || report.State != recoverymodel.OperationStateRollbackFailed {
 		t.Fatalf("report=%+v err=%v", report, err)
 	}
-	if err := c.ReconcileSucceeded(context.Background()); err != nil {
+	if err := c.ReconcileSucceeded(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
 	if active := c.ActiveDiagnostics(); len(active) != 1 || active[0].ID != report.DiagnosticID {
@@ -441,7 +441,7 @@ func TestCoordinatorReconcileSucceededFallsBackWhenInspectionFails(t *testing.T)
 	c, backend, reporter, _, _ := newCoordinatorFixture(t)
 	c.Observe(context.Background(), errors.New("nginx reload failed"))
 	backend.inspectErr = errors.New("open /etc/nginx/nurproxy-certs: permission denied")
-	if err := c.ReconcileSucceeded(context.Background()); err == nil {
+	if err := c.ReconcileSucceeded(context.Background(), true); err == nil {
 		t.Fatal("inspection error was swallowed")
 	}
 	if active := c.ActiveDiagnostics(); len(active) != 0 {
@@ -450,5 +450,17 @@ func TestCoordinatorReconcileSucceededFallsBackWhenInspectionFails(t *testing.T)
 	last, _ := lastReport(t, reporter)
 	if last.Diagnostics == nil || len(last.Diagnostics) != 0 {
 		t.Fatalf("snapshot after success = %#v, want empty", last)
+	}
+}
+
+func TestCoordinatorReconcileSucceededKeepsDiagnosesOfIncompleteApply(t *testing.T) {
+	c, backend, _, _, _ := newCoordinatorFixture(t)
+	c.Observe(context.Background(), errors.New("nginx reload failed"))
+	backend.inspectErr = errors.New("open /etc/nginx/nurproxy-certs: permission denied")
+	if err := c.ReconcileSucceeded(context.Background(), false); err == nil {
+		t.Fatal("inspection error was swallowed")
+	}
+	if active := c.ActiveDiagnostics(); len(active) != 1 {
+		t.Fatalf("an incomplete apply dropped diagnoses: %v", active)
 	}
 }

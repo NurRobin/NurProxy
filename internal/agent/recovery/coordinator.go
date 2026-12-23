@@ -133,15 +133,20 @@ func (c *Coordinator) ActiveDiagnostics() []recoverymodel.Diagnostic {
 	return out
 }
 
-// ReconcileSucceeded re-inspects the backend after an apply that went live in
-// full and reports the resulting snapshot. When the inspection fails, the
-// diagnostics the apply has disproved are dropped and reported as in
-// ApplySucceeded, so a stale apply error never outlives a working apply.
-func (c *Coordinator) ReconcileSucceeded(ctx context.Context) error {
+// ReconcileSucceeded re-inspects the backend after an apply whose agent-level
+// steps succeeded and reports the resulting snapshot. complete says that every
+// artifact of the apply went live as well. When the inspection fails and the
+// apply was complete, the diagnostics the apply has disproved are dropped and
+// reported as in ApplySucceeded, so a stale apply error never outlives a
+// working apply. An incomplete apply disproves nothing (one artifact may have
+// failed with the very error a diagnosis records), so the diagnostics stay.
+func (c *Coordinator) ReconcileSucceeded(ctx context.Context, complete bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, err := c.inspectLocked(ctx); err != nil {
-		c.clearApplyDerivedLocked()
+		if complete {
+			c.clearApplyDerivedLocked()
+		}
 		return err
 	}
 	return nil
