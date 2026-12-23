@@ -27,6 +27,7 @@ export const TOPICS: Topic[] = [
   { slug: 'rfc2136', title: 'RFC 2136 DNS servers', group: 'start', blurb: 'BIND, PowerDNS and others with a TSIG key.' },
   { slug: 'desec-token', title: 'deSEC API token', group: 'start', blurb: 'Token, scoping policies, minimum TTL and rate limits.' },
   { slug: 'cloudflare-tunnel', title: 'Cloudflare Tunnel', group: 'start', blurb: 'Tunnel edges for agents without open ports.' },
+  { slug: 'powerdns', title: 'PowerDNS (HTTP API)', group: 'start', blurb: 'API key, web server access and zones of a PowerDNS server.' },
   { slug: 'hetzner-token', title: 'Hetzner DNS API token', group: 'start', blurb: 'A Read & Write token of the project that holds the zones.' },
   { slug: 'agents', title: 'Agents', group: 'concepts', blurb: 'Register, approve, and manage edge servers.' },
   { slug: 'servers', title: 'Servers', group: 'concepts', blurb: 'Backends an agent forwards to, and config suggestions.' },
