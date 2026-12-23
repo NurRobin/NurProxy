@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildConfig, configChanged, initialValues, missingField, parseZoneNames, raisedFastTTL, type ProviderType } from '../src/lib/provider-form.ts';
+import { addProviderWithZones, buildConfig, configChanged, initialValues, missingField, parseZoneNames, raisedFastTTL, type PendingProvider, type ProviderType } from '../src/lib/provider-form.ts';
 
 const rfc: ProviderType = {
   id: 'fakedns',
@@ -66,4 +66,68 @@ test('the Hetzner provider has its German permission hint and wiki page', async 
   assert.match(hetzner.permissions[0], /Read & Write/);
   assert.ok(hetzner.fields.api_token.label);
   assert.ok(TOPICS.some((topic) => topic.slug === 'hetzner-token'), 'wiki page hetzner-token is not listed');
+});
+
+function fakeCalls(opts: { zonesFail?: number; deleteFails?: boolean } = {}) {
+  const providers = new Map<string, string>();
+  const log: string[] = [];
+  let next = 0;
+  let zonesFail = opts.zonesFail ?? 0;
+  return {
+    providers,
+    log,
+    calls: {
+      createProvider: async (d: { type: string; name: string; config: unknown }) => {
+        const id = `p${++next}`;
+        providers.set(id, d.name);
+        log.push(`create ${id}`);
+        return { id, name: d.name };
+      },
+      createZonesBatch: async (d: { provider_id: string }) => {
+        log.push(`zones ${d.provider_id}`);
+        if (zonesFail-- > 0) throw new Error('zone new.example: the test write failed: REFUSED');
+        return [];
+      },
+      deleteProvider: async (id: string) => {
+        log.push(`delete ${id}`);
+        if (opts.deleteFails) throw new Error('delete failed');
+        providers.delete(id);
+        return {};
+      },
+    },
+  };
+}
+
+const addReq = { type: 'rfc2136', name: 'new.example', config: { server: 'ns.example:53', secret: 's' }, zones: [{ external_id: 'new.example', name: 'new.example' }] };
+
+test('a refused zone write test leaves no extra provider across retries', async () => {
+  const f = fakeCalls({ zonesFail: 3 });
+  const pending = { current: null as PendingProvider | null };
+  for (let i = 0; i < 3; i++) {
+    await assert.rejects(addProviderWithZones(f.calls, pending, addReq), /REFUSED/);
+    assert.equal(f.providers.size, 0);
+    assert.equal(pending.current, null);
+  }
+  const p = await addProviderWithZones(f.calls, pending, addReq);
+  assert.deepEqual([...f.providers.keys()], [p.id]);
+});
+
+test('a provider that cannot be removed again is reused by the retry', async () => {
+  const f = fakeCalls({ zonesFail: 1, deleteFails: true });
+  const pending = { current: null as PendingProvider | null };
+  await assert.rejects(addProviderWithZones(f.calls, pending, addReq));
+  assert.equal(pending.current?.id, 'p1');
+  const p = await addProviderWithZones(f.calls, pending, addReq);
+  assert.equal(p.id, 'p1');
+  assert.equal(f.providers.size, 1);
+  assert.equal(pending.current, null);
+  assert.deepEqual(f.log, ['create p1', 'zones p1', 'delete p1', 'zones p1']);
+});
+
+test('a retry with a changed config stores a new provider', async () => {
+  const f = fakeCalls({ zonesFail: 1, deleteFails: true });
+  const pending = { current: null as PendingProvider | null };
+  await assert.rejects(addProviderWithZones(f.calls, pending, addReq));
+  const p = await addProviderWithZones(f.calls, pending, { ...addReq, config: { ...addReq.config, secret: 'other' } });
+  assert.equal(p.id, 'p2');
 });

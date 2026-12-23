@@ -34,8 +34,10 @@ type Server struct {
 	zones    map[string]bool   // zone FQDN
 	records  map[string][]dns.RR
 	history  []Change
-	srv      *dns.Server
-	addr     string
+	// dropUpdates is how many more updates are applied but not answered.
+	dropUpdates int
+	srv         *dns.Server
+	addr        string
 }
 
 // New returns a server for the given zones.
@@ -129,6 +131,15 @@ func (s *Server) Lookup(name, typ string) []string {
 	return out
 }
 
+// DropUpdateReplies makes the next n updates take effect without an answer:
+// the server applies them and closes the connection, as when a reply is lost
+// on the way back.
+func (s *Server) DropUpdateReplies(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dropUpdates = n
+}
+
 // History returns every change so far.
 func (s *Server) History() []Change {
 	s.mu.Lock()
@@ -175,8 +186,22 @@ func (s *Server) serve(w dns.ResponseWriter, r *dns.Msg) {
 	default:
 		reply.Rcode = dns.RcodeNotImplemented
 	}
+	if r.Opcode == dns.OpcodeUpdate && s.takeDrop() {
+		_ = w.Close()
+		return
+	}
 	reply.SetTsig(t.Hdr.Name, t.Algorithm, 300, time.Now().Unix())
 	_ = w.WriteMsg(reply)
+}
+
+func (s *Server) takeDrop() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dropUpdates == 0 {
+		return false
+	}
+	s.dropUpdates--
+	return true
 }
 
 // tsigFailure answers NOTAUTH with an unsigned TSIG record carrying the error,
