@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/agent/caddy"
+	"github.com/NurRobin/NurProxy/internal/agent/instance"
 	"github.com/NurRobin/NurProxy/internal/agent/recoverycontrol"
 	"github.com/NurRobin/NurProxy/internal/shared/install"
 	"github.com/NurRobin/NurProxy/internal/shared/proxyenv"
@@ -31,16 +33,16 @@ const proxyFlagUsage = "Outbound HTTP(S) proxy URL for the service (sets HTTPS_P
 // two values the agent needs (orchestrator URL + FQDN), then it starts the
 // service. Flags skip the prompts for non-interactive use.
 func cmdSetup(args []string) {
-	fs := flag.NewFlagSet("setup", flag.ExitOnError)
-	orchestrator := fs.String("orchestrator", "", "Orchestrator URL (skips the prompt)")
-	fqdnFlag := fs.String("fqdn", "", "Agent anchor FQDN (skips the prompt)")
-	dataDir := fs.String("data-dir", "/var/lib/nurproxy-agent/state", "Data directory")
-	user := fs.String("user", "nurproxy", "System user to run the service as")
-	bin := fs.String("bin", selfPath(), "Path to the nurproxy-agent binary the service runs")
-	proxy := fs.String("proxy", "", proxyFlagUsage)
-	_ = fs.Parse(args)
+	opts, err := parseSetupFlags(args, os.Stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		os.Exit(0)
+	}
+	if err != nil {
+		log.Fatalf("setup: %v", err)
+	}
+	target := opts.target
 
-	proxyURL, err := install.ReadProxyFlag(*proxy, os.Stdin)
+	proxyURL, err := install.ReadProxyFlag(opts.proxy, os.Stdin)
 	if err != nil {
 		log.Fatalf("setup: --proxy: %v", err)
 	}
@@ -53,11 +55,11 @@ func cmdSetup(args []string) {
 	}
 
 	in := bufio.NewReader(os.Stdin)
-	orch := strings.TrimSpace(*orchestrator)
+	orch := strings.TrimSpace(opts.orchestrator)
 	if orch == "" {
 		orch = prompt(in, "Orchestrator URL (must be reachable FROM this server)")
 	}
-	fq := strings.TrimSpace(*fqdnFlag)
+	fq := strings.TrimSpace(opts.fqdn)
 	if fq == "" {
 		fq = prompt(in, "This agent's FQDN (a hostname inside an assigned DNS zone, e.g. edge1.example.com)")
 	}
@@ -66,38 +68,51 @@ func cmdSetup(args []string) {
 	}
 
 	checkReachable(orch, proxyEnv)
-	caddy.SetConfiguredBinary(envFileValue(agentEnvFile, "NP_CADDY_BINARY"))
+	if target.named {
+		setup := &instanceSetup{
+			Root: "/", Name: opts.instance, Orchestrator: orch, FQDN: fq,
+			ProxyType: strings.ToLower(strings.TrimSpace(opts.proxyType)), APIPort: opts.apiPort, ProxyEnv: proxyEnv,
+			Out: os.Stdout, Run: hostCommand(os.Stdout), Accounts: hostAccounts{}, Owners: hostOwners{},
+			PortFree: tcpPortFree, Nologin: nologinShell(),
+		}
+		if err := setup.apply(); err != nil {
+			log.Fatalf("setup failed: %v", err)
+		}
+		printInstanceHint(os.Stdout, opts.instance)
+		return
+	}
+	caddy.SetConfiguredBinary(envFileValue(target.envFile, "NP_CADDY_BINARY"))
 	reportBuiltinCaddy(os.Stdout, builtinCaddyFacts(context.Background()))
 
 	env := setupEnv(orch, fq, proxyEnv)
-	warnDroppedProxy(os.Stdout, agentEnvFile, proxyEnv)
+	warnDroppedProxy(os.Stdout, target.envFile, proxyEnv)
 
 	if unit := installedUnitPath(); unit != "" {
 		// A package already laid down the EnvironmentFile-based unit — just fill
 		// in the config and start it (don't write a second unit). A unit from
 		// `nurproxy-agent install` without --proxy reads no env file, so a proxy
 		// written there would silently do nothing.
-		if len(proxyEnv) > 0 && !unitReadsEnvFile(unit, agentEnvFile) {
+		if len(proxyEnv) > 0 && !unitReadsEnvFile(unit, target.envFile) {
 			log.Fatalf("setup: %s does not read %s, so --proxy would have no effect; "+
-				"re-run `nurproxy-agent install --orchestrator <URL> --fqdn <FQDN> --proxy <URL>` to rewrite the unit", unit, agentEnvFile)
+				"re-run `nurproxy-agent install --orchestrator <URL> --fqdn <FQDN> --proxy <URL>` to rewrite the unit", unit, target.envFile)
 		}
-		if err := install.WriteEnvFile(agentEnvFile, env, os.Stdout); err != nil {
+		if err := install.WriteEnvFile(target.envFile, env, os.Stdout); err != nil {
 			log.Fatalf("setup failed: %v", err)
 		}
-		if err := install.EnableService("nurproxy-agent", os.Stdout); err != nil {
+		if err := install.EnableService(target.service, os.Stdout); err != nil {
 			log.Fatalf("setup failed: %v", err)
 		}
 	} else {
 		// No unit yet (manual binary install) — lay one down that reads the env file.
 		svc := install.Service{
-			Name:         "nurproxy-agent",
+			Name:         target.service,
 			Description:  "NurProxy agent",
-			BinaryPath:   *bin,
-			Args:         []string{"--data-dir", *dataDir},
-			User:         *user,
-			DataDir:      *dataDir,
+			BinaryPath:   opts.bin,
+			Args:         []string{"--data-dir", opts.dataDir},
+			User:         opts.user,
+			DataDir:      opts.dataDir,
 			WritePaths:   []string{recoverycontrol.DefaultStagingRoot},
-			EnvFile:      agentEnvFile,
+			EnvFile:      target.envFile,
 			Env:          env,
 			Capabilities: install.AgentCapabilities,
 		}
@@ -107,6 +122,91 @@ func cmdSetup(args []string) {
 	}
 
 	printApproveHint(os.Stdout)
+}
+
+// setupOptions are the parsed flags of `nurproxy-agent setup`.
+type setupOptions struct {
+	orchestrator, fqdn, dataDir, user, bin, proxy string
+	instance, proxyType                           string
+	apiPort                                       int
+	target                                        setupTarget
+}
+
+// parseSetupFlags parses the setup flags and checks that they fit the kind
+// of setup they select.
+func parseSetupFlags(args []string, errOut io.Writer) (setupOptions, error) {
+	var o setupOptions
+	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	fs.StringVar(&o.orchestrator, "orchestrator", "", "Orchestrator URL (skips the prompt)")
+	fs.StringVar(&o.fqdn, "fqdn", "", "Agent anchor FQDN (skips the prompt)")
+	fs.StringVar(&o.dataDir, "data-dir", "/var/lib/nurproxy-agent/state", "Data directory")
+	fs.StringVar(&o.user, "user", "nurproxy", "System user to run the service as")
+	fs.StringVar(&o.bin, "bin", selfPath(), "Path to the nurproxy-agent binary the service runs")
+	fs.StringVar(&o.proxy, "proxy", "", proxyFlagUsage)
+	fs.StringVar(&o.instance, "instance", "", "Set up a named agent instance (nurproxy-agent@NAME) next to others on this host; managing an existing nginx or Apache")
+	fs.StringVar(&o.proxyType, "proxy-type", "", "With --instance: the existing proxy, nginx or apache (default: the one configured on this host)")
+	fs.IntVar(&o.apiPort, "api-port", 0, "With --instance: the agent's local API port (default: the instance's current one, else a free port from 8781)")
+	if err := fs.Parse(args); err != nil {
+		return o, err
+	}
+	o.target = setupTargetFor(o.instance)
+	if err := setupFlagsFit(fs, o.target.named); err != nil {
+		return o, err
+	}
+	return o, nil
+}
+
+// setupTarget is the agent a setup run configures.
+type setupTarget struct {
+	// named is true for a named instance (setup --instance NAME), which
+	// instanceSetup handles; false is the default agent's setup.
+	named bool
+	// envFile and service are the default agent's env file and unit name;
+	// empty for a named instance, whose paths come from instance.For.
+	envFile, service string
+}
+
+// setupTargetFor picks the setup path for --instance: no name and "default"
+// keep the default agent's env file and unit exactly as before instances.
+func setupTargetFor(name string) setupTarget {
+	if instance.IsDefault(name) {
+		return setupTarget{envFile: agentEnvFile, service: "nurproxy-agent"}
+	}
+	return setupTarget{named: true}
+}
+
+// setupFlagsFit refuses flags that do not apply to the kind of setup: the
+// unit, user and data dir of a named instance come from its name, and the
+// proxy type and API port are only chosen for a named instance.
+func setupFlagsFit(fs *flag.FlagSet, named bool) error {
+	var bad []string
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "data-dir", "user", "bin":
+			if named {
+				bad = append(bad, "--"+f.Name)
+			}
+		case "proxy-type", "api-port":
+			if !named {
+				bad = append(bad, "--"+f.Name)
+			}
+		}
+	})
+	if len(bad) == 0 {
+		return nil
+	}
+	if named {
+		return fmt.Errorf("%s cannot be combined with --instance (the instance's template unit fixes them)", strings.Join(bad, ", "))
+	}
+	return fmt.Errorf("%s only applies with --instance", strings.Join(bad, ", "))
+}
+
+// printInstanceHint closes setup --instance: the agent still has to be
+// approved, and its root helper is bootstrapped once it has registered.
+func printInstanceHint(w io.Writer, name string) {
+	printApproveHint(w)
+	_, _ = fmt.Fprintf(w, "Once it is approved, pin its root helper with: sudo nurproxy-agent helper-bootstrap --instance %s --orchestrator <URL> --proxy-kind <nginx|apache>\n", name)
 }
 
 // setupEnv is the content setup writes to agentEnvFile: the two answers plus

@@ -172,8 +172,10 @@ export function parseHelperHello(text: string): HelperHelloParse {
 }
 
 // Mirrors internal/agent/instance: 1 to 32 lowercase letters, digits and
-// inner dashes; "helper" is reserved and "default" is the unnamed instance.
+// inner dashes; "helper" and "locks" are reserved and "default" is the
+// unnamed instance.
 const INSTANCE_NAME = /^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$/;
+const RESERVED_INSTANCE_NAMES = new Set(['default', 'helper', 'locks']);
 
 /**
  * namedInstance returns the agent's instance name when it is a valid named
@@ -181,7 +183,7 @@ const INSTANCE_NAME = /^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$/;
  * pass the agent's own validation).
  */
 export function namedInstance(name: string | undefined): string | undefined {
-  if (!name || name === 'default' || name === 'helper' || !INSTANCE_NAME.test(name)) return undefined;
+  if (!name || RESERVED_INSTANCE_NAMES.has(name) || !INSTANCE_NAME.test(name)) return undefined;
   return name;
 }
 
