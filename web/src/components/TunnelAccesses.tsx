@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { CheckCircle2, Pencil, Trash2 } from 'lucide-react';
 import { api, ApiError, type TunnelTestResult } from '../lib/api';
 import { buildConfig, configChanged, initialValues, missingField, type ConfigValues } from '../lib/provider-form';
-import { tunnelFormType, tunnelRefusal, type TunnelAccess, type TunnelType } from '../lib/tunnel';
+import { tunnelAccessSaveError, tunnelFormType, tunnelRefusal, type TunnelAccess, type TunnelType } from '../lib/tunnel';
 import { serverErrorText } from '../lib/server-errors';
 import type { Agent } from '../lib/types';
 import Modal from './Modal';
@@ -59,6 +59,8 @@ export default function TunnelAccesses({ id }: { id: string }) {
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  // A refused account change of an access in use, with the agents whose tunnels block it (null while they load).
+  const [accountInUse, setAccountInUse] = useState<{ accessId: string; agents: Agent[] | null } | null>(null);
 
   const [deleteAccess, setDeleteAccess] = useState<TunnelAccess | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -85,13 +87,13 @@ export default function TunnelAccesses({ id }: { id: string }) {
   function openAdd() {
     const first = types[0];
     setDraft({ access: null, typeId: first?.id ?? '', name: '', values: first ? initialValues(tunnelFormType(first)) : {}, stored: {} });
-    setFieldError(null); setNameError(''); setTestResult(null);
+    setFieldError(null); setNameError(''); setTestResult(null); setAccountInUse(null);
   }
 
   function openEdit(a: TunnelAccess) {
     const type = types.find((x) => x.id === a.type);
     setDraft({ access: a, typeId: a.type, name: a.name, values: type ? initialValues(tunnelFormType(type)) : {}, stored: null });
-    setFieldError(null); setNameError(''); setTestResult(null);
+    setFieldError(null); setNameError(''); setTestResult(null); setAccountInUse(null);
     api.getTunnelAccess(a.id)
       .then((full) => {
         const stored = full.public_config ?? {};
@@ -144,6 +146,7 @@ export default function TunnelAccesses({ id }: { id: string }) {
     const config = settingsChanged ? configOrNull() : undefined;
     if (config === null) return;
     setSaving(true);
+    setAccountInUse(null);
     try {
       if (draft.access) {
         await api.updateTunnelAccess(draft.access.id, { ...(name !== draft.access.name ? { name } : {}), ...(config ? { config } : {}) });
@@ -155,12 +158,24 @@ export default function TunnelAccesses({ id }: { id: string }) {
       setDraft(null);
       void load();
     } catch (err) {
-      const data = err instanceof ApiError ? err.data as { config_field?: string; permission?: string; error?: string } | undefined : undefined;
-      if (data?.config_field) setFieldError({ key: data.config_field, message: t('providerForm.required') });
-      setTestResult({
-        ok: false,
-        text: data?.permission ? t('tunnelAccess.missingPermission', { permission: data.permission }) : serverErrorText(t, err, t('tunnelAccess.saveFailed')),
-      });
+      const failed = tunnelAccessSaveError(err instanceof ApiError ? err.data : undefined);
+      if (failed.field) {
+        setFieldError({ key: failed.field.key, message: t(failed.field.reason === 'accountInUse' ? 'tunnelAccess.accountInUseField' : 'providerForm.required') });
+      }
+      if (failed.accountInUse && draft.access) {
+        const access = draft.access;
+        setTestResult(null);
+        setAccountInUse({ accessId: access.id, agents: null });
+        void load();
+        agentsOf(access)
+          .then((agents) => setAccountInUse((cur) => cur && cur.accessId === access.id ? { ...cur, agents } : cur))
+          .catch(() => setAccountInUse((cur) => cur && cur.accessId === access.id ? { ...cur, agents: [] } : cur));
+      } else {
+        setTestResult({
+          ok: false,
+          text: failed.permission ? t('tunnelAccess.missingPermission', { permission: failed.permission }) : serverErrorText(t, err, t('tunnelAccess.saveFailed')),
+        });
+      }
     } finally {
       setSaving(false);
     }
@@ -304,7 +319,7 @@ export default function TunnelAccesses({ id }: { id: string }) {
                 <ProviderConfigFields
                   type={formType}
                   values={draft.values}
-                  onChange={(values) => { patchDraft({ values }); setFieldError(null); }}
+                  onChange={(values) => { patchDraft({ values }); setFieldError(null); setAccountInUse(null); }}
                   editing={editing}
                   fieldError={fieldError}
                   idPrefix="tunnel-access"
@@ -313,6 +328,21 @@ export default function TunnelAccesses({ id }: { id: string }) {
                 <ProviderPermissions type={formType} textPrefix={TEXT_PREFIX} />
                 {draftType?.terminates_tls && <Callout tone="info">{t('tunnelAccess.tlsNote', { name: t(`${TEXT_PREFIX}.${draftType.id}.name`, { defaultValue: draftType.name }) })}</Callout>}
               </>
+            )}
+            {accountInUse && accountInUse.accessId === draft.access?.id && (
+              <Callout tone="danger" title={t('tunnel.refusal.tunnel_provider_account_in_use.title')}>
+                <p>{t('tunnel.refusal.tunnel_provider_account_in_use.body')}</p>
+                <p className="mt-1"><span className="font-semibold">{t('tunnel.nextStep')}</span> {t('tunnel.refusal.tunnel_provider_account_in_use.next')}</p>
+                {accountInUse.agents === null ? (
+                  <p className="mt-1.5">{t('common.loading')}</p>
+                ) : accountInUse.agents.length > 0 && (
+                  <ul className="mt-1.5 list-disc space-y-0.5 pl-5">
+                    {accountInUse.agents.map((a) => (
+                      <li key={a.id}><Link to={`/agents?agent=${encodeURIComponent(a.name)}`} className="font-medium underline underline-offset-2" onClick={() => setDraft(null)}>{a.name}</Link></li>
+                    ))}
+                  </ul>
+                )}
+              </Callout>
             )}
             {testResult && (
               testResult.ok

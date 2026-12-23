@@ -120,6 +120,7 @@ export const TUNNEL_REFUSAL_CODES = [
   'tunnel_mode_endpoint',
   'tunnel_delete_failed',
   'tunnel_provider_in_use',
+  'tunnel_provider_account_in_use',
 ] as const;
 
 export type TunnelRefusalCode = typeof TUNNEL_REFUSAL_CODES[number];
@@ -165,6 +166,34 @@ export function tunnelRefusal(data: unknown): TunnelRefusal | null {
     zone: typeof body.zone === 'string' && body.zone ? body.zone : undefined,
     more,
   };
+}
+
+/** Why saving a tunnel access failed, as far as the form can show it. */
+export interface TunnelAccessSaveError {
+  /** The config field to mark, and why: missing, or an account that cannot change. */
+  field?: { key: string; reason: 'required' | 'accountInUse' };
+  /** The access carries agent tunnels and its account would change: name those agents. */
+  accountInUse: boolean;
+  /** A permission the token lacks. */
+  permission?: string;
+}
+
+/**
+ * Reads the error body of a create or update of a tunnel access. An account
+ * change of an access in use (409, code tunnel_provider_account_in_use) marks
+ * the server's field with that reason rather than as missing; without a field
+ * it marks account_id, the account field of every tunnel type so far.
+ */
+export function tunnelAccessSaveError(data: unknown): TunnelAccessSaveError {
+  if (!data || typeof data !== 'object') return { accountInUse: false };
+  const body = data as Record<string, unknown>;
+  const permission = typeof body.permission === 'string' && body.permission ? body.permission : undefined;
+  if (body.code === 'tunnel_provider_account_in_use') {
+    const key = typeof body.field === 'string' && body.field ? body.field : 'account_id';
+    return { field: { key, reason: 'accountInUse' }, accountInUse: true, permission };
+  }
+  const key = typeof body.config_field === 'string' && body.config_field ? body.config_field : '';
+  return { field: key ? { key, reason: 'required' } : undefined, accountInUse: false, permission };
 }
 
 /** The warnings in a create/update/assign answer; [] when there are none. */
