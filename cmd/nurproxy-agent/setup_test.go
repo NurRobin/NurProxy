@@ -1,12 +1,17 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -235,5 +240,510 @@ func TestInstalledUnitPathFollowsSystemdPrecedence(t *testing.T) {
 	}
 	if got := firstExisting(paths); got != pkg {
 		t.Errorf("firstExisting = %q, want the packaged unit %q", got, pkg)
+	}
+}
+
+// fakeAccounts is the user and group database setup --instance sees in tests.
+type fakeAccounts struct {
+	groups map[string]int
+	users  map[string]fakeUser
+}
+
+type fakeUser struct {
+	uid, gid int
+	groups   []string
+}
+
+func (a *fakeAccounts) Group(name string) (int, bool, error) {
+	gid, ok := a.groups[name]
+	return gid, ok, nil
+}
+
+func (a *fakeAccounts) User(name string) (int, int, bool, error) {
+	u, ok := a.users[name]
+	return u.uid, u.gid, ok, nil
+}
+
+func (a *fakeAccounts) InGroup(name, group string) (bool, error) {
+	return slices.Contains(a.users[name].groups, group), nil
+}
+
+// fakeOwners records ownership per inode, so it survives the rename of an
+// atomic write; anything setup did not chown counts as root's.
+type fakeOwners map[uint64][2]int
+
+func inode(t testing.TB, path string) uint64 {
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Sys().(*syscall.Stat_t).Ino
+}
+
+func (o fakeOwners) Owner(path string) (int, int, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	ids := o[info.Sys().(*syscall.Stat_t).Ino]
+	return ids[0], ids[1], nil
+}
+
+func (o fakeOwners) Chown(path string, uid, gid int) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	o[info.Sys().(*syscall.Stat_t).Ino] = [2]int{uid, gid}
+	return nil
+}
+
+// instanceHost is a temp-dir host for setup --instance with a fake account
+// database and command runner.
+type instanceHost struct {
+	t        *testing.T
+	root     string
+	accounts *fakeAccounts
+	owners   fakeOwners
+	calls    []string
+	testErr  error
+	busy     map[int]bool
+}
+
+const testNginxConf = "user www-data;\nevents {\n    worker_connections 768;\n}\n\nhttp {\n    include /etc/nginx/conf.d/*.conf;\n    include /etc/nginx/sites-enabled/*;\n}\n"
+
+func newInstanceHost(t *testing.T) *instanceHost {
+	t.Helper()
+	h := &instanceHost{
+		t:        t,
+		root:     t.TempDir(),
+		accounts: &fakeAccounts{groups: map[string]int{}, users: map[string]fakeUser{}},
+		owners:   fakeOwners{},
+		busy:     map[int]bool{},
+	}
+	for _, d := range []string{"etc/nginx", "etc/systemd/system", "usr/lib/systemd/system", "var/lib"} {
+		if err := os.MkdirAll(filepath.Join(h.root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.write("etc/nginx/nginx.conf", testNginxConf)
+	h.write("usr/lib/systemd/system/nurproxy-agent@.service", "[Service]\n")
+	return h
+}
+
+func (h *instanceHost) write(rel, body string) {
+	h.t.Helper()
+	if err := os.WriteFile(filepath.Join(h.root, rel), []byte(body), 0o644); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *instanceHost) read(rel string) string {
+	h.t.Helper()
+	data, err := os.ReadFile(filepath.Join(h.root, rel))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return string(data)
+}
+
+func (h *instanceHost) run(name string, args ...string) error {
+	h.calls = append(h.calls, strings.TrimSpace(name+" "+strings.Join(args, " ")))
+	switch name {
+	case "groupadd":
+		h.accounts.groups[args[len(args)-1]] = 1000 + len(h.accounts.groups)
+	case "useradd":
+		var u fakeUser
+		for i := 0; i < len(args)-1; i++ {
+			switch args[i] {
+			case "--gid":
+				u.gid = h.accounts.groups[args[i+1]]
+			case "--groups":
+				u.groups = strings.Split(args[i+1], ",")
+			}
+		}
+		u.uid = 2000 + len(h.accounts.users)
+		h.accounts.users[args[len(args)-1]] = u
+	case "usermod":
+		u := h.accounts.users[args[len(args)-1]]
+		u.groups = append(u.groups, args[len(args)-2])
+		h.accounts.users[args[len(args)-1]] = u
+	case "nginx", "apache2ctl", "apachectl":
+		return h.testErr
+	}
+	return nil
+}
+
+func (h *instanceHost) setup(name string) *instanceSetup {
+	return &instanceSetup{
+		Root: h.root, Name: name, Orchestrator: "https://np.example.com", FQDN: "edge-" + name + ".example.com",
+		Out: io.Discard, Run: h.run, Accounts: h.accounts, Owners: h.owners,
+		PortFree: func(port int) bool { return !h.busy[port] }, Nologin: "/usr/sbin/nologin",
+	}
+}
+
+// snapshot is every path below the host root with its mode, owner and content.
+func (h *instanceHost) snapshot() map[string]string {
+	h.t.Helper()
+	out := map[string]string{}
+	err := filepath.Walk(h.root, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		uid, gid, _ := h.owners.Owner(p)
+		entry := fmt.Sprintf("%v %d:%d %d", info.Mode(), uid, gid, inode(h.t, p))
+		if info.Mode().IsRegular() {
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			entry += " " + string(data)
+		}
+		out[strings.TrimPrefix(p, h.root)] = entry
+		return nil
+	})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return out
+}
+
+func TestInstanceSetupFirstRunCreatesInstance(t *testing.T) {
+	h := newInstanceHost(t)
+	if err := h.setup("dwl").apply(); err != nil {
+		t.Fatal(err)
+	}
+	wantCalls := []string{
+		"groupadd --system nurproxy",
+		"groupadd --system nurproxy-dwl",
+		"useradd --system --gid nurproxy-dwl --groups nurproxy --home-dir /var/lib/nurproxy-agent/instances/dwl/state --no-create-home --shell /usr/sbin/nologin nurproxy-dwl",
+		"nginx -t",
+		"systemctl daemon-reload",
+		"systemctl enable --now nurproxy-agent@dwl.service",
+	}
+	if !slices.Equal(h.calls, wantCalls) {
+		t.Errorf("commands:\n%s\nwant:\n%s", strings.Join(h.calls, "\n"), strings.Join(wantCalls, "\n"))
+	}
+	agent := h.accounts.users["nurproxy-dwl"]
+	gid := h.accounts.groups["nurproxy-dwl"]
+	for _, d := range []struct {
+		path     string
+		mode     os.FileMode
+		uid, gid int
+	}{
+		{"/etc/nurproxy-agent", 0o755, 0, 0},
+		{"/etc/nurproxy-agent/instances", 0o755, 0, 0},
+		{"/etc/nurproxy-agent/instances/dwl", 0o755, 0, 0},
+		{"/var/lib/nurproxy-agent/instances", 0o755, 0, 0},
+		{"/var/lib/nurproxy-agent/instances/dwl", 0o755, 0, 0},
+		{"/var/lib/nurproxy-agent/instances/dwl/state", 0o700, agent.uid, gid},
+		{"/var/lib/nurproxy-agent/instances/dwl/helper-staging", 0o770, 0, gid},
+		{"/var/lib/nurproxy-agent/instances/dwl/helper", 0o700, 0, 0},
+		{"/var/lib/nurproxy-agent/instances/dwl/certs", 0o700, 0, 0},
+		{"/etc/nginx/nurproxy-dwl/conf.d", 0o755, 0, 0},
+		{"/etc/nurproxy-agent/instances/dwl/agent.env", 0o640, 0, gid},
+	} {
+		p := filepath.Join(h.root, d.path)
+		info, err := os.Lstat(p)
+		if err != nil {
+			t.Errorf("%s: %v", d.path, err)
+			continue
+		}
+		uid, ogid, _ := h.owners.Owner(p)
+		if info.Mode().Perm() != d.mode || uid != d.uid || ogid != d.gid {
+			t.Errorf("%s: mode %o owner %d:%d, want %o %d:%d", d.path, info.Mode().Perm(), uid, ogid, d.mode, d.uid, d.gid)
+		}
+	}
+	wantEnv := "NP_API_PORT=8781\nNP_FQDN=edge-dwl.example.com\nNP_INSTANCE=dwl\nNP_ORCHESTRATOR=https://np.example.com\n" +
+		"NP_PROXY_CONFIG_DIR=/etc/nginx/nurproxy-dwl/conf.d\nNP_PROXY_MODE=existing\nNP_PROXY_TYPE=nginx\n"
+	if got := h.read("etc/nurproxy-agent/instances/dwl/agent.env"); got != wantEnv {
+		t.Errorf("agent.env = %q, want %q", got, wantEnv)
+	}
+	conf := h.read("etc/nginx/nginx.conf")
+	want := "http {\n    # nurproxy-agent instance dwl\n    include /etc/nginx/nurproxy-dwl/conf.d/*.conf;\n    include /etc/nginx/conf.d/*.conf;"
+	if !strings.Contains(conf, want) {
+		t.Errorf("nginx.conf does not include the instance dir in the http block:\n%s", conf)
+	}
+	if got := h.read("etc/nginx/nginx.conf.nurproxy-dwl.bak"); got != testNginxConf {
+		t.Errorf("backup = %q, want the original nginx.conf", got)
+	}
+}
+
+func TestInstanceSetupSecondRunIsNoop(t *testing.T) {
+	h := newInstanceHost(t)
+	if err := h.setup("dwl").apply(); err != nil {
+		t.Fatal(err)
+	}
+	before := h.snapshot()
+	h.calls = nil
+	// The running agent now holds its API port.
+	h.busy[8781] = true
+	if err := h.setup("dwl").apply(); err != nil {
+		t.Fatal(err)
+	}
+	after := h.snapshot()
+	for p, entry := range after {
+		if before[p] != entry {
+			t.Errorf("second run changed %s:\n  before %q\n  after  %q", p, before[p], entry)
+		}
+	}
+	for p := range before {
+		if _, ok := after[p]; !ok {
+			t.Errorf("second run removed %s", p)
+		}
+	}
+	want := []string{"systemctl daemon-reload", "systemctl enable --now nurproxy-agent@dwl.service"}
+	if !slices.Equal(h.calls, want) {
+		t.Errorf("second run ran %q, want only %q", h.calls, want)
+	}
+}
+
+func TestInstanceSetupRollsBackOnFailedConfigTest(t *testing.T) {
+	h := newInstanceHost(t)
+	h.testErr = errors.New("exit status 1")
+	err := h.setup("dwl").apply()
+	if err == nil || !strings.Contains(err.Error(), "restored") {
+		t.Fatalf("apply() = %v, want a rollback error", err)
+	}
+	if got := h.read("etc/nginx/nginx.conf"); got != testNginxConf {
+		t.Errorf("nginx.conf after rollback = %q, want the original", got)
+	}
+	for _, c := range h.calls {
+		if strings.HasPrefix(c, "systemctl") {
+			t.Errorf("setup went on to %q after the failed config test", c)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(h.root, "etc/nurproxy-agent/instances/dwl/agent.env")); err == nil {
+		t.Error("agent.env written although the include was rolled back")
+	}
+}
+
+func TestInstanceSetupNeedsTemplateUnit(t *testing.T) {
+	h := newInstanceHost(t)
+	if err := os.Remove(filepath.Join(h.root, "usr/lib/systemd/system/nurproxy-agent@.service")); err != nil {
+		t.Fatal(err)
+	}
+	before := h.snapshot()
+	err := h.setup("dwl").apply()
+	if err == nil || !strings.Contains(err.Error(), "nurproxy-agent@.service") {
+		t.Fatalf("apply() = %v, want a missing template unit error", err)
+	}
+	if len(h.calls) != 0 {
+		t.Errorf("ran %q without a template unit", h.calls)
+	}
+	if after := h.snapshot(); len(after) != len(before) {
+		t.Errorf("setup created files without a template unit")
+	}
+}
+
+func TestInstanceSetupRefusesDefaultName(t *testing.T) {
+	for _, name := range []string{"", "default", "helper", "Bad"} {
+		h := newInstanceHost(t)
+		if err := h.setup(name).apply(); err == nil {
+			t.Errorf("apply() with name %q succeeded", name)
+		}
+		if len(h.calls) != 0 {
+			t.Errorf("name %q ran %q", name, h.calls)
+		}
+	}
+}
+
+func TestInstanceSetupAPIPort(t *testing.T) {
+	tests := []struct {
+		name    string
+		flag    int
+		prepare func(h *instanceHost)
+		want    int
+		wantErr string
+	}{
+		{name: "first free port", want: 8781},
+		{name: "skips ports of other instances and busy ones", prepare: func(h *instanceHost) {
+			if err := os.MkdirAll(filepath.Join(h.root, "etc/nurproxy-agent/instances/other"), 0o755); err != nil {
+				h.t.Fatal(err)
+			}
+			h.write("etc/nurproxy-agent/instances/other/agent.env", "NP_API_PORT=8781\n")
+			h.busy[8782] = true
+		}, want: 8783},
+		{name: "refuses the default agent's port", flag: 8780, wantErr: "default agent"},
+		{name: "refuses the default agent's configured port", flag: 9000, prepare: func(h *instanceHost) {
+			if err := os.MkdirAll(filepath.Join(h.root, "etc/nurproxy-agent"), 0o755); err != nil {
+				h.t.Fatal(err)
+			}
+			h.write("etc/nurproxy-agent/agent.env", "NP_API_PORT=9000\n")
+		}, wantErr: "default agent"},
+		{name: "refuses a busy port", flag: 9001, prepare: func(h *instanceHost) { h.busy[9001] = true }, wantErr: "in use"},
+		{name: "takes a free flag port", flag: 9002, want: 9002},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newInstanceHost(t)
+			if tt.prepare != nil {
+				tt.prepare(h)
+			}
+			s := h.setup("dwl")
+			s.APIPort = tt.flag
+			err := s.apply()
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("apply() = %v, want error containing %q", err, tt.wantErr)
+				}
+				if len(h.calls) != 0 {
+					t.Errorf("refused port still ran %q", h.calls)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := filepath.Join(h.root, "etc/nurproxy-agent/instances/dwl/agent.env")
+			if got := envFileValue(env, "NP_API_PORT"); got != fmt.Sprint(tt.want) {
+				t.Errorf("NP_API_PORT = %s, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestInstanceSetupAddsExistingUserToSharedGroup(t *testing.T) {
+	h := newInstanceHost(t)
+	h.accounts.groups["nurproxy"] = 900
+	h.accounts.groups["nurproxy-dwl"] = 901
+	h.accounts.users["nurproxy-dwl"] = fakeUser{uid: 950, gid: 901}
+	if err := h.setup("dwl").apply(); err != nil {
+		t.Fatal(err)
+	}
+	if h.calls[0] != "usermod --append --groups nurproxy nurproxy-dwl" {
+		t.Errorf("first command = %q, want usermod adding group nurproxy", h.calls[0])
+	}
+	for _, c := range h.calls {
+		if strings.HasPrefix(c, "groupadd") || strings.HasPrefix(c, "useradd") {
+			t.Errorf("recreated an existing account: %q", c)
+		}
+	}
+}
+
+// TestInstanceSetupRefusesWritableInstanceRoot guards KN-6118: setup must not
+// accept an instance directory the agent (or its group) could write, because
+// the root helper keeps its store and certificates in it.
+func TestInstanceSetupRefusesWritableInstanceRoot(t *testing.T) {
+	h := newInstanceHost(t)
+	dir := filepath.Join(h.root, "var/lib/nurproxy-agent/instances/dwl")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	err := h.setup("dwl").apply()
+	if err == nil || !strings.Contains(err.Error(), "/var/lib/nurproxy-agent/instances/dwl ") {
+		t.Fatalf("apply() = %v, want the group-writable instance dir refused", err)
+	}
+}
+
+func TestInstanceSetupApacheDebian(t *testing.T) {
+	h := newInstanceHost(t)
+	if err := os.Remove(filepath.Join(h.root, "etc/nginx/nginx.conf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(h.root, "etc/apache2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const conf = "ServerRoot \"/etc/apache2\"\nIncludeOptional sites-enabled/*.conf\n"
+	h.write("etc/apache2/apache2.conf", conf)
+	if err := h.setup("dwl").apply(); err != nil {
+		t.Fatal(err)
+	}
+	want := conf + "\n# nurproxy-agent instance dwl\nIncludeOptional /etc/apache2/nurproxy-dwl/*.conf\n"
+	if got := h.read("etc/apache2/apache2.conf"); got != want {
+		t.Errorf("apache2.conf = %q, want %q", got, want)
+	}
+	if !slices.Contains(h.calls, "apache2ctl configtest") {
+		t.Errorf("no apache2ctl configtest in %q", h.calls)
+	}
+	env := filepath.Join(h.root, "etc/nurproxy-agent/instances/dwl/agent.env")
+	if got := envFileValue(env, "NP_PROXY_CONFIG_DIR"); got != "/etc/apache2/nurproxy-dwl" {
+		t.Errorf("NP_PROXY_CONFIG_DIR = %q", got)
+	}
+	if got := envFileValue(env, "NP_PROXY_TYPE"); got != "apache" {
+		t.Errorf("NP_PROXY_TYPE = %q", got)
+	}
+}
+
+func TestInstanceSetupProxyType(t *testing.T) {
+	h := newInstanceHost(t)
+	if err := os.MkdirAll(filepath.Join(h.root, "etc/apache2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h.write("etc/apache2/apache2.conf", "\n")
+	if err := h.setup("dwl").apply(); err == nil || !strings.Contains(err.Error(), "--proxy-type") {
+		t.Fatalf("apply() with nginx and Apache = %v, want a --proxy-type hint", err)
+	}
+	s := h.setup("dwl")
+	s.ProxyType = "caddy"
+	if err := s.apply(); err == nil || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("apply() with caddy = %v", err)
+	}
+	s = h.setup("dwl")
+	s.ProxyType = "nginx"
+	if err := s.apply(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIncludesDir(t *testing.T) {
+	const dir = "/etc/nginx/nurproxy-dwl/conf.d"
+	tests := []struct {
+		conf string
+		want bool
+	}{
+		{"http {\n    include /etc/nginx/nurproxy-dwl/conf.d/*.conf;\n}\n", true},
+		{"http {\n  include \"/etc/nginx/nurproxy-dwl/conf.d/*.conf\"; # mine\n}\n", true},
+		{"IncludeOptional /etc/nginx/nurproxy-dwl/conf.d/*.conf\n", true},
+		{"http {\n    # include /etc/nginx/nurproxy-dwl/conf.d/*.conf;\n}\n", false},
+		{"http {\n    include /etc/nginx/nurproxy-dwl2/conf.d/*.conf;\n}\n", false},
+		{"http {\n    include /etc/nginx/conf.d/*.conf;\n}\n", false},
+	}
+	for _, tt := range tests {
+		if got := includesDir([]byte(tt.conf), dir); got != tt.want {
+			t.Errorf("includesDir(%q) = %v, want %v", tt.conf, got, tt.want)
+		}
+	}
+}
+
+func TestAddIncludeLineNeedsOneHTTPBlock(t *testing.T) {
+	l := proxyLayout{kind: "nginx", mainConfig: "/etc/nginx/nginx.conf", directive: "include /x/*.conf;"}
+	for _, conf := range []string{"events {}\n", "http {\n}\nhttp {\n}\n"} {
+		if _, err := addIncludeLine([]byte(conf), l, "dwl"); err == nil {
+			t.Errorf("addIncludeLine(%q) succeeded", conf)
+		}
+	}
+}
+
+// TestSetupFlagsFit guards the default setup: it takes exactly the flags it
+// took before --instance, and the instance flags only come with a name.
+func TestSetupFlagsFit(t *testing.T) {
+	tests := []struct {
+		args    []string
+		named   bool
+		wantErr bool
+	}{
+		{[]string{"--orchestrator", "https://np.example.com", "--data-dir", "/srv/np", "--user", "np", "--bin", "/opt/np"}, false, false},
+		{[]string{"--proxy-type", "nginx"}, false, true},
+		{[]string{"--api-port", "8790"}, false, true},
+		{[]string{"--instance", "dwl", "--proxy-type", "nginx", "--api-port", "8790"}, true, false},
+		{[]string{"--instance", "dwl", "--data-dir", "/srv/np"}, true, true},
+		{[]string{"--instance", "dwl", "--user", "np"}, true, true},
+	}
+	for _, tt := range tests {
+		fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+		for _, name := range []string{"orchestrator", "data-dir", "user", "bin", "instance", "proxy-type"} {
+			fs.String(name, "", "")
+		}
+		fs.Int("api-port", 0, "")
+		if err := fs.Parse(tt.args); err != nil {
+			t.Fatal(err)
+		}
+		if err := setupFlagsFit(fs, tt.named); (err != nil) != tt.wantErr {
+			t.Errorf("setupFlagsFit(%q) = %v, wantErr %v", tt.args, err, tt.wantErr)
+		}
 	}
 }
