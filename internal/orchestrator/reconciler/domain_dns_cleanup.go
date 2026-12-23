@@ -269,11 +269,14 @@ func (s *cleanupScope) sameProviderZone(zoneID string, c *db.DomainDNSCleanup) b
 // anchorUses returns why the released record belongs to an agent's anchor
 // and must stay: it is an agent's stored anchor record in the same provider
 // zone, or it sits at a name an agent uses as its FQDN (an apex domain that
-// left a zone named like an agent). "" means no anchor uses it.
+// left a zone named like an agent). "" means no anchor uses it. Only an
+// adopted agent (offline or failing included) holds its name: a pending one
+// has no anchor records yet, and anyone can register one, so its FQDN must
+// not keep a record standing.
 func (s *cleanupScope) anchorUses(c *db.DomainDNSCleanup) string {
 	for i := range s.agents {
 		a := &s.agents[i]
-		if sameRecordContent(a.FQDN, c.FQDN) {
+		if a.Status != models.AgentStatusPending && sameRecordContent(a.FQDN, c.FQDN) {
 			return fmt.Sprintf("record %s at %s left in place: agent %s uses that name for its anchor records", c.RecordID, c.FQDN, a.Name)
 		}
 		for _, anchor := range []struct{ id, zone string }{{a.DNSRecordID, a.DNSRecordZoneID}, {a.DNSRecordID6, a.DNSRecordZoneID6}} {

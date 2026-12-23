@@ -359,3 +359,113 @@ func TestApexDriftCorrectedForStaticAgent(t *testing.T) {
 		t.Fatalf("stored A = %+v, want the new address stored", st["A"])
 	}
 }
+
+// TestApexIgnoresPendingAgentName: a pending agent named like the zone has no
+// anchor records and anyone can register one, so the apex domain's records
+// are created as usual.
+func TestApexIgnoresPendingAgentName(t *testing.T) {
+	d := testDB(t)
+	fake, dom, _ := setupApex(t, d)
+	if err := d.CreateAgent(&models.Agent{ID: "agent-p", Name: "agent-p", FQDN: apexZone, TokenHash: "token-hash-p", Status: models.AgentStatusPending}); err != nil {
+		t.Fatal(err)
+	}
+	r := New(d, newMockAgentClient(), time.Minute)
+	ctx := context.Background()
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	if got := apexContents(t, fake, "A"); !slices.Equal(got, []string{apexIP4}) {
+		t.Fatalf("A at the apex = %v, a pending agent's name must not block it", got)
+	}
+	if msg := domainDNSError(t, d, dom.ID); msg != "" {
+		t.Fatalf("dns_error = %q", msg)
+	}
+	if _, err := r.PreviewDomainDNSTakeover(ctx, dom.ID); errors.Is(err, ErrDNSTakeoverRefused) {
+		t.Fatalf("takeover preview refused for a pending agent's name: %v", err)
+	}
+}
+
+// TestDomainCleanupIgnoresPendingAgentName: records released when the domain
+// left the apex are deleted although a pending agent registered with that
+// name; only an adopted agent, offline included, keeps them standing.
+func TestDomainCleanupIgnoresPendingAgentName(t *testing.T) {
+	for _, tc := range []struct {
+		status models.AgentStatus
+		kept   bool
+	}{
+		{models.AgentStatusPending, false},
+		{models.AgentStatusOffline, true},
+	} {
+		t.Run(string(tc.status), func(t *testing.T) {
+			d := testDB(t)
+			fake, dom, _ := setupApex(t, d)
+			r := New(d, newMockAgentClient(), time.Minute)
+			r.reconcileDomainDNSByID(context.Background(), dom.ID)
+			if err := d.CreateAgent(&models.Agent{ID: "agent-n", Name: "agent-n", FQDN: apexZone, TokenHash: "token-hash-n", Status: tc.status}); err != nil {
+				t.Fatal(err)
+			}
+			cur, err := d.GetDomain(dom.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cur.Subdomain = "www"
+			if err := d.UpdateDomain(cur); err != nil {
+				t.Fatal(err)
+			}
+			r.runDomainDNSPhases(context.Background())
+			want := map[bool]int{true: 1, false: 0}[tc.kept]
+			if got := apexContents(t, fake, "A"); len(got) != want {
+				t.Fatalf("A at the old apex = %v, want %d record(s)", got, want)
+			}
+			if got := apexContents(t, fake, "AAAA"); len(got) != want {
+				t.Fatalf("AAAA at the old apex = %v, want %d record(s)", got, want)
+			}
+			if left, _ := d.ListDomainDNSCleanups(); len(left) != 0 {
+				t.Fatalf("cleanup queue = %+v, want it worked off", left)
+			}
+		})
+	}
+}
+
+// TestApexStaticFamilyGoneKeepsRecord: a dual-stack static agent that stops
+// reporting one family keeps that family's apex record and stored address,
+// so reporting a new address for it afterwards does not move the record,
+// as with a static agent that reports a new address straight away. A DDNS
+// agent's record of the family is released instead.
+func TestApexStaticFamilyGoneKeepsRecord(t *testing.T) {
+	d := testDB(t)
+	fake, dom, agent := setupApex(t, d)
+	r := New(d, newMockAgentClient(), time.Minute)
+	ctx := context.Background()
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	before := storedApex(t, d, dom.ID)["AAAA"]
+
+	updateAgent(t, d, agent.ID, func(a *models.Agent) { a.PublicIP6 = "" })
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	if got := apexContents(t, fake, "AAAA"); !slices.Equal(got, []string{apexIP6}) {
+		t.Fatalf("AAAA = %v, a static agent's record must stay when its address is missing", got)
+	}
+	if st := storedApex(t, d, dom.ID)["AAAA"]; st != before {
+		t.Fatalf("stored AAAA = %+v, want it unchanged (%+v)", st, before)
+	}
+
+	updateAgent(t, d, agent.ID, func(a *models.Agent) { a.PublicIP6 = "2001:db8::66" })
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	if got := apexContents(t, fake, "AAAA"); !slices.Equal(got, []string{apexIP6}) {
+		t.Fatalf("AAAA = %v, leaving the address out and reporting a new one must not move it", got)
+	}
+	if st := storedApex(t, d, dom.ID)["AAAA"]; st.Content != apexIP6 || st.RecordID != before.RecordID {
+		t.Fatalf("stored AAAA = %+v, want it unchanged (%+v)", st, before)
+	}
+	if got := apexContents(t, fake, "A"); !slices.Equal(got, []string{apexIP4}) {
+		t.Fatalf("A = %v", got)
+	}
+
+	// In DDNS mode a family reported gone loses its record.
+	updateAgent(t, d, agent.ID, func(a *models.Agent) { a.DNSMode = models.DNSModeDDNS; a.PublicIP6 = "" })
+	r.reconcileDomainDNSByID(ctx, dom.ID)
+	if got := apexContents(t, fake, "AAAA"); len(got) != 0 {
+		t.Fatalf("AAAA = %v, a DDNS agent's record of a gone family must be released", got)
+	}
+	if st := storedApex(t, d, dom.ID); len(st) != 1 || st["A"].RecordID == "" {
+		t.Fatalf("stored = %+v, want only A", st)
+	}
+}

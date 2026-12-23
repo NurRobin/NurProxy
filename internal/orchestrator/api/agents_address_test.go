@@ -188,6 +188,29 @@ func TestDomainApexRefusedOnAgentName(t *testing.T) {
 	}
 }
 
+// TestDomainApexIgnoresPendingAgentName: a pending agent, which anyone can
+// register, does not block an apex domain at its FQDN. Adopting it is
+// refused afterwards instead.
+func TestDomainApexIgnoresPendingAgentName(t *testing.T) {
+	srv, database := testServer(t)
+	h := srv.Handler()
+	cookie := setupAdmin(t, h)
+	apexFixture(t, database)
+	if err := database.CreateAgent(&models.Agent{ID: "agent-p", Name: "fake.test", FQDN: "fake.test", Status: models.AgentStatusPending}); err != nil {
+		t.Fatal(err)
+	}
+	w := doRequest(t, h, http.MethodPost, "/api/v1/domains", map[string]any{
+		"subdomain": "@", "zone_id": "zone-fake", "server_id": "srv-1", "port": 8080,
+	}, cookie)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("apex domain = %d, a pending agent must not block it: %s", w.Code, w.Body.String())
+	}
+	w = doRequest(t, h, http.MethodPut, "/api/v1/agents/agent-p/adopt", map[string]any{"name": "p"}, cookie)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("adopt = %d, want 409: %s", w.Code, w.Body.String())
+	}
+}
+
 // TestBadAddressLog: a refused address is logged cut to badAddressMax bytes,
 // at most once per badAddressLogEvery for an adopted agent whatever its
 // value, and nothing is remembered for a registration or a pending agent.

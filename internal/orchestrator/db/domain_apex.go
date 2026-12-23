@@ -58,10 +58,14 @@ func (d *DB) ValidateDomainApex(zoneID, subdomain, serverID string, certOnly boo
 	return nil
 }
 
-// agentNamed returns the name of the agent whose FQDN is name, if any.
+// agentNamed returns the name of the adopted agent (offline or failing
+// included) whose FQDN is name, if any. A pending agent does not count:
+// anyone can register one, and it must not block a domain; adopting it is
+// refused while an apex domain has the name.
 func (d *DB) agentNamed(name string) (string, bool, error) {
 	var agentName string
-	err := d.read.QueryRow(`SELECT name FROM agents WHERE lower(fqdn) = lower(?) LIMIT 1`, name).Scan(&agentName)
+	err := d.read.QueryRow(`SELECT name FROM agents WHERE lower(fqdn) = lower(?) AND status != ? LIMIT 1`,
+		name, string(models.AgentStatusPending)).Scan(&agentName)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return "", false, nil

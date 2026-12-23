@@ -116,7 +116,11 @@ func (r *Reconciler) reconcileApexAddresses(ctx context.Context, dom *models.Dom
 		wanted[w.recordType] = true
 	}
 	for i := range stored {
-		if !wanted[stored[i].Type] && !r.releaseApexRecord(ctx, dom, fqdn, stored[i], "the agent no longer publishes this address family", p, cfg) {
+		if wanted[stored[i].Type] {
+			continue
+		}
+		why, release := apexReleaseReason(agent, &stored[i])
+		if release && !r.releaseApexRecord(ctx, dom, fqdn, stored[i], why, p, cfg) {
 			ok = false
 		}
 	}
@@ -137,9 +141,31 @@ func (r *Reconciler) reconcileApexAddresses(ctx context.Context, dom *models.Dom
 	}
 }
 
-// releaseApexRecord drops the domain's record of a family its agent no longer
-// publishes (why says so): deleted at the provider when NurProxy created it,
-// otherwise left there. It reports whether the record is gone from the domain.
+// apexReleaseReason decides whether the domain's stored record of a family
+// agent has no wanted address for may be released, and says why. It may when
+// the operator took the family out of the agent's anchor, when the agent is
+// in DDNS mode (its address of that family was reported gone), or when the
+// record holds another agent's address. A static agent that merely stopped
+// reporting an address of the family keeps the record and its stored
+// address, like its static anchor: releasing it would let the agent leave
+// the address out once and then report any new one, which updateApexAddress
+// otherwise holds back.
+func apexReleaseReason(agent *models.Agent, rec *models.DomainApexRecord) (string, bool) {
+	switch {
+	case !agent.AnchorFamilies.Publishes(rec.Type):
+		return "the agent no longer publishes this address family", true
+	case agent.DNSMode == models.DNSModeDDNS:
+		return "agent " + agent.Name + " reports no address of this family any more", true
+	case rec.AgentID != "" && rec.AgentID != agent.ID:
+		return "the domain moved to agent " + agent.Name + ", which has no address of this family", true
+	}
+	return "", false
+}
+
+// releaseApexRecord drops the domain's record of a family its agent has no
+// address for any more (why says so): deleted at the provider when NurProxy
+// created it, otherwise left there. It reports whether the record is gone
+// from the domain.
 func (r *Reconciler) releaseApexRecord(ctx context.Context, dom *models.Domain, fqdn string, rec models.DomainApexRecord, why string, p provider.Provider, cfg json.RawMessage) bool {
 	ref := fmt.Sprintf("%d", dom.ID)
 	if rec.Managed {
@@ -645,7 +671,9 @@ func (r *Reconciler) takeoverApexAddresses(ctx context.Context, t *takeoverTarge
 // an agent's anchor uses them: an agent whose FQDN is fqdn keeps its own A/AAAA
 // records at that name, and an agent's stored anchor record may be one of ids
 // (in the domain's zone). "" means no anchor is in the way. fqdn may be ""
-// when only the ids are to be checked.
+// when only the ids are to be checked. A pending agent's name does not count:
+// it has no anchor records, and anyone can register one; adopting it is
+// refused while an apex domain has the name (handleAdoptAgent).
 func (r *Reconciler) anchorClash(dom *models.Domain, fqdn string, ids []string) (string, error) {
 	agents, err := r.db.ListAgentsBrief()
 	if err != nil {
@@ -653,7 +681,7 @@ func (r *Reconciler) anchorClash(dom *models.Domain, fqdn string, ids []string) 
 	}
 	for i := range agents {
 		a := &agents[i]
-		if fqdn != "" && sameRecordContent(a.FQDN, fqdn) {
+		if fqdn != "" && a.Status != models.AgentStatusPending && sameRecordContent(a.FQDN, fqdn) {
 			return fmt.Sprintf("agent %s uses %s as its own name and keeps its anchor records there", a.Name, fqdn), nil
 		}
 		for _, anchor := range []struct{ id, zone string }{{a.DNSRecordID, a.DNSRecordZoneID}, {a.DNSRecordID6, a.DNSRecordZoneID6}} {
