@@ -29,7 +29,7 @@ func stateFile(dataDir string) string {
 	return filepath.Join(dataDir, "state", "last-applied.bin")
 }
 
-// agentCaddyRoutes returns how many routes the agent's Caddy has, read
+// agentCaddyRoutes returns how many domain routes the agent's Caddy has, read
 // through the agent API (the dry agent's in-memory Caddy, or a real one).
 func agentCaddyRoutes(t *testing.T, apiPort int, dataDir string) int {
 	t.Helper()
@@ -47,6 +47,12 @@ func agentCaddyRoutes(t *testing.T, apiPort int, dataDir string) int {
 	var mock mockCaddyConfig
 	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&mock) != nil {
 		return -1
+	}
+	// The orchestrator's reachability check adds its own short-lived route.
+	for key := range mock {
+		if strings.HasPrefix(key, "route:nurproxy-reach-") {
+			delete(mock, key)
+		}
 	}
 	_, routes, err := fullCaddyConfig(mock)
 	if err != nil {
@@ -98,8 +104,16 @@ func TestSandboxOfflineStartBuiltin(t *testing.T) {
 	r.domain(edgeID, "app1", nil)
 	r.domain(edgeID, "app2", nil)
 
-	// The clean apply is on disk, without key material.
-	waitFor(t, 30*time.Second, func() bool { _, err := os.Stat(stateFile(dataDir)); return err == nil })
+	// The clean apply is on disk, without key material. A domain is active
+	// before its certificate reaches the agent, so wait for both certificates
+	// and the end of their pushes: an agent stopped in between has a stored
+	// state that is behind, and the orchestrator rightly pushes on resume.
+	certs := filepath.Join(dataDir, "certs")
+	waitFor(t, 30*time.Second, func() bool {
+		return fileContent(filepath.Join(certs, "app1.sandbox.test.crt")) != "" &&
+			fileContent(filepath.Join(certs, "app2.sandbox.test.crt")) != ""
+	})
+	r.idle(edgeID, 0, "before the offline start")
 	assertNoKeyMaterial(t, stateFile(dataDir), "app1.sandbox.test", "app2.sandbox.test")
 	if n := agentCaddyRoutes(t, apiPort, dataDir); n != 2 {
 		t.Fatalf("routes before the restart = %d, want 2", n)

@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/NurRobin/NurProxy/internal/agent/instance"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/shared/auth"
 	"github.com/NurRobin/NurProxy/internal/shared/dnsname"
@@ -548,6 +550,40 @@ func validFQDN(s string) bool {
 	return true
 }
 
+// maxAgentCertDirLen bounds the reported cert dir; real ones are far shorter.
+const maxAgentCertDirLen = 512
+
+// reportedCertDir returns the cert dir an agent reported, cleaned, or "" when
+// it is not a plausible absolute path. It is only ever shown (cert-only paths,
+// the config preview), never used to write anything, but it lands in rendered
+// config text, so anything beyond a plain path is refused.
+func reportedCertDir(dir string) string {
+	if dir == "" || len(dir) > maxAgentCertDirLen || !strings.HasPrefix(dir, "/") {
+		return ""
+	}
+	for i := 0; i < len(dir); i++ {
+		c := dir[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '/', c == '.', c == '_', c == '-', c == '+', c == '@', c == ':', c == '~':
+		default:
+			return ""
+		}
+	}
+	return path.Clean(dir)
+}
+
+// reportedInstance returns the instance name an agent reported, or "" for
+// the default instance and for any name instance.Validate refuses. Code later
+// builds unit names and commands from the stored name, so nothing else may
+// reach the database.
+func reportedInstance(name string) string {
+	if instance.IsDefault(name) || instance.Validate(name) != nil {
+		return ""
+	}
+	return name
+}
+
 // POST /api/v1/agents/{id}/heartbeat — called BY the agent.
 func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	id := pathParam(r, "id")
@@ -619,6 +655,11 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		// Tunnel is the agent's tunnel connector report; absent when no
 		// connector runs (models.TunnelReport).
 		Tunnel *models.TunnelReport `json:"tunnel"`
+		// CertDir is where the agent's proxy loads pushed certificates from;
+		// Instance is its instance name ("" = default). An older agent sends
+		// neither and the defaults apply.
+		CertDir  string `json:"cert_dir"`
+		Instance string `json:"instance"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -652,6 +693,13 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		CaddyRunning: caddyRunning, LastError: req.LastError, ProxyMode: req.ProxyMode,
 		Capabilities: req.ProxyCapabilities, Permissions: req.ProxyPermissions,
 		RecoveryCapability: req.RecoveryCapability, Version: req.Version, SelfUpdate: req.SelfUpdate,
+		CertDir: reportedCertDir(req.CertDir), Instance: reportedInstance(req.Instance),
+	}
+	if req.CertDir != "" && update.CertDir == "" && prev.CertDir != "" {
+		log.Printf("agent %s reported an implausible cert dir; showing the default again", id)
+	}
+	if req.Instance != "" && update.Instance == "" && prev.Instance != "" {
+		log.Printf("agent %s reported an invalid instance name; dropping it", id)
 	}
 	update.ClearPublicIP, update.ClearPublicIP6 = s.ipGone.observe(id, req.IPState)
 	if req.ProxyDetection != nil && detectionTooLarge(req.ProxyDetection) {

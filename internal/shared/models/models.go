@@ -339,6 +339,14 @@ type Agent struct {
 	// reality after a hot-switch (or a restart honoring a persisted existing mode)
 	// instead of assuming built-in. Defaults to "built-in".
 	ProxyMode string `json:"proxy_mode"`
+	// CertDir is the directory the agent's proxy loads pushed certificates
+	// from, as the agent last reported it (clean and absolute). Empty for an
+	// agent that predates the report; callers then assume the default
+	// /var/lib/nurproxy-agent/certs. For display only, never a write target.
+	CertDir string `json:"cert_dir,omitempty"`
+	// Instance is the agent's instance name as last reported, "" for the
+	// default instance. Only a name that passes instance validation is stored.
+	Instance string `json:"instance,omitempty"`
 	// LastError is the most recent operational error the agent reported about
 	// itself (e.g. a Caddy bind failure). Owned by the agent via heartbeat.
 	LastError string `json:"last_error,omitempty"`

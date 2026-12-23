@@ -392,6 +392,14 @@ func (c *Client) WithManagedApply(applier ManagedApplier) *Client {
 	return c
 }
 
+// ManagedApplyActive reports whether a verified root helper is wired as the
+// writer for managed desired state (see WithManagedApply).
+func (c *Client) ManagedApplyActive() bool {
+	c.managedApplyMu.RLock()
+	defer c.managedApplyMu.RUnlock()
+	return c.managedApply != nil
+}
+
 // New creates a stream Client. backend is the bundled-Caddy proxy backend the
 // agent reconciles routes through.
 func New(orchestratorURL, agentID, token string, backend caddyBackend, hs *health.State) *Client {

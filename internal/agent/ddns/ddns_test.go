@@ -760,3 +760,65 @@ func TestHeartbeatTunnelReport(t *testing.T) {
 		t.Errorf("beat without a tunnel carries %s", bodies[1]["tunnel"])
 	}
 }
+
+// The beat carries the effective certificate directory and the instance
+// name; both are left out when unset, so an older orchestrator sees the same
+// body as before.
+func TestHeartbeatCertDirAndInstance(t *testing.T) {
+	tests := []struct {
+		name     string
+		certDir  func() string
+		instance string
+		want     map[string]string // field -> value, "" = field absent
+	}{
+		{name: "unset", want: map[string]string{"cert_dir": "", "instance": ""}},
+		{
+			name:     "named instance in helper mode",
+			certDir:  func() string { return "/var/lib/nurproxy-agent/instances/edge2/certs" },
+			instance: "edge2",
+			want:     map[string]string{"cert_dir": "/var/lib/nurproxy-agent/instances/edge2/certs", "instance": "edge2"},
+		},
+		{
+			name:    "default instance",
+			certDir: func() string { return "/var/lib/nurproxy-agent/state/certs" },
+			want:    map[string]string{"cert_dir": "/var/lib/nurproxy-agent/state/certs", "instance": ""},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var body map[string]json.RawMessage
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/ip" {
+					_, _ = w.Write([]byte("203.0.113.4"))
+					return
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				_, _ = w.Write([]byte(`{"status":"adopted"}`))
+			}))
+			defer server.Close()
+			old4, old6 := defaultServices, defaultServices6
+			defaultServices, defaultServices6 = []string{server.URL + "/ip"}, nil
+			defer func() { defaultServices, defaultServices6 = old4, old6 }()
+
+			h := New(server.URL, "agent-1", "token", "v1", time.Hour, nil)
+			if tt.certDir != nil {
+				h.SetCertDirFn(tt.certDir)
+			}
+			h.SetInstance(tt.instance)
+			h.sendHeartbeat(context.Background())
+			for field, want := range tt.want {
+				raw, ok := body[field]
+				if want == "" {
+					if ok {
+						t.Errorf("%s sent as %s, want it left out", field, raw)
+					}
+					continue
+				}
+				var got string
+				if err := json.Unmarshal(raw, &got); err != nil || got != want {
+					t.Errorf("%s = %s, want %q", field, raw, want)
+				}
+			}
+		})
+	}
+}

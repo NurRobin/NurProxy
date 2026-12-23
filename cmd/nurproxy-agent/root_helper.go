@@ -67,11 +67,26 @@ func cmdHelperRefreshBuild(args []string) {
 	if err := validateHelperRefreshInvocation(args, os.Geteuid(), version); err != nil {
 		log.Fatalf("Root helper build refresh refused: %v", err)
 	}
-	changed, err := helper.RefreshRootConfigBuildID(helper.DefaultRootConfigPath, version)
-	if err != nil {
+	if err := runHelperRefreshBuild(helper.RefreshAllRootConfigBuildIDs, version, log.Printf); err != nil {
 		log.Fatalf("Root helper build refresh failed: %v", err)
 	}
-	if changed {
-		log.Printf("Root helper build identity refreshed")
+}
+
+// runHelperRefreshBuild refreshes the default and every named instance's
+// root configuration and logs each outcome. It returns an error when any
+// instance failed, so the package postinstall sees a non-zero exit even
+// though the other instances were refreshed.
+func runHelperRefreshBuild(refresh func(string) ([]helper.RootConfigRefresh, error), buildID string, logf func(string, ...any)) error {
+	results, err := refresh(buildID)
+	for _, result := range results {
+		switch {
+		case result.Err != nil:
+			logf("Root helper build refresh failed for %v", result.Err)
+		case result.Skipped != "":
+			logf("Root helper build refresh skipped instances entry %q: %s", result.Instance, result.Skipped)
+		case result.Changed:
+			logf("Root helper build identity refreshed for instance %s", result.Instance)
+		}
 	}
+	return err
 }

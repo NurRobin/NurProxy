@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1080,39 +1081,88 @@ func (s *Server) handleGetDomainConfig(w http.ResponseWriter, r *http.Request) {
 // backend its serving agent actually runs (§5), so the dashboard's advanced view
 // matches what the agent applies instead of always showing Caddy JSON. It returns
 // the backend name plus the config: a JSON route object for built-in Caddy, or
-// the native config text (a string) for nginx/apache. The cert/key paths are the
-// agent's conventional cert-store paths so a TLS route previews its real
-// listener; the operator adjusts them if their agent uses a custom cert dir.
+// the native config text (a string) for nginx/apache. The cert/key paths are in
+// the cert dir the agent reports (the default one for an agent that does not)
+// so a TLS route previews its real listener. The custom error page is chosen
+// as the reconciler chooses it, at a placeholder path.
 func (s *Server) renderDomainPreview(dom *models.Domain, srv *models.Server, fqdn string) (backend string, config interface{}, err error) {
+	agent, aErr := s.db.GetAgent(srv.AgentID)
+	if aErr != nil {
+		agent = nil
+	}
+	backend = agentBackend(agent)
 	routeAddrs, err := s.db.PathRouteAddrs(*dom)
 	if err != nil {
-		return s.backendForDomain(srv), nil, err
+		return backend, nil, err
 	}
 	route := caddygen.ConfigFromDomain(*dom, fqdn, srv.Address, routeAddrs)
-	s.applyServerClientIP(srv, &route)
-	backend = s.backendForDomain(srv)
-	certPath, keyPath := previewCertPaths(fqdn)
+	reconciler.ApplyAgentClientIP(agent, &route)
+	certDir := agentCertDir(agent)
+	certPath, keyPath := previewCertPaths(certDir, fqdn)
+	pagePath := ""
+	if !route.IsRaw() && reconciler.ServesErrorPages(agent) {
+		if page := s.previewErrorPage(dom.ID); page != nil {
+			route.ErrorPage = &proxymodel.ErrorPageRef{Digest: page.Digest}
+			pagePath = previewErrorPagePath(backend, certDir, page.Digest)
+		}
+	}
 
 	switch backend {
 	case "nginx":
-		res, rErr := nginxgen.Render(nginxgen.Input{Route: route, CertPath: certPath, KeyPath: keyPath})
+		res, rErr := nginxgen.Render(nginxgen.Input{Route: route, CertPath: certPath, KeyPath: keyPath, ErrorPagePath: pagePath})
 		if rErr != nil {
 			return backend, nil, rErr
 		}
 		return backend, joinNginx(res.HTTPPreamble, res.Server), nil
 	case "apache":
-		res, rErr := apachegen.Render(apachegen.Input{Route: route, CertPath: certPath, KeyPath: keyPath})
+		res, rErr := apachegen.Render(apachegen.Input{Route: route, CertPath: certPath, KeyPath: keyPath, ErrorPagePath: pagePath})
 		if rErr != nil {
 			return backend, nil, rErr
 		}
 		return backend, joinBlocks(res.Preamble, res.VHost), nil
 	default:
-		caddyRoute, rErr := caddygen.GenerateRoute(route)
+		caddyRoute, rErr := caddygen.GenerateRouteWith(route, caddygen.RouteOptions{ErrorPagePath: pagePath})
 		if rErr != nil {
 			return "caddy", nil, rErr
 		}
 		return "caddy", caddyRoute, nil
 	}
+}
+
+// previewErrorPage is the page the reconciler would give domainID's route:
+// the domain's own page, else the global one, else nil. The per-agent size
+// budget is not applied; a domain whose own page does not fit the push shows
+// the global page on the agent but its own page here.
+func (s *Server) previewErrorPage(domainID int64) *proxymodel.ErrorPage {
+	own, _, err := s.db.DomainErrorPage(domainID)
+	if err == nil {
+		return own
+	}
+	if !errors.Is(err, db.ErrNoDomainErrorPage) {
+		log.Printf("config preview: domain %d: reading its error page: %v", domainID, err)
+	}
+	global, err := s.db.GlobalErrorPage()
+	if err != nil {
+		log.Printf("config preview: reading the global error page: %v", err)
+		return nil
+	}
+	return global
+}
+
+// previewErrorPagePath is a placeholder path for the error page file in the
+// preview, next to the cert dir as on a default install: errorpages-caddy for
+// the built-in Caddy, errorpages for the root helper. An existing proxy applied
+// without the helper keeps its pages under its own config dir instead.
+func previewErrorPagePath(backend, certDir, digest string) string {
+	dirName := "errorpages"
+	if backend == "caddy" {
+		dirName = "errorpages-caddy"
+	}
+	name := proxymodel.ErrorPageFileName(digest)
+	if p := path.Join(path.Dir(certDir), dirName, name); proxymodel.ValidateErrorPagePath(p) == nil {
+		return p
+	}
+	return path.Join(path.Dir(defaultAgentCertDir), dirName, name)
 }
 
 // applyServerClientIP sets route.ClientIP for the agent of srv exactly as the
@@ -1134,22 +1184,18 @@ func (s *Server) backendForDomain(srv *models.Server) string {
 	if err != nil {
 		return "caddy"
 	}
-	if agent.ProxyMode == "existing" && agent.ProxyDetection != nil && agent.ProxyDetection.Kind != "" {
+	return agentBackend(agent)
+}
+
+// agentBackend is backendForDomain for a known agent; nil renders Caddy.
+func agentBackend(agent *models.Agent) string {
+	if agent != nil && agent.ProxyMode == "existing" && agent.ProxyDetection != nil && agent.ProxyDetection.Kind != "" {
 		return agent.ProxyDetection.Kind
 	}
 	return "caddy"
 }
 
-// previewCertDir is the conventional agent cert-store directory used to render
-// cert paths in the advanced preview, matching the agent's default data dir
-// (<data-dir>/certs with data-dir /var/lib/nurproxy-agent — NOT the
-// orchestrator's /var/lib/nurproxy). The agent's real directory is derived from
-// its own data dir; this default only seeds the preview for a domain that has
-// never been applied (once it has, the handler returns the applied artifact
-// with the agent's real paths instead).
-const previewCertDir = "/var/lib/nurproxy-agent/certs"
-
-// previewCertPaths returns the conventional cert/key paths for a host, matching
+// previewCertPaths returns the cert/key paths for a host in certDir, matching
 // the agent cert store's file-naming: <host>.crt for the leaf+chain and
 // <host>.key.plain for the proxy-readable key. That is the common case — an
 // agent with an at-rest key encrypts the stored key as <host>.key.enc and
@@ -1157,9 +1203,9 @@ const previewCertDir = "/var/lib/nurproxy-agent/certs"
 // without an at-rest key stores the key as plaintext <host>.key and serves
 // that path instead; the preview assumes the encrypted layout since it cannot
 // know the agent's key configuration (the operator adjusts if needed).
-func previewCertPaths(fqdn string) (certPath, keyPath string) {
+func previewCertPaths(certDir, fqdn string) (certPath, keyPath string) {
 	base := sanitizeHostForPreview(fqdn)
-	return previewCertDir + "/" + base + ".crt", previewCertDir + "/" + base + ".key.plain"
+	return certDir + "/" + base + ".crt", certDir + "/" + base + ".key.plain"
 }
 
 // sanitizeHostForPreview mirrors certstore.SanitizeHost for preview file names
