@@ -233,3 +233,92 @@ func TestDomainPagesFitCountsMaintenancePages(t *testing.T) {
 		t.Fatalf("small maintenance page: %v", err)
 	}
 }
+
+// TestUpdateDomainMaintenanceMergesConcurrentChange: a partial update merges
+// into the state stored when it writes, so it never switches a maintenance
+// back on that was switched off (by hand or at its end time) after it read.
+func TestUpdateDomainMaintenanceMergesConcurrentChange(t *testing.T) {
+	d, dom, _ := maintenanceFixture(t)
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	t.Cleanup(func() { beforeMaintenanceWrite = nil })
+	interleave := func(fn func()) {
+		done := false
+		beforeMaintenanceWrite = func() {
+			if !done {
+				done = true
+				fn()
+			}
+		}
+	}
+	allow := []string{"192.0.2.1"}
+
+	// Switched off by hand between the read and the write.
+	if err := d.SetDomainMaintenance(dom.ID, models.DomainMaintenance{Enabled: true}, models.MaintenancePageKeep, ""); err != nil {
+		t.Fatal(err)
+	}
+	interleave(func() {
+		if _, err := d.UpdateDomainMaintenance(dom.ID, models.MaintenanceUpdate{Enabled: boolPtr(false)}, now); err != nil {
+			t.Fatal(err)
+		}
+	})
+	change, err := d.UpdateDomainMaintenance(dom.ID, models.MaintenanceUpdate{Allow: &allow}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := d.GetDomain(dom.ID)
+	if got.Maintenance.Enabled || strings.Join(got.Maintenance.Allow, ",") != "192.0.2.1" || change.Before.Enabled || change.After.Enabled {
+		t.Fatalf("allow-only update after a switch-off: stored %+v, change %+v", got.Maintenance, change)
+	}
+
+	// Ended at its end time between the read and the write.
+	past := now.Add(-time.Second)
+	if err := d.SetDomainMaintenance(dom.ID, models.DomainMaintenance{Enabled: true, Until: &past}, models.MaintenancePageKeep, ""); err != nil {
+		t.Fatal(err)
+	}
+	interleave(func() {
+		if ended, err := d.ExpireDomainMaintenance(now); err != nil || len(ended) != 1 {
+			t.Fatalf("expire: %v, %v", ended, err)
+		}
+	})
+	allow = []string{"192.0.2.2"}
+	if _, err := d.UpdateDomainMaintenance(dom.ID, models.MaintenanceUpdate{Allow: &allow}, now); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = d.GetDomain(dom.ID)
+	if got.Maintenance.Enabled || got.Maintenance.Until != nil {
+		t.Fatalf("allow-only update after the end time wrote maintenance back: %+v", got.Maintenance)
+	}
+	if ended, err := d.ExpireDomainMaintenance(now); err != nil || len(ended) != 0 {
+		t.Fatalf("maintenance ended twice: %v, %v", ended, err)
+	}
+}
+
+// TestDomainPagesFitCountsOnlyActiveMaintenancePages: a stored maintenance
+// page of a domain that is not in maintenance is never pushed, so it does not
+// take room from error pages; once the domain is in maintenance it does.
+func TestDomainPagesFitCountsOnlyActiveMaintenancePages(t *testing.T) {
+	d, dom, _ := maintenanceFixture(t)
+	page := func(c byte) string { return strings.Repeat(string(c), proxymodel.MaxErrorPageBytes) }
+	for i := 0; i < 15; i++ {
+		dm := &models.Domain{Subdomain: "d" + strconv.Itoa(i), ZoneID: "z", ServerID: "s1", Port: 1000 + i, SSLMode: models.SSLModeAuto, Status: models.DomainStatusActive}
+		if err := d.CreateDomain(dm); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.SetDomainErrorPage(dm.ID, page(byte('a'+i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.SetDomainMaintenance(dom.ID, models.DomainMaintenance{}, models.MaintenancePageSet, page('z')); err != nil {
+		t.Fatal(err)
+	}
+	errHTML := strings.Repeat("y", 32<<10)
+	if err := d.DomainPagesFit(dom.ID, &errHTML, nil); err != nil {
+		t.Fatalf("unused maintenance page counted: %v", err)
+	}
+	if err := d.SetDomainMaintenance(dom.ID, models.DomainMaintenance{Enabled: true}, models.MaintenancePageKeep, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DomainPagesFit(dom.ID, &errHTML, nil); !errors.Is(err, ErrDomainPagesTooLarge) {
+		t.Fatalf("maintenance page of a domain in maintenance not counted: %v", err)
+	}
+}

@@ -48,9 +48,22 @@ test('an unchanged form sends nothing; changes send only themselves', () => {
 
 test('a past end time or a bad page keeps the form from saving', () => {
   const form = maintenanceForm(view);
-  assert.equal(maintenanceProblem(form, 10, now), '');
-  assert.equal(maintenanceProblem({ ...form, until: toLocalInput('2026-12-23T09:00:00Z') }, 10, now), 'untilPast');
-  assert.equal(maintenanceProblem({ ...form, enabled: false, until: toLocalInput('2026-12-23T09:00:00Z') }, 10, now), '');
-  assert.equal(maintenanceProblem({ ...form, html: ' ' }, 10, now), 'pageEmpty');
-  assert.equal(maintenanceProblem({ ...form, html: 'ääääää' }, 10, now), 'pageTooLarge');
+  assert.equal(maintenanceProblem(view, form, now), '');
+  assert.equal(maintenanceProblem(view, { ...form, until: toLocalInput('2026-12-23T09:00:00Z') }, now), 'untilPast');
+  assert.equal(maintenanceProblem(view, { ...form, enabled: false, until: toLocalInput('2026-12-23T09:00:00Z') }, now), '');
+  assert.equal(maintenanceProblem(view, { ...form, html: ' ' }, now), 'pageEmpty');
+  assert.equal(maintenanceProblem(view, { ...form, html: 'ääääää' }, now), 'pageTooLarge');
+});
+
+test('an unchanged stored end time does not block other changes', () => {
+  // Set by the CLI for the current minute, or just passed and not yet switched off.
+  for (const until of ['2026-12-23T10:00:30Z', '2026-12-23T09:59:00Z']) {
+    const running = { ...view, until };
+    const form = maintenanceForm(running);
+    assert.equal(maintenanceProblem(running, { ...form, allow: '192.0.2.9' }, now), '');
+    assert.equal(maintenanceProblem(running, { ...form, until: toLocalInput('2026-12-23T09:00:00Z') }, now), 'untilPast');
+  }
+  // Switching on checks the end time it would run until.
+  const off = { ...view, enabled: false, until: undefined, active: false };
+  assert.equal(maintenanceProblem(off, { ...maintenanceForm(off), enabled: true, until: toLocalInput('2026-12-23T09:00:00Z') }, now), 'untilPast');
 });

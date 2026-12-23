@@ -66,7 +66,7 @@ export default function DomainMaintenancePanel({ domainId, manualConfig, onSaved
 
   const update = maintenanceUpdate(view, form);
   const dirty = Object.keys(update).length > 0;
-  const problem = maintenanceProblem(form, view.max_bytes, checkedAt);
+  const problem = maintenanceProblem(view, form, checkedAt);
   const kib = (n: number) => (n / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 });
   const problemText: Record<string, string> = {
     untilPast: t('maintenance.untilPast'),

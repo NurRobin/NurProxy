@@ -90,7 +90,13 @@ func (u MaintenanceUpdate) Apply(cur DomainMaintenance, now time.Time) (DomainMa
 		return cur, MaintenancePageKeep, "", &MaintenanceFieldError{"until", "the end of the maintenance must be in the future"}
 	}
 	if !next.Enabled {
-		// An end time belongs to a running maintenance.
+		// An end time belongs to a running maintenance. A new one sent for a
+		// maintenance that ends up off would be dropped without a word, so it
+		// is refused; sending back the stored end time while switching off is
+		// fine.
+		if untilGiven && next.Until != nil && (cur.Until == nil || !cur.Until.Equal(*next.Until)) {
+			return cur, MaintenancePageKeep, "", &MaintenanceFieldError{"until", "an end time needs maintenance switched on; switch it on in the same change"}
+		}
 		next.Until = nil
 	}
 	if u.Allow != nil {

@@ -215,13 +215,16 @@ func (d *DB) readDomainPages(table string, ids []int64, out map[int64]proxymodel
 var ErrDomainPagesTooLarge = errors.New("the pages of an agent would exceed its limit")
 
 // DomainPagesFit checks that every agent serving domainID stays within
-// proxymodel.MaxErrorPagesBytes of distinct pages (the global error page,
-// every own error and maintenance page and, once a domain has maintenance,
-// the standard maintenance page) when the domain's own error page becomes
-// errorHTML and its own maintenance page maintenanceHTML; nil keeps the
-// stored one. The reconciler falls back to the global or standard page for a
-// domain whose own page does not fit; refusing a change tells the operator
-// instead. The error wraps ErrDomainPagesTooLarge.
+// proxymodel.MaxErrorPagesBytes of distinct pages when the domain's own error
+// page becomes errorHTML and its own maintenance page maintenanceHTML; nil
+// keeps the stored one. It counts what the reconciler loads for a push
+// (errorPageBudget): the global error page, every own error page, the own
+// maintenance pages of the domains switched to maintenance and, once one of
+// them is, the standard maintenance page. A maintenanceHTML being set counts
+// even while its domain is not in maintenance, so switching it on later
+// finds the room. The reconciler falls back to the global or standard page
+// for a domain whose own page does not fit; refusing a change tells the
+// operator instead. The error wraps ErrDomainPagesTooLarge.
 func (d *DB) DomainPagesFit(domainID int64, errorHTML, maintenanceHTML *string) error {
 	agentIDs, err := d.AgentsServingDomain(domainID)
 	if err != nil {
@@ -236,22 +239,26 @@ func (d *DB) DomainPagesFit(domainID int64, errorHTML, maintenanceHTML *string) 
 		if global != nil {
 			distinct[global.Digest] = len(global.HTML)
 		}
-		for _, kind := range []struct {
-			table    string
-			override *string
-		}{{errorPagesTable, errorHTML}, {maintenancePagesTable, maintenanceHTML}} {
-			sizes, err := d.agentDomainPageSizes(kind.table, agentID)
-			if err != nil {
-				return err
-			}
-			if kind.override != nil {
-				sizes[domainID] = models.DomainErrorPageInfo{Digest: proxymodel.ErrorPageDigest(*kind.override), Size: len(*kind.override)}
-			}
+		errorSizes, err := d.agentDomainPageSizes(errorPagesTable, agentID)
+		if err != nil {
+			return err
+		}
+		if errorHTML != nil {
+			errorSizes[domainID] = models.DomainErrorPageInfo{Digest: proxymodel.ErrorPageDigest(*errorHTML), Size: len(*errorHTML)}
+		}
+		maintenanceSizes, anyInMaintenance, err := d.agentActiveMaintenancePageSizes(agentID)
+		if err != nil {
+			return err
+		}
+		if maintenanceHTML != nil {
+			maintenanceSizes[domainID] = models.DomainErrorPageInfo{Digest: proxymodel.ErrorPageDigest(*maintenanceHTML), Size: len(*maintenanceHTML)}
+		}
+		for _, sizes := range []map[int64]models.DomainErrorPageInfo{errorSizes, maintenanceSizes} {
 			for _, info := range sizes {
 				distinct[info.Digest] = info.Size
 			}
 		}
-		if maintenanceHTML != nil {
+		if anyInMaintenance || maintenanceHTML != nil {
 			std := errorpage.DefaultMaintenancePage()
 			distinct[std.Digest] = len(std.HTML)
 		}
@@ -269,6 +276,39 @@ func (d *DB) DomainPagesFit(domainID int64, errorHTML, maintenanceHTML *string) 
 		}
 	}
 	return nil
+}
+
+// agentActiveMaintenancePageSizes returns the digest and size of the own
+// maintenance page of every domain agentID serves (primary or standby) that
+// is switched to maintenance, by domain id, and whether any domain it serves
+// is switched to maintenance.
+func (d *DB) agentActiveMaintenancePageSizes(agentID string) (map[int64]models.DomainErrorPageInfo, bool, error) {
+	rows, err := d.read.Query(`
+		SELECT d.id, COALESCE(p.digest, ''), COALESCE(p.size, 0)
+		FROM domains d LEFT JOIN `+maintenancePagesTable+` p ON p.domain_id = d.id
+		WHERE d.maintenance_enabled = 1 AND d.id IN (
+			SELECT d2.id FROM domains d2 JOIN servers s ON s.id = d2.server_id WHERE s.agent_id = ?
+			UNION
+			SELECT b.domain_id FROM domain_backups b JOIN servers s ON s.id = b.server_id WHERE s.agent_id = ?)`,
+		agentID, agentID)
+	if err != nil {
+		return nil, false, fmt.Errorf("listing maintenance pages of agent %s: %w", agentID, err)
+	}
+	defer rows.Close()
+	out := map[int64]models.DomainErrorPageInfo{}
+	inMaintenance := false
+	for rows.Next() {
+		var id int64
+		var info models.DomainErrorPageInfo
+		if err := rows.Scan(&id, &info.Digest, &info.Size); err != nil {
+			return nil, false, err
+		}
+		inMaintenance = true
+		if info.Digest != "" {
+			out[id] = info
+		}
+	}
+	return out, inMaintenance, rows.Err()
 }
 
 func pageInfo(digest string, size int, updated string) *models.DomainErrorPageInfo {

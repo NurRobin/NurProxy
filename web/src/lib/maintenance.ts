@@ -85,15 +85,22 @@ function htmlBytes(html: string): number {
   return new TextEncoder().encode(html).length;
 }
 
-/** The problem that keeps the form from being saved, or ''. */
-export function maintenanceProblem(f: MaintenanceForm, maxBytes: number, now: number): '' | 'untilPast' | 'pageEmpty' | 'pageTooLarge' {
-  if (f.enabled && f.until) {
+/**
+ * The problem that keeps the form from being saved, or ''. Like the server,
+ * the end time is checked only when it is sent or maintenance is being
+ * switched on: a stored end time that has just passed (or lies in the
+ * current minute, which the datetime-local value cuts off) must not block
+ * another change.
+ */
+export function maintenanceProblem(v: MaintenanceView, f: MaintenanceForm, now: number): '' | 'untilPast' | 'pageEmpty' | 'pageTooLarge' {
+  const base = maintenanceForm(v);
+  if (f.enabled && f.until && (f.until !== base.until || !base.enabled)) {
     const end = Date.parse(fromLocalInput(f.until));
     if (Number.isNaN(end) || end <= now) return 'untilPast';
   }
   if (f.html !== null) {
     if (f.html.trim() === '') return 'pageEmpty';
-    if (htmlBytes(f.html) > maxBytes) return 'pageTooLarge';
+    if (htmlBytes(f.html) > v.max_bytes) return 'pageTooLarge';
   }
   return '';
 }
