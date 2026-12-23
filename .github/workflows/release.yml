@@ -76,11 +76,21 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           # Nightlies ship no container images: GHCR would keep one per night.
           case "$TAG" in
-            *-nightly.*) echo "args=release --clean --skip=docker" >> "$GITHUB_OUTPUT" ;;
-            *)           echo "args=release --clean" >> "$GITHUB_OUTPUT" ;;
+            *-nightly.*) args="release --clean --skip=docker" ;;
+            *)           args="release --clean" ;;
           esac
+          # A final tag (no '-' suffix) with hand-written notes uses them as the
+          # release body instead of the generated changelog. RCs and nightlies
+          # keep the generated one.
+          notes="docs/release-notes/${TAG}.md"
+          case "$TAG" in
+            *-*) ;;
+            *) if [ -f "$notes" ]; then args="$args --release-notes=$notes"; fi ;;
+          esac
+          echo "args=$args" >> "$GITHUB_OUTPUT"
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:

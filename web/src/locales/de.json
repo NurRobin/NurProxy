@@ -2859,6 +2859,28 @@
           "Feinere Rechte gibt es bei Hetzner nicht: Das Token darf alle Ressourcen dieses Projekts ändern, nicht nur DNS"
         ]
       },
+      "powerdns": {
+        "fields": {
+          "api_url": {
+            "label": "API-URL",
+            "help": "Adresse des PowerDNS-Webservers, z. B. http://ns1.internal:8081. Ein /api/v1 am Ende ist optional."
+          },
+          "api_key": {
+            "label": "API-Schlüssel",
+            "help": "Der api-key aus der PowerDNS-Konfiguration, gesendet als X-API-Key. Wird verschlüsselt gespeichert."
+          },
+          "server_id": {
+            "label": "Server-ID",
+            "help": "Leer bedeutet localhost, so nennt sich ein einzelner PowerDNS-Server."
+          }
+        },
+        "permissions": [
+          "PowerDNS Authoritative mit api=yes, webserver=yes und gesetztem api-key",
+          "Der Webserver ist vom Orchestrator aus erreichbar: webserver-address lauscht auf einer Adresse, die der Orchestrator erreicht, und webserver-allow-from enthält die Adresse des Orchestrators",
+          "Feinere Rechte gibt es für den API-Schlüssel nicht: Er darf jede Zone des Servers ändern, deshalb gehört der API-Port nicht ins Internet",
+          "Jede Zone, die NurProxy verwaltet, ist auf diesem Server eine primäre Zone (Native oder Master)"
+        ]
+      },
       "fakedns": {
         "name": "Fake-DNS (Sandbox)",
         "fields": {
