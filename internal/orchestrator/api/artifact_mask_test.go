@@ -129,7 +129,7 @@ func TestEditArtifactContent_generatedFlipsToManual(t *testing.T) {
 	srv, _ := testServer(t)
 	h := srv.Handler()
 	cookie := setupAdmin(t, h)
-	seedArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
+	seedDomainArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
 
 	w := doRequest(t, h, "PUT", "/api/v1/artifacts/dom-1/content",
 		map[string]string{"content": `{"handle":[{"handler":"static_response","body":"edited"}]}`}, cookie)

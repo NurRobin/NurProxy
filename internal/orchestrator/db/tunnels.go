@@ -102,6 +102,37 @@ func (d *DB) UpdateTunnelProvider(p *models.TunnelProvider) error {
 	return nil
 }
 
+// UpdateTunnelProviderUnused is UpdateTunnelProvider for a change that must
+// not happen while the access carries agent tunnels, such as another
+// account. The check and the write are one statement, so a tunnel assigned
+// in between is never missed. It fails with ErrTunnelProviderInUse while
+// agent tunnels use the access.
+func (d *DB) UpdateTunnelProviderUnused(p *models.TunnelProvider) error {
+	defer d.flushCritical("tunnel provider")
+	enc, err := crypto.EncryptString(d.cryptoKey, p.Config)
+	if err != nil {
+		return fmt.Errorf("encrypting tunnel provider config: %w", err)
+	}
+	res, err := d.sql.Exec(`
+		UPDATE tunnel_providers SET name = ?, config = ?
+		WHERE id = ? AND NOT EXISTS (SELECT 1 FROM agent_tunnels WHERE tunnel_provider_id = ?)`,
+		p.Name, enc, p.ID, p.ID)
+	if err != nil {
+		return fmt.Errorf("updating tunnel provider: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	var one int
+	switch err := d.sql.QueryRow(`SELECT 1 FROM tunnel_providers WHERE id = ?`, p.ID).Scan(&one); {
+	case errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("%w: %s", ErrTunnelProviderNotFound, p.ID)
+	case err != nil:
+		return fmt.Errorf("reading tunnel provider: %w", err)
+	}
+	return fmt.Errorf("updating tunnel provider %s: %w", p.ID, ErrTunnelProviderInUse)
+}
+
 // DeleteTunnelProvider removes a tunnel access. It fails with
 // ErrTunnelProviderInUse while agent tunnels still use it.
 func (d *DB) DeleteTunnelProvider(id string) error {
@@ -249,6 +280,50 @@ func (d *DB) ListAgentTunnels() ([]models.AgentTunnel, error) {
 		out = append(out, *t)
 	}
 	return out, rows.Err()
+}
+
+// ReleaseAgentTunnel is DeleteAgentTunnel for an agent that left tunnel
+// mode, called after its tunnel was deleted at the provider. When the agent
+// is a tunnel edge again by then (AssignAgentTunnel kept the row), the row is
+// reset to pending instead, without the deleted tunnel's ID, target and
+// token, so the next tunnel pass creates a new tunnel. The mode check and the
+// write are one transaction, so a concurrent AssignAgentTunnel lands either
+// before (reset) or after (it inserts a new pending row). kept reports the
+// reset.
+func (d *DB) ReleaseAgentTunnel(agentID string) (kept bool, err error) {
+	defer d.flushCritical("agent tunnel release")
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return false, fmt.Errorf("beginning tunnel release: %w", err)
+	}
+	defer tx.Rollback()
+
+	var mode string
+	qErr := tx.QueryRow(`SELECT dns_mode FROM agents WHERE id = ?`, agentID).Scan(&mode)
+	if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+		return false, fmt.Errorf("reading agent dns mode: %w", qErr)
+	}
+	kept = mode == string(models.DNSModeTunnel)
+	var res sql.Result
+	if kept {
+		res, err = tx.Exec(`
+			UPDATE agent_tunnels SET external_id = '', target = '', token = '',
+				status = ?, status_detail = '', connections = 0, status_at = ''
+			WHERE agent_id = ?`, models.AgentTunnelPending, agentID)
+	} else {
+		res, err = tx.Exec(`DELETE FROM agent_tunnels WHERE agent_id = ?`, agentID)
+	}
+	if err != nil {
+		return false, fmt.Errorf("releasing agent tunnel: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return false, fmt.Errorf("%w: %s", ErrAgentTunnelNotFound, agentID)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("committing tunnel release: %w", err)
+	}
+	d.agentChanged(agentID)
+	return kept, nil
 }
 
 // DeleteAgentTunnel removes an agent's tunnel row. Callers delete the tunnel

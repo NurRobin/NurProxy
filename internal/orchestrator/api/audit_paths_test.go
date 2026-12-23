@@ -41,7 +41,7 @@ func TestAuditPaths_UIConfigChanges_sourceUIActorAdmin(t *testing.T) {
 	cookie := setupAdmin(t, h)
 
 	// --- accept ---
-	seedArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
+	seedDomainArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
 	if err := srv.db.MarkConfigArtifactDrifted("dom-1"); err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestAuditPaths_BulkReject_sourceUIActorAdmin(t *testing.T) {
 	cookie := setupAdmin(t, h)
 
 	for _, id := range []string{"dom-1", "dom-2"} {
-		seedArtifact(t, srv, "agent-1", id, `{"handle":[]}`)
+		seedDomainArtifact(t, srv, "agent-1", id, `{"handle":[]}`)
 		if err := srv.db.MarkConfigArtifactDrifted(id); err != nil {
 			t.Fatal(err)
 		}
