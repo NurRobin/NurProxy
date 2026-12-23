@@ -1,11 +1,11 @@
 #!/bin/sh
 set -e
 
-# active_instance_units PATTERN prints the active units of named instances
-# that match PATTERN (for example 'nurproxy-agent@*.service'), one per line.
-# Only names an instance can have are printed.
-active_instance_units() {
-  systemctl list-units --plain --no-legend --state=active "$1" 2>/dev/null | awk '{print $1}' | while read -r unit; do
+# loaded_instance_units PATTERN prints the loaded units of named instances that
+# match PATTERN (for example 'nurproxy-agent@*.service'), one per line and in
+# any state. Only names an instance can have are printed.
+loaded_instance_units() {
+  systemctl list-units --all --plain --no-legend "$1" 2>/dev/null | awk '{print $1}' | while read -r unit; do
     case "$unit" in
       nurproxy-agent@*.service | nurproxy-agent-helper@*.service | nurproxy-agent-helper@*.socket)
         instance_name=${unit#*@}
@@ -19,33 +19,52 @@ active_instance_units() {
   done
 }
 
+# unit_up UNIT is true unless UNIT is fully stopped. A unit waiting for its
+# automatic restart ("activating") or still shutting down counts as up.
+unit_up() {
+  case "$(systemctl show -p ActiveState --value "$1" 2>/dev/null)" in
+    '' | inactive | failed) return 1 ;;
+  esac
+}
+
 # stop_agent_units stops the default agent and every named instance's agent
 # and root helper before the upgrade touches their configuration. It remembers
-# which agents and helper sockets were running in agent_was_active,
+# which agents and helper sockets were up in agent_was_active,
 # active_instance_agents and active_instance_sockets, so
-# refresh_and_start_units brings exactly those back.
+# refresh_and_start_units brings exactly those back. Units are stopped in any
+# state, because "is-active" misses one that systemd is about to restart, and
+# the upgrade ends if one is still up afterwards.
 stop_agent_units() {
   agent_was_active=0
-  active_instance_agents=$(active_instance_units 'nurproxy-agent@*.service')
-  active_instance_sockets=$(active_instance_units 'nurproxy-agent-helper@*.socket')
-  if systemctl is-active --quiet nurproxy-agent.service; then
+  active_instance_agents=
+  active_instance_sockets=
+  instance_agents=$(loaded_instance_units 'nurproxy-agent@*.service')
+  instance_sockets=$(loaded_instance_units 'nurproxy-agent-helper@*.socket')
+  instance_helpers=$(loaded_instance_units 'nurproxy-agent-helper@*.service')
+  if unit_up nurproxy-agent.service; then
     agent_was_active=1
-    systemctl stop nurproxy-agent.service
   fi
-  for unit in $active_instance_agents; do
-    systemctl stop "$unit"
+  for unit in $instance_agents; do
+    if unit_up "$unit"; then
+      active_instance_agents="$active_instance_agents $unit"
+    fi
   done
-  if systemctl is-active --quiet nurproxy-agent-helper.service; then
-    systemctl stop nurproxy-agent-helper.service
-  fi
-  for unit in $(active_instance_units 'nurproxy-agent-helper@*.service'); do
-    systemctl stop "$unit"
+  for unit in $instance_sockets; do
+    if unit_up "$unit"; then
+      active_instance_sockets="$active_instance_sockets $unit"
+    fi
   done
-  if systemctl is-active --quiet nurproxy-agent-helper.socket; then
-    systemctl stop nurproxy-agent-helper.socket
-  fi
-  for unit in $active_instance_sockets; do
-    systemctl stop "$unit"
+
+  # Agents first, then the sockets, so nothing can start a helper again.
+  agent_units="nurproxy-agent.service $instance_agents nurproxy-agent-helper.socket $instance_sockets nurproxy-agent-helper.service $instance_helpers"
+  for unit in $agent_units; do
+    systemctl stop "$unit" 2>/dev/null || true
+  done
+  for unit in $agent_units; do
+    if unit_up "$unit"; then
+      echo "NurProxy cannot stop $unit; stop it by hand and run the upgrade again." >&2
+      exit 1
+    fi
   done
 }
 
