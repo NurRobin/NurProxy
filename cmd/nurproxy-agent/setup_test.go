@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -717,6 +718,152 @@ func TestInstanceSetupRestartsOnChangedAnswers(t *testing.T) {
 	if got := envFileValue(env, "NP_ORCHESTRATOR"); got != "https://np2.example.com" {
 		t.Errorf("NP_ORCHESTRATOR = %q", got)
 	}
+}
+
+// TestInstanceSetupRestartsOnChangedGroups guards that a group change reaches
+// a running agent: a process keeps the supplementary groups it started with,
+// so an agent still in group nurproxy (or not yet in nurproxy-locks) would
+// keep that access until its next restart even with agent.env unchanged.
+func TestInstanceSetupRestartsOnChangedGroups(t *testing.T) {
+	tests := []struct {
+		name    string
+		prepare func(h *instanceHost)
+	}{
+		{name: "taken out of nurproxy", prepare: func(h *instanceHost) {
+			u := h.accounts.users["nurproxy-dwl"]
+			u.groups = append(u.groups, "nurproxy")
+			h.accounts.users["nurproxy-dwl"] = u
+		}},
+		{name: "added to nurproxy-locks", prepare: func(h *instanceHost) {
+			u := h.accounts.users["nurproxy-dwl"]
+			u.groups = slices.DeleteFunc(slices.Clone(u.groups), func(g string) bool { return g == "nurproxy-locks" })
+			h.accounts.users["nurproxy-dwl"] = u
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newInstanceHost(t)
+			h.accounts.groups["nurproxy"] = 900
+			if err := h.setup("dwl").apply(); err != nil {
+				t.Fatal(err)
+			}
+			tt.prepare(h)
+			h.calls = nil
+			h.busy[8781] = true
+			if err := h.setup("dwl").apply(); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(h.calls, "systemctl try-restart nurproxy-agent@dwl.service") {
+				t.Errorf("second run ran %q, want a try-restart of the running agent", h.calls)
+			}
+		})
+	}
+}
+
+// TestInstanceSetupWaitsForOtherRun guards that concurrent setup runs are
+// serialized: both would otherwise pick the same API port and the later
+// rename of the proxy's main config would drop the earlier run's include.
+func TestInstanceSetupWaitsForOtherRun(t *testing.T) {
+	h := newInstanceHost(t)
+	held, err := (&instanceSetup{Root: h.root, Out: io.Discard}).lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- h.setup("dwl").apply() }()
+	select {
+	case err := <-done:
+		t.Fatalf("apply() finished while another run held the lock: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	// h.calls is not read here: the flock orders the runs, but the race
+	// detector does not see that.
+	held()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("apply() did not finish after the lock was released")
+	}
+}
+
+// TestInstanceSetupConcurrentRunsKeepBothIncludes runs two instances' setup
+// at once and checks that neither include nor API port is lost.
+func TestInstanceSetupConcurrentRunsKeepBothIncludes(t *testing.T) {
+	h := newInstanceHost(t)
+	var mu sync.Mutex
+	run := func(name string, args ...string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		return h.run(name, args...)
+	}
+	errs := make(chan error, 2)
+	for _, name := range []string{"a", "b"} {
+		s := h.setup(name)
+		s.Run = run
+		s.Accounts = lockedAccounts{&mu, h.accounts}
+		s.Owners = lockedOwners{&mu, h.owners}
+		go func() { errs <- s.apply() }()
+	}
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	conf := h.read("etc/nginx/nginx.conf")
+	for _, name := range []string{"a", "b"} {
+		if !strings.Contains(conf, "include /etc/nginx/nurproxy-"+name+"/conf.d/*.conf;") {
+			t.Errorf("nginx.conf lost the include of instance %s:\n%s", name, conf)
+		}
+	}
+	pa := envFileValue(filepath.Join(h.root, "etc/nurproxy-agent/instances/a/agent.env"), "NP_API_PORT")
+	pb := envFileValue(filepath.Join(h.root, "etc/nurproxy-agent/instances/b/agent.env"), "NP_API_PORT")
+	if pa == pb {
+		t.Errorf("both instances got API port %s", pa)
+	}
+}
+
+// lockedAccounts and lockedOwners share the fakes between concurrent runs.
+type lockedAccounts struct {
+	mu *sync.Mutex
+	a  *fakeAccounts
+}
+
+func (l lockedAccounts) Group(name string) (int, bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.a.Group(name)
+}
+
+func (l lockedAccounts) User(name string) (int, int, bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.a.User(name)
+}
+
+func (l lockedAccounts) InGroup(name, group string) (bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.a.InGroup(name, group)
+}
+
+type lockedOwners struct {
+	mu *sync.Mutex
+	o  fakeOwners
+}
+
+func (l lockedOwners) Owner(path string) (int, int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.o.Owner(path)
+}
+
+func (l lockedOwners) Chown(path string, uid, gid int) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.o.Chown(path, uid, gid)
 }
 
 // TestInstanceSetupNeedsTraversableDirs guards that setup does not accept a
