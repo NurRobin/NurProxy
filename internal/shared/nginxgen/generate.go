@@ -60,6 +60,11 @@ type Input struct {
 	// ErrorPage. When the route has an ErrorPage but ErrorPagePath is empty,
 	// the custom error page is dropped with a warning.
 	ErrorPagePath string
+	// MaintenancePagePath is the on-disk HTML file served for the route's
+	// Maintenance. While the route is in maintenance it takes the error page's
+	// place at proxymodel.ErrorPageURI. A route in maintenance without a path
+	// still answers proxymodel.MaintenanceStatus, with nginx's own page.
+	MaintenancePagePath string
 }
 
 // Warning records a single Route option this renderer could not express in the
@@ -175,8 +180,17 @@ func Render(in Input) (Result, error) {
 		warnings = append(warnings, Warning{Option: option, Reason: reason})
 	}
 
+	// The page served at ErrorPageURI: the maintenance page while the route is
+	// in maintenance, else the custom error page.
 	errorPagePath := ""
 	switch {
+	case route.Maintenance != nil && in.MaintenancePagePath == "":
+		warn("maintenance", "no maintenance page file path provided; answering 503 with nginx's own page")
+	case route.Maintenance != nil:
+		if err := proxymodel.ValidateErrorPagePath(in.MaintenancePagePath); err != nil {
+			return Result{}, err
+		}
+		errorPagePath = in.MaintenancePagePath
 	case route.ErrorPage == nil:
 	case in.ErrorPagePath == "":
 		warn("error_page", "no error page file path provided; custom error page dropped")
@@ -201,6 +215,11 @@ func Render(in Input) (Result, error) {
 		// floor sub-1 rates to r/m to avoid losing a fractional limit silently.
 		rate := formatRate(route.RateLimit.RequestsPerSecond)
 		fmt.Fprintf(&preambleSb, "limit_req_zone $binary_remote_addr zone=%s:10m rate=%s;\n", zoneName, rate)
+	}
+	maintenanceVar := ""
+	if route.Maintenance != nil {
+		maintenanceVar = MaintenanceVariable(route.Host)
+		writeMaintenanceGeo(&preambleSb, route, maintenanceVar)
 	}
 
 	var b strings.Builder
@@ -333,7 +352,7 @@ func Render(in Input) (Result, error) {
 		if p.StripPrefix {
 			rewrites = append(rewrites, stripRewrite(p.Path))
 		}
-		loc := locationProxy{upstream: p.Upstream, scheme: p.EffectiveScheme(), websocket: p.WebSocket, rewrites: rewrites}
+		loc := locationProxy{upstream: p.Upstream, scheme: p.EffectiveScheme(), websocket: p.WebSocket, rewrites: rewrites, maintenance: maintenanceVar}
 		if p.Match == proxymodel.PathMatchExact {
 			writeLocation(&b, "= "+p.Path, loc, route)
 			continue
@@ -358,7 +377,7 @@ func Render(in Input) (Result, error) {
 	if route.Path.Rewrite != "" {
 		rewrites = append(rewrites, fmt.Sprintf("rewrite ^.*$ %s break;", route.Path.Rewrite))
 	}
-	writeLocation(&b, "/", locationProxy{upstream: route.Upstream, scheme: route.EffectiveScheme(), websocket: route.WebSocket, rewrites: rewrites}, route)
+	writeLocation(&b, "/", locationProxy{upstream: route.Upstream, scheme: route.EffectiveScheme(), websocket: route.WebSocket, rewrites: rewrites, maintenance: maintenanceVar}, route)
 	b.WriteString("}\n")
 
 	return Result{
@@ -375,6 +394,9 @@ type locationProxy struct {
 	scheme    proxymodel.Scheme
 	websocket bool
 	rewrites  []string
+	// maintenance is the geo variable that sends a request to the
+	// maintenance 503, or "" when the route is not in maintenance.
+	maintenance string
 }
 
 // writeLocation renders one proxying `location <match> {}` block. Request
@@ -382,6 +404,16 @@ type locationProxy struct {
 // forwards the same way.
 func writeLocation(b *strings.Builder, match string, loc locationProxy, route proxymodel.Route) {
 	fmt.Fprintf(b, "\n    location %s {\n", match)
+	// The maintenance check sits in every proxying location rather than once
+	// in the server: a server-level return would run again on error_page's
+	// internal redirect to the page location, and nginx would then answer
+	// with its own 503 page. It comes before the rewrites, since `rewrite ...
+	// break` stops the rewrite module.
+	if loc.maintenance != "" {
+		fmt.Fprintf(b, "        if ($%s) {\n", loc.maintenance)
+		fmt.Fprintf(b, "            return %d;\n", proxymodel.MaintenanceStatus)
+		b.WriteString("        }\n")
+	}
 	for _, rw := range loc.rewrites {
 		fmt.Fprintf(b, "        %s\n", rw)
 	}
@@ -422,7 +454,8 @@ func writeLocation(b *strings.Builder, match string, loc locationProxy, route pr
 	b.WriteString("    }\n")
 }
 
-// writeErrorPage renders the custom error page: error_page sends the
+// writeErrorPage renders the custom error page (or, in maintenance, the
+// maintenance page with its Retry-After): error_page sends the
 // statuses nginx itself produces when the upstream is unreachable or times out
 // to an internal location that serves the page file. Without
 // proxy_intercept_errors an error status the upstream sends passes through
@@ -439,8 +472,11 @@ func writeErrorPage(b *strings.Builder, route proxymodel.Route, pagePath string)
 	b.WriteString("        internal;\n")
 	fmt.Fprintf(b, "        alias %s;\n", pagePath)
 	b.WriteString("        add_header Cache-Control \"no-store\" always;\n")
+	if m := route.Maintenance; m != nil && m.RetryAfter != "" {
+		fmt.Fprintf(b, "        add_header Retry-After %s always;\n", quoteHeaderValue(m.RetryAfter))
+	}
 	for _, k := range sortedKeys(route.ResponseHeaders) {
-		if strings.EqualFold(k, "Cache-Control") {
+		if strings.EqualFold(k, "Cache-Control") || (route.Maintenance != nil && strings.EqualFold(k, "Retry-After")) {
 			continue
 		}
 		fmt.Fprintf(b, "        add_header %s %s always;\n", k, quoteHeaderValue(route.ResponseHeaders[k]))

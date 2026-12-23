@@ -223,6 +223,8 @@ func (b *Backend) Capabilities() proxy.Capabilities {
 		ErrorLogLevel: b.errorLogLevel,
 		PathRoutes:    true,
 		ErrorPage:     true,
+		// The maintenance page travels and is stored like an error page.
+		Maintenance: true,
 		// Only with ngx_http_realip_module; without it the orchestrator does
 		// not send Route.ClientIP at all.
 		ClientIPHeader: b.realIP,
@@ -264,13 +266,24 @@ func (b *Backend) Render(ctx context.Context, route proxymodel.Route) (proxy.Art
 	// Write the route's custom error page into the page directory. A failure
 	// renders the route without the page, and the renderer reports that as a
 	// dropped option.
-	if !route.IsRaw() && route.Host != "" {
+	if !route.IsRaw() && route.Host != "" && route.Maintenance == nil {
 		pagePath, err := b.errorPages.Sync(b.errorPageDir(), route.ErrorPage)
 		if err != nil {
 			slog.WarnContext(ctx, "nginx: could not write the custom error page; serving without it",
 				slog.String("host", route.Host), slog.Any("err", err))
 		}
 		in.ErrorPagePath = pagePath
+	}
+	// In maintenance the maintenance page takes the error page's place. It is
+	// a pushed page like an error page and shares its directory; without the
+	// file the route still answers 503.
+	if m := route.Maintenance; m != nil && !route.IsRaw() && route.Host != "" {
+		pagePath, err := b.errorPages.Sync(b.errorPageDir(), &proxymodel.ErrorPageRef{Digest: m.PageDigest})
+		if err != nil {
+			slog.WarnContext(ctx, "nginx: could not write the maintenance page; answering 503 without it",
+				slog.String("host", route.Host), slog.Any("err", err))
+		}
+		in.MaintenancePagePath = pagePath
 	}
 
 	res, err := nginxgen.Render(in)

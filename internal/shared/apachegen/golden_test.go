@@ -56,6 +56,18 @@ func goldenCases() []struct {
 		return in
 	}
 
+	withMaintenance := func(in Input, page bool) Input {
+		in.Route.Maintenance = &proxymodel.Maintenance{
+			PageDigest: proxymodel.ErrorPageDigest("<p>maintenance</p>"),
+			RetryAfter: "Thu, 24 Dec 2026 06:00:00 GMT",
+			Allow:      []string{"10.1.0.0/16", "203.0.113.7", "2001:db8::/32"},
+		}
+		if page {
+			in.MaintenancePagePath = "/etc/apache2/nurproxy-errorpages/errorpage-maintenance.html"
+		}
+		return in
+	}
+
 	withClientIP := func(in Input, source proxymodel.ClientIPSource) Input {
 		in.Route.ClientIP = &proxymodel.ClientIP{Source: source}
 		return in
@@ -81,6 +93,11 @@ func goldenCases() []struct {
 		{"plain_client_ip_cloudflare", withClientIP(Input{Route: baseRoute()}, proxymodel.ClientIPSourceCloudflare)},
 		{"plain_client_ip_tunnel", withClientIP(Input{Route: baseRoute()}, proxymodel.ClientIPSourceTunnel)},
 		{"full_tls_client_ip_cloudflare", withClientIP(fullTLS, proxymodel.ClientIPSourceCloudflare)},
+		{"plain_maintenance", withMaintenance(Input{Route: baseRoute()}, true)},
+		{"plain_maintenance_no_page", withMaintenance(Input{Route: baseRoute()}, false)},
+		{"full_tls_path_routes_error_page_maintenance", withMaintenance(withErrorPage(withPaths(fullTLS)), true)},
+		{"strip_prefix_maintenance", withMaintenance(stripped, true)},
+		{"full_tls_client_ip_maintenance", withMaintenance(withClientIP(fullTLS, proxymodel.ClientIPSourceCloudflare), true)},
 	}
 }
 

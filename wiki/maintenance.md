@@ -6,8 +6,8 @@ of reaching the backend. Search engines and monitors read 503 as a temporary
 outage. Addresses you allow keep reaching the backend, so you can test your
 work while everyone else waits.
 
-Maintenance mode is per domain. It is served by the **built-in Caddy** today;
-**nginx and Apache** in existing mode follow in a later release (see
+Maintenance mode is per domain. It is served by the **built-in Caddy** and by
+**nginx and Apache** in existing mode (see
 [Which agents serve it](#which-agents-serve-it)).
 
 ## Switching it on
@@ -74,15 +74,20 @@ An own page follows the rules of [error pages](error-pages): at most
 sent as it is with no placeholders filled in. It counts toward the **1 MiB
 per agent** of all pages an agent serves; domains with the same page share
 it. The HTML never goes into a proxy config: the agent writes it as a file
-named after its content, like an error page, and Caddy serves that file.
+named after its content, like an error page, and the proxy serves that file.
+
+On nginx and Apache the maintenance page takes the place of the domain's
+[error page](error-pages) while maintenance is on. An address you let through
+therefore sees the maintenance page, not the error page, when the backend is
+down.
 
 ## Which agents serve it
 
 | Backend | Maintenance mode |
 |---|---|
-| **Built-in Caddy** | yes, from this release |
-| **nginx** (existing mode) | not yet, follows in a later release |
-| **Apache** (existing mode) | not yet, follows in a later release |
+| **Built-in Caddy** | yes |
+| **nginx** (existing mode) | yes, from this release |
+| **Apache** (existing mode) | yes, from this release (uses `mod_rewrite`, like the error page) |
 | Older agents | no |
 
 An agent that cannot serve maintenance mode keeps forwarding visitors to the

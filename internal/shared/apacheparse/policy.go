@@ -23,6 +23,21 @@ type ManagedPolicy struct {
 	// the vhost may serve exactly that file at proxymodel.ErrorPageURI for
 	// the statuses mod_proxy produces itself, in the form apachegen renders.
 	ErrorPagePath string
+	// MaintenancePagePath is the helper-written maintenance page file of a
+	// route in maintenance. It takes the error page's place at
+	// proxymodel.ErrorPageURI, and only when it is set may the vhost carry
+	// the maintenance rule (RewriteRule ^ - [R=503] with its client address
+	// conditions) and the page's Retry-After header.
+	MaintenancePagePath string
+}
+
+// pagePath is the file the vhost may serve at ErrorPageURI: the maintenance
+// page while the route is in maintenance, else the error page.
+func (p ManagedPolicy) pagePath() string {
+	if p.MaintenancePagePath != "" {
+		return p.MaintenancePagePath
+	}
+	return p.ErrorPagePath
 }
 
 // ValidateManaged reports whether an Apache config is a bounded single-route
@@ -103,7 +118,7 @@ var vhostDirectives = map[string]argRule{
 		return len(a) == 3 && plainFold(a[:1], "permanent", "301") && plainExact(a[1:2], "/") && plainExact(a[2:], "https://"+p.Host+"/")
 	},
 	"errordocument": func(a []word, p ManagedPolicy) bool {
-		if p.ErrorPagePath == "" || len(a) != 2 || !plainExact(a[1:], proxymodel.ErrorPageURI) {
+		if p.pagePath() == "" || len(a) != 2 || !plainExact(a[1:], proxymodel.ErrorPageURI) {
 			return false
 		}
 		for _, code := range proxymodel.ErrorPageStatuses {
@@ -114,7 +129,7 @@ var vhostDirectives = map[string]argRule{
 		return false
 	},
 	"alias": func(a []word, p ManagedPolicy) bool {
-		return p.ErrorPagePath != "" && len(a) == 2 && plainExact(a[:1], proxymodel.ErrorPageURI) && plainExact(a[1:], p.ErrorPagePath)
+		return p.pagePath() != "" && len(a) == 2 && plainExact(a[:1], proxymodel.ErrorPageURI) && plainExact(a[1:], p.pagePath())
 	},
 }
 
@@ -225,7 +240,7 @@ func validateVirtualHost(vhost section, policy ManagedPolicy) (bool, error) {
 			}
 			continue
 		}
-		if policy.ErrorPagePath != "" && asciiEqualFold(s.name, "Directory") {
+		if policy.pagePath() != "" && asciiEqualFold(s.name, "Directory") {
 			if directories++; directories > 1 {
 				return false, refuse(s.line, "<"+s.name+">", "only one <Directory> for the custom error page is allowed")
 			}
@@ -308,7 +323,7 @@ func validateRemoteIP(s section, policy ManagedPolicy) error {
 // `<Files <page name>>` that only grants access and sets Cache-Control. It
 // exposes that one file, nothing else in its directory.
 func validateErrorPageDirectory(dir section, policy ManagedPolicy) error {
-	if len(dir.args) != 1 || !plainExact(dir.args, path.Dir(policy.ErrorPagePath)) {
+	if len(dir.args) != 1 || !plainExact(dir.args, path.Dir(policy.pagePath())) {
 		return refuse(dir.line, "<"+dir.name+">", "only the custom error page directory is allowed")
 	}
 	if len(dir.directives) != 0 {
@@ -318,7 +333,7 @@ func validateErrorPageDirectory(dir section, policy ManagedPolicy) error {
 		return refuse(dir.line, "<"+dir.name+">", "needs exactly one <Files> for the custom error page")
 	}
 	files := dir.sections[0]
-	if !asciiEqualFold(files.name, "Files") || len(files.args) != 1 || !plainExact(files.args, path.Base(policy.ErrorPagePath)) {
+	if !asciiEqualFold(files.name, "Files") || len(files.args) != 1 || !plainExact(files.args, path.Base(policy.pagePath())) {
 		return refuse(files.line, "<"+files.name+">", "only <Files> naming the custom error page is allowed")
 	}
 	if len(files.sections) != 0 {
@@ -327,21 +342,35 @@ func validateErrorPageDirectory(dir section, policy ManagedPolicy) error {
 	if err := validateDirectives(files.directives, errorPageFilesDirectives, policy, "in the error page <Files>"); err != nil {
 		return err
 	}
-	if len(files.directives) != 2 {
-		return refuse(files.line, "<"+files.name+">", "needs exactly Require all granted and the Cache-Control header")
+	kinds := map[string]int{}
+	for _, d := range files.directives {
+		kind := strings.ToLower(d.name)
+		if kind == "header" {
+			kind += " " + strings.ToLower(d.args[2].value)
+		}
+		kinds[kind]++
+	}
+	if len(files.directives) != len(kinds) || kinds["require"] != 1 || kinds["header cache-control"] != 1 {
+		return refuse(files.line, "<"+files.name+">", "needs exactly Require all granted and the Cache-Control header, and in maintenance at most the Retry-After header")
 	}
 	return nil
 }
 
-// errorPageFilesDirectives are the two lines apachegen renders in the error
-// page <Files>.
+// errorPageFilesDirectives are the lines apachegen renders in the error page
+// <Files>: the grant, Cache-Control and, for the maintenance page, its
+// Retry-After date.
 var errorPageFilesDirectives = map[string]argRule{
 	"require": func(a []word, _ ManagedPolicy) bool {
 		return len(a) == 2 && plainFold(a[:1], "all") && plainFold(a[1:], "granted")
 	},
-	"header": func(a []word, _ ManagedPolicy) bool {
-		return len(a) == 4 && plainFold(a[:1], "always") && plainFold(a[1:2], "set") && plainFold(a[2:3], "Cache-Control") &&
-			a[3].quote == '"' && a[3].value == "no-store"
+	"header": func(a []word, p ManagedPolicy) bool {
+		if len(a) != 4 || !plainFold(a[:1], "always") || !plainFold(a[1:2], "set") || a[3].quote != '"' {
+			return false
+		}
+		if plainFold(a[2:3], "Cache-Control") {
+			return a[3].value == "no-store"
+		}
+		return p.MaintenancePagePath != "" && plainFold(a[2:3], "Retry-After") && retryAfterDate(a[3].value)
 	},
 }
 
@@ -523,10 +552,13 @@ func rewriteCondRule(a []word, p ManagedPolicy) bool {
 	if routeExclusionCond(a) {
 		return true
 	}
-	if p.ErrorPagePath != "" && len(a) == 2 && a[0].quote == 0 && a[0].source == "%{REQUEST_URI}" && plainExact(a[1:], "!="+proxymodel.ErrorPageURI) {
+	if p.pagePath() != "" && len(a) == 2 && a[0].quote == 0 && a[0].source == "%{REQUEST_URI}" && plainExact(a[1:], "!="+proxymodel.ErrorPageURI) {
 		return true
 	}
-	if p.ErrorPagePath != "" && redirectStatusCond(a) {
+	if p.pagePath() != "" && redirectStatusCond(a) {
+		return true
+	}
+	if p.MaintenancePagePath != "" && maintenanceCond(a) {
 		return true
 	}
 	if len(a) != 2 && len(a) != 3 {
@@ -543,7 +575,10 @@ func rewriteCondRule(a []word, p ManagedPolicy) bool {
 // only add L, NC, QSA or NE: H= and T= set a handler that can run programs,
 // E= sets environment variables.
 func rewriteRuleRule(a []word, p ManagedPolicy) bool {
-	if p.ErrorPagePath != "" && directPageRule(a) {
+	if p.pagePath() != "" && directPageRule(a) {
+		return true
+	}
+	if p.MaintenancePagePath != "" && maintenanceRule(a) {
 		return true
 	}
 	if len(a) != 3 || !rewritePattern(a[0]) || !upstreamURL(a[1], true) || !plain(a[2]) {
@@ -571,7 +606,7 @@ func rewriteRuleRule(a []word, p ManagedPolicy) bool {
 // refused. With a custom error page it also accepts the exclusion
 // `ProxyPass <ErrorPageURI> !`.
 func proxyPassRule(a []word, p ManagedPolicy) bool {
-	if p.ErrorPagePath != "" && len(a) == 2 && plainExact(a[:1], proxymodel.ErrorPageURI) && plainExact(a[1:], "!") {
+	if p.pagePath() != "" && len(a) == 2 && plainExact(a[:1], proxymodel.ErrorPageURI) && plainExact(a[1:], "!") {
 		return true
 	}
 	if len(a) < 2 || len(a) > 4 || !plainExact(a[:1], "/") || !upstreamURL(a[1], false) {
