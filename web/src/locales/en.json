@@ -1118,6 +1118,7 @@
     "fqdnPreview": "FQDN: {{fqdn}}",
     "subdomainPh": "app, blog, @ for root…",
     "subdomainApexHint": "@ = zone apex",
+    "apexAddressHint": "{{zone}} is the zone apex, where this zone's DNS provider cannot put a CNAME. NurProxy writes A/AAAA records with the agent's addresses there instead and updates them when the address changes or the domain fails over.",
     "zone": "Zone",
     "selectZone": "Select a zone",
     "server": "Server",
@@ -1172,6 +1173,9 @@
     "takeoverAdopt": "{{fqdn}} already points at {{target}}. Nothing is deleted; NurProxy takes ownership of the record.",
     "takeoverCreate": "{{fqdn}} has no record. Nothing is deleted; NurProxy creates the CNAME to {{target}}.",
     "takeoverOwnership": "Afterwards NurProxy owns the CNAME to {{target}} and deletes it when the domain is deleted.",
+    "takeoverAdoptAddress": "{{fqdn}} already has the agent's addresses ({{target}}). Nothing is deleted; NurProxy takes ownership of the records.",
+    "takeoverCreateAddress": "Nothing is deleted at {{fqdn}}; NurProxy creates the missing A/AAAA records for {{target}}. Other records at the apex (MX, TXT and so on) stay.",
+    "takeoverOwnershipAddress": "Afterwards NurProxy owns the A/AAAA records for {{target}}, keeps them on the agent's address and deletes them when the domain is deleted.",
     "takeoverConfirm": "Take over DNS",
     "takeoverConfirmDelete": "Delete {{count}} record(s) and take over",
     "tabGeneral": "General",
@@ -2779,7 +2783,7 @@
     "secretUnchanged": "Unchanged",
     "permissionsTitle": "Permissions the credentials need",
     "manualZonesNote": "This provider cannot list its zones; you type the zone names in after connecting.",
-    "noApexNote": "This provider cannot put a CNAME on the zone apex, so domains go on subdomains such as www (cert-only domains work on the apex).",
+    "noApexNote": "This provider cannot put a CNAME on the zone apex. A domain there gets A/AAAA records with its agent's addresses instead, which follow address changes and failover; on a tunnel edge it is refused.",
     "createCredentials": "Create credentials",
     "guide": "Step-by-step guide",
     "manualZones": "Zones",
@@ -2791,8 +2795,8 @@
     "settingsSaved": "Provider settings saved.",
     "loadingSettings": "Loading settings…",
     "typeUnavailable": "Provider type {{type}} is not available in this orchestrator; only the name can be changed.",
-    "apexRefused": "{{zone}} is the zone apex, and this zone's DNS provider cannot put a CNAME there. Use a subdomain such as www, or a cert-only domain.",
-    "minTTLNote": "Records here have a TTL of at least {{ttl}} seconds. Anchors in DDNS mode and records of domains with failover normally use 60 seconds; on this provider they get {{ttl}}, so resolvers may keep an old address for up to that long after a move.",
+    "apexRefused": "{{zone}} is the zone apex, and this zone's DNS provider cannot put a CNAME there, which a domain on a tunnel edge needs. Use a subdomain such as www, a server on an agent with its own address, or a cert-only domain.",
+    "minTTLNote": "Records here have a TTL of at least {{ttl}} seconds. Anchors in DDNS mode and the records of domains that follow them (failover, apex addresses) normally use 60 seconds; on this provider they get {{ttl}}, so resolvers may keep an old address for up to that long after a move.",
     "types": {
       "cloudflare": {
         "fields": {

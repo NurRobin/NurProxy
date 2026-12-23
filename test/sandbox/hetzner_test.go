@@ -25,8 +25,8 @@ const hetznerCredential = "sandbox-hetzner-credential"
 // orchestrator against an in-process fake of the Hetzner Cloud API: DNS is
 // not dry, only ACME is (NP_ACME_DRY_RUN), so the provider writes the agent
 // anchor, the domain CNAME and the DNS-01 TXT into the fake. It also checks
-// that the token never comes back from the API and that an apex domain is
-// refused, since Hetzner cannot hold a CNAME there.
+// that the token never comes back from the API and that an apex domain gets
+// A records with the agent's address, since Hetzner cannot hold a CNAME there.
 func TestSandboxHetznerProvider(t *testing.T) {
 	t.Parallel()
 	bin := buildBinaries(t, repoRoot(t))
@@ -153,13 +153,46 @@ func TestSandboxHetznerProvider(t *testing.T) {
 		t.Error("challenge TXT left behind in the zone")
 	}
 
-	// --- apex: Hetzner has no CNAME flattening, so the domain is refused.
-	status, body := hetznerAPIPost(t, api, "/api/v1/domains", map[string]any{
-		"subdomain": "@", "zone_id": stack.zone.ID, "server_id": server.ID, "port": 8080, "ssl_mode": "central",
-	})
-	if status != http.StatusBadRequest || !strings.Contains(body, "zone apex") {
-		t.Errorf("apex domain on Hetzner: status %d, body %s", status, body)
+	// --- apex: Hetzner has no CNAME flattening, so the domain gets an A
+	// record with the agent's address instead (REQ-778).
+	var agents []struct {
+		ID       string `json:"id"`
+		PublicIP string `json:"public_ip"`
 	}
+	api.get("/api/v1/agents", &agents)
+	var edge struct{ PublicIP string }
+	for _, a := range agents {
+		if a.ID == agentID {
+			edge.PublicIP = a.PublicIP
+		}
+	}
+	if edge.PublicIP == "" {
+		t.Fatalf("agent %s has no public address: %+v", agentID, agents)
+	}
+	status, body := hetznerAPIPost(t, api, "/api/v1/domains", map[string]any{
+		"subdomain": "@", "zone_id": stack.zone.ID, "server_id": server.ID, "port": 8080, "ssl_mode": "off",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("apex domain on Hetzner: status %d, body %s", status, body)
+	}
+	var apex struct {
+		ID int `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(body), &apex); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 75*time.Second, func() bool {
+		v, _, ok := fake.RRSet("hz.test", "@", "A")
+		return ok && len(v) == 1 && v[0] == edge.PublicIP
+	})
+	if _, _, ok := fake.RRSet("hz.test", "@", "CNAME"); ok {
+		t.Error("CNAME at the apex of hz.test")
+	}
+	api.del(fmt.Sprintf("/api/v1/domains/%d", apex.ID))
+	waitFor(t, 75*time.Second, func() bool {
+		_, _, ok := fake.RRSet("hz.test", "@", "A")
+		return !ok
+	})
 
 	// --- delete: the CNAME goes from the zone.
 	api.del(fmt.Sprintf("/api/v1/domains/%d", domain.ID))

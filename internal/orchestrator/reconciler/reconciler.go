@@ -1041,7 +1041,9 @@ func (r *Reconciler) dnsConverged(dom *models.Domain) {
 }
 
 // reconcileDomainDNS converges one domain's CNAME: create or adopt it when the
-// domain has none, otherwise fix content and proxy drift. Every way it can
+// domain has none, otherwise fix content and proxy drift. An apex domain on a
+// provider without CNAME flattening gets address records instead
+// (reconcileApexAddresses). Every way it can
 // fail to put the record in place is recorded on the domain (failDomainDNS),
 // so a domain without its record always names the reason. Callers hold the
 // domain's DNS lock.
@@ -1076,12 +1078,9 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 		r.failDomainDNS(dom, fmt.Sprintf("DNS not managed: DNS provider type %s of zone %s is not available: %v", prov.Type, zone.Name, pErr), "")
 		return
 	}
-	// The API refuses these; a domain from before (or a provider whose
-	// capabilities changed) gets the same reason instead of a provider error.
-	if dom.IsApex() && !dnsProvider.Info().ApexCNAME {
-		r.failDomainDNS(dom, "DNS record not created: "+db.ApexUnsupportedError(zone.Name, prov.Type).Error(), "")
-		return
-	}
+	// The apex of a zone whose provider cannot hold a CNAME there gets the
+	// agent's addresses instead (REQ-778).
+	apexAddress := dom.IsApex() && !dnsProvider.Info().ApexCNAME
 	dnsProvider = r.wrapDNS(dnsProvider)
 
 	// Merge zone's external ID into provider config for DNS API calls.
@@ -1107,6 +1106,16 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 	}
 	if tun.wait != "" {
 		log.Printf("reconciler: not writing the DNS record for %s yet: %s", fqdn, tun.wait)
+		return
+	}
+	if apexAddress {
+		// The API refuses an apex domain on a tunnel edge here; one from
+		// before, or an agent that became a tunnel edge, gets the same reason.
+		if tun.target != "" {
+			r.failDomainDNS(dom, "DNS record not created: "+db.ApexUnsupportedError(zone.Name, prov.Type, agent.Name).Error(), "")
+			return
+		}
+		r.reconcileApexAddresses(ctx, dom, fqdn, target, dnsProvider, provConfig)
 		return
 	}
 	expectedTarget := agent.FQDN
@@ -1781,7 +1790,7 @@ func (r *Reconciler) teardownDomainLocked(ctx context.Context, domainID int64, a
 	r.teardownDomain(ctx, dom, affectedAgents)
 }
 
-// teardownDomain removes one domain's DNS record (only one NurProxy created),
+// teardownDomain removes one domain's DNS records (only ones NurProxy created),
 // config artifact, row and certificate. A step that fails leaves the domain in
 // "deleting" for the next cycle.
 func (r *Reconciler) teardownDomain(ctx context.Context, dom *models.Domain, affectedAgents map[string]bool) {
@@ -1834,6 +1843,11 @@ func (r *Reconciler) teardownDomain(ctx context.Context, dom *models.Domain, aff
 	} else if dom.DNSRecordID != "" && !dom.DNSManaged {
 		log.Printf("reconciler: leaving adopted DNS record %s for domain %d in place (NurProxy did not create it)", dom.DNSRecordID, dom.ID)
 		r.auditDNS("domain", fmt.Sprintf("%d", dom.ID), "dns_left_adopted", fmt.Sprintf("kept operator-owned record %s", dom.DNSRecordID))
+	}
+	// An apex domain on a provider without CNAME flattening has address
+	// records instead, under the same rules.
+	if !r.deleteApexRecords(ctx, dom) {
+		return
 	}
 
 	// Route cleanup on the host rides the dial-out stream (the re-push after this

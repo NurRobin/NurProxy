@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
@@ -180,7 +181,38 @@ const (
 // record at its new name, so the row's proxied snapshot is still needed.
 func (s *cleanupScope) ownStillWaiting(c *db.DomainDNSCleanup) bool {
 	own, ok := s.byID[c.DomainID]
-	return ok && own.Status != models.DomainStatusDeleting && own.DNSRecordID == "" && !own.CertOnly
+	return ok && own.Status != models.DomainStatusDeleting && !s.hasRecord(own) && !own.CertOnly
+}
+
+// hasRecord reports whether the domain has a record at its name: its CNAME,
+// or the address records of an apex domain (REQ-778).
+func (s *cleanupScope) hasRecord(d *models.Domain) bool {
+	return d.DNSRecordID != "" || len(s.apex[d.ID]) > 0
+}
+
+// holds reports whether the domain holds the record with this id.
+func (s *cleanupScope) holds(d *models.Domain, recordID string) bool {
+	if d.DNSRecordID == recordID {
+		return true
+	}
+	for _, rec := range s.apex[d.ID] {
+		if rec.RecordID == recordID {
+			return true
+		}
+	}
+	return false
+}
+
+// recordIDs names the records the domain holds, for messages.
+func (s *cleanupScope) recordIDs(d *models.Domain) string {
+	if d.DNSRecordID != "" {
+		return d.DNSRecordID
+	}
+	ids := make([]string, 0, len(s.apex[d.ID]))
+	for _, rec := range s.apex[d.ID] {
+		ids = append(ids, rec.RecordID)
+	}
+	return strings.Join(ids, ", ")
 }
 
 // cleanupScope is the domain state one cleanup pass decides against.
@@ -188,7 +220,9 @@ type cleanupScope struct {
 	domains []models.Domain
 	byID    map[int64]*models.Domain
 	zones   map[string]models.Zone
-	now     time.Time
+	// apex are the address records of apex domains, by domain.
+	apex map[int64][]models.DomainApexRecord
+	now  time.Time
 }
 
 func (r *Reconciler) loadCleanupScope() (*cleanupScope, error) {
@@ -200,8 +234,12 @@ func (r *Reconciler) loadCleanupScope() (*cleanupScope, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing zones: %w", err)
 	}
+	apex, err := r.db.AllDomainApexRecords()
+	if err != nil {
+		return nil, fmt.Errorf("listing apex records: %w", err)
+	}
 	s := &cleanupScope{domains: domains, byID: make(map[int64]*models.Domain, len(domains)),
-		zones: make(map[string]models.Zone, len(zones)), now: time.Now().UTC()}
+		zones: make(map[string]models.Zone, len(zones)), apex: apex, now: time.Now().UTC()}
 	for i := range domains {
 		s.byID[domains[i].ID] = &domains[i]
 	}
@@ -240,7 +278,7 @@ func (s *cleanupScope) decide(c *db.DomainDNSCleanup, maxWait time.Duration) (cl
 		if d.Status == models.DomainStatusDeleting {
 			continue
 		}
-		if d.DNSRecordID == c.RecordID && s.sameProviderZone(d.ZoneID, c) {
+		if s.holds(d, c.RecordID) && s.sameProviderZone(d.ZoneID, c) {
 			return cleanupDrop, fmt.Sprintf("record %s at %s is in use by domain %d; left in place", c.RecordID, c.FQDN, d.ID)
 		}
 	}
@@ -255,13 +293,13 @@ func (s *cleanupScope) decide(c *db.DomainDNSCleanup, maxWait time.Duration) (cl
 			// the record back; the operator owns DNS at this name.
 			return cleanupDrop, fmt.Sprintf("cert-only domain %d serves %s; old record %s left in place for the operator", d.ID, c.FQDN, c.RecordID)
 		}
-		if d.DNSRecordID == "" {
+		if !s.hasRecord(d) {
 			if s.now.Before(c.CreatedAt.Add(maxWait)) {
 				return cleanupWait, fmt.Sprintf("domain %d uses %s again and may take the record back", d.ID, c.FQDN)
 			}
 			return cleanupDrop, fmt.Sprintf("domain %d serves %s but has had no DNS record for %s; old record %s left in place, delete it at the provider if it is no longer needed", d.ID, c.FQDN, maxWait, c.RecordID)
 		}
-		return cleanupDrop, fmt.Sprintf("domain %d serves %s again (record %s); old record %s left in place, delete it at the provider if it is no longer needed", d.ID, c.FQDN, d.DNSRecordID, c.RecordID)
+		return cleanupDrop, fmt.Sprintf("domain %d serves %s again (record %s); old record %s left in place, delete it at the provider if it is no longer needed", d.ID, c.FQDN, s.recordIDs(d), c.RecordID)
 	}
 	if s.ownStillWaiting(c) && s.now.Before(c.CreatedAt.Add(maxWait)) {
 		return cleanupWait, "no record at the new name yet"

@@ -661,6 +661,17 @@ type DNSRecordInfo struct {
 	Proxied bool   `json:"proxied"`
 }
 
+// DomainApexRecord is one address record NurProxy keeps at the zone apex for
+// a domain there whose provider cannot hold a CNAME at the apex.
+type DomainApexRecord struct {
+	// Type is "A" or "AAAA".
+	Type     string `json:"type"`
+	RecordID string `json:"record_id"`
+	// Managed: NurProxy created the record (true) or adopted one that already
+	// had the address (false). Only managed records are deleted.
+	Managed bool `json:"managed"`
+}
+
 // DNSTakeoverPlan describes what a DNS takeover of one domain does: the
 // records it deletes and the CNAME it leaves in place. The preview returns it
 // without changing anything; the takeover returns what it carried out.
@@ -669,8 +680,13 @@ type DNSTakeoverPlan struct {
 	FQDN     string            `json:"fqdn"`
 	Target   string            `json:"target"`
 	Action   DNSTakeoverAction `json:"action"`
+	// Address is set for an apex domain on a provider without CNAME
+	// flattening: the takeover leaves A/AAAA records with the agent's
+	// addresses (listed in Target) instead of a CNAME.
+	Address bool `json:"address,omitempty"`
 	// Delete lists every record at the name the takeover deletes, of any
-	// type (MX, TXT and so on included): a CNAME cannot share its name.
+	// type (MX, TXT and so on included): a CNAME cannot share its name. With
+	// Address only the A, AAAA and CNAME records that differ are deleted.
 	Delete []DNSRecordInfo `json:"delete"`
 	// Proxied is the Cloudflare proxy state the CNAME gets (or keeps).
 	Proxied bool `json:"proxied"`
@@ -717,6 +733,11 @@ type Domain struct {
 	// API (db.FillDomainFailover); a bare row read leaves them empty.
 	BackupServerIDs []string `json:"backup_server_ids,omitempty"`
 	ActiveServerID  string   `json:"active_server_id,omitempty"`
+	// ApexRecords are the A/AAAA records of an apex domain on a provider
+	// without CNAME flattening, which gets the active agent's addresses
+	// instead of a CNAME (DNSRecordID stays empty). They live outside the
+	// domains row and are filled in by the API (db.FillDomainApexRecords).
+	ApexRecords []DomainApexRecord `json:"apex_records,omitempty"`
 	// ErrorPage describes the domain's own custom error page (size and
 	// digest, never the HTML), nil when it has none. It lives outside the
 	// domains row and is filled in by the API.

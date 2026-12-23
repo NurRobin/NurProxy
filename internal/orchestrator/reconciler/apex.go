@@ -1,0 +1,489 @@
+package reconciler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+
+	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
+	"github.com/NurRobin/NurProxy/internal/provider"
+	"github.com/NurRobin/NurProxy/internal/shared/models"
+)
+
+// apexAddress is one address record an apex domain gets on a provider
+// without CNAME flattening.
+type apexAddress struct {
+	recordType string // "A" or "AAAA"
+	ip         string
+}
+
+// apexAddresses returns the records an apex domain pointing at agent should
+// have: one per family the agent's anchor publishes, with the address the
+// agent reported. Empty when the agent has no known address.
+func apexAddresses(a *models.Agent) []apexAddress {
+	var out []apexAddress
+	if a.PublicIP != "" && a.AnchorFamilies.Publishes("A") {
+		out = append(out, apexAddress{"A", a.PublicIP})
+	}
+	if a.PublicIP6 != "" && a.AnchorFamilies.Publishes("AAAA") {
+		out = append(out, apexAddress{"AAAA", a.PublicIP6})
+	}
+	return out
+}
+
+// apexAddressList renders the addresses for messages and the takeover plan.
+func apexAddressList(want []apexAddress) string {
+	parts := make([]string, len(want))
+	for i, w := range want {
+		parts[i] = w.ip
+	}
+	return strings.Join(parts, ", ")
+}
+
+// apexTTL is the TTL of an apex domain's address records: short when they
+// have to follow quickly, like the agent's anchor in DDNS mode or a domain
+// with failover backups, otherwise the provider default.
+func apexTTL(a *models.Agent, failover bool) int {
+	return max(anchorTTL(a), domainTTL(failover))
+}
+
+// isAddressType reports whether a record is an A or AAAA record.
+func isAddressType(t string) bool {
+	return strings.EqualFold(t, "A") || strings.EqualFold(t, "AAAA")
+}
+
+// noApexAddressMessage explains why an apex domain has no address records.
+func noApexAddressMessage(fqdn string, a *models.Agent) string {
+	return fmt.Sprintf("DNS records for %s not created: %s is the zone apex, where this DNS provider cannot put a CNAME, so NurProxy writes the addresses of the domain's agent there, and agent %s has no known public address for the address families its anchor publishes yet", fqdn, fqdn, a.Name)
+}
+
+// reconcileApexAddresses converges the A/AAAA records of an apex domain on a
+// provider without CNAME flattening (REQ-778): one record per family the
+// target agent publishes, with the agent's current address. A family the
+// agent no longer publishes loses its record (deleted at the provider only
+// when NurProxy created it). Like the CNAME, a foreign record is never
+// replaced: a different address of the same family, or a CNAME, is a
+// conflict that only a takeover resolves. Callers hold the domain's DNS lock.
+func (r *Reconciler) reconcileApexAddresses(ctx context.Context, dom *models.Domain, fqdn string, target *dnsTarget, p provider.Provider, cfg json.RawMessage) {
+	agent := target.agent
+	want := apexAddresses(agent)
+	if len(want) == 0 {
+		// Records that are already there stay: an address that is gone for a
+		// moment (a restarting agent) must not take the domain off the net.
+		r.failDomainDNS(dom, noApexAddressMessage(fqdn, agent), "")
+		return
+	}
+	stored, err := r.db.ListDomainApexRecords(dom.ID)
+	if err != nil {
+		r.failDomainDNS(dom, fmt.Sprintf("DNS records for %s not checked: cannot read the stored apex records, retrying next cycle: %v", fqdn, err), "")
+		return
+	}
+	existing, err := lookupRecordsByName(ctx, p, cfg, fqdn)
+	if err != nil {
+		msg := fmt.Sprintf("cannot read the DNS records at %s, retrying next cycle: %v", fqdn, err)
+		if n := r.noteDNSReadFailure(dom.ID); n < dnsReadFailureLimit {
+			log.Printf("reconciler: domain %d: %s (attempt %d of %d before it is reported)", dom.ID, msg, n, dnsReadFailureLimit)
+			return
+		}
+		r.failDomainDNS(dom, msg, "")
+		return
+	}
+	r.dnsReadFailures.Delete(dom.ID)
+
+	ok := true
+	wanted := map[string]bool{}
+	for _, w := range want {
+		wanted[w.recordType] = true
+	}
+	for i := range stored {
+		if !wanted[stored[i].Type] && !r.releaseApexRecord(ctx, dom, fqdn, stored[i], p, cfg) {
+			ok = false
+		}
+	}
+	ttl := p.Info().ClampTTL(apexTTL(agent, target.failover))
+	for _, w := range want {
+		var mine *models.DomainApexRecord
+		for i := range stored {
+			if stored[i].Type == w.recordType {
+				mine = &stored[i]
+			}
+		}
+		if !r.ensureApexAddress(ctx, dom, fqdn, w, ttl, mine, existing, p, cfg) {
+			ok = false
+		}
+	}
+	if ok {
+		r.dnsConverged(dom)
+	}
+}
+
+// releaseApexRecord drops the domain's record of a family its agent no longer
+// publishes: deleted at the provider when NurProxy created it, otherwise left
+// there. It reports whether the record is gone from the domain.
+func (r *Reconciler) releaseApexRecord(ctx context.Context, dom *models.Domain, fqdn string, rec models.DomainApexRecord, p provider.Provider, cfg json.RawMessage) bool {
+	ref := fmt.Sprintf("%d", dom.ID)
+	if rec.Managed {
+		dErr := p.DeleteRecord(ctx, cfg, rec.RecordID)
+		switch {
+		case dErr == nil:
+			r.auditDNS("domain", ref, "dns_deleted", fmt.Sprintf("deleted %s record %s at %s: the agent no longer publishes this address family", rec.Type, rec.RecordID, fqdn))
+		case errors.Is(dErr, provider.ErrRecordNotFound):
+		default:
+			r.failDomainDNS(dom, fmt.Sprintf("cannot delete the %s record at %s, retrying next cycle: %v", rec.Type, fqdn, dErr), "dns_delete_failed")
+			return false
+		}
+	} else {
+		r.auditDNS("domain", ref, "dns_left_adopted", fmt.Sprintf("kept operator-owned %s record %s at %s: the agent no longer publishes this address family", rec.Type, rec.RecordID, fqdn))
+	}
+	if err := r.db.DeleteDomainApexRecord(dom.ID, rec.Type); err != nil {
+		log.Printf("reconciler: %v", err)
+		return false
+	}
+	return true
+}
+
+// ensureApexAddress converges one family's record at the apex and reports
+// whether it is in place. mine is the stored record of the family, or nil;
+// existing are the records at the apex.
+func (r *Reconciler) ensureApexAddress(ctx context.Context, dom *models.Domain, fqdn string, w apexAddress, ttl int, mine *models.DomainApexRecord, existing []provider.Record, p provider.Provider, cfg json.RawMessage) bool {
+	ref := fmt.Sprintf("%d", dom.ID)
+	var ofType []provider.Record
+	for _, rec := range existing {
+		if strings.EqualFold(rec.Type, w.recordType) {
+			ofType = append(ofType, rec)
+		}
+	}
+
+	if mine != nil {
+		for i := range ofType {
+			if ofType[i].ID != mine.RecordID {
+				continue
+			}
+			if others := without(ofType, i); len(others) > 0 {
+				r.apexConflict(dom, fqdn, w, others)
+				return false
+			}
+			return r.updateApexAddress(ctx, dom, fqdn, w, ttl, mine, &ofType[i], p, cfg)
+		}
+		// The stored record is gone, or its id changed: providers that keep
+		// record sets put the value into the id. Resolve by name below; a
+		// record with the address takes the stored ownership over.
+		log.Printf("reconciler: %s record %s of domain %d not found at %s, resolving by name", w.recordType, mine.RecordID, dom.ID, fqdn)
+	}
+
+	// A record NurProxy created for this domain and released when it left the
+	// apex is taken back whatever its address; the next pass corrects it.
+	for i := range ofType {
+		owned, queued, qErr := r.db.QueuedDomainDNSRecord(ofType[i].ID, dom.ZoneID)
+		if qErr != nil {
+			r.failDomainDNS(dom, fmt.Sprintf("%s record for %s not created: cannot check the DNS cleanup queue, retrying next cycle: %v", w.recordType, fqdn, qErr), "")
+			return false
+		}
+		if !queued || !owned {
+			continue
+		}
+		if !r.storeApexAddress(dom, fqdn, w, ofType[i].ID, true, true) {
+			return false
+		}
+		r.auditDNS("domain", ref, "dns_reclaimed", fmt.Sprintf("took back queued %s %s -> %s (created by NurProxy)", w.recordType, fqdn, ofType[i].Content))
+		return true
+	}
+
+	if cname := firstRecordOfType(existing, "CNAME"); cname != nil {
+		r.apexConflict(dom, fqdn, w, []provider.Record{*cname})
+		return false
+	}
+	var match *provider.Record
+	var others []provider.Record
+	for i := range ofType {
+		if match == nil && sameRecordContent(ofType[i].Content, w.ip) {
+			match = &ofType[i]
+			continue
+		}
+		others = append(others, ofType[i])
+	}
+	if len(others) > 0 {
+		r.apexConflict(dom, fqdn, w, others)
+		return false
+	}
+	if match != nil {
+		managed := mine != nil && mine.Managed
+		if !r.storeApexAddress(dom, fqdn, w, match.ID, managed, true) {
+			return false
+		}
+		if mine == nil {
+			r.auditDNS("domain", ref, "dns_adopted", fmt.Sprintf("adopted existing %s %s -> %s", w.recordType, fqdn, w.ip))
+		}
+		return true
+	}
+
+	id, cErr := p.CreateRecord(ctx, cfg, provider.Record{Type: w.recordType, Name: fqdn, Content: w.ip, TTL: ttl})
+	if cErr != nil {
+		r.failDomainDNS(dom, fmt.Sprintf("DNS create failed for %s %s -> %s: %v", w.recordType, fqdn, w.ip, cErr), "dns_create_failed")
+		return false
+	}
+	r.auditDNS("domain", ref, "dns_created", fmt.Sprintf("created %s %s -> %s", w.recordType, fqdn, w.ip))
+	return r.storeApexAddress(dom, fqdn, w, id, true, false)
+}
+
+// storeApexAddress stores the family's record on the domain. A record found
+// at the apex (found) goes through the cleanup queue check, so one released
+// earlier leaves the queue; a record created for an apex the domain left
+// meanwhile is queued for cleanup.
+func (r *Reconciler) storeApexAddress(dom *models.Domain, fqdn string, w apexAddress, recordID string, managed, found bool) bool {
+	var err error
+	if found {
+		_, err = r.db.AdoptDomainApexRecord(dom.ID, dom.Subdomain, dom.ZoneID, w.recordType, recordID, managed)
+	} else {
+		err = r.db.SetDomainApexRecordIfNamed(dom.ID, dom.Subdomain, dom.ZoneID, w.recordType, recordID, managed)
+	}
+	switch {
+	case errors.Is(err, db.ErrDomainRenamed):
+		if !found {
+			r.queueStaleCreatedRecord(dom, fqdn, w.ip, recordID, false)
+		}
+		log.Printf("reconciler: domain %d left %s while its %s record was resolved", dom.ID, fqdn, w.recordType)
+		return false
+	case err != nil:
+		r.failDomainDNS(dom, fmt.Sprintf("could not store the %s record %s for %s, retrying next cycle: %v", w.recordType, recordID, fqdn, err), "")
+		return false
+	}
+	return true
+}
+
+// updateApexAddress moves the domain's record to the agent's current address
+// and TTL. The record's id is read again afterwards, since providers that
+// keep record sets derive it from the value.
+func (r *Reconciler) updateApexAddress(ctx context.Context, dom *models.Domain, fqdn string, w apexAddress, ttl int, mine *models.DomainApexRecord, rec *provider.Record, p provider.Provider, cfg json.RawMessage) bool {
+	patch := recordTTLPatch(rec, ttl)
+	contentDrift := !sameRecordContent(rec.Content, w.ip)
+	if contentDrift {
+		patch.Content = &w.ip
+	}
+	if patch.Empty() {
+		return true
+	}
+	ref := fmt.Sprintf("%d", dom.ID)
+	if err := provider.PatchOrUpdate(ctx, p, cfg, rec.ID, patch, provider.Record{Type: w.recordType, Name: fqdn, Content: w.ip, TTL: ttl}); err != nil {
+		r.failDomainDNS(dom, fmt.Sprintf("DNS update failed for %s %s: %v", w.recordType, fqdn, err), "dns_update_failed")
+		return false
+	}
+	if contentDrift {
+		r.auditDNS("domain", ref, "dns_updated", fmt.Sprintf("updated %s %s: %s -> %s", w.recordType, fqdn, rec.Content, w.ip))
+	}
+	if patch.TTL != nil {
+		r.auditDNS("domain", ref, "dns_ttl_updated", fmt.Sprintf("%s %s: TTL %s -> %d s", w.recordType, fqdn, ttlWord(rec.TTL), ttl))
+	}
+	if !contentDrift {
+		return true
+	}
+	after, err := lookupRecordsByName(ctx, p, cfg, fqdn)
+	if err != nil {
+		// The next pass finds the record by its address.
+		log.Printf("reconciler: cannot read back the %s record at %s after the update: %v", w.recordType, fqdn, err)
+		return true
+	}
+	if m := matchingRecord(after, w.recordType, w.ip); m != nil && m.ID != mine.RecordID {
+		return r.storeApexAddress(dom, fqdn, w, m.ID, mine.Managed, false)
+	}
+	return true
+}
+
+// apexConflict reports records at the apex that stand in the way of the
+// domain's address record. NurProxy never replaces them by itself.
+func (r *Reconciler) apexConflict(dom *models.Domain, fqdn string, w apexAddress, recs []provider.Record) {
+	msg := fmt.Sprintf("a DNS record at %s stands in the way of the %s record → %s. Current: %s. Take the DNS over from the domain's page, or change it at your DNS provider; NurProxy won't overwrite a record it didn't create.", fqdn, w.recordType, w.ip, describeRecords(recs))
+	r.failDomainDNS(dom, msg, "dns_conflict")
+}
+
+// without returns recs without the element at i.
+func without(recs []provider.Record, i int) []provider.Record {
+	out := make([]provider.Record, 0, len(recs)-1)
+	out = append(out, recs[:i]...)
+	return append(out, recs[i+1:]...)
+}
+
+// deleteApexRecords deletes the domain's apex address records at teardown:
+// the ones NurProxy created at the provider, the adopted ones only from the
+// domain. It reports whether teardown may go on.
+func (r *Reconciler) deleteApexRecords(ctx context.Context, dom *models.Domain) bool {
+	recs, err := r.db.ListDomainApexRecords(dom.ID)
+	if err != nil {
+		log.Printf("reconciler: cannot read apex records of domain %d, retrying next cycle: %v", dom.ID, err)
+		return false
+	}
+	if len(recs) == 0 {
+		return true
+	}
+	ref := fmt.Sprintf("%d", dom.ID)
+	var p provider.Provider
+	var cfg json.RawMessage
+	for _, rec := range recs {
+		if !rec.Managed {
+			r.auditDNS("domain", ref, "dns_left_adopted", fmt.Sprintf("kept operator-owned %s record %s", rec.Type, rec.RecordID))
+		} else {
+			if p == nil {
+				zone, prov, dnsProvider, ok := r.resolveDNS(dom.ZoneID)
+				if !ok {
+					log.Printf("reconciler: cannot resolve DNS provider for zone %s, deferring teardown of domain %d (managed %s record %s)", dom.ZoneID, dom.ID, rec.Type, rec.RecordID)
+					r.auditDNS("domain", ref, "dns_delete_failed", fmt.Sprintf("zone/provider unresolvable for managed %s record %s; teardown deferred", rec.Type, rec.RecordID))
+					return false
+				}
+				p, cfg = dnsProvider, mergeZoneIDIntoConfig(prov.Config, zone.ExternalID)
+			}
+			dErr := p.DeleteRecord(ctx, cfg, rec.RecordID)
+			switch {
+			case dErr == nil:
+				r.auditDNS("domain", ref, "dns_deleted", fmt.Sprintf("deleted %s record %s", rec.Type, rec.RecordID))
+			case errors.Is(dErr, provider.ErrRecordNotFound):
+				r.auditDNS("domain", ref, "dns_delete_skipped", fmt.Sprintf("%s record %s already absent", rec.Type, rec.RecordID))
+			default:
+				log.Printf("reconciler: failed to delete %s record %s for domain %d: %v", rec.Type, rec.RecordID, dom.ID, dErr)
+				r.auditDNS("domain", ref, "dns_delete_failed", dErr.Error())
+				return false
+			}
+		}
+		if err := r.db.DeleteDomainApexRecord(dom.ID, rec.Type); err != nil {
+			log.Printf("reconciler: %v", err)
+			return false
+		}
+	}
+	return true
+}
+
+// reconcileAgentApexDomains runs the DNS pass of every apex domain that may
+// point at the agent, so the address records copied from its anchor follow
+// an address change as quickly as the anchor itself.
+func (r *Reconciler) reconcileAgentApexDomains(ctx context.Context, agentID string) {
+	domains, err := r.db.ListDomains(db.DomainFilter{})
+	if err != nil {
+		log.Printf("reconciler: listing domains for agent %s: %v", agentID, err)
+		return
+	}
+	for i := range domains {
+		dom := &domains[i]
+		if ctx.Err() != nil {
+			return
+		}
+		if !dom.IsApex() || dom.CertOnly || dom.Status == models.DomainStatusDeleting {
+			continue
+		}
+		cands, cErr := r.db.DomainCandidates(dom)
+		if cErr != nil {
+			log.Printf("reconciler: candidates of domain %d: %v", dom.ID, cErr)
+			continue
+		}
+		for j := range cands {
+			if cands[j].Agent.ID == agentID {
+				r.reconcileDomainDNSByID(ctx, dom.ID)
+				break
+			}
+		}
+	}
+}
+
+// apexTakeoverPlan works out a takeover of the apex for address records:
+// only the A, AAAA and CNAME records that differ from the wanted addresses
+// are deleted. Everything else at the apex (SOA, NS, MX, TXT and so on) can
+// stand next to address records and stays.
+func apexTakeoverPlan(domainID int64, fqdn string, want []apexAddress, existing []provider.Record) *models.DNSTakeoverPlan {
+	plan := &models.DNSTakeoverPlan{DomainID: domainID, FQDN: fqdn, Target: apexAddressList(want), Address: true, Delete: []models.DNSRecordInfo{}}
+	matched := 0
+	for _, rec := range apexTakeoverDeletes(want, existing) {
+		plan.Delete = append(plan.Delete, recordInfo(rec))
+	}
+	for _, w := range want {
+		if matchingRecord(existing, w.recordType, w.ip) != nil {
+			matched++
+		}
+	}
+	switch {
+	case len(plan.Delete) > 0:
+		plan.Action = models.DNSTakeoverReplace
+	case matched == len(want):
+		plan.Action = models.DNSTakeoverAdopt
+	default:
+		plan.Action = models.DNSTakeoverCreate
+	}
+	return plan
+}
+
+// apexTakeoverDeletes returns the records at the apex a takeover deletes:
+// every CNAME, and every A/AAAA record that is not the one wanted for its
+// family (a second record with the wanted address included).
+func apexTakeoverDeletes(want []apexAddress, existing []provider.Record) []provider.Record {
+	var out []provider.Record
+	kept := map[string]bool{}
+	for _, rec := range existing {
+		switch {
+		case strings.EqualFold(rec.Type, "CNAME"):
+			out = append(out, rec)
+		case isAddressType(rec.Type):
+			keep := false
+			for _, w := range want {
+				if strings.EqualFold(rec.Type, w.recordType) && sameRecordContent(rec.Content, w.ip) && !kept[w.recordType] {
+					keep, kept[w.recordType] = true, true
+				}
+			}
+			if !keep {
+				out = append(out, rec)
+			}
+		}
+	}
+	return out
+}
+
+// takeoverApexAddresses carries out an address takeover of the apex: it
+// deletes the differing records, creates the missing ones and stores every
+// wanted record as managed. Records of families the agent does not publish
+// that the domain still holds are left to the next DNS pass.
+func (r *Reconciler) takeoverApexAddresses(ctx context.Context, t *takeoverTarget) error {
+	dom, plan := t.dom, t.plan
+	ref := fmt.Sprintf("%d", dom.ID)
+	deletes := apexTakeoverDeletes(t.addresses, t.existing)
+	for i := range deletes {
+		if dErr := t.provider.DeleteRecord(ctx, t.config, deletes[i].ID); dErr != nil && !errors.Is(dErr, provider.ErrRecordNotFound) {
+			if i == 0 {
+				return fmt.Errorf("deleting conflicting record %s (%s); nothing was changed: %w", deletes[i].ID, deletes[i].Type, dErr)
+			}
+			return r.takeoverIncomplete(dom, &DNSTakeoverIncompleteError{
+				FQDN: plan.FQDN, Target: plan.Target, Address: true, Deleted: deletes[:i], Left: deletes[i:], Err: dErr,
+			})
+		}
+	}
+	created := 0
+	for _, w := range t.addresses {
+		id := ""
+		if m := matchingRecord(t.existing, w.recordType, w.ip); m != nil {
+			id = m.ID
+		} else {
+			newID, cErr := t.provider.CreateRecord(ctx, t.config, provider.Record{Type: w.recordType, Name: plan.FQDN, Content: w.ip, TTL: t.ttl})
+			if cErr != nil {
+				if len(deletes) == 0 && created == 0 {
+					return fmt.Errorf("creating %s record for %s: %w", w.recordType, plan.FQDN, cErr)
+				}
+				return r.takeoverIncomplete(dom, &DNSTakeoverIncompleteError{
+					FQDN: plan.FQDN, Target: plan.Target, Address: true, Deleted: deletes, Err: cErr,
+				})
+			}
+			id = newID
+			created++
+		}
+		if _, sErr := r.db.AdoptDomainApexRecord(dom.ID, dom.Subdomain, dom.ZoneID, w.recordType, id, true); sErr != nil {
+			if errors.Is(sErr, db.ErrDomainRenamed) {
+				r.queueStaleCreatedRecord(dom, plan.FQDN, w.ip, id, false)
+				return fmt.Errorf("domain %d was renamed or deleted during the takeover; the %s record at %s is queued for cleanup", dom.ID, w.recordType, plan.FQDN)
+			}
+			return fmt.Errorf("storing the %s record %s for %s: %w", w.recordType, id, plan.FQDN, sErr)
+		}
+	}
+	if len(deletes) == 0 {
+		r.auditDNS("domain", ref, "dns_takeover", fmt.Sprintf("took ownership of the address records %s -> %s", plan.FQDN, plan.Target))
+	} else {
+		r.auditDNS("domain", ref, "dns_takeover", fmt.Sprintf("took over DNS for %s: replaced %s with address records -> %s", plan.FQDN, describeRecords(deletes), plan.Target))
+	}
+	return nil
+}

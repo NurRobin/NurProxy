@@ -1118,6 +1118,7 @@
     "fqdnPreview": "FQDN: {{fqdn}}",
     "subdomainPh": "app, blog, @ für Root…",
     "subdomainApexHint": "@ = Zonen-Apex",
+    "apexAddressHint": "{{zone}} ist der Zonen-Apex, und der DNS-Anbieter dieser Zone kann dort keinen CNAME anlegen. NurProxy schreibt dort stattdessen A/AAAA-Einträge mit den Adressen des Agents und zieht sie bei einer neuen Adresse oder einem Failover nach.",
     "zone": "Zone",
     "selectZone": "Zone wählen",
     "server": "Server",
@@ -1172,6 +1173,9 @@
     "takeoverAdopt": "{{fqdn}} zeigt schon auf {{target}}. Nichts wird gelöscht; NurProxy übernimmt den Eintrag.",
     "takeoverCreate": "{{fqdn}} hat keinen Eintrag. Nichts wird gelöscht; NurProxy legt den CNAME auf {{target}} an.",
     "takeoverOwnership": "Danach gehört der CNAME auf {{target}} NurProxy und wird beim Löschen der Domain mitgelöscht.",
+    "takeoverAdoptAddress": "{{fqdn}} hat schon die Adressen des Agents ({{target}}). Nichts wird gelöscht; NurProxy übernimmt die Einträge.",
+    "takeoverCreateAddress": "Bei {{fqdn}} wird nichts gelöscht; NurProxy legt die fehlenden A/AAAA-Einträge für {{target}} an. Andere Einträge am Apex (MX, TXT usw.) bleiben.",
+    "takeoverOwnershipAddress": "Danach gehören die A/AAAA-Einträge für {{target}} NurProxy, folgen der Adresse des Agents und werden beim Löschen der Domain mitgelöscht.",
     "takeoverConfirm": "DNS übernehmen",
     "takeoverConfirmDelete": "{{count}} Eintrag/Einträge löschen und übernehmen",
     "tabGeneral": "Allgemein",
@@ -2779,7 +2783,7 @@
     "secretUnchanged": "Unverändert",
     "permissionsTitle": "Rechte, die der Zugang braucht",
     "manualZonesNote": "Dieser Anbieter kann seine Zonen nicht auflisten; du gibst die Zonennamen nach dem Verbinden selbst ein.",
-    "noApexNote": "Dieser Anbieter kann keinen CNAME auf den Zonen-Apex legen. Domains kommen deshalb auf Subdomains wie www (reine Zertifikats-Domains gehen auch auf dem Apex).",
+    "noApexNote": "Dieser Anbieter kann keinen CNAME auf den Zonen-Apex legen. Eine Domain dort bekommt stattdessen A/AAAA-Einträge mit den Adressen ihres Agents, die Adresswechseln und Failover folgen; auf einem Tunnel-Edge wird sie abgelehnt.",
     "createCredentials": "Zugang anlegen",
     "guide": "Schritt-für-Schritt-Anleitung",
     "manualZones": "Zonen",
@@ -2791,8 +2795,8 @@
     "settingsSaved": "Anbieter-Einstellungen gespeichert.",
     "loadingSettings": "Einstellungen werden geladen …",
     "typeUnavailable": "Der Anbietertyp {{type}} ist in diesem Orchestrator nicht verfügbar; nur der Name lässt sich ändern.",
-    "apexRefused": "{{zone}} ist der Zonen-Apex, und der DNS-Anbieter dieser Zone kann dort keinen CNAME anlegen. Nimm eine Subdomain wie www oder eine reine Zertifikats-Domain.",
-    "minTTLNote": "Einträge haben hier eine TTL von mindestens {{ttl}} Sekunden. Anker im DDNS-Modus und Einträge von Domains mit Failover nutzen sonst 60 Sekunden; bei diesem Anbieter bekommen sie {{ttl}}, Resolver können nach einem Wechsel also bis zu so lange die alte Adresse ausliefern.",
+    "apexRefused": "{{zone}} ist der Zonen-Apex, und der DNS-Anbieter dieser Zone kann dort keinen CNAME anlegen, den eine Domain auf einem Tunnel-Edge braucht. Nimm eine Subdomain wie www, einen Server auf einem Agent mit eigener Adresse oder eine reine Zertifikats-Domain.",
+    "minTTLNote": "Einträge haben hier eine TTL von mindestens {{ttl}} Sekunden. Anker im DDNS-Modus und die Einträge von Domains, die ihnen folgen (Failover, Apex-Adressen), nutzen sonst 60 Sekunden; bei diesem Anbieter bekommen sie {{ttl}}, Resolver können nach einem Wechsel also bis zu so lange die alte Adresse ausliefern.",
     "types": {
       "cloudflare": {
         "fields": {
@@ -2831,7 +2835,7 @@
           }
         },
         "permissions": [
-          "Dynamische Updates mit diesem Schlüssel für jede Zone, die NurProxy verwalten soll: A, AAAA, CNAME und TXT unterhalb des Zonen-Apex",
+          "Dynamische Updates mit diesem Schlüssel für jede Zone, die NurProxy verwalten soll: A, AAAA, CNAME und TXT unterhalb des Zonen-Apex, A und AAAA auch auf dem Apex selbst",
           "Abfragen von der Adresse des Orchestrators für diese Zonen (kein Zonentransfer nötig)",
           "BIND: update-policy { grant <key> zonesub ANY; }; in jeder Zone",
           "PowerDNS: dnsupdate=yes, Schlüssel per pdnsutil importiert, in jeder Zone TSIG-ALLOW-DNSUPDATE auf den Schlüssel und ALLOW-DNSUPDATE-FROM auf die Adresse des Orchestrators",
@@ -2903,7 +2907,7 @@
         },
         "permissions": [
           "Update-Rechte für jede Zone, die NurProxy verwalten soll",
-          "A-, AAAA-, CNAME- und TXT-Einträge unterhalb des Zonen-Apex"
+          "A-, AAAA-, CNAME- und TXT-Einträge unterhalb des Zonen-Apex, A und AAAA auch auf dem Apex selbst"
         ]
       }
     }
