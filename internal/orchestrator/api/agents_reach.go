@@ -357,6 +357,18 @@ func (s *Server) runReachCheck(ctx context.Context, agentID string) {
 		return
 	}
 	rows := s.checkAgentReach(ctx, agent)
+	// The agent may have become a tunnel edge or been unadopted while the
+	// check ran: that cleared its rows, and this result must not bring them
+	// back or leave a confirmation pending.
+	agent, err = s.db.GetAgent(agentID)
+	if err != nil || agent.Status != models.AgentStatusAdopted || agent.DNSMode == models.DNSModeTunnel {
+		rr.mu.Lock()
+		rr.init()
+		delete(rr.confirm, agentID)
+		delete(rr.alerted, agentID)
+		rr.mu.Unlock()
+		return
+	}
 	if err := s.db.ReplaceAgentReachability(agentID, rows); err != nil {
 		log.Printf("reachability: agent %s: %v", agentID, err)
 		return
