@@ -359,6 +359,7 @@
       "tunnel_created": "Tunnel angelegt",
       "tunnel_updated": "Tunnel geändert",
       "tunnel_deleted": "Tunnel gelöscht",
+      "tunnel_reset": "Tunnel nach Wiedereintritt neu angelegt",
       "tunnel_routes_set": "Tunnel-Routen aktualisiert",
       "tunnel_error": "Tunnel-Fehler",
       "tunnel_down": "Tunnel ausgefallen",
