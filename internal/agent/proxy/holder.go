@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"sync"
 
+	"github.com/NurRobin/NurProxy/internal/agent/instance"
 	"github.com/NurRobin/NurProxy/internal/agent/proxy/permcheck"
 	"github.com/NurRobin/NurProxy/internal/agent/runtimeenv"
 	"github.com/NurRobin/NurProxy/internal/shared/cmdguard"
@@ -466,6 +467,9 @@ type ReconfigureResult struct {
 	// Remediation lists the least-privilege grants to run when an Existing-mode
 	// probe found missing rights; nil when nothing is needed (or for built-in).
 	Remediation *permcheck.Remediation
+	// lockWarning is a config dir lock this agent found taken by someone else
+	// although the dir is its own by layout; Reconfigure keeps it in health.
+	lockWarning string
 }
 
 // fileBackend is the subset of a file-based backend (nginx/apache) the hot-switch
@@ -513,10 +517,11 @@ func (h *Holder) Reconfigure(ctx context.Context, req ReconfigureRequest, deps R
 	h.reconfMu.Lock()
 	defer h.reconfMu.Unlock()
 	res := h.reconfigure(ctx, req, deps)
-	// A switch that went through ends a refusal recorded at startup.
+	// A switch that went through ends a refusal recorded at startup. A lock on
+	// the agent's own dir that someone else holds stays visible instead.
 	if res.OK {
 		if r, ok := deps.Health.(proxyRefusalSetter); ok {
-			r.SetProxyRefusal("")
+			r.SetProxyRefusal(res.lockWarning)
 		}
 	}
 	return res
@@ -641,10 +646,15 @@ func (h *Holder) reconfigureExisting(ctx context.Context, req ReconfigureRequest
 
 	// Take the lock on the dir this backend will manage before anything on the
 	// host changes: a refusal leaves the current backend (and its lock) as is.
-	lock, lockNote, err := h.lockConfigDir(deps.LockDir, lockTarget(req.ConfigDir, be))
+	lock, lockNote, lockWarning, err := h.lockConfigDir(deps.LockDir, lockTarget(req.ConfigDir, be))
 	if err != nil {
-		msg := fmt.Sprintf("reconfigure rejected: this %s %v — give each agent on this host its own NP_PROXY_CONFIG_DIR", req.Type, err)
-		if !errors.Is(err, errConfigDirLocked) {
+		var msg string
+		switch {
+		case errors.Is(err, errConfigDirNotEntitled):
+			msg = fmt.Sprintf("reconfigure rejected: %v — give each agent on this host its own NP_PROXY_CONFIG_DIR", err)
+		case errors.Is(err, errConfigDirLocked):
+			msg = fmt.Sprintf("reconfigure rejected: this %s %v — give each agent on this host its own NP_PROXY_CONFIG_DIR", req.Type, err)
+		default:
 			msg = fmt.Sprintf("reconfigure rejected: cannot take the config dir lock: %v — only regular lock files created by NurProxy agents belong in %s", err, deps.LockDir)
 		}
 		log.Printf("WARNING: %s", msg)
@@ -698,18 +708,18 @@ func (h *Holder) reconfigureExisting(ctx context.Context, req ReconfigureRequest
 		msg := fmt.Sprintf("switched to existing %s — exact managed mutations use the verified privileged helper; shared backend directories remain read-only", req.Type) + lockNote
 		log.Printf("reconfigure: %s", msg)
 		if deps.Health != nil {
-			deps.Health.SetError("")
+			deps.Health.SetError(lockWarning)
 		}
-		return ReconfigureResult{OK: true, Message: msg}
+		return ReconfigureResult{OK: true, Message: msg, lockWarning: lockWarning}
 	}
 
 	if probe.OK() {
 		msg := fmt.Sprintf("switched to existing %s — config is writable and reloadable", req.Type) + lockNote
 		log.Printf("reconfigure: %s", msg)
 		if deps.Health != nil {
-			deps.Health.SetError("")
+			deps.Health.SetError(lockWarning)
 		}
-		return ReconfigureResult{OK: true, Message: msg}
+		return ReconfigureResult{OK: true, Message: msg, lockWarning: lockWarning}
 	}
 
 	// Applied-with-warnings: the backend is live but a grant is missing. Surface the
@@ -845,23 +855,58 @@ func lockTarget(configDir string, be Proxy) string {
 }
 
 // lockConfigDir returns the lock for dir, reusing the one this Holder already
-// holds for the same dir. A host without a lock dir yields no lock and a note
-// for the result message; any other failure, above all a lock held by another
-// agent, is an error that refuses the switch.
-func (h *Holder) lockConfigDir(lockDir, dir string) (*dirLock, string, error) {
-	if lockDir == "" || dir == "" {
-		return nil, "", nil
+// holds for the same dir.
+//
+// A dir whose owner follows from its layout (configDirOwner) is decided by
+// that owner, never by who took the lock first: another agent is always
+// refused, and the owner always gets the dir. When the owner finds the lock
+// held, unopenable or created by another user, it goes ahead and returns a
+// warning for the log and health. For any other dir the lock decides; a host
+// without a usable lock dir yields no lock and a note for the result message.
+func (h *Holder) lockConfigDir(lockDir, dir string) (lock *dirLock, note, warning string, err error) {
+	if dir == "" {
+		return nil, "", "", nil
 	}
-	if _, key := dirLockKey(dir); h.dirLock != nil && h.dirLock.key == key {
-		return h.dirLock, "", nil
+	resolved, key := dirLockKey(dir)
+	owner, fixed := configDirOwner(resolved)
+	if !fixed {
+		owner, fixed = configDirOwner(dir)
 	}
-	lock, err := acquireDirLock(lockDir, dir)
-	if errors.Is(err, errDirLockUnavailable) {
+	if fixed && !sameInstance(owner, h.instance) {
+		return nil, "", "", fmt.Errorf("%w: %s belongs to %s and this agent is %s, so it may never manage it",
+			errConfigDirNotEntitled, resolved, describeInstance(owner), describeInstance(h.instance))
+	}
+	if lockDir == "" {
+		return nil, "", "", nil
+	}
+	if h.dirLock != nil && h.dirLock.key == key {
+		return h.dirLock, "", "", nil
+	}
+	lock, err = acquireDirLock(lockDir, dir)
+	switch {
+	case errors.Is(err, errDirLockUnavailable):
 		log.Printf("WARNING: reconfigure: %v — cannot guard %s against a second agent on this host", err, dir)
-		return nil, fmt.Sprintf(" (warning: %v, so a second agent on the same config dir is not detected)", err), nil
+		return nil, fmt.Sprintf(" (warning: %v, so a second agent on the same config dir is not detected)", err), "", nil
+	case err != nil && fixed:
+		warning = fmt.Sprintf("config dir lock taken by someone else: %v — %s is this agent's own dir (%s), so it manages it anyway; find and stop the other process using %s",
+			err, resolved, describeInstance(owner), lockDir)
+		log.Printf("WARNING: reconfigure: %s", warning)
+		return nil, " (warning: " + warning + ")", warning, nil
+	case err != nil:
+		return nil, "", "", err
+	case fixed && lock.foreignOwner != "":
+		warning = fmt.Sprintf("the lock file for %s in %s was created by %s, not by %s that owns this dir — another process may be trying to block it",
+			resolved, lockDir, lock.foreignOwner, describeInstance(owner))
+		log.Printf("WARNING: reconfigure: %s", warning)
+		return lock, " (warning: " + warning + ")", warning, nil
 	}
-	if err != nil {
-		return nil, "", err
+	return lock, "", "", nil
+}
+
+// sameInstance reports whether a and b name the same agent instance.
+func sameInstance(a, b string) bool {
+	if instance.IsDefault(a) || instance.IsDefault(b) {
+		return instance.IsDefault(a) && instance.IsDefault(b)
 	}
-	return lock, "", nil
+	return a == b
 }

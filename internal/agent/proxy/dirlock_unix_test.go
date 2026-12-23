@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/NurRobin/NurProxy/internal/agent/proxy"
 )
@@ -222,9 +224,9 @@ func TestDirLockUnwritableLockDirOnlyWarns(t *testing.T) {
 	}
 }
 
-// An existing lock file this agent may not open (another agent's user owns
-// it and the agent lacks the group) is not a refusal either.
-func TestDirLockUnreadableLockFileOnlyWarns(t *testing.T) {
+// An existing lock file this agent may not open is taken: for a freely chosen
+// dir the switch is refused and the message names the file's owner.
+func TestDirLockUnreadableLockFileRefusesFreeDir(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores the lock file's mode")
 	}
@@ -232,9 +234,168 @@ func TestDirLockUnreadableLockFileOnlyWarns(t *testing.T) {
 	if err := os.WriteFile(lockFileFor(t, lockDir, filepath.Join(root, "sites-available")), nil, 0o000); err != nil {
 		t.Fatal(err)
 	}
+	deps, hs := lockDeps(lockDir)
+	h := proxy.NewHolder(seedBackend{}, "built-in")
+	mustRefuse(t, h, root, deps, hs)
+	if res := switchExisting(h, root, deps); !strings.Contains(res.Message, "owned by") || !strings.Contains(res.Message, "cannot be opened") {
+		t.Fatalf("refusal should name the lock file's owner: %q", res.Message)
+	}
+}
+
+// A refusal for a freely chosen dir names who owns the lock file.
+func TestDirLockRefusalNamesLockFileOwner(t *testing.T) {
+	lockDir, dir := t.TempDir(), nginxLayoutTempDir(t)
+	proxy.HoldDirLockForTest(t, lockDir, filepath.Join(dir, "sites-available"))
+	deps, hs := lockDeps(lockDir)
+	h := proxy.NewHolder(seedBackend{}, "built-in")
+	mustRefuse(t, h, dir, deps, hs)
+	res := switchExisting(h, dir, deps)
+	if !strings.Contains(res.Message, "owned by uid "+strconv.Itoa(os.Geteuid())) && !strings.Contains(res.Message, "(uid "+strconv.Itoa(os.Geteuid())+")") {
+		t.Fatalf("refusal should name the lock file's owner: %q", res.Message)
+	}
+}
+
+// The creator of a lock file makes it 0640 only after creating it 0600 under
+// UMask=0077. A second agent that hits the file in that window retries and
+// then finds it held, instead of treating the unopenable file as no lock.
+func TestDirLockRetriesLockFileBeingCreated(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the lock file's mode")
+	}
+	lockDir, dir := t.TempDir(), nginxLayoutTempDir(t)
+	available := filepath.Join(dir, "sites-available")
+	proxy.HoldDirLockForTest(t, lockDir, available)
+	file := lockFileFor(t, lockDir, available)
+	if err := os.Chmod(file, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(5 * time.Millisecond)
+		_ = os.Chmod(file, 0o640)
+	}()
 	deps, _ := lockDeps(lockDir)
 	h := proxy.NewHolder(seedBackend{}, "built-in")
-	if res := switchExisting(h, root, deps); !res.OK || !strings.Contains(res.Message, "nurproxy-locks") {
-		t.Fatalf("unreadable lock file should warn, not refuse: %+v", res)
+	res := switchExisting(h, dir, deps)
+	<-done
+	if res.OK || !strings.Contains(res.Message, "is held") || h.Mode() != "built-in" {
+		t.Fatalf("second agent should wait out the chmod and see the held lock: %+v", res)
+	}
+}
+
+// instanceLayout puts the per-instance and default proxy layouts under a temp
+// /etc and returns that root.
+func instanceLayout(t *testing.T) string {
+	t.Helper()
+	etc, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"nginx/nurproxy-dwl/conf.d", "nginx/sites-available", "nginx/sites-enabled"} {
+		if err := os.MkdirAll(filepath.Join(etc, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	proxy.SetEtcRootForTest(t, etc)
+	return etc
+}
+
+func namedDeps(lockDir, pinned string) (proxy.ReconfigureDeps, *fakeHealth) {
+	deps, hs := lockDeps(lockDir)
+	deps.NamedInstance, deps.PinnedConfigDir = true, pinned
+	return deps, hs
+}
+
+func mustNotBeEntitled(t *testing.T, h *proxy.Holder, dir string, deps proxy.ReconfigureDeps, hs *fakeHealth, owner string) {
+	t.Helper()
+	res := switchExisting(h, dir, deps)
+	if res.OK || !strings.Contains(res.Message, "may never manage it") || !strings.Contains(res.Message, owner) {
+		t.Fatalf("switch to %s should be refused as another instance's dir (%s): %+v", dir, owner, res)
+	}
+	if msg, _, _ := hs.snapshot(); !strings.Contains(msg, "reconfigure rejected") {
+		t.Fatalf("health = %q", msg)
+	}
+	if h.Mode() != "built-in" {
+		t.Fatalf("refused switch changed the mode to %s", h.Mode())
+	}
+}
+
+// The default agent never gets a named instance's dir, even when nobody holds
+// its lock (the default agent starts first after a package upgrade), and
+// without leaving a lock file behind that would block the instance.
+func TestDirLockDefaultAgentRefusedForInstanceDirWithoutLock(t *testing.T) {
+	etc := instanceLayout(t)
+	lockDir := t.TempDir()
+	dwlDir := filepath.Join(etc, "nginx/nurproxy-dwl/conf.d")
+	def, hsDef := lockDeps(lockDir)
+	d := proxy.NewHolder(seedBackend{}, "built-in")
+
+	mustNotBeEntitled(t, d, dwlDir, def, hsDef, "user nurproxy-dwl")
+	mustNotBeEntitled(t, d, filepath.Join(etc, "nginx/nurproxy-dwl"), def, hsDef, "user nurproxy-dwl")
+	if _, err := os.Lstat(lockFileFor(t, lockDir, dwlDir)); !os.IsNotExist(err) {
+		t.Fatalf("a refused agent must not create the instance's lock file: %v", err)
+	}
+	// Also with the lock disabled.
+	def.LockDir = ""
+	mustNotBeEntitled(t, d, dwlDir, def, hsDef, "user nurproxy-dwl")
+
+	named, _ := namedDeps(lockDir, dwlDir)
+	mustSwitch(t, proxy.NewHolder(seedBackend{}, "built-in").WithInstance("dwl"), dwlDir, named)
+}
+
+// A named instance never gets the default layout or another instance's dir.
+func TestDirLockNamedInstanceRefusedForOtherOwnersDir(t *testing.T) {
+	etc := instanceLayout(t)
+	lockDir := t.TempDir()
+	other := filepath.Join(etc, "nginx/nurproxy-dwl/conf.d")
+	defaultDir := filepath.Join(etc, "nginx/sites-available")
+
+	deps, hs := namedDeps(lockDir, defaultDir)
+	mustNotBeEntitled(t, proxy.NewHolder(seedBackend{}, "built-in").WithInstance("edge"), defaultDir, deps, hs, "default agent instance (user nurproxy)")
+	deps, hs = namedDeps(lockDir, other)
+	mustNotBeEntitled(t, proxy.NewHolder(seedBackend{}, "built-in").WithInstance("edge"), other, deps, hs, "user nurproxy-dwl")
+}
+
+// A lock on an instance's own dir that someone else holds (any member of
+// nurproxy-locks can create and flock it) does not keep that instance off its
+// dir: it starts and reports the lock loudly.
+func TestDirLockForeignHeldLockDoesNotBlockEntitledInstance(t *testing.T) {
+	etc := instanceLayout(t)
+	lockDir := t.TempDir()
+	dwlDir := filepath.Join(etc, "nginx/nurproxy-dwl/conf.d")
+	proxy.HoldDirLockForTest(t, lockDir, dwlDir)
+
+	named, hs := namedDeps(lockDir, dwlDir)
+	n := proxy.NewHolder(seedBackend{}, "built-in").WithInstance("dwl")
+	res := switchExisting(n, dwlDir, named)
+	if !res.OK || n.Mode() != "existing" {
+		t.Fatalf("entitled instance must start despite a foreign lock: %+v", res)
+	}
+	if !strings.Contains(res.Message, "warning") || !strings.Contains(res.Message, "taken by someone else") {
+		t.Fatalf("result should warn about the foreign lock: %q", res.Message)
+	}
+	if msg, _, _ := hs.snapshot(); !strings.Contains(msg, "taken by someone else") {
+		t.Fatalf("health should show the foreign lock: %q", msg)
+	}
+}
+
+// The same holds for the default agent and its default layout, and for a
+// lock file it may not even open.
+func TestDirLockUnreadableLockFileDoesNotBlockEntitledDefaultAgent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the lock file's mode")
+	}
+	etc := instanceLayout(t)
+	lockDir := t.TempDir()
+	defaultDir := filepath.Join(etc, "nginx/sites-available")
+	if err := os.WriteFile(lockFileFor(t, lockDir, defaultDir), nil, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	def, _ := lockDeps(lockDir)
+	d := proxy.NewHolder(seedBackend{}, "built-in")
+	res := switchExisting(d, filepath.Join(etc, "nginx"), def)
+	if !res.OK || d.Mode() != "existing" || !strings.Contains(res.Message, "taken by someone else") {
+		t.Fatalf("default agent must start on its own layout despite an unreadable lock: %+v", res)
 	}
 }

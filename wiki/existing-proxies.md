@@ -194,7 +194,17 @@ orchestrator (for example a private one and a company one). Rules:
   this: an agent locks the directory it manages in `/run/nurproxy-agent-locks`
   (created by tmpfiles.d as `root:nurproxy-locks`, mode 3770), and a second
   agent that asks for the same directory, also through a symlink or another
-  name for it, is refused with a health message. The lock is released when the
+  name for it, is refused with a health message that names the owner of the
+  lock file. The lock reports a misconfiguration; it is not a security
+  boundary, so it never keeps an agent off its own directory. An instance's
+  directories under `/etc/nginx/nurproxy-<name>`, `/etc/apache2/nurproxy-<name>`
+  and `/etc/httpd/nurproxy-<name>` belong to that instance, and the default
+  layouts (`/etc/nginx/sites-available`, `/etc/nginx/conf.d`,
+  `/etc/apache2/sites-available`, `/etc/httpd/conf.d`) to the default agent.
+  Any other agent is always refused for those directories, lock or not. If the
+  owner finds its lock held by someone else, or created by another user, it
+  still starts and shows a warning in its health: look for the process that
+  holds the lock. The lock is released when the
   agent switches to built-in or to another directory, or stops. The group
   `nurproxy-locks` owns only that directory; the packaged units add it with
   `SupplementaryGroups=nurproxy-locks`. Never add an instance user to the

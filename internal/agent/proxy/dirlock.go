@@ -4,8 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"github.com/NurRobin/NurProxy/internal/agent/instance"
 )
 
 // errDirLockUnavailable means this host offers no lock directory (or the
@@ -13,8 +17,75 @@ import (
 // being refused, as on an install.sh host without the tmpfiles.d entry.
 var errDirLockUnavailable = errors.New("config dir lock unavailable")
 
-// errConfigDirLocked means another agent holds the lock for the same dir.
+// errConfigDirLocked means another agent holds the lock for the same dir, or
+// its lock file exists but this agent may not open it.
 var errConfigDirLocked = errors.New("config dir is managed by another agent")
+
+// errConfigDirNotEntitled means the dir belongs to another agent instance by
+// its layout (see configDirOwner), so this agent is refused whatever the lock
+// says.
+var errConfigDirNotEntitled = errors.New("config dir belongs to another agent instance")
+
+// etcRoot is where the default and the per-instance proxy layouts live. Tests
+// point it at a temp dir.
+var etcRoot = "/etc"
+
+// configDirOwner returns the agent instance that dir (a resolved lock target)
+// belongs to by its layout, so the lock cannot be used to keep the rightful
+// agent off its own dir:
+//
+//   - anything inside /etc/nginx/nurproxy-NAME, /etc/apache2/nurproxy-NAME or
+//     /etc/httpd/nurproxy-NAME (the trees instance.For puts NAME's include
+//     dirs in) belongs to instance NAME;
+//   - the default layouts /etc/nginx/sites-available, /etc/nginx/conf.d,
+//     /etc/apache2/sites-available and /etc/httpd/conf.d belong to the
+//     default instance.
+//
+// ok is false for any other dir: there the lock alone decides.
+func configDirOwner(dir string) (name string, ok bool) {
+	dir = filepath.Clean(dir)
+	for _, d := range []string{"nginx/sites-available", "nginx/conf.d", "apache2/sites-available", "httpd/conf.d"} {
+		if dir == filepath.Join(etcRoot, d) {
+			return instance.Default, true
+		}
+	}
+	rel, err := filepath.Rel(etcRoot, dir)
+	if err != nil {
+		return "", false
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) < 2 || !strings.HasPrefix(parts[1], "nurproxy-") {
+		return "", false
+	}
+	name = strings.TrimPrefix(parts[1], "nurproxy-")
+	if instance.IsDefault(name) || instance.Validate(name) != nil {
+		return "", false
+	}
+	p := instance.For(name)
+	for _, tree := range []string{filepath.Dir(p.NginxIncludeDir), p.ApacheIncludeDir, filepath.Dir(p.ApacheIncludeDirRHEL)} {
+		root := filepath.Join(etcRoot, strings.TrimPrefix(tree, "/etc"))
+		if dir == root || strings.HasPrefix(dir, root+string(filepath.Separator)) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// instanceUser is the OS user the packages run instance name as.
+func instanceUser(name string) string {
+	if instance.IsDefault(name) {
+		return "nurproxy"
+	}
+	return "nurproxy-" + name
+}
+
+// describeInstance names an instance for messages.
+func describeInstance(name string) string {
+	if instance.IsDefault(name) {
+		return fmt.Sprintf("the default agent instance (user %s)", instanceUser(name))
+	}
+	return fmt.Sprintf("agent instance %q (user %s)", name, instanceUser(name))
+}
 
 // dirLock is a held exclusive lock on one config dir. It lives as long as the
 // backend that manages that dir; closing the file releases the flock.
@@ -24,6 +95,9 @@ type dirLock struct {
 	key string
 	// dir is the resolved config dir, for messages.
 	dir string
+	// foreignOwner names the lock file's owner when that is not this
+	// process's user ("" otherwise): another user created the file first.
+	foreignOwner string
 }
 
 func (l *dirLock) release() {
