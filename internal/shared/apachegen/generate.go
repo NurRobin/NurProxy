@@ -52,6 +52,11 @@ type Input struct {
 	// ErrorPage. When the route has an ErrorPage but ErrorPagePath is empty,
 	// the custom error page is dropped with a warning.
 	ErrorPagePath string
+	// MaintenancePagePath is the on-disk HTML file served for the route's
+	// Maintenance. While the route is in maintenance it takes the error page's
+	// place at proxymodel.ErrorPageURI. A route in maintenance without a path
+	// still answers proxymodel.MaintenanceStatus, with httpd's own page.
+	MaintenancePagePath string
 	// RemoteIPMissing reports that the host's httpd does not load
 	// mod_remoteip. A route with ClientIP still renders its directives
 	// (inside <IfModule remoteip_module>, so httpd accepts the config), and
@@ -138,8 +143,17 @@ func Render(in Input) (Result, error) {
 		warnings = append(warnings, Warning{Option: option, Reason: reason})
 	}
 
+	// The page served at ErrorPageURI: the maintenance page while the route is
+	// in maintenance, else the custom error page.
 	errorPagePath := ""
 	switch {
+	case route.Maintenance != nil && in.MaintenancePagePath == "":
+		warn("maintenance", "no maintenance page file path provided; answering 503 with httpd's own page")
+	case route.Maintenance != nil:
+		if err := proxymodel.ValidateErrorPagePath(in.MaintenancePagePath); err != nil {
+			return Result{}, err
+		}
+		errorPagePath = in.MaintenancePagePath
 	case route.ErrorPage == nil:
 	case in.ErrorPagePath == "":
 		warn("error_page", "no error page file path provided; custom error page dropped")
@@ -225,8 +239,18 @@ func Render(in Input) (Result, error) {
 		}
 	}
 	writeAccessControl(&b, route, authFile)
+	retryAfter := ""
+	if route.Maintenance != nil {
+		retryAfter = route.Maintenance.RetryAfter
+	}
 	if errorPagePath != "" {
-		writeErrorPage(&b, errorPagePath)
+		writeErrorPage(&b, errorPagePath, retryAfter)
+		if route.Maintenance != nil && authFile != "" {
+			writeMaintenancePageAuth(&b)
+		}
+	}
+	if route.Maintenance != nil {
+		writeMaintenance(&b, route, errorPagePath != "")
 	}
 
 	// Response headers via mod_headers (always set, even on proxied/error
@@ -459,7 +483,10 @@ func pathRouteExclusions(routes []proxymodel.PathRoute) string {
 // route's <Location /> access rules still apply to the page. A client asking
 // for the page URL itself gets 404, as nginx's `internal` answers: only the
 // ErrorDocument redirect sets REDIRECT_STATUS.
-func writeErrorPage(b *strings.Builder, pagePath string) {
+//
+// In maintenance the page is the maintenance page, and its Retry-After is set
+// next to Cache-Control.
+func writeErrorPage(b *strings.Builder, pagePath, retryAfter string) {
 	b.WriteString("\n")
 	for _, code := range proxymodel.ErrorPageStatuses {
 		fmt.Fprintf(b, "    ErrorDocument %d %s\n", code, proxymodel.ErrorPageURI)
@@ -469,11 +496,29 @@ func writeErrorPage(b *strings.Builder, pagePath string) {
 	fmt.Fprintf(b, "        <Files %s>\n", path.Base(pagePath))
 	b.WriteString("            Require all granted\n")
 	b.WriteString("            Header always set Cache-Control \"no-store\"\n")
+	if retryAfter != "" {
+		fmt.Fprintf(b, "            Header always set Retry-After %s\n", quoteValue(retryAfter))
+	}
 	b.WriteString("        </Files>\n")
 	b.WriteString("    </Directory>\n")
 	b.WriteString("    RewriteEngine On\n")
 	b.WriteString("    RewriteCond %{ENV:REDIRECT_STATUS} ^$\n")
 	fmt.Fprintf(b, "    RewriteRule %s - [R=404]\n", proxymodel.ErrorPageApacheDirectPattern)
+}
+
+// writeMaintenancePageAuth exempts the maintenance page from the route's basic
+// auth. The maintenance rule answers 503 at translate_name, before the auth
+// checks, and the ErrorDocument redirect to the page runs them again: the
+// <Location /> rules merge after <Directory>/<Files> and would replace their
+// grant, so httpd would answer with its own 503 page and a note about a 401.
+// A later <Location> overrides <Location /> for the page alone. Only the
+// ErrorDocument redirect reaches the page (a direct request gets 404), and the
+// maintenance rule already left out the clients the IP rules refuse.
+func writeMaintenancePageAuth(b *strings.Builder) {
+	fmt.Fprintf(b, "    <Location %s>\n", proxymodel.ErrorPageURI)
+	b.WriteString("        AuthType None\n")
+	b.WriteString("        Require all granted\n")
+	b.WriteString("    </Location>\n")
 }
 
 // writeAccessControl renders the <Location /> block holding the route's
@@ -660,4 +705,39 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// writeMaintenance renders the rule that answers a route in maintenance with
+// proxymodel.MaintenanceStatus; ErrorDocument then serves the maintenance page
+// when the vhost has one. mod_rewrite runs before the access checks, so the
+// rule leaves out every client the route's IP rules refuse: those still get
+// their 403 from <Location />, as on Caddy, where the IP guards come before
+// maintenance. A client in the maintenance allow list is left out too and
+// reaches the upstream. -R matches the address mod_remoteip already replaced,
+// so ClientIP applies as it does to Require ip.
+//
+// The ErrorDocument redirect to the page passes through mod_rewrite again;
+// with a page the rule therefore skips ErrorPageURI, or the redirect would
+// get the 503 once more and httpd its own page.
+func writeMaintenance(b *strings.Builder, route proxymodel.Route, hasPage bool) {
+	if hasPage {
+		// writeErrorPage already turned the engine on.
+		fmt.Fprintf(b, "    RewriteCond %%{REQUEST_URI} !=%s\n", proxymodel.ErrorPageURI)
+	} else {
+		b.WriteString("\n    RewriteEngine On\n")
+	}
+	for _, cidr := range route.IPBlocklist {
+		fmt.Fprintf(b, "    RewriteCond expr \"! -R '%s'\"\n", cidr)
+	}
+	for i, cidr := range route.IPAllowlist {
+		or := " [OR]"
+		if i == len(route.IPAllowlist)-1 {
+			or = ""
+		}
+		fmt.Fprintf(b, "    RewriteCond expr \"-R '%s'\"%s\n", cidr, or)
+	}
+	for _, cidr := range route.Maintenance.Allow {
+		fmt.Fprintf(b, "    RewriteCond expr \"! -R '%s'\"\n", cidr)
+	}
+	fmt.Fprintf(b, "    RewriteRule ^ - [R=%d]\n", proxymodel.MaintenanceStatus)
 }
