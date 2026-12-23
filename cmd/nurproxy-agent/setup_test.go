@@ -848,6 +848,34 @@ func TestInstanceSetupRetriesFailedRestart(t *testing.T) {
 	}
 }
 
+// TestInstanceSetupCatchesUpRestartBeforeInputChecks guards that a restart
+// left pending by an interrupted run does not wait for a run that passes the
+// checks on the operator's input: a refused --api-port must still restart the
+// agent that kept group nurproxy.
+func TestInstanceSetupCatchesUpRestartBeforeInputChecks(t *testing.T) {
+	h := newInstanceHost(t)
+	if err := h.setup("dwl").apply(); err != nil {
+		t.Fatal(err)
+	}
+	// An earlier run changed the groups and stopped before its restart.
+	if err := h.setup("dwl").markRestart(); err != nil {
+		t.Fatal(err)
+	}
+	h.calls = nil
+	s := h.setup("dwl")
+	s.APIPort = 8780
+	if err := s.apply(); err == nil || !strings.Contains(err.Error(), "default agent") {
+		t.Fatalf("apply() = %v, want --api-port 8780 refused", err)
+	}
+	want := []string{"systemctl try-restart nurproxy-agent@dwl.service"}
+	if !slices.Equal(h.calls, want) {
+		t.Errorf("refused run ran %q, want the pending restart: %q", h.calls, want)
+	}
+	if _, err := os.Lstat(h.setup("dwl").restartMarker()); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("restart marker left behind after the restart: %v", err)
+	}
+}
+
 // TestCheckInstanceUser guards that an instance user can never be one of the
 // shared groups, whatever names instance.Validate lets through.
 func TestCheckInstanceUser(t *testing.T) {

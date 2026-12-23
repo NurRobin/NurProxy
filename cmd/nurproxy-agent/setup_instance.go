@@ -148,6 +148,12 @@ func (s *instanceSetup) apply() error {
 		return err
 	}
 	defer unlock()
+	// A restart an earlier run left pending is caught up before the checks
+	// on the operator's input, so a run those checks refuse still takes the
+	// dropped group away from the running agent.
+	if err := s.restartPending(paths.AgentUnit); err != nil {
+		return err
+	}
 	layout, err := s.layout(paths)
 	if err != nil {
 		return err
