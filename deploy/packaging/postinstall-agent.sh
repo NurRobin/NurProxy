@@ -51,6 +51,8 @@ stop_agent_units() {
 
 # secure_instance_roots DIR makes every instance directory directly in DIR
 # (/var/lib/nurproxy-agent/instances) owned by root and writable only by root.
+# The group stays: an operator may give the instance's group traverse rights
+# (root:nurproxy-NAME 0710), and chmod go-w already takes away group write.
 # The root helper keeps its store, certificates and staging directly in it;
 # an agent that could write there could swap them. The agent gets only the
 # state/ directory below. Entries that are not real directories are reported
@@ -64,7 +66,7 @@ secure_instance_roots() {
       echo "NurProxy leaves non-directory instance entry alone: $entry" >&2
       continue
     fi
-    chown root:root "$entry"
+    chown root "$entry"
     chmod go-w "$entry"
   done
 }

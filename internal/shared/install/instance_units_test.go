@@ -364,16 +364,21 @@ func TestAgentPostinstallExitsNonZeroAfterStartingOnUnitFailure(t *testing.T) {
 
 // TestAgentPostinstallSecuresInstanceRoots covers KN-6118: instances/NAME
 // must end up owned by root and not group- or world-writable, so the agent
-// cannot swap the root helper's directories in it.
+// cannot swap the root helper's directories in it. The group is kept, so a
+// root:nurproxy-NAME 0710 layout still lets the agent reach state/.
 func TestAgentPostinstallSecuresInstanceRoots(t *testing.T) {
 	defs := shellFunctions(t, "postinstall-agent.sh", "secure_instance_roots")
 	base := filepath.Join(t.TempDir(), "instances")
-	for _, dir := range []string{"work", "open"} {
+	for _, dir := range []string{"work", "open", "grp"} {
 		if err := os.MkdirAll(filepath.Join(base, dir, "state"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := os.Chmod(filepath.Join(base, "open"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	// A group-only traverse layout loses group write but keeps traverse.
+	if err := os.Chmod(filepath.Join(base, "grp"), 0o770); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(filepath.Join(base, "open", "state"), 0o700); err != nil {
@@ -410,11 +415,11 @@ func TestAgentPostinstallSecuresInstanceRoots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantChown := "root:root " + filepath.Join(base, "open") + "\nroot:root " + filepath.Join(base, "work") + "\n"
+	wantChown := "root " + filepath.Join(base, "grp") + "\nroot " + filepath.Join(base, "open") + "\nroot " + filepath.Join(base, "work") + "\n"
 	if string(chowned) != wantChown {
 		t.Errorf("chown calls:\n%s\nwant:\n%s", chowned, wantChown)
 	}
-	for dir, want := range map[string]os.FileMode{"open": 0o755, "work": 0o755, "open/state": 0o700} {
+	for dir, want := range map[string]os.FileMode{"open": 0o755, "work": 0o755, "grp": 0o750, "open/state": 0o700} {
 		info, err := os.Stat(filepath.Join(base, dir))
 		if err != nil {
 			t.Fatal(err)
