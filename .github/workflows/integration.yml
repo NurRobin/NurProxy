@@ -12,8 +12,9 @@ name: Integration
 #     compiles the check: a new Cloudflare range is drift in the outside
 #     world, not a fault of the PR, and push/schedule/dispatch report it.
 #
-# The integration tests skip themselves when Docker is unusable; the explicit
-# `docker info` step makes sure that never turns this job silently green.
+# The integration tests skip themselves when Docker is unusable. The `docker
+# info` step and the check for such skips keep this job from going silently
+# green.
 
 on:
   push:
@@ -66,8 +67,20 @@ jobs:
             internetsystemsconsortium/bind9:9.20; do
             docker pull --quiet "$image"
           done
+      - name: Compile everything with the integration tag
+        run: go vet -tags=integration ./...
       - name: Integration tests
-        run: go test -race -count=1 -timeout=35m -tags=integration ./...
+        # Only packages that have integration tests; ci.yml runs all others.
+        # The tests skip themselves without usable Docker, which must fail here.
+        run: |
+          set -euo pipefail
+          mapfile -t pkgs < <(grep -rl '^//go:build integration' --include='*_test.go' . | xargs -n1 dirname | sort -u)
+          test "${#pkgs[@]}" -gt 0
+          go test -race -count=1 -timeout=35m -tags=integration -v "${pkgs[@]}" | tee integration.log
+          if grep -nE 'docker not (available|usable)|rootless docker' integration.log; then
+            echo '::error::an integration test skipped itself because Docker was not usable'
+            exit 1
+          fi
 
   e2e:
     name: E2E
