@@ -531,11 +531,20 @@ func (p *Provider) lockSet(c *config, t setTarget) func() {
 	return l.Unlock
 }
 
+// defaultClient never follows redirects: Go would turn a redirected PATCH
+// into a body-less GET (which PowerDNS answers 200, so a write would
+// "succeed" without writing) and would send X-API-Key to the Location host.
+var defaultClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: noRedirect}
+
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
 func (p *Provider) httpClient() *http.Client {
-	if p.client != nil {
-		return p.client
+	if p.client == nil {
+		return defaultClient
 	}
-	return &http.Client{Timeout: 30 * time.Second}
+	c := *p.client
+	c.CheckRedirect = noRedirect
+	return &c
 }
 
 /* ---------- config ---------- */
@@ -844,10 +853,24 @@ func (p *Provider) do(ctx context.Context, c *config, method, path string, query
 	if err != nil {
 		return nil, fmt.Errorf("reading response: %w", err)
 	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, redirectError(resp, c.APIURL)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &APIError{Status: resp.StatusCode, Detail: scrub(errorDetail(data), c.APIKey)}
 	}
 	return data, nil
+}
+
+// redirectError reports a 3xx answer. Only scheme, host and path of the
+// Location are named, so a query or credentials in it stay out of the error.
+func redirectError(resp *http.Response, apiURL string) error {
+	loc, err := resp.Location()
+	if err != nil || loc.Host == "" {
+		return fmt.Errorf("the API at %s answered with a redirect (%d) without a usable Location; set api_url to the address PowerDNS answers on directly", apiURL, resp.StatusCode)
+	}
+	target := (&url.URL{Scheme: loc.Scheme, Host: loc.Host, Path: loc.Path}).String()
+	return fmt.Errorf("the API at %s answered with a redirect (%d) to %s; redirects are not followed, set api_url to that address", apiURL, resp.StatusCode, target)
 }
 
 func unwrapURLError(err error) error {

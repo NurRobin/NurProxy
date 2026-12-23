@@ -495,3 +495,43 @@ func TestUnquoteTXT(t *testing.T) {
 		}
 	}
 }
+
+func TestRedirectIsNotFollowed(t *testing.T) {
+	var reached sync.Map
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached.Store(r.Method+" "+r.Header.Get("X-API-Key"), true)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	t.Cleanup(target.Close)
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL+r.URL.Path+"?token=secret-query", status)
+			}))
+			t.Cleanup(front.Close)
+			p := &Provider{client: front.Client()}
+			raw, _ := json.Marshal(map[string]string{"api_url": front.URL, "api_key": testKey, "zone_id": "example.test."})
+			ctx := context.Background()
+
+			err := p.ValidateConfig(ctx, raw)
+			if err == nil || !strings.Contains(err.Error(), "redirect") || !strings.Contains(err.Error(), target.URL) {
+				t.Errorf("ValidateConfig err = %v", err)
+			}
+			_, err = p.CreateRecord(ctx, raw, provider.Record{Type: "TXT", Name: "_acme-challenge.example.test", Content: "token"})
+			if err == nil || !strings.Contains(err.Error(), "redirect") {
+				t.Fatalf("CreateRecord err = %v", err)
+			}
+			if strings.Contains(err.Error(), "secret-query") || strings.Contains(err.Error(), testKey) {
+				t.Errorf("error leaks query or key: %v", err)
+			}
+			if (&Provider{}).httpClient().CheckRedirect == nil {
+				t.Error("default client follows redirects")
+			}
+		})
+	}
+	reached.Range(func(k, _ any) bool {
+		t.Errorf("redirect target was reached: %v", k)
+		return true
+	})
+}
