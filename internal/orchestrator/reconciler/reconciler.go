@@ -497,7 +497,8 @@ func backendForAgent(agent *models.Agent) string {
 	return "caddy"
 }
 
-// Start launches the periodic reconciliation loop in a background goroutine.
+// Start launches the periodic reconciliation loop and the failover timer
+// (runFailoverTimer) in background goroutines.
 func (r *Reconciler) Start(ctx context.Context) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -512,6 +513,7 @@ func (r *Reconciler) Start(ctx context.Context) {
 	r.pushes.start(ctx)
 
 	go r.loop(ctx)
+	go r.runFailoverTimer(ctx)
 }
 
 // Stop halts the periodic loop. It is safe to call even if the loop is not
