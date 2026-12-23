@@ -25,6 +25,9 @@ type reachRunWait struct {
 	proberID string
 	ports    []int
 	ch       chan models.ReachProbeReport
+	// rejected is closed when the prober's report was refused, so the
+	// orchestrator checks itself at once instead of waiting out reportWait.
+	rejected chan struct{}
 }
 
 // reachPeerOutside reports whether a prober whose own address of family is
@@ -190,17 +193,18 @@ func judgePeerResult(report models.ReachProbeReport, port int, run models.ReachP
 }
 
 // askPeerRun sends the run to the prober and waits for its report. Nil when
-// the event could not be sent or no report came in time.
+// the event could not be sent, the report was refused or none came in time.
 func (s *Server) askPeerRun(ctx context.Context, proberID string, run models.ReachProbeRun) *models.ReachProbeReport {
 	ports := make([]int, 0, len(run.Ports))
 	for _, p := range run.Ports {
 		ports = append(ports, p.Port)
 	}
 	ch := make(chan models.ReachProbeReport, 1)
+	rejected := make(chan struct{})
 	rr := &s.reach
 	rr.mu.Lock()
 	rr.init()
-	rr.runs[run.Run] = reachRunWait{proberID: proberID, ports: ports, ch: ch}
+	rr.runs[run.Run] = reachRunWait{proberID: proberID, ports: ports, ch: ch, rejected: rejected}
 	rr.mu.Unlock()
 	defer func() {
 		rr.mu.Lock()
@@ -214,6 +218,8 @@ func (s *Server) askPeerRun(ctx context.Context, proberID string, run models.Rea
 	select {
 	case report := <-ch:
 		return &report
+	case <-rejected:
+		return nil
 	case <-time.After(durationOr(rr.reportWait, 30*time.Second)):
 		return nil
 	case <-ctx.Done():
@@ -249,6 +255,10 @@ func (s *Server) handleAgentReachReport(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if msg := checkReachReport(&report, wait.ports); msg != "" {
+		// The run is gone from rr.runs, so this handler alone holds it.
+		if wait.rejected != nil {
+			close(wait.rejected)
+		}
 		writeError(w, http.StatusBadRequest, msg)
 		return
 	}

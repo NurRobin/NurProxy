@@ -129,6 +129,11 @@ type Server struct {
 	// recoveryMu serializes report transitions and manual repair admission so
 	// two requests cannot create competing active operations from one diagnosis.
 	recoveryMu sync.Mutex
+	// zoneCreateMu serializes the duplicate check and insert of new zones.
+	// A manual zone's write test runs before it, outside the lock, so two
+	// concurrent creates of one zone can both pass the first check; the one
+	// that stores second finds the first one's row under the lock.
+	zoneCreateMu sync.Mutex
 	// unknownRecoveryActions remembers which agent+action pairs were already
 	// logged as unknown, so a newer agent is reported once, not on every beat.
 	unknownRecoveryActions unknownActionLog

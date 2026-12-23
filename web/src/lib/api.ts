@@ -434,9 +434,10 @@ export const api = {
       body: JSON.stringify({ action, agent_id: agentId ?? '' }),
     }),
   // Bulk review over the artifacts the operator selected. Accept skips the
-  // ones whose host content has not arrived yet (counted in `skipped`).
+  // ones whose host content has not arrived yet, reject the ones without a
+  // domain (both counted in `skipped`; the latter also in `skipped_no_domain`).
   bulkArtifactsSelected: (action: 'accept' | 'reject', ids: string[]) =>
-    request<{ action: string; resolved: number; skipped: number; total: number }>('/artifacts/bulk', {
+    request<{ action: string; resolved: number; skipped: number; skipped_no_domain?: number; total: number }>('/artifacts/bulk', {
       method: 'POST',
       body: JSON.stringify({ action, ids }),
     }),

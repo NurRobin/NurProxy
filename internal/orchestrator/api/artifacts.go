@@ -136,6 +136,14 @@ func (s *Server) handleAcceptArtifact(w http.ResponseWriter, r *http.Request) {
 // the agent's routes so the accepted state is re-applied over the on-disk change.
 func (s *Server) handleRejectArtifact(w http.ResponseWriter, r *http.Request) {
 	id := pathParam(r, "id")
+	cur, err := s.db.GetConfigArtifact(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "artifact not found")
+		return
+	}
+	if refuseArtifactWithoutDomain(w, cur) {
+		return
+	}
 	art, err := s.db.RejectConfigArtifactDrift(id)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "artifact not found")
@@ -144,6 +152,27 @@ func (s *Server) handleRejectArtifact(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, "config_artifact", id, "reject", "reverted on-disk drift to accepted state")
 	s.reapplyArtifact(art)
 	writeJSON(w, http.StatusOK, art)
+}
+
+// artifactNoDomain is the 409 reason for editing, overwriting or rolling back
+// an artifact that belongs to no domain. Only a domain's artifact is ever
+// pushed to the agent (the desired state is built from domains), so such a
+// change would be stored and wait in "applying" forever while the host keeps
+// its file. Keeping the host's change (accept) stays allowed: it only records
+// what is already on disk.
+const artifactNoDomain = "no_domain"
+
+// refuseArtifactWithoutDomain answers 409 "no_domain" and reports true when art
+// belongs to no domain, so the caller stops before changing anything.
+func refuseArtifactWithoutDomain(w http.ResponseWriter, art *models.ConfigArtifact) bool {
+	if art.DomainID != nil {
+		return false
+	}
+	writeJSON(w, http.StatusConflict, map[string]any{
+		"error":  "this config belongs to no domain, so NurProxy cannot apply changes to it; change the file on the host and keep the host change instead",
+		"reason": artifactNoDomain,
+	})
+	return true
 }
 
 // artifactAlreadyCurrent is the 409 reason for restoring a version whose
@@ -172,6 +201,9 @@ func (s *Server) handleRollbackArtifact(w http.ResponseWriter, r *http.Request) 
 	art, err := s.db.GetConfigArtifact(id)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "artifact not found")
+		return
+	}
+	if refuseArtifactWithoutDomain(w, art) {
 		return
 	}
 	target, err := s.db.GetConfigArtifactVersion(id, body.Version)
@@ -250,7 +282,7 @@ func (s *Server) handleBulkArtifacts(w http.ResponseWriter, r *http.Request) {
 		arts = kept
 	}
 
-	resolved, skipped := 0, 0
+	resolved, skipped, skippedNoDomain := 0, 0, 0
 	pushAgents := make(map[string]bool)
 	for i := range arts {
 		art := &arts[i]
@@ -266,6 +298,13 @@ func (s *Server) handleBulkArtifacts(w http.ResponseWriter, r *http.Request) {
 			}
 			s.audit(r, "config_artifact", art.ID, "accept", "bulk accept drift")
 		case "reject":
+			// Nothing would re-apply the accepted content of an artifact
+			// without a domain (see artifactNoDomain): skip it.
+			if art.DomainID == nil {
+				skipped++
+				skippedNoDomain++
+				continue
+			}
 			if reverted, rErr := s.db.RejectConfigArtifactDrift(art.ID); rErr == nil {
 				s.audit(r, "config_artifact", art.ID, "reject", "bulk reject drift")
 				pushAgents[reverted.AgentID] = true
@@ -286,7 +325,9 @@ func (s *Server) handleBulkArtifacts(w http.ResponseWriter, r *http.Request) {
 		"action":   body.Action,
 		"resolved": resolved,
 		"skipped":  skipped,
-		"total":    len(arts),
+		// The part of skipped that belongs to no domain (reject only).
+		"skipped_no_domain": skippedNoDomain,
+		"total":             len(arts),
 	})
 }
 
