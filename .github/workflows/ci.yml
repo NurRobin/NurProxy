@@ -6,10 +6,11 @@ on:
   pull_request:
     branches: [main, dev, 'release/**']
 
-# A new push to a pull request supersedes its running checks. Pushes to the
-# branches themselves always run to the end, so every merged commit is tested.
+# A new push to a pull request supersedes its running checks. Branch pushes get
+# a group of their own per commit, so they are never queued behind each other
+# or dropped as a superseded pending run: every merged commit is tested.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -28,10 +29,9 @@ jobs:
           # bump it together with the local install.
           version: v2.13.1
       - name: govulncheck
-        uses: golang/govulncheck-action@v1.1.0
-        with:
-          go-version-input: '1.26'
-          repo-checkout: false
+        # Run at a fixed version (the action installs @latest), so a new
+        # scanner release cannot turn CI red on its own.
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - uses: actions/setup-node@v6
         with:
           node-version: '22'
