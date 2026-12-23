@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   clientIPHeaderMissing, domainClientIPMissing, hasConnector, isTunnelEdge, subdomainLevels,
-  tunnelRefusal, tunnelStatusView, tunnelWarnings, TUNNEL_REFUSAL_CODES,
+  tunnelAccessSaveError, tunnelRefusal, tunnelStatusView, tunnelWarnings, TUNNEL_REFUSAL_CODES,
 } from '../src/lib/tunnel.ts';
 
 test('refusal: tunnel codes are read with hostname and zone, other errors are not', () => {
@@ -33,9 +33,27 @@ test('refusal: an assignment that refused several domains lists the others', () 
 
 test('every refusal code the orchestrator sends has its own entry', () => {
   for (const code of ['tunnel_zone_not_in_account', 'tunnel_zone_provider_unsupported', 'tunnel_proxied_required',
-    'tunnel_force_https_without_tls', 'tunnel_wildcard_unsupported', 'tunnel_failover_unsupported', 'tunnel_provider_in_use']) {
+    'tunnel_force_https_without_tls', 'tunnel_wildcard_unsupported', 'tunnel_failover_unsupported', 'tunnel_provider_in_use',
+    'tunnel_provider_account_in_use']) {
     assert.ok((TUNNEL_REFUSAL_CODES as readonly string[]).includes(code), code);
   }
+});
+
+test('save error: an account change of an access in use marks its field with that reason', () => {
+  const body = { error: 'the account of a tunnel access that carries agent tunnels cannot change', code: 'tunnel_provider_account_in_use', field: 'account_id' };
+  assert.deepEqual(tunnelAccessSaveError(body), { field: { key: 'account_id', reason: 'accountInUse' }, accountInUse: true, permission: undefined });
+  assert.equal(tunnelRefusal(body)?.code, 'tunnel_provider_account_in_use');
+  // Without a field the account field is marked all the same.
+  assert.deepEqual(tunnelAccessSaveError({ code: 'tunnel_provider_account_in_use' }).field, { key: 'account_id', reason: 'accountInUse' });
+});
+
+test('save error: a missing config field stays "required", a permission is passed on, the rest marks nothing', () => {
+  assert.deepEqual(tunnelAccessSaveError({ error: 'api_token is required', config_field: 'api_token' }),
+    { field: { key: 'api_token', reason: 'required' }, accountInUse: false, permission: undefined });
+  assert.deepEqual(tunnelAccessSaveError({ error: 'x', permission: 'Cloudflare Tunnel: Edit' }),
+    { field: undefined, accountInUse: false, permission: 'Cloudflare Tunnel: Edit' });
+  assert.deepEqual(tunnelAccessSaveError(undefined), { accountInUse: false });
+  assert.deepEqual(tunnelAccessSaveError({ error: 'boom' }), { field: undefined, accountInUse: false, permission: undefined });
 });
 
 test('warnings: only well-formed entries', () => {
@@ -108,6 +126,7 @@ test('texts: every refusal has title, explanation and next step in both language
       assert.ok(r?.title && r.body && r.next, `${lang}: tunnel.refusal.${code}`);
     }
     assert.ok(d.tunnel.warning.tunnel_multilevel_subdomain.body, `${lang}: multi-level warning`);
+    assert.ok(d.tunnelAccess.accountInUseField, `${lang}: tunnelAccess.accountInUseField`);
     // Same number of lines as the server's tunnel.Info.Permissions, so none falls back to English.
     assert.equal(d.tunnelAccess.types.cloudflare.permissions.length, 4, `${lang}: permissions`);
     for (const key of ['connected', 'degraded', 'down', 'starting', 'pending', 'error', 'connectorMissing', 'unknown']) {

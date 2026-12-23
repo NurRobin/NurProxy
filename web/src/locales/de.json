@@ -2988,6 +2988,7 @@
     "addButton": "Hinzufügen",
     "added": "Tunnel-Zugang {{name}} hinzugefügt",
     "saved": "Tunnel-Zugang {{name}} gespeichert",
+    "accountInUseField": "Kann nicht wechseln, solange Tunnel über diesen Zugang laufen.",
     "saveFailed": "Der Tunnel-Zugang konnte nicht gespeichert werden.",
     "tlsNote": "Bei {{name}} endet die TLS-Verbindung der Besucher bei Cloudflare. Cloudflare sieht den Verkehr unverschlüsselt, bevor er durch den Tunnel zum Agent geht.",
     "deleteTitle": "Tunnel-Zugang löschen?",
@@ -3148,6 +3149,11 @@
         "title": "Der Tunnel-Zugang wird noch benutzt",
         "body": "Über diesen Zugang laufen noch Tunnel von Agents.",
         "next": "Diese Agents zuerst auf Statisch oder DDNS stellen; ihre Tunnel werden dann gelöscht."
+      },
+      "tunnel_provider_account_in_use": {
+        "title": "Das Konto dieses Tunnel-Zugangs kann nicht wechseln",
+        "body": "Über diesen Zugang laufen noch Tunnel von Agents. Diese Tunnel liegen im bisherigen Cloudflare-Konto und würden mit einem anderen Konto nicht mehr gefunden.",
+        "next": "Für das andere Konto einen neuen Tunnel-Zugang anlegen, oder die Agents zuerst auf Statisch oder DDNS stellen, damit ihre Tunnel gelöscht werden; danach lässt sich das Konto ändern."
       },
       "other": {
         "title": "Der Tunnel lehnt das ab"

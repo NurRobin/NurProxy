@@ -2906,6 +2906,7 @@
     "addButton": "Add",
     "added": "Tunnel access {{name}} added",
     "saved": "Tunnel access {{name}} saved",
+    "accountInUseField": "Cannot change while tunnels run through this access.",
     "saveFailed": "The tunnel access could not be saved.",
     "tlsNote": "With {{name}}, Cloudflare ends the visitors' TLS connection and sees the traffic unencrypted before it goes through the tunnel to the agent.",
     "deleteTitle": "Delete tunnel access?",
@@ -3066,6 +3067,11 @@
         "title": "The tunnel access is still in use",
         "body": "Agents still run their tunnel through this access.",
         "next": "Switch those agents to Static or DDNS first; their tunnels are then deleted."
+      },
+      "tunnel_provider_account_in_use": {
+        "title": "The account of this tunnel access cannot change",
+        "body": "Agents still run their tunnel through this access. Those tunnels live in the current Cloudflare account and would not be found under another one.",
+        "next": "Add a new tunnel access for the other account, or switch these agents to Static or DDNS first so their tunnels are deleted; then the account can change."
       },
       "other": {
         "title": "The tunnel refused this"
