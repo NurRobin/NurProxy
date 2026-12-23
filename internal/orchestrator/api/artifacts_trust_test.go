@@ -50,7 +50,7 @@ func TestEditArtifactContent_rejectsBrokenJSON(t *testing.T) {
 	srv, _ := testServer(t)
 	h := srv.Handler()
 	cookie := setupAdmin(t, h)
-	seedArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
+	seedDomainArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
 
 	w := doRequest(t, h, "PUT", "/api/v1/artifacts/dom-1/content",
 		map[string]string{"content": `{"handle":[`}, cookie)
@@ -67,7 +67,7 @@ func TestEditArtifactContent_goesApplying(t *testing.T) {
 	srv, _ := testServer(t)
 	h := srv.Handler()
 	cookie := setupAdmin(t, h)
-	seedArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
+	seedDomainArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
 
 	w := doRequest(t, h, "PUT", "/api/v1/artifacts/dom-1/content",
 		map[string]string{"content": "{\n  \"handle\": [{\"handler\": \"static_response\"}]\n}"}, cookie)
@@ -103,7 +103,7 @@ func TestRollback_generatedDomainArtifactIsPinned(t *testing.T) {
 	srv, _ := testServer(t)
 	h := srv.Handler()
 	cookie := setupAdmin(t, h)
-	art := seedArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
+	art := seedDomainArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
 	_ = art
 	if _, err := srv.db.AppendConfigArtifactVersion("dom-1", `{"handle":["redirect"]}`, models.ArtifactSourceGenerated, "agent:agent-1", "apply"); err != nil {
 		t.Fatal(err)

@@ -22,6 +22,8 @@ func (r *Reconciler) failoverPolicy() failover.Policy {
 
 // dnsTarget is the outcome of a failover evaluation for one domain.
 type dnsTarget struct {
+	// dom is the domain the target was decided for.
+	dom   *models.Domain
 	agent *models.Agent
 	cands []db.DomainCandidate
 	dec   failover.Decision
@@ -39,14 +41,14 @@ func (r *Reconciler) decideDNSTarget(dom *models.Domain) (*dnsTarget, error) {
 		return nil, err
 	}
 	if len(cands) == 1 {
-		return &dnsTarget{agent: &cands[0].Agent, cands: cands}, nil
+		return &dnsTarget{dom: dom, agent: &cands[0].Agent, cands: cands}, nil
 	}
 	st, err := r.db.GetDomainFailover(dom.ID)
 	if err != nil {
 		return nil, err
 	}
 	dec := failover.Decide(db.FailoverCandidates(cands), st, r.failoverPolicy(), r.clock().UTC())
-	return &dnsTarget{agent: &cands[dec.Active].Agent, cands: cands, dec: dec, failover: true}, nil
+	return &dnsTarget{dom: dom, agent: &cands[dec.Active].Agent, cands: cands, dec: dec, failover: true}, nil
 }
 
 // selectDNSTarget is decideDNSTarget that also stores the decision and
