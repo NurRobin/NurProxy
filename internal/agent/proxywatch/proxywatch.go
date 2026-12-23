@@ -27,7 +27,11 @@ const (
 	// DownReportInterval spaces the heartbeats sent because the proxy went
 	// away. A proxy that starts and dies again every few seconds would
 	// otherwise send two beats per cycle, and the orchestrator would audit and
-	// notify a stop and a start for each one.
+	// notify a stop and a start for each one. With the limit a crash loop
+	// still yields up to one stop/start pair per interval for as long as it
+	// lasts; limiting caddy_state notifications further is the orchestrator's
+	// job. The other side of the limit: a second outage within the interval
+	// whose restart succeeds in the same tick is not reported at all.
 	DownReportInterval = 60 * time.Second
 )
 
@@ -198,7 +202,10 @@ func (s *Supervisor) Tick(ctx context.Context) {
 		// Send the stop now. The restart below usually succeeds within this
 		// tick, and its own report would otherwise be the only one, so the
 		// orchestrator would never learn that the proxy was down. The kick
-		// does not wait for the beat, so the restart is not delayed.
+		// does not wait for the beat, so the restart is not delayed. That
+		// makes the report likely, not certain: the beat reads the health
+		// state when it runs, and if a beat is already in flight or the
+		// restart is very fast (dry-run), it can carry caddy_running=true.
 		if s.OnChange != nil && s.reportDown(now) {
 			s.OnChange()
 		}
