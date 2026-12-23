@@ -6,6 +6,10 @@ name: Integration
 #     PowerDNS and BIND in containers; test/clientip; the helper's managed
 #     basic-auth check against a real proxy worker).
 #   - e2e: test/e2e, the in-process orchestrator + agent flows.
+#   - compat: test/sandbox/compat_test.go (tags `sandbox compat`) builds the
+#     v0.7.0-rc.2 orchestrator and agent from their tag and runs them against
+#     this tree in both directions, including the database upgrade. It needs
+#     the tag, hence the full clone.
 #   - cfips: compares the built-in Cloudflare edge ranges with the lists
 #     Cloudflare publishes. Also runs weekly, because those lists change
 #     without any change in this repository. On pull requests the job only
@@ -94,6 +98,24 @@ jobs:
           cache: true
       - name: E2E tests
         run: go test -race -count=1 -timeout=15m -tags=e2e -v ./test/e2e/...
+
+  compat:
+    name: Compat (v0.7.0-rc.2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # The test builds the old release from its tag.
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          cache: true
+      - name: Compile
+        run: go vet -tags 'sandbox compat' ./test/sandbox/
+      - name: Old and new orchestrator/agent against each other
+        run: go test -count=1 -timeout=20m -tags 'sandbox compat' -run Compat -v ./test/sandbox/
 
   cfips:
     name: Cloudflare edge ranges
