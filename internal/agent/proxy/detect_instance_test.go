@@ -84,3 +84,93 @@ func TestDetectOwnConfigOnly(t *testing.T) {
 		t.Fatal("default instance no longer reads the host-wide config")
 	}
 }
+
+// The Apache side of AC-879.5: a named instance's certificate references come
+// only from its own dir (and the sites-enabled sibling of a sites-available
+// dir), never from the host's vhost dirs or main config.
+func TestDetectOwnConfigOnlyApache(t *testing.T) {
+	const foreign = `<VirtualHost *:443>
+  ServerName theirs.example.org
+  SSLCertificateFile /etc/letsencrypt/live/theirs/fullchain.pem
+  SSLCertificateKeyFile /etc/letsencrypt/live/theirs/privkey.pem
+</VirtualHost>`
+	ownVhost := func(dir string) string {
+		return "<VirtualHost *:443>\n  ServerName mine.example.com\n  SSLCertificateFile " + dir + "/mine.crt\n  SSLCertificateKeyFile " + dir + "/mine.key\n</VirtualHost>\n"
+	}
+	write := func(dir, name, content string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restore := stubFS(map[string]bool{"/etc/apache2": true}, map[string]bool{})
+	defer restore()
+	hostWide := false
+	gatherApacheConfig = func(string) string {
+		hostWide = true
+		return foreign
+	}
+	newDetector := func(dir string, ownOnly bool) *Detector {
+		return (&Detector{
+			lookPath: func(name string) (string, error) {
+				if name == "apache2ctl" {
+					return "/usr/sbin/apache2ctl", nil
+				}
+				return "", exec.ErrNotFound
+			},
+			run: func(context.Context, string, ...string) (string, error) {
+				return "Server version: Apache/2.4.58 (Ubuntu)\n", nil
+			},
+			listListeners: func(context.Context) ([]listener, error) { return nil, nil },
+		}).WithConfigDir(dir).WithCertScanner(certdiscover.Scanner{}, true).WithOwnConfigOnly(ownOnly)
+	}
+	refs := func(d *Detector) []certdiscover.Pair {
+		t.Helper()
+		s, ok := d.CertScanner()
+		if !ok {
+			t.Fatal("certificate discovery off")
+		}
+		return s.Refs
+	}
+	isForeign := func(r certdiscover.Pair) bool {
+		return filepath.Dir(filepath.Dir(r.CertPath)) == "/etc/letsencrypt/live"
+	}
+
+	own := filepath.Join(t.TempDir(), "nurproxy-dwl")
+	write(own, "nurproxy-mine.example.com.conf", ownVhost(own))
+	if _, err := newDetector(own, true).Detect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := refs(newDetector(own, true))
+	if hostWide {
+		t.Fatal("named instance read the host-wide Apache config")
+	}
+	if len(got) != 1 || got[0].CertPath != own+"/mine.crt" {
+		t.Fatalf("refs = %+v, want only the own vhost's certificate", got)
+	}
+
+	// An own sites-available dir: its vhosts and the enabled sibling count.
+	avail := filepath.Join(t.TempDir(), "apache2", "sites-available")
+	enabled := filepath.Join(filepath.Dir(avail), "sites-enabled")
+	write(avail, "placeholder.conf", "")
+	write(enabled, "nurproxy-mine.example.com.conf", ownVhost(enabled))
+	got = refs(newDetector(avail, true))
+	if hostWide {
+		t.Fatal("named instance with a sites-available dir read the host-wide Apache config")
+	}
+	if len(got) != 1 || got[0].CertPath != enabled+"/mine.crt" {
+		t.Fatalf("sites-available refs = %+v, want only the enabled own vhost", got)
+	}
+
+	// The default instance keeps reading the host-wide config.
+	foundForeign := false
+	for _, r := range refs(newDetector(own, false)) {
+		foundForeign = foundForeign || isForeign(r)
+	}
+	if !hostWide || !foundForeign {
+		t.Fatalf("default instance no longer reads the host-wide Apache config (read %v, foreign ref %v)", hostWide, foundForeign)
+	}
+}
