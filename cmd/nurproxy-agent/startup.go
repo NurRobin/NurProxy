@@ -540,8 +540,21 @@ func (a *agentRun) startProxy(ctx context.Context) {
 			req.DeclaredCaps = declaredCapsFromNames(cfg.ProxyCaps)
 		}
 		res := holder.Reconfigure(ctx, req, a.reconfigureDeps)
-		log.Printf("Existing mode honored at startup: %s", res.Message)
+		reportStartupReconfigure(hs, res)
 	}
+}
+
+// reportStartupReconfigure logs the startup switch into existing mode. A
+// refused switch leaves the Holder on the dormant bundled Caddy, which
+// manages nothing, so its message must outlast the SetError("") a later
+// route apply on that Caddy sends: it is kept until a reconfigure succeeds.
+func reportStartupReconfigure(hs *health.State, res proxy.ReconfigureResult) {
+	if !res.OK {
+		log.Printf("WARNING: existing mode could not be honored at startup: %s", res.Message)
+		hs.SetProxyRefusal(res.Message)
+		return
+	}
+	log.Printf("Existing mode honored at startup: %s", res.Message)
 }
 
 // wire builds the stream client, self-update, recovery, heartbeat, probes and

@@ -138,18 +138,22 @@ var AgentCapabilities = []string{"CAP_NET_BIND_SERVICE"}
 // Service describes a NurProxy service to install. The same descriptor is
 // consumed by every Manager; fields without meaning on a given OS are ignored.
 type Service struct {
-	Name        string            // unit base name, e.g. "nurproxy" -> nurproxy.service
-	Description string            // human-readable description
-	BinaryPath  string            // absolute path to the executable
-	Args        []string          // extra ExecStart arguments
-	User        string            // service user (e.g. "root")
-	Group       string            // optional primary service group (systemd)
-	DataDir     string            // data directory (made ReadWritePaths)
-	WritePaths  []string          // extra ReadWritePaths to punch through ProtectSystem=strict (e.g. proxy config/log/cache trees); prefix an entry with "-" to ignore it when absent
-	AfterUnits  []string          // additional systemd ordering dependencies
-	WantsUnits  []string          // additional weak systemd dependencies
-	EnvFile     string            // optional EnvironmentFile path (systemd)
-	Env         map[string]string // environment variables for the service
+	Name        string   // unit base name, e.g. "nurproxy" -> nurproxy.service
+	Description string   // human-readable description
+	BinaryPath  string   // absolute path to the executable
+	Args        []string // extra ExecStart arguments
+	User        string   // service user (e.g. "root")
+	Group       string   // optional primary service group (systemd)
+	// SupplementaryGroups are extra groups of the service process (systemd
+	// SupplementaryGroups=). Every group named here must exist on the host,
+	// or systemd refuses to start the unit.
+	SupplementaryGroups []string
+	DataDir             string            // data directory (made ReadWritePaths)
+	WritePaths          []string          // extra ReadWritePaths to punch through ProtectSystem=strict (e.g. proxy config/log/cache trees); prefix an entry with "-" to ignore it when absent
+	AfterUnits          []string          // additional systemd ordering dependencies
+	WantsUnits          []string          // additional weak systemd dependencies
+	EnvFile             string            // optional EnvironmentFile path (systemd)
+	Env                 map[string]string // environment variables for the service
 	// UnitEnvironment are Environment= assignments written into the systemd
 	// unit itself (not the EnvironmentFile), e.g. "NP_INSTANCE=%i" in a
 	// template unit. Other service managers ignore them.
@@ -206,6 +210,9 @@ func RenderUnit(s Service) string {
 	}
 	if s.Group != "" {
 		w("Group=%s\n", s.Group)
+	}
+	if len(s.SupplementaryGroups) > 0 {
+		w("SupplementaryGroups=%s\n", strings.Join(s.SupplementaryGroups, " "))
 	}
 	if s.EnvFile != "" {
 		w("EnvironmentFile=%s\n", s.EnvFile)

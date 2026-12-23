@@ -194,3 +194,47 @@ func TestDirLockRefusesSymlinkedLockFile(t *testing.T) {
 		t.Fatalf("symlinked lock file must refuse the switch: %+v", res)
 	}
 }
+
+// A lock dir the agent may not write (it lacks the group nurproxy-locks, or
+// its unit sandbox keeps the dir read-only) is treated like a missing one:
+// the switch goes ahead with a warning that names the group, never a refusal.
+func TestDirLockUnwritableLockDirOnlyWarns(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the lock dir's mode")
+	}
+	lockDir, dir := t.TempDir(), nginxLayoutTempDir(t)
+	if err := os.Chmod(lockDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(lockDir, 0o700) })
+	deps, hs := lockDeps(lockDir)
+	h := proxy.NewHolder(seedBackend{}, "built-in")
+
+	res := switchExisting(h, dir, deps)
+	if !res.OK || h.Mode() != "existing" {
+		t.Fatalf("unwritable lock dir should warn, not refuse: %+v (mode %s)", res, h.Mode())
+	}
+	if !strings.Contains(res.Message, "warning") || !strings.Contains(res.Message, "nurproxy-locks") {
+		t.Fatalf("message should warn and name the group nurproxy-locks: %q", res.Message)
+	}
+	if msg, _, _ := hs.snapshot(); strings.Contains(msg, "rejected") {
+		t.Fatalf("health = %q", msg)
+	}
+}
+
+// An existing lock file this agent may not open (another agent's user owns
+// it and the agent lacks the group) is not a refusal either.
+func TestDirLockUnreadableLockFileOnlyWarns(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the lock file's mode")
+	}
+	lockDir, root := t.TempDir(), nginxLayoutTempDir(t)
+	if err := os.WriteFile(lockFileFor(t, lockDir, filepath.Join(root, "sites-available")), nil, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	deps, _ := lockDeps(lockDir)
+	h := proxy.NewHolder(seedBackend{}, "built-in")
+	if res := switchExisting(h, root, deps); !res.OK || !strings.Contains(res.Message, "nurproxy-locks") {
+		t.Fatalf("unreadable lock file should warn, not refuse: %+v", res)
+	}
+}

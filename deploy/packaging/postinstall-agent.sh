@@ -159,9 +159,16 @@ if ! id -u nurproxy >/dev/null 2>&1; then
   nologin_shell=$(command -v nologin || printf '%s' /usr/sbin/nologin)
   useradd --system --gid nurproxy --home-dir /var/lib/nurproxy-agent/state --shell "$nologin_shell" nurproxy
 fi
-# The config dir lock dir needs the group; tmpfiles.d recreates it on boot.
+# The config dir lock dir has its own group, never nurproxy: an instance user
+# in nurproxy could reach the default agent's root helper and secrets. The
+# agent units add nurproxy-locks as a supplementary group, so it must exist
+# before any of them starts. tmpfiles.d recreates the dir on every boot.
+if ! getent group nurproxy-locks >/dev/null 2>&1; then
+  groupadd --system nurproxy-locks
+fi
 if command -v systemd-tmpfiles >/dev/null 2>&1; then
-  systemd-tmpfiles --create /usr/lib/tmpfiles.d/nurproxy-agent.conf
+  systemd-tmpfiles --create /usr/lib/tmpfiles.d/nurproxy-agent.conf ||
+    echo "warning: could not create /run/nurproxy-agent-locks; it is created on next boot" >&2
 fi
 
 legacy_dropin_backup=/var/backups/nurproxy-agent/legacy-dropins

@@ -7,6 +7,7 @@ Wants=network-online.target nurproxy-agent-helper@%i.socket
 Type=simple
 User=nurproxy-%i
 Group=nurproxy-%i
+SupplementaryGroups=nurproxy-locks
 EnvironmentFile=/etc/nurproxy-agent/instances/%i/agent.env
 Environment=NP_INSTANCE=%i
 ExecStart=/usr/bin/nurproxy-agent --instance %i --data-dir /var/lib/nurproxy-agent/instances/%i/state

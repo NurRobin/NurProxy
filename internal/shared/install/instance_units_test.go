@@ -56,6 +56,7 @@ func TestSystemdInstanceTemplatesUseInstancePaths(t *testing.T) {
 	expect(agent, paths.AgentUnit,
 		"User=nurproxy-"+name,
 		"Group=nurproxy-"+name,
+		"SupplementaryGroups="+AgentLockGroup,
 		"EnvironmentFile="+paths.EnvFile,
 		"Environment=NP_INSTANCE="+name,
 		"ExecStart=/usr/bin/nurproxy-agent --instance "+name+" --data-dir "+paths.DataDir,

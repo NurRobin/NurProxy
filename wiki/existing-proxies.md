@@ -192,12 +192,15 @@ orchestrator (for example a private one and a company one). Rules:
   directory: each would take the other's `nurproxy-*.conf` for its own and
   remove the ones its orchestrator does not know. The packages guard against
   this: an agent locks the directory it manages in `/run/nurproxy-agent-locks`
-  (created by tmpfiles.d as `root:nurproxy`, mode 3770), and a second agent
-  that asks for the same directory, also through a symlink or another name for
-  it, is refused with a health message. The lock is released when the agent
-  switches to built-in or to another directory, or stops. Every agent user
-  needs the group `nurproxy` for this. Without that directory (an `install.sh`
-  host) the agent only logs a warning.
+  (created by tmpfiles.d as `root:nurproxy-locks`, mode 3770), and a second
+  agent that asks for the same directory, also through a symlink or another
+  name for it, is refused with a health message. The lock is released when the
+  agent switches to built-in or to another directory, or stops. The group
+  `nurproxy-locks` owns only that directory; the packaged units add it with
+  `SupplementaryGroups=nurproxy-locks`. Never add an instance user to the
+  group `nurproxy` instead: that group opens the default agent's root helper
+  socket and its `agent.env`. Without the directory (an `install.sh` host), or
+  when the agent may not write it, the agent only logs a warning.
 - **Own data dir.** The data dir holds the agent's identity, token and
   `agent.yaml`. A named agent uses `/var/lib/nurproxy-agent/instances/<name>/state`
   unless `NP_DATA_DIR` (or `data_dir` in its `agent.yaml`) names another one.

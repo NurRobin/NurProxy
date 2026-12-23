@@ -440,9 +440,10 @@ type ReconfigureDeps struct {
 	// LockDir is where the agent takes an exclusive lock on the config dir it
 	// manages in existing mode, so two agents on one host can never manage the
 	// same dir (install.AgentLockDir in production, created by the packages'
-	// tmpfiles.d entry as root:nurproxy 3770, so only root and agent users
-	// can create or hold lock files there). Empty disables the
-	// lock; a LockDir missing on the host only logs a warning.
+	// tmpfiles.d entry as root:nurproxy-locks 3770, a group that owns nothing
+	// else and that the agent units add as a supplementary group). Empty
+	// disables the lock; a LockDir missing on the host, or one this agent may
+	// not write, only logs a warning.
 	LockDir string
 	// Detection is the startup proxy-detection result. When a reconfigure request
 	// carries no ConfigDir override and the detected proxy matches the requested
@@ -511,6 +512,23 @@ func extractRunner(be Proxy) permcheck.TestRunner {
 func (h *Holder) Reconfigure(ctx context.Context, req ReconfigureRequest, deps ReconfigureDeps) ReconfigureResult {
 	h.reconfMu.Lock()
 	defer h.reconfMu.Unlock()
+	res := h.reconfigure(ctx, req, deps)
+	// A switch that went through ends a refusal recorded at startup.
+	if res.OK {
+		if r, ok := deps.Health.(proxyRefusalSetter); ok {
+			r.SetProxyRefusal("")
+		}
+	}
+	return res
+}
+
+// proxyRefusalSetter is the optional part of the agent's health.State that
+// keeps a refused startup switch visible until a reconfigure succeeds.
+type proxyRefusalSetter interface {
+	SetProxyRefusal(msg string)
+}
+
+func (h *Holder) reconfigure(ctx context.Context, req ReconfigureRequest, deps ReconfigureDeps) ReconfigureResult {
 	// Reconfigure requests arrive over the network (an admin op applied via the
 	// CLI, the agent's local API) and their overrides are later executed —
 	// elevated via scoped sudo when the agent is unprivileged. Gate them against
@@ -627,7 +645,7 @@ func (h *Holder) reconfigureExisting(ctx context.Context, req ReconfigureRequest
 	if err != nil {
 		msg := fmt.Sprintf("reconfigure rejected: this %s %v — give each agent on this host its own NP_PROXY_CONFIG_DIR", req.Type, err)
 		if !errors.Is(err, errConfigDirLocked) {
-			msg = fmt.Sprintf("reconfigure rejected: cannot take the config dir lock: %v — the agent's user needs the group nurproxy and write access to %s", err, deps.LockDir)
+			msg = fmt.Sprintf("reconfigure rejected: cannot take the config dir lock: %v — only regular lock files created by NurProxy agents belong in %s", err, deps.LockDir)
 		}
 		log.Printf("WARNING: %s", msg)
 		if deps.Health != nil {
