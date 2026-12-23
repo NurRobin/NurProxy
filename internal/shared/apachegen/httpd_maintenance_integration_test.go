@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // maintenanceHTML carries config syntax like errorPageHTML, so a byte-exact
@@ -33,8 +34,12 @@ Listen 8090
 Listen 127.0.0.1:8081
 LoadModule mpm_event_module modules/mod_mpm_event.so
 LoadModule unixd_module modules/mod_unixd.so
+LoadModule authn_core_module modules/mod_authn_core.so
+LoadModule authn_file_module modules/mod_authn_file.so
 LoadModule authz_core_module modules/mod_authz_core.so
 LoadModule authz_host_module modules/mod_authz_host.so
+LoadModule authz_user_module modules/mod_authz_user.so
+LoadModule auth_basic_module modules/mod_auth_basic.so
 LoadModule alias_module modules/mod_alias.so
 LoadModule headers_module modules/mod_headers.so
 LoadModule rewrite_module modules/mod_rewrite.so
@@ -88,6 +93,12 @@ func TestIntegration_httpdServesMaintenance(t *testing.T) {
 	pagePath := filepath.Join(dir, proxymodel.ErrorPageFileName(digest))
 	writeFile(t, pagePath, maintenanceHTML)
 	const retryAfter = "Thu, 24 Dec 2026 06:00:00 GMT"
+	authFile := filepath.Join(dir, "auth.htpasswd")
+	hash, err := bcrypt.GenerateFromPassword([]byte("s3cret"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, authFile, "alice:"+string(hash)+"\n")
 
 	var vhosts strings.Builder
 	for _, tc := range []struct {
@@ -110,6 +121,12 @@ func TestIntegration_httpdServesMaintenance(t *testing.T) {
 			r.PathRoutes = []proxymodel.PathRoute{{Match: proxymodel.PathMatchPrefix, Path: "/api", StripPrefix: true, Upstream: proxymodel.Upstream{Addr: "127.0.0.1", Port: 8081}}}
 		}},
 		{host: "nopage.example.com"},
+		// The maintenance 503 fires before the auth checks; the page must
+		// still come without credentials, not httpd's own 503 about a 401.
+		{host: "auth.example.com", page: true, route: func(r *proxymodel.Route) {
+			r.BasicAuth = &proxymodel.BasicAuth{Username: "alice", PasswordHash: "$2a$10$x"}
+			r.Maintenance.Allow = []string{"203.0.113.7"}
+		}},
 	} {
 		route := proxymodel.Route{
 			Host:            tc.host,
@@ -125,6 +142,9 @@ func TestIntegration_httpdServesMaintenance(t *testing.T) {
 		in := Input{Route: route, ErrorPagePath: filepath.Join(dir, "does-not-exist.html")}
 		if tc.page {
 			in.MaintenancePagePath = pagePath
+		}
+		if route.BasicAuth != nil {
+			in.AuthFile = authFile
 		}
 		res, err := Render(in)
 		if err != nil {
@@ -181,6 +201,11 @@ func TestIntegration_httpdServesMaintenance(t *testing.T) {
 		{name: "stripped default gets the page", method: "GET", host: "paths.example.com", target: "/app/x", client: "198.51.100.1", status: 503, body: maintenanceHTML, page: true},
 		{name: "websocket upgrade gets the page", method: "GET", host: "paths.example.com", target: "/app/x", client: "198.51.100.1",
 			header: map[string]string{"Upgrade": "websocket", "Connection": "Upgrade"}, status: 503, body: maintenanceHTML, page: true},
+		{name: "basic auth visitor gets the page without credentials", method: "GET", host: "auth.example.com", target: "/", client: "198.51.100.1", status: 503, body: maintenanceHTML, page: true},
+		{name: "basic auth page URL stays unreachable", method: "GET", host: "auth.example.com", target: proxymodel.ErrorPageURI, client: "198.51.100.1", status: 404},
+		{name: "basic auth still guards the allowed client", method: "GET", host: "auth.example.com", target: "/", client: "203.0.113.7", status: 401},
+		{name: "basic auth allowed client with credentials reaches the upstream", method: "GET", host: "auth.example.com", target: "/", client: "203.0.113.7",
+			header: map[string]string{"Authorization": "Basic YWxpY2U6czNjcmV0"}, status: 410, body: "backend"},
 		{name: "without a page file still 503", method: "GET", host: "nopage.example.com", target: "/", client: "198.51.100.1", status: 503},
 	}
 	for _, tt := range tests {

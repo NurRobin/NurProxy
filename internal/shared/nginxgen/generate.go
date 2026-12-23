@@ -315,9 +315,20 @@ func Render(in Input) (Result, error) {
 		}
 	}
 
-	// Rate limit (limit_req referencing the http-context zone above).
+	// Rate limit (limit_req referencing the http-context zone above). A route
+	// in maintenance carries it in the proxying locations instead: the
+	// maintenance 503 fires in the rewrite phase, before limit_req, so a
+	// server-level limit_req would first run on error_page's redirect to the
+	// page location and answer a busy client with nginx's own 503 page.
+	limitReq := ""
 	if route.RateLimit.RequestsPerSecond > 0 {
-		fmt.Fprintf(&b, "\n    limit_req zone=%s burst=%d nodelay;\n", zoneName, rateBurst(route.RateLimit.RequestsPerSecond))
+		limitReq = fmt.Sprintf("limit_req zone=%s burst=%d nodelay;", zoneName, rateBurst(route.RateLimit.RequestsPerSecond))
+		if maintenanceVar == "" {
+			fmt.Fprintf(&b, "\n    %s\n", limitReq)
+		}
+	}
+	if maintenanceVar == "" {
+		limitReq = ""
 	}
 
 	// Response headers are set with add_header at server scope so they apply to
@@ -352,7 +363,7 @@ func Render(in Input) (Result, error) {
 		if p.StripPrefix {
 			rewrites = append(rewrites, stripRewrite(p.Path))
 		}
-		loc := locationProxy{upstream: p.Upstream, scheme: p.EffectiveScheme(), websocket: p.WebSocket, rewrites: rewrites, maintenance: maintenanceVar}
+		loc := locationProxy{upstream: p.Upstream, scheme: p.EffectiveScheme(), websocket: p.WebSocket, rewrites: rewrites, maintenance: maintenanceVar, limitReq: limitReq}
 		if p.Match == proxymodel.PathMatchExact {
 			writeLocation(&b, "= "+p.Path, loc, route)
 			continue
@@ -377,7 +388,7 @@ func Render(in Input) (Result, error) {
 	if route.Path.Rewrite != "" {
 		rewrites = append(rewrites, fmt.Sprintf("rewrite ^.*$ %s break;", route.Path.Rewrite))
 	}
-	writeLocation(&b, "/", locationProxy{upstream: route.Upstream, scheme: route.EffectiveScheme(), websocket: route.WebSocket, rewrites: rewrites, maintenance: maintenanceVar}, route)
+	writeLocation(&b, "/", locationProxy{upstream: route.Upstream, scheme: route.EffectiveScheme(), websocket: route.WebSocket, rewrites: rewrites, maintenance: maintenanceVar, limitReq: limitReq}, route)
 	b.WriteString("}\n")
 
 	return Result{
@@ -397,6 +408,9 @@ type locationProxy struct {
 	// maintenance is the geo variable that sends a request to the
 	// maintenance 503, or "" when the route is not in maintenance.
 	maintenance string
+	// limitReq is the route's limit_req line when it belongs in the location
+	// rather than the server (a route in maintenance), else "".
+	limitReq string
 }
 
 // writeLocation renders one proxying `location <match> {}` block. Request
@@ -416,6 +430,9 @@ func writeLocation(b *strings.Builder, match string, loc locationProxy, route pr
 	}
 	for _, rw := range loc.rewrites {
 		fmt.Fprintf(b, "        %s\n", rw)
+	}
+	if loc.limitReq != "" {
+		fmt.Fprintf(b, "        %s\n", loc.limitReq)
 	}
 
 	scheme := "http"
@@ -471,6 +488,14 @@ func writeErrorPage(b *strings.Builder, route proxymodel.Route, pagePath string)
 	fmt.Fprintf(b, "\n    location = %s {\n", proxymodel.ErrorPageURI)
 	b.WriteString("        internal;\n")
 	fmt.Fprintf(b, "        alias %s;\n", pagePath)
+	// The maintenance 503 fires before the access phase, and the redirect to
+	// this location runs that phase again; with the server's basic auth it
+	// would answer 401 instead of the page. The location is internal, so only
+	// that redirect reaches it, and the maintenance geo already left out the
+	// clients the IP rules refuse.
+	if route.Maintenance != nil && route.BasicAuth != nil {
+		b.WriteString("        auth_basic off;\n")
+	}
 	b.WriteString("        add_header Cache-Control \"no-store\" always;\n")
 	if m := route.Maintenance; m != nil && m.RetryAfter != "" {
 		fmt.Fprintf(b, "        add_header Retry-After %s always;\n", quoteHeaderValue(m.RetryAfter))

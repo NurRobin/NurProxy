@@ -271,11 +271,9 @@ var proxiedServerOnly = map[string]argRule{
 	// which address nginx attributes the request to.
 	"set_real_ip_from": func(a []token, _ policyScope) bool { return plainMatch(a, cidrRe) && ipOrCIDR(a[0].value) },
 	"real_ip_header":   func(a []token, _ policyScope) bool { return plainMatch(a, headerNameRe) },
-	"limit_req": func(a []token, p policyScope) bool {
-		return p.zone != "" && len(a) == 3 && plainOneOf(a[:1], "zone="+p.zone) && plainMatch(a[1:2], burstRe) && plainOneOf(a[2:], "nodelay")
-	},
-	"error_log":     errorLogRule,
-	"server_tokens": onOff,
+	"limit_req":        limitReqRule,
+	"error_log":        errorLogRule,
+	"server_tokens":    onOff,
 	// The custom error page needs the file the helper writes, so like basic
 	// auth a raw config cannot carry it.
 	"error_page": func(a []token, p policyScope) bool {
@@ -291,11 +289,20 @@ var proxiedServerOnly = map[string]argRule{
 	},
 }
 
+// limitReqRule admits the limit_req nginxgen renders, referencing the zone the
+// rendered config declares.
+func limitReqRule(a []token, p policyScope) bool {
+	return p.zone != "" && len(a) == 3 && plainOneOf(a[:1], "zone="+p.zone) && plainMatch(a[1:2], burstRe) && plainOneOf(a[2:], "nodelay")
+}
+
 // locationOnly are the directives allowed in `location / {}` but not directly
 // in the server block.
 var locationOnly = map[string]argRule{
 	"proxy_pass": func(a []token, _ policyScope) bool { return managedProxyPass(a) },
 	"rewrite":    func(a []token, _ policyScope) bool { return managedRewrite(a) },
+	// A route in maintenance carries its rate limit in the proxying
+	// locations, so it does not run on the redirect to the maintenance page.
+	"limit_req": func(a []token, p policyScope) bool { return p.maintenance() && limitReqRule(a, p) },
 }
 
 // proxiedServerDirectives are the only directives allowed directly in the
@@ -548,6 +555,9 @@ var errorPageLocationDirectives = map[string]argRule{
 		return p.pagePath() != "" && plainExact(a, p.pagePath())
 	},
 	"add_header": tuningDirectives["add_header"],
+	// A route in maintenance exempts the page from basic auth: the 503 fires
+	// before the access phase and the redirect here would otherwise answer 401.
+	"auth_basic": func(a []token, p policyScope) bool { return p.maintenance() && plainExact(a, "off") },
 }
 
 // validateErrorPageLocation checks the internal location nginxgen renders

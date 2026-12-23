@@ -62,6 +62,9 @@ func TestIntegration_nginxServesMaintenance(t *testing.T) {
 		t.Fatal(err)
 	}
 	pagePath := "/conf/" + proxymodel.ErrorPageFileName(digest)
+	if err := os.WriteFile(filepath.Join(dir, "auth.htpasswd"), []byte("alice:{PLAIN}s3cret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	const retryAfter = "Thu, 24 Dec 2026 06:00:00 GMT"
 
 	var conf strings.Builder
@@ -86,6 +89,17 @@ func TestIntegration_nginxServesMaintenance(t *testing.T) {
 			r.PathRoutes = []proxymodel.PathRoute{{Match: proxymodel.PathMatchPrefix, Path: "/api", StripPrefix: true, Upstream: proxymodel.Upstream{Addr: "127.0.0.1", Port: 8081}}}
 		}},
 		{host: "nopage.example.com"},
+		// The maintenance 503 fires before the access phase; the page must
+		// still come without credentials, not as a 401.
+		{host: "auth.example.com", page: true, route: func(r *proxymodel.Route) {
+			r.BasicAuth = &proxymodel.BasicAuth{Username: "alice", PasswordHash: "$2a$10$x"}
+			r.Maintenance.Allow = []string{"203.0.113.7"}
+		}},
+		// The maintenance 503 fires before limit_req; a busy client must
+		// keep getting the page, not nginx's own 503.
+		{host: "limited.example.com", page: true, route: func(r *proxymodel.Route) {
+			r.RateLimit = proxymodel.RateLimit{RequestsPerSecond: 1}
+		}},
 	} {
 		route := proxymodel.Route{
 			Host:            tc.host,
@@ -101,6 +115,9 @@ func TestIntegration_nginxServesMaintenance(t *testing.T) {
 		in := Input{Route: route, ErrorPagePath: "/conf/does-not-exist.html"}
 		if tc.page {
 			in.MaintenancePagePath = pagePath
+		}
+		if route.BasicAuth != nil {
+			in.AuthFile = "/conf/auth.htpasswd"
 		}
 		res, err := Render(in)
 		if err != nil {
@@ -158,6 +175,10 @@ func TestIntegration_nginxServesMaintenance(t *testing.T) {
 		{name: "allowed inside the IP allowlist reaches the upstream", method: "GET", host: "allowonly.example.com", target: "/", client: "198.51.100.7", status: 200, body: "backend"},
 		{name: "path route gets the page", method: "GET", host: "paths.example.com", target: "/api/x", client: "198.51.100.1", status: 503, body: maintenanceHTML, page: true},
 		{name: "stripped default gets the page", method: "GET", host: "paths.example.com", target: "/app/x", client: "198.51.100.1", status: 503, body: maintenanceHTML, page: true},
+		{name: "basic auth visitor gets the page without credentials", method: "GET", host: "auth.example.com", target: "/", client: "198.51.100.1", status: 503, body: maintenanceHTML, page: true},
+		{name: "basic auth still guards the allowed client", method: "GET", host: "auth.example.com", target: "/", client: "203.0.113.7", status: 401},
+		{name: "basic auth allowed client with credentials reaches the upstream", method: "GET", host: "auth.example.com", target: "/", client: "203.0.113.7",
+			header: map[string]string{"Authorization": "Basic YWxpY2U6czNjcmV0"}, status: 200, body: "backend"},
 		{name: "without a page file still 503", method: "GET", host: "nopage.example.com", target: "/", client: "198.51.100.1", status: 503},
 	}
 	for _, tt := range tests {
@@ -177,6 +198,17 @@ func TestIntegration_nginxServesMaintenance(t *testing.T) {
 			}
 		})
 	}
+
+	// More requests than rate (1/s) plus burst (1) from one client: every
+	// one still gets the page with its headers.
+	t.Run("rate limit does not take the page away", func(t *testing.T) {
+		for i := range 6 {
+			status, header, body := send("GET", "limited.example.com", "/", "198.51.100.9", nil)
+			if status != 503 || body != maintenanceHTML || header.Get("Retry-After") != retryAfter || header.Get("Cache-Control") != "no-store" {
+				t.Fatalf("request %d = %d %q %v, want 503 with the maintenance page, Retry-After and no-store", i+1, status, body, header)
+			}
+		}
+	})
 }
 
 // maintenanceClient waits until the hop at addr answers and returns a

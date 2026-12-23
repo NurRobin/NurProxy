@@ -229,8 +229,17 @@ func validateVirtualHost(vhost section, policy ManagedPolicy) (bool, error) {
 	if count["proxypass"] == 0 && count["rewriterule"] == 0 {
 		return false, refuse(vhost.line, "<VirtualHost>", "the proxied vhost needs a ProxyPass or RewriteRule [P]")
 	}
-	locations, directories, remoteIP := 0, 0, 0
+	locations, directories, remoteIP, pageAuth := 0, 0, 0, 0
 	for _, s := range vhost.sections {
+		if maintenancePageLocation(s, policy) {
+			if pageAuth++; pageAuth > 1 {
+				return false, refuse(s.line, "<"+s.name+">", "only one <Location %s> is allowed", proxymodel.ErrorPageURI)
+			}
+			if err := validateMaintenancePageLocation(s); err != nil {
+				return false, err
+			}
+			continue
+		}
 		if asciiEqualFold(s.name, "IfModule") {
 			if remoteIP++; remoteIP > 1 {
 				return false, refuse(s.line, "<"+s.name+">", "only one <IfModule remoteip_module> is allowed")

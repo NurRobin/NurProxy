@@ -38,6 +38,10 @@
     RewriteEngine On
     RewriteCond %{ENV:REDIRECT_STATUS} ^$
     RewriteRule ^/+__nurproxy_error\.html(/|$) - [R=404]
+    <Location /__nurproxy_error.html>
+        AuthType None
+        Require all granted
+    </Location>
     RewriteCond %{REQUEST_URI} !=/__nurproxy_error.html
     RewriteCond expr "! -R '10.6.6.6/32'"
     RewriteCond expr "-R '10.0.0.0/8'"

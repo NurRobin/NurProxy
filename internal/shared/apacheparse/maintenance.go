@@ -3,6 +3,7 @@ package apacheparse
 import (
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
@@ -42,4 +43,43 @@ func maintenanceRule(a []word) bool {
 func retryAfterDate(v string) bool {
 	t, err := time.Parse(proxymodel.RetryAfterLayout, v)
 	return err == nil && proxymodel.RetryAfterValue(t) == v
+}
+
+// maintenancePageLocation reports whether a vhost section is the
+// `<Location <ErrorPageURI>>` apachegen renders for a route in maintenance
+// with basic auth, which exempts the maintenance page from the auth of
+// <Location />. Without maintenance that header stays refused.
+func maintenancePageLocation(s section, p ManagedPolicy) bool {
+	return p.MaintenancePagePath != "" && p.AuthPath != "" && asciiEqualFold(s.name, "Location") &&
+		len(s.args) == 1 && plainExact(s.args, proxymodel.ErrorPageURI)
+}
+
+// validateMaintenancePageLocation checks that the maintenance page's
+// <Location> holds exactly `AuthType None` and `Require all granted`.
+func validateMaintenancePageLocation(s section) error {
+	name := "<" + s.name + ">"
+	if len(s.sections) != 0 {
+		return refuse(s.sections[0].line, "<"+s.sections[0].name+">", "not allowed in <Location %s>", proxymodel.ErrorPageURI)
+	}
+	authType, require := 0, 0
+	for _, d := range s.directives {
+		switch strings.ToLower(d.name) {
+		case "authtype":
+			if !plainFold(d.args, "none") {
+				return refuse(d.line, d.name, "only AuthType None is allowed in <Location %s>", proxymodel.ErrorPageURI)
+			}
+			authType++
+		case "require":
+			if len(d.args) != 2 || !plainFold(d.args[:1], "all") || !plainFold(d.args[1:], "granted") {
+				return refuse(d.line, d.name, "only Require all granted is allowed in <Location %s>", proxymodel.ErrorPageURI)
+			}
+			require++
+		default:
+			return refuse(d.line, d.name, "not allowed in <Location %s>", proxymodel.ErrorPageURI)
+		}
+	}
+	if authType != 1 || require != 1 {
+		return refuse(s.line, name, "needs exactly AuthType None and Require all granted")
+	}
+	return nil
 }

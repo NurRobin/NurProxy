@@ -161,3 +161,75 @@ func TestMaintenancePolicyRefusesOtherForms(t *testing.T) {
 		}
 	})
 }
+
+// TestMaintenancePolicyPageExemptions admits `auth_basic off` in the page
+// location and limit_req in the proxying locations only for a route in
+// maintenance, and only in the forms nginxgen renders.
+func TestMaintenancePolicyPageExemptions(t *testing.T) {
+	route := proxymodel.Route{Host: policyTestHost, Upstream: proxymodel.Upstream{Addr: "10.0.0.4", Port: 8080},
+		Maintenance: policyTestMaintenance(), PathRoutes: policyTestPathRoutes()[:1],
+		BasicAuth: &proxymodel.BasicAuth{Username: "admin", PasswordHash: "$2y$10$abc"}, RateLimit: proxymodel.RateLimit{RequestsPerSecond: 3}}
+	sample := policyTestMaintenanceRendered(t, route, "")
+	if err := ValidateRendered(sample, policyTestMaintenancePolicy); err != nil {
+		t.Fatalf("rendered sample refused: %v\n%s", err, sample)
+	}
+	const pageAuth = "        internal;\n        alias " + policyTestMaintenancePage + ";\n        auth_basic off;\n"
+	const limit = "        limit_req zone=nurproxy_app_example_test burst=3 nodelay;\n"
+	for _, want := range []string{pageAuth, limit} {
+		if !strings.Contains(sample, want) {
+			t.Fatalf("sample lacks %q:\n%s", want, sample)
+		}
+	}
+	if strings.Contains(sample, "\n    limit_req ") {
+		t.Fatalf("route in maintenance kept a server-level limit_req:\n%s", sample)
+	}
+	replace := func(old, new string) string {
+		if !strings.Contains(sample, old) {
+			t.Fatalf("sample lacks %q", old)
+		}
+		return strings.Replace(sample, old, new, 1)
+	}
+	refused := map[string]string{
+		"auth_basic with a realm in the page location": replace("auth_basic off;", `auth_basic "x";`),
+		"auth_basic off in a proxying location":        replace(limit, limit+"        auth_basic off;\n"),
+		"auth_basic off twice":                         replace("auth_basic off;\n", "auth_basic off;\n        auth_basic off;\n"),
+		"limit_req of another zone":                    replace("zone=nurproxy_app_example_test burst", "zone=other burst"),
+		"limit_req in the page location":               replace("auth_basic off;\n", "auth_basic off;\n"+limit),
+	}
+	for name, content := range refused {
+		t.Run(name, func(t *testing.T) {
+			if err := ValidateRendered(content, policyTestMaintenancePolicy); err == nil {
+				t.Fatalf("rendered config admitted:\n%s", content)
+			}
+		})
+	}
+
+	// Outside maintenance both forms stay refused.
+	plain := route
+	plain.Maintenance = nil
+	plain.ErrorPage = policyTestErrorPage
+	res, err := nginxgen.Render(nginxgen.Input{Route: plain, CertPath: policyTestCert, KeyPath: policyTestKey, AuthFile: policyTestAuth, ErrorPagePath: policyTestPage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	normal := strings.TrimSuffix(res.HTTPPreamble, "\n") + "\n\n" + res.Server
+	if err := ValidateRendered(normal, policyTestPolicy); err != nil {
+		t.Fatalf("rendered error page config refused: %v\n%s", err, normal)
+	}
+	if strings.Contains(normal, "auth_basic off") {
+		t.Fatalf("route outside maintenance exempts the error page from auth:\n%s", normal)
+	}
+	for name, content := range map[string]string{
+		"auth_basic off without maintenance":     strings.Replace(normal, "        internal;\n", "        internal;\n        auth_basic off;\n", 1),
+		"location limit_req without maintenance": strings.Replace(normal, "    location / {\n", "    location / {\n"+limit, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if content == normal {
+				t.Fatal("mutation did not apply")
+			}
+			if err := ValidateRendered(content, policyTestPolicy); err == nil {
+				t.Fatalf("rendered config admitted:\n%s", content)
+			}
+		})
+	}
+}

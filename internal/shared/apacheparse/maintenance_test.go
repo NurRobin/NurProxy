@@ -130,3 +130,69 @@ func TestValidateManagedRefusesOtherMaintenance(t *testing.T) {
 		}
 	})
 }
+
+// TestMaintenancePageAuthLocation admits the <Location> that exempts the
+// maintenance page from basic auth only for a route in maintenance with an
+// htpasswd file, and only as apachegen renders it.
+func TestMaintenancePageAuthLocation(t *testing.T) {
+	route := errorPageRoutes()["plain"]
+	route.BasicAuth = &proxymodel.BasicAuth{Username: "u", PasswordHash: "$2a$10$x"}
+	route.Maintenance = &proxymodel.Maintenance{PageDigest: proxymodel.ErrorPageDigest("<p>maintenance</p>")}
+	vhost := renderMaintenanceVHost(t, route)
+	const block = "    <Location " + proxymodel.ErrorPageURI + ">\n        AuthType None\n        Require all granted\n    </Location>\n"
+	if !strings.Contains(vhost, block) {
+		t.Fatalf("vhost lacks the page auth exemption:\n%s", vhost)
+	}
+	if err := ValidateManaged(vhost, testMaintenancePolicy); err != nil {
+		t.Fatalf("sample refused: %v\n%s", err, vhost)
+	}
+	replace := func(old, new string) string {
+		t.Helper()
+		if !strings.Contains(vhost, old) {
+			t.Fatalf("vhost lacks %q:\n%s", old, vhost)
+		}
+		return strings.Replace(vhost, old, new, 1)
+	}
+	noAuth := testMaintenancePolicy
+	noAuth.AuthPath = ""
+	errorPageOnly := testPolicy
+	errorPageOnly.ErrorPagePath = testMaintenancePage
+	cases := []struct {
+		name    string
+		content string
+		policy  ManagedPolicy
+	}{
+		{name: "policy without maintenance", content: vhost, policy: errorPageOnly},
+		{name: "policy without basic auth", content: vhost, policy: noAuth},
+		{name: "another path", content: replace("<Location "+proxymodel.ErrorPageURI+">", "<Location /admin>")},
+		{name: "two exemptions", content: replace(block, block+block)},
+		{name: "basic auth type", content: replace("        AuthType None\n", "        AuthType Basic\n")},
+		{name: "other require", content: replace("        Require all granted\n", "        Require ip 10.0.0.0/8\n")},
+		{name: "missing require", content: replace("        Require all granted\n", "")},
+		{name: "require twice", content: replace("        Require all granted\n", "        Require all granted\n        Require all granted\n")},
+		{name: "extra directive", content: replace("        Require all granted\n", "        Require all granted\n        Header always set X-A b\n")},
+		{name: "nested section", content: replace("        Require all granted\n", "        Require all granted\n        <RequireAll>\n            Require all granted\n        </RequireAll>\n")},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			p := tt.policy
+			if p.Host == "" {
+				p = testMaintenancePolicy
+			}
+			if err := ValidateManaged(tt.content, p); err == nil {
+				t.Fatalf("vhost admitted:\n%s", tt.content)
+			}
+		})
+	}
+
+	// Outside maintenance the error page keeps the route's auth.
+	plain := route
+	plain.Maintenance = nil
+	res, err := apachegen.Render(apachegen.Input{Route: plain, CertPath: testCert, KeyPath: testKey, AuthFile: testAuth, ErrorPagePath: testPage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(res.VHost, "AuthType None") {
+		t.Fatalf("route outside maintenance exempts the error page from auth:\n%s", res.VHost)
+	}
+}

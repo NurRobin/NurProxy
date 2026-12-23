@@ -245,6 +245,9 @@ func Render(in Input) (Result, error) {
 	}
 	if errorPagePath != "" {
 		writeErrorPage(&b, errorPagePath, retryAfter)
+		if route.Maintenance != nil && authFile != "" {
+			writeMaintenancePageAuth(&b)
+		}
 	}
 	if route.Maintenance != nil {
 		writeMaintenance(&b, route, errorPagePath != "")
@@ -501,6 +504,21 @@ func writeErrorPage(b *strings.Builder, pagePath, retryAfter string) {
 	b.WriteString("    RewriteEngine On\n")
 	b.WriteString("    RewriteCond %{ENV:REDIRECT_STATUS} ^$\n")
 	fmt.Fprintf(b, "    RewriteRule %s - [R=404]\n", proxymodel.ErrorPageApacheDirectPattern)
+}
+
+// writeMaintenancePageAuth exempts the maintenance page from the route's basic
+// auth. The maintenance rule answers 503 at translate_name, before the auth
+// checks, and the ErrorDocument redirect to the page runs them again: the
+// <Location /> rules merge after <Directory>/<Files> and would replace their
+// grant, so httpd would answer with its own 503 page and a note about a 401.
+// A later <Location> overrides <Location /> for the page alone. Only the
+// ErrorDocument redirect reaches the page (a direct request gets 404), and the
+// maintenance rule already left out the clients the IP rules refuse.
+func writeMaintenancePageAuth(b *strings.Builder) {
+	fmt.Fprintf(b, "    <Location %s>\n", proxymodel.ErrorPageURI)
+	b.WriteString("        AuthType None\n")
+	b.WriteString("        Require all granted\n")
+	b.WriteString("    </Location>\n")
 }
 
 // writeAccessControl renders the <Location /> block holding the route's

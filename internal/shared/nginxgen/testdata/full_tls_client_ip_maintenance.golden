@@ -58,8 +58,6 @@ server {
     auth_basic "Restricted: app.example.com";
     auth_basic_user_file /etc/nginx/nurproxy-auth/app.example.com.htpasswd;
 
-    limit_req zone=nurproxy_app_example_com burst=5 nodelay;
-
     add_header X-Frame-Options DENY always;
 
     error_page 502 503 504 /__nurproxy_error.html;
@@ -67,6 +65,7 @@ server {
     location = /__nurproxy_error.html {
         internal;
         alias /etc/nginx/nurproxy-errorpages/errorpage-maintenance.html;
+        auth_basic off;
         add_header Cache-Control "no-store" always;
         add_header Retry-After "Thu, 24 Dec 2026 06:00:00 GMT" always;
         add_header X-Frame-Options DENY always;
@@ -77,6 +76,7 @@ server {
             return 503;
         }
         rewrite ^/api/?(.*)$ /$1 break;
+        limit_req zone=nurproxy_app_example_com burst=5 nodelay;
         proxy_pass http://10.0.0.4:8080;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
