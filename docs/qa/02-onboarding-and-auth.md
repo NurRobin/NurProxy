@@ -19,7 +19,7 @@
 ## Features covered
 - [ ] Setup wizard flow: provider test → zone batch-create → ACME contact email → agent adopt → done (`SetupWizard.tsx`).
 - [ ] `GET /api/v1/auth/status` — setup-required / authenticated reporting.
-- [ ] `POST /api/v1/auth/setup` — first-run admin password (min length, single-use / 409 once configured).
+- [ ] `POST /api/v1/auth/setup` — first-run admin password (setup token required, min length, single-use / 409 once configured).
 - [ ] `POST /api/v1/auth/login` — password login, sets session cookie, per-IP lockout.
 - [ ] `POST /api/v1/auth/logout` — clears session cookie.
 - [ ] `POST /api/v1/auth/change-password` — current+new password, min length, session revocation effect.
@@ -72,22 +72,28 @@
 - **Pitfalls:** `authenticated` only ever reflects the **session cookie** — passing a Bearer API key to `auth/status` will still report `authenticated:false` (the endpoint deliberately only checks the cookie).
 
 ### `POST /api/v1/auth/setup` (first-run admin password)
-- **Must:** sets `admin_password_hash` (bcrypt, cost 12 — `password.go:5,9`) **only** when none exists; if one exists returns **409** `admin password already configured` (`auth.go:43-47`). Body `{"password": "..."}`; empty → 400 `password is required`; `< 8` chars → 400 `password must be at least 8 characters` (`auth.go:56-63`). On success it sets a session cookie (`auth.go:77`) and writes an audit entry with `source=ui`, `action=setup` (`auth.go:80-89`). Returns `{"message":"setup complete"}`.
+- **Must:** sets `admin_password_hash` (bcrypt, cost 12 — `password.go:5,9`) **only** when none exists; if one exists returns **409** `admin password already configured` (`auth.go:95-99`). Body `{"password": "...", "setup_token": "..."}`. Every setup request needs the one-time **setup token**, also from `localhost`: the orchestrator prints it once in its log and writes it to `<data-dir>/setup-token` (mode 0600) at start, keeps it across restarts until setup is done, then deletes the file. The token is checked **before** the password (`auth.go:115-137`): no active token → 403 `code=setup_token_unavailable`; token missing → 403 `code=setup_token_required`; wrong token → 403 `code=setup_token_invalid`. Only with a valid token: empty password → 400 `password is required`; `< 8` chars → 400 `password must be at least 8 characters` (`auth.go:138-145`). On success it consumes the token, sets a session cookie and writes an audit entry with `source=ui`, `action=setup` (`auth.go:163-179`). Returns `{"message":"setup complete"}`. `GET /api/v1/auth/status` reports `setup_token_required:true` while setup is open.
 - **Access:**
-  - Dashboard: Login page "create password" mode (when `setup_required`), needs matching confirm field ≥8 (`Login.tsx:27-33`).
-  - REST: `POST /api/v1/auth/setup` body `{"password":"..."}`.
-  - CLI: `nurproxy auth setup --password <pw>` (or `NP_API_PASSWORD`); bypasses auth (`cli_commands.go:488-500`).
+  - Dashboard: Login page "create password" mode (when `setup_required`), asks for the setup token and a matching confirm field ≥8 (`Login.tsx`).
+  - REST: `POST /api/v1/auth/setup` body `{"password":"...","setup_token":"..."}`.
+  - CLI: `nurproxy auth setup --password <pw>` (or `NP_API_PASSWORD`); bypasses auth (`cli_commands.go:1482-1503`). The token comes from `--setup-token`, then `NP_SETUP_TOKEN`, then `<data-dir>/setup-token` (`--data-dir`, `NP_DATA_DIR`, `./data`), so on the orchestrator host the command needs no token flag (`cli_commands.go:1484-1497`).
 - **Steps:**
   ```bash
-  curl -si -X POST $NP_API_URL/api/v1/auth/setup -H 'Content-Type: application/json' -d '{"password":"short"}'   # 400, min length
-  curl -si -X POST $NP_API_URL/api/v1/auth/setup -H 'Content-Type: application/json' -d '{"password":"hunter2!"}' # 200 + Set-Cookie
-  curl -si -X POST $NP_API_URL/api/v1/auth/setup -H 'Content-Type: application/json' -d '{"password":"hunter2!"}' # 409 second time
-  # via CLI on a fresh instance:
-  ./nurproxy auth setup --password 'hunter2!' -url $NP_API_URL
+  TOKEN=$(cat "$NP_DATA_DIR/setup-token")   # or copy it from the orchestrator log ("setup token")
+  curl -si -X POST $NP_API_URL/api/v1/auth/setup -H 'Content-Type: application/json' -d '{"password":"hunter2!"}'                              # 403 setup_token_required
+  curl -si -X POST $NP_API_URL/api/v1/auth/setup -H 'Content-Type: application/json' -d '{"password":"hunter2!","setup_token":"AAAA-BBBB-CCCC-DDDD"}' # 403 setup_token_invalid
+  curl -si -X POST $NP_API_URL/api/v1/auth/setup -H 'Content-Type: application/json' -d "{\"password\":\"short\",\"setup_token\":\"$TOKEN\"}"    # 400, min length
+  curl -si -X POST $NP_API_URL/api/v1/auth/setup -H 'Content-Type: application/json' -d "{\"password\":\"hunter2!\",\"setup_token\":\"$TOKEN\"}" # 200 + Set-Cookie
+  curl -si -X POST $NP_API_URL/api/v1/auth/setup -H 'Content-Type: application/json' -d "{\"password\":\"hunter2!\",\"setup_token\":\"$TOKEN\"}" # 409 second time
+  ls "$NP_DATA_DIR/setup-token"                                                                                                           # gone after setup
+  # via CLI on a fresh instance (reads the token file itself):
+  ./nurproxy auth setup --password 'hunter2!' --data-dir "$NP_DATA_DIR" -url $NP_API_URL
+  # from another machine: pass it explicitly
+  ./nurproxy auth setup --password 'hunter2!' --setup-token "$TOKEN" -url $NP_API_URL
   ```
-- **Pass:** first call 200 with a `Set-Cookie: nurproxy_session=...`; `<8` chars 400; second call 409. Audit log shows `setup` with `source=ui`.
+- **Pass:** without or with a wrong token 403 with the matching `code`, and the error names the token file; with the token, `<8` chars 400, then 200 with a `Set-Cookie: nurproxy_session=...`; second call 409; the token file is deleted. Audit log shows `setup` with `source=ui`.
 - **Coverage:** D.
-- **Pitfalls:** the audit `source` is hard-coded `ui` regardless of caller (CLI bootstrap also logs as `ui`) — that is intentional (`auth.go:79-86`). The CLI hint after success points you to `nurproxy apikey create --password <pw>` (`cli_commands.go:500`).
+- **Pitfalls:** the token is case-insensitive and may be pasted with or without dashes. A short password with no token gets 403, not 400: the token check comes first. The audit `source` is hard-coded `ui` regardless of caller (CLI bootstrap also logs as `ui`) — that is intentional (`auth.go:169`). The CLI hint after success points you to `nurproxy apikey create --password <pw>` (`cli_commands.go:1503`). See `wiki/security.md` ("First launch: the setup token").
 
 ### `POST /api/v1/auth/login`
 - **Must:** body `{"password":"..."}`; empty → 400; wrong password → 401 `invalid credentials`; correct → 200 `{"message":"logged in"}` + `Set-Cookie: nurproxy_session`. Failed attempts are rate-limited **per client IP**: limiter is `New(5, 15*time.Minute, 15*time.Minute)` — `New(max, window, lockout)` (`server.go:92`, `internal/shared/ratelimit/ratelimit.go:40`). The limiter is checked *before* the password is verified, and a 5th wrong password arms a 15m lockout, so the **6th** attempt is the first to be rejected with **429** `too many failed login attempts; try again later` plus a `Retry-After` header set to `int(retryAfter.Seconds())+1` (i.e. truncated-seconds + 1, ≈901 right after the lockout arms) (`auth.go:99-103`). A successful login resets the IP's counter (`auth.go:130`).
@@ -199,10 +205,10 @@ The items below describe the deprecated single-key endpoints, which act on the k
   ```
 - **Pass:** `create` returns the plaintext exactly once; `show` only ever returns the masked form; `revoke` makes `show` report `exists:false` and the old key 401s on protected routes; the settings endpoint refuses `admin_api_key` with 403.
 - **Coverage:** D.
-- **Pitfalls:** `apikey create` needs admin creds (`--password`/`NP_API_PASSWORD` or an existing `--key`); on a fresh box run `auth setup` first. Regenerating **invalidates** the previous key immediately (single stored value). API keys used in QA are revocable — generate, use, `DELETE` (RELEASE-QA "API keys" note).
+- **Pitfalls:** `apikey create` needs admin creds (`--password`/`NP_API_PASSWORD` or an existing `--key`); on a fresh box run `auth setup` first (it needs the setup token, see above). Regenerating **invalidates** the previous key immediately (single stored value). API keys used in QA are revocable — generate, use, `DELETE` (RELEASE-QA "API keys" note).
 
 ### CLI auth flags & env vars
-- **Must:** every subcommand shares four flags via `registerClientFlags` (`cli.go:62-69`): `-url` (default `NP_API_URL` or `http://localhost:8080`), `-key` (default `NP_API_KEY`), `-password` (default `NP_API_PASSWORD`), `-json` (raw JSON output). `ensureAuth` uses the API key directly if set, else logs in once with the password and caches the session cookie; with neither it errors `no credentials: set NP_API_KEY (or --key), or NP_API_PASSWORD (or --password)` (`cli.go:85-93`). `auth setup`/`auth status` bypass auth entirely (`cli_commands.go:488,502`).
+- **Must:** every subcommand shares four flags via `registerClientFlags` (`cli.go:62-69`): `-url` (default `NP_API_URL` or `http://localhost:8080`), `-key` (default `NP_API_KEY`), `-password` (default `NP_API_PASSWORD`), `-json` (raw JSON output). `ensureAuth` uses the API key directly if set, else logs in once with the password and caches the session cookie; with neither it errors `no credentials: set NP_API_KEY (or --key), or NP_API_PASSWORD (or --password)` (`cli.go:85-93`). `auth setup`/`auth status` bypass auth entirely (`cli_commands.go:1482,1505`); `auth setup` still needs the setup token.
 - **Access:** CLI only.
 - **Steps:**
   ```bash
@@ -230,14 +236,14 @@ The items below describe the deprecated single-key endpoints, which act on the k
 ## Acceptance checklist
 
 ### Dry (every RC)
-- [ ] Fresh instance: `auth/status` → `setup_required:true`; `auth/setup` sets the password (min 8 enforced; 409 on second call); cookie issued.
+- [ ] Fresh instance: `auth/status` → `setup_required:true`, `setup_token_required:true`; `auth/setup` without or with a wrong setup token → 403 (`setup_token_required` / `setup_token_invalid`); with the token it sets the password (min 8 enforced; 409 on second call), cookie issued, `<data-dir>/setup-token` deleted.
 - [ ] Setup wizard walks provider(dry)→zones→acme_email→adopt(dry agent)→done; `setup_complete=true` persisted.
 - [ ] Login: wrong→401, right→200+cookie; 6 wrong → 429 + `Retry-After` (on a throwaway instance only).
 - [ ] Logout clears the cookie; cleared cookie → 401 on a protected route.
 - [ ] Change-password: short→400, wrong-current→401, valid→200; old password rejected, new accepted. Verify whether an old cookie is invalidated (RELEASE-QA §2.8 regression guard) and record the result.
 - [ ] Cookie attributes: `HttpOnly`, `SameSite=Lax`, `Max-Age` follows `session_expiry_hours` (default 604800). Confirm there is **no** `Secure` flag (matches current code).
 - [ ] API key: `POST` returns plaintext once; `GET` masked only; `DELETE` revokes; `PUT /settings/admin_api_key`→403; key absent from `GET /settings`.
-- [ ] CLI: `auth setup`/`auth status`; `apikey show|create|revoke`; `-url/-key/-password/-json` + `NP_API_*` env all behave; no-creds error message exact.
+- [ ] CLI: `auth setup` (token from the data dir, `--setup-token` or `NP_SETUP_TOKEN`)/`auth status`; `apikey show|create|revoke`; `-url/-key/-password/-json` + `NP_API_*` env all behave; no-creds error message exact.
 - [ ] Auth scheme matrix: cookie + admin key both pass `requireAuth`; admin key / cookie **rejected** on a `requireAgentAuth` route (401); agent token accepted on its agent route. Record the actual status when an agent token hits an admin route.
 - [ ] Audit source tagging: `ui` vs `api` vs `agent` correct for each path; `?source=` filter works.
 

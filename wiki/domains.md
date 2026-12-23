@@ -100,6 +100,15 @@ A field shows its error once you leave it, or when you press **Save**. An error
 on another tab marks that tab red, the footer says *Fix 1 error in Access*, and
 **Save** goes to the first error instead of saving.
 
+## Error page
+
+When the backend is down or too slow, the proxy answers with an error page
+instead of a bare 502, 503 or 504, if one is set: the global page from
+**Settings → Error page**, or the domain's own page (**Advanced** tab → *Own
+error page*), which replaces the global one for this domain. An error the
+backend sends itself passes through. Limits, the per-backend details and the
+API are on [Error pages](error-pages).
+
 ### API fields
 
 The same settings are `proxy_config` keys of `POST /api/v1/domains` and
@@ -335,7 +344,11 @@ active agent goes offline. See [Failover to a second agent](failover).
   not running. Such domains never count as Active, on this page or on the
   Overview.
 - **Error** — something failed; the domain's settings show the message.
-- **Deleting** — being torn down.
+- **Deleting** — being torn down. Deleting a domain removes it right away: its
+  DNS record (if NurProxy created it), its config and certificate go, and its
+  agents (backups included) get the route removed at once. Only if a step
+  fails, for example the DNS provider is unreachable, does the domain stay in
+  this state; the reconcile cycle then retries until it is gone.
 
 The **HTTPS** column shows the certificate state (valid, expires soon, missing,
 failed); the **Certificate** tab of a domain has the details and *Renew now*.

@@ -77,17 +77,24 @@ Legend: **D** = coverable in dry, **R** = needs a real run.
     needs LE-staging or a soak; self-acme needs a public host with open `:80/:443`.
 
 ### 2.4 Teardown & the parent-delete guard — D
-- **Must:** deleting a domain tears down its route + managed DNS + cert via the
-  reconciler. Deleting a **server / agent / zone that still has domains is refused
-  with 409** (body lists the domains).
-- **Steps:** create domain → `DELETE /domains/{id}` (202/200, async) → record + vhost
-  gone, audit `dns_deleted`. Then create another and try `DELETE /servers/{id}` while
+- **Must:** deleting a domain tears it down **at once**: the delete handler starts
+  the teardown in the background (managed DNS record, config artifact, row and
+  certificate, then a re-push to the primary and standby agents). The reconcile
+  cycle is only the safety net for a step that failed. Deleting a **server /
+  agent / zone that still has domains is refused with 409** (body lists the
+  domains).
+- **Steps:** create domain → `DELETE /domains/{id}` → within seconds, not a cycle
+  later, the record + vhost are gone, audit `dns_deleted`. With the DNS provider
+  failing (real run: a revoked token) the domain stays `deleting` and the next
+  cycles finish it once the provider works again. Then create another and try `DELETE /servers/{id}` while
   the domain exists → **409** with `{"domains":[...]}`.
 - **Pass:** clean teardown, no leak; parent delete blocked while children exist.
 - **Pitfalls:**
-  - Domain delete is **soft** (`status=deleting`); the reconciler does the real DNS/row
-    cleanup a cycle later. The guard counts `deleting` rows too, so a `DELETE server`
-    **right after** a `DELETE domain` correctly 409s until the reconciler finishes.
+  - Domain delete first marks the row `deleting`, then the immediate teardown removes
+    it; only a failed step leaves it to the reconciler. The guard counts `deleting`
+    rows too, so a `DELETE server` **right after** a `DELETE domain` can still 409
+    for the moment the teardown runs, and stays 409 while a failed teardown waits
+    for the cycle.
   - The FK is still `ON DELETE CASCADE`; the 409 guard is what prevents the cascade
     from bypassing teardown. A direct DB delete would still leak — see issues for the
     `RESTRICT` follow-up.
@@ -203,6 +210,63 @@ Legend: **D** = coverable in dry, **R** = needs a real run.
 - **Dashboard / REST API / CLI** over the same surface; `--json` for scripts. Server
   subnet suggestions and nginx-inferred backends appear in the add-Server dialog.
 - **MCP server** (optional, off by default) for AI-driven domain management.
+- **First-run setup always needs the setup token** (dashboard, `POST /auth/setup`
+  with `setup_token`, `nurproxy auth setup`), also on `localhost`. Every QA bootstrap
+  on a fresh data dir runs `nurproxy auth setup --password <pw> --data-dir <dir>`,
+  which reads `<dir>/setup-token`; a raw `curl` without the token gets 403
+  `setup_token_required`. Details: `docs/qa/02-onboarding-and-auth.md`.
+- **Dashboard live stream** `GET /api/v1/events` (SSE): hints arrive, at most 4
+  streams per session or key (429 beyond), pages fall back to polling when it is
+  gone. Behind a reverse proxy the read timeout must exceed the 20 s keepalive.
+
+### 2.13 Tunnel edges — D (flow) / R (real tunnel)
+- **Must:** an adopted agent becomes a tunnel edge via `PUT /agents/{id}/tunnel`; the
+  orchestrator creates the tunnel and its ingress, the domain CNAMEs point at the
+  tunnel (always proxied), the agent runs `cloudflared` and reports its state;
+  impossible combinations are refused with 409 and a reason code.
+- **Steps / pass / pitfalls:** `docs/qa/27-edges-providers-and-live-dashboard.md`
+  ("Tunnel edge"). The dry sandbox seeds a tunnel edge (`TUNNEL=0` disables it).
+
+### 2.14 DNS providers RFC 2136, Hetzner, deSEC — D (against fakes) / R (real zones)
+- **Must:** each lists or takes its zones, writes A/AAAA/CNAME/TXT, issues certificates
+  over DNS-01 and refuses apex domains; deSEC respects its minimum TTL and rate limits,
+  Hetzner uses the Cloud API.
+- **Steps:** sandbox tests against fakes (`TestSandboxRFC2136`, `TestSandboxHetznerProvider`,
+  `TestSandboxDeSEC`), `-tags=integration` for BIND/PowerDNS; one throwaway zone per
+  provider in the real run. Details in `docs/qa/27-…` ("DNS providers").
+
+### 2.15 Custom error pages — D (API, Caddy serving) / R (nginx, Apache)
+- **Must:** 502/503/504 that the proxy produces itself show the global page or the
+  domain's own page, `Cache-Control: no-store`; the backend's own 5xx passes through;
+  64 KiB per page, 1 MiB of distinct pages per agent (409 beyond); manual configs get
+  no page.
+- **Steps:** `TestSandboxErrorPageLive`; in the real run a dead backend on an existing
+  nginx and an existing Apache agent, and a direct request for `/__nurproxy_error.html`
+  → 404. Details in `docs/qa/27-…` ("Custom error pages") and `wiki/error-pages.md`.
+
+### 2.16 Reachability from outside — D (simulated) / R (real networks)
+- **Must:** 80/443 per family checked after adoption, address change, on request and
+  every 6 h, by the orchestrator or a peer agent; causes named; never changes a
+  domain's status; external check via check-host.net only on request.
+- **Steps:** dry agent with `NP_DRY_RUN_REACH=v4:down,v6:up`; real edges with an open
+  and a closed 443. Details in `docs/qa/27-…` ("Reachability check from outside").
+
+### 2.17 Offline start — D (live profile) / R (reboot)
+- **Must:** an agent restarted while the orchestrator is down serves its last cleanly
+  applied state from `<data-dir>/state/last-applied.bin`; after reconnect
+  `agent_served_offline` is audited; existing mode changes nothing before the
+  orchestrator is reached.
+- **Steps:** live profile with the orchestrator stopped, then a real reboot of a
+  built-in-Caddy edge. Details in `docs/qa/27-…` ("Offline start").
+
+### 2.18 Listen addresses and agent instances — D / R
+- **`NP_LISTEN`:** the orchestrator binds only the listed addresses; a missing one is
+  retried for `NP_LISTEN_WAIT`, then the start fails; no fallback to all addresses.
+- **`NP_INSTANCE` (first step):** a named agent reads only its own config dir; in
+  existing mode it refuses to start without its own `NP_PROXY_CONFIG_DIR` and refuses
+  a switch to another directory. The second agent's unit, user and sudo rule are
+  still set up by hand.
+- **Steps:** `docs/qa/27-…` ("`NP_LISTEN`", "Named agent instances").
 
 ---
 
@@ -219,6 +283,12 @@ Run before tagging a final release (and ideally per RC):
       revocation, token separation (§2.8).
 - [ ] Backup → restore → dry-boot round-trip; key checksums match (§2.9).
 - [ ] JSON logging, health-503 unit tests (§2.10).
+- [ ] Fresh data dir: `auth setup` without the setup token → 403; with
+      `--data-dir` → works (§2.12).
+- [ ] Domain delete tears down within seconds, not a cycle later (§2.4).
+- [ ] Dry checklist of `docs/qa/27-edges-providers-and-live-dashboard.md`: tunnel
+      edge, DNS provider types, error pages, reachability, offline start, event
+      stream, `NP_LISTEN`, `NP_INSTANCE` (§2.12–§2.18).
 
 **Real run (before final, on a throwaway domain/agent):**
 - [ ] Domain create → real DNS-01 LE cert → serve over **IPv4 and IPv6** (§2.3, §2.2).
@@ -229,6 +299,11 @@ Run before tagging a final release (and ideally per RC):
 - [ ] Teardown leaves **no leak**; parent-delete **409** guard works (§2.4).
 - [ ] In-place upgrade on a real DB: migrations clean, agent reconnects, **no traffic
       drop** (§2.11).
+- [ ] Real-run checklist of `docs/qa/27-edges-providers-and-live-dashboard.md`: a
+      domain through a real Cloudflare Tunnel, one zone each on RFC 2136 / Hetzner /
+      deSEC, error page on nginx and Apache, reachability on a real edge, reboot
+      without the orchestrator, event stream behind the production reverse proxy,
+      `NP_LISTEN` with a VPN address, two agent instances on one nginx (§2.13–§2.18).
 
 **Always:**
 - [ ] Stable channels untouched on a `-rc` (latest non-pre tag stays the last final).
