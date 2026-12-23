@@ -34,6 +34,7 @@ export const TOPICS: Topic[] = [
   { slug: 'domains', title: 'Domains', group: 'concepts', blurb: 'Proxy a subdomain to a server, plus advanced config.' },
   { slug: 'certificates', title: 'Certificates', group: 'concepts', blurb: 'HTTPS certificates: states, renewal, failures, staging.' },
   { slug: 'error-pages', title: 'Error pages', group: 'concepts', blurb: 'A proper page instead of a bare 502, 503 or 504.' },
+  { slug: 'maintenance', title: 'Maintenance mode', group: 'concepts', blurb: 'A 503 maintenance page for a domain, with an allow list and end time.' },
   { slug: 'dns-modes', title: 'DNS modes', group: 'concepts', blurb: 'Static vs DDNS — which to choose.' },
   { slug: 'failover', title: 'Failover', group: 'concepts', blurb: 'Move a domain to a backup agent when its agent goes down.' },
   { slug: 'agent-upgrades', title: 'Agent upgrades', group: 'operations', blurb: 'Upgrade agents from the dashboard, safely and one at a time.' },

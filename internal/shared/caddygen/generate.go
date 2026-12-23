@@ -304,6 +304,10 @@ type RouteOptions struct {
 	// ErrorPage. It is only used when the route has an ErrorPage; a route with
 	// an ErrorPage but no path renders without the custom page.
 	ErrorPagePath string
+	// MaintenancePagePath is the on-disk HTML file served for the route's
+	// Maintenance. A route in maintenance without a path still answers
+	// proxymodel.MaintenanceStatus, with an empty body.
+	MaintenancePagePath string
 }
 
 // GenerateRoute produces a Caddy JSON route configuration from a backend-neutral
@@ -343,6 +347,10 @@ func GenerateRouteWith(route proxymodel.Route, opts RouteOptions) (json.RawMessa
 		return nil, err
 	}
 	errorRoutes, err := errorPageRoutes(route, opts.ErrorPagePath)
+	if err != nil {
+		return nil, err
+	}
+	maintenance, err := maintenanceRoute(route, opts.MaintenancePagePath)
 	if err != nil {
 		return nil, err
 	}
@@ -448,6 +456,11 @@ func GenerateRouteWith(route proxymodel.Route, opts RouteOptions) (json.RawMessa
 			Handle:   []interface{}{forbiddenResponse()},
 			Terminal: true,
 		})
+	}
+	// Maintenance comes after the access guards, so a blocked client still
+	// gets 403, and before every handler that reaches an upstream.
+	if maintenance != nil {
+		innerRoutes = append(innerRoutes, *maintenance)
 	}
 	innerRoutes = append(innerRoutes, Route{Handle: innerHandlers})
 
@@ -557,4 +570,72 @@ func errorPageRoutes(route proxymodel.Route, pagePath string) (*ErrorRoutes, err
 			},
 		},
 	}}}, nil
+}
+
+// maintenanceRequestHeaders are the request headers that would let
+// file_server answer the maintenance page with 304, 412 or a partial body
+// instead of the whole page.
+var maintenanceRequestHeaders = []string{"If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since", "If-Range", "Range"}
+
+// maintenanceRoute renders the terminal route that answers every client
+// outside the route's maintenance allow list with proxymodel.MaintenanceStatus
+// and the maintenance page, or nil when the route is not in maintenance. Like
+// the error page, the page is served by file_server from its file and never
+// inlined. Without a page file the route still answers the status, with an
+// empty body: a route in maintenance never falls back to proxying.
+func maintenanceRoute(route proxymodel.Route, pagePath string) (*Route, error) {
+	m := route.Maintenance
+	if m == nil {
+		return nil, nil
+	}
+	if err := m.Validate(); err != nil {
+		return nil, err
+	}
+	headers := map[string][]string{}
+	for name, value := range route.ResponseHeaders {
+		if !strings.EqualFold(name, "Cache-Control") && !strings.EqualFold(name, "Retry-After") {
+			headers[name] = []string{value}
+		}
+	}
+	headers["Cache-Control"] = []string{"no-store"}
+	if m.RetryAfter != "" {
+		headers["Retry-After"] = []string{m.RetryAfter}
+	}
+	status := strconv.Itoa(proxymodel.MaintenanceStatus)
+	var handle []interface{}
+	if pagePath == "" {
+		handle = []interface{}{StaticResponse{Handler: "static_response", StatusCode: status, Headers: headers}}
+	} else {
+		if err := proxymodel.ValidateErrorPagePath(pagePath); err != nil {
+			return nil, err
+		}
+		handle = []interface{}{
+			map[string]interface{}{
+				"handler":  "headers",
+				"request":  map[string]interface{}{"delete": maintenanceRequestHeaders},
+				"response": map[string]interface{}{"set": headers},
+			},
+			// file_server answers only GET and HEAD; any other method would
+			// get 405 instead of the page.
+			map[string]interface{}{
+				"handler": "rewrite",
+				"method":  "GET",
+				"uri":     "/" + path.Base(pagePath),
+			},
+			map[string]interface{}{
+				"handler":     "file_server",
+				"root":        path.Dir(pagePath),
+				"status_code": status,
+			},
+		}
+	}
+	out := &Route{Handle: handle, Terminal: true}
+	if len(m.Allow) > 0 {
+		out.Match = []map[string]interface{}{{
+			"not": []map[string]interface{}{
+				{clientMatcher(route): map[string]interface{}{"ranges": m.Allow}},
+			},
+		}}
+	}
+	return out, nil
 }
