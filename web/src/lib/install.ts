@@ -172,7 +172,9 @@ function shellWord(pieces: Piece[]): string {
 // The config roots the dashboard may hand out group write in, per proxy kind.
 // A config dir must be one of them or one level below (sites-available,
 // conf.d), so every managed directory's parent is a root the agent never gets
-// write access to, and nothing like /etc/sudoers.d can be named.
+// write access to, and nothing like /etc/sudoers.d can be named. The one
+// exception is a named instance's own include dir (instanceConfigDirs), whose
+// parent nurproxy-NAME is created by root and never granted either.
 const PERM_CONFIG_ROOTS: Record<string, string[]> = {
   nginx: ['/etc/nginx'],
   apache: ['/etc/apache2', '/etc/httpd'],
@@ -185,6 +187,8 @@ const PERM_CONFIG_ROOTS: Record<string, string[]> = {
 // hand. Caddy's whole directory is granted, so it has to be the root itself.
 export function permConfigDirAllowed(kind: string, configDir: string): boolean {
   const dir = configDir.trim().replace(/\/+$/, '');
+  const name = instanceOfConfigDir(kind, dir);
+  if (typeof name === 'object' && instanceConfigDirs(kind, name.named).includes(dir)) return true;
   return (PERM_CONFIG_ROOTS[kind] ?? []).some((root) => {
     if (dir === root) return true;
     if (kind === 'caddy' || !dir.startsWith(`${root}/`)) return false;
@@ -196,6 +200,30 @@ export function permConfigDirAllowed(kind: string, configDir: string): boolean {
 // A named agent instance as the agent validates it (internal/agent/instance):
 // 1 to 32 lowercase letters, digits and inner dashes, "helper" reserved.
 const INSTANCE_NAME = /^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$/;
+
+// instanceConfigDirs lists the include dirs a named instance's existing proxy
+// uses, mirroring instance.Paths: nginx's conf.d, Apache's flat Debian dir and
+// RHEL conf.d. Empty for the default instance, an invalid name and Caddy.
+export function instanceConfigDirs(kind: string, instance: string | undefined): string[] {
+  const hint = instanceFromName(instance?.trim() ?? '');
+  if (typeof hint !== 'object') return [];
+  const dir = `${DEFAULT_AGENT_USER}-${hint.named}`;
+  if (kind === 'nginx') return [`/etc/nginx/${dir}/conf.d`];
+  if (kind === 'apache') return [`/etc/apache2/${dir}`, `/etc/httpd/${dir}/conf.d`];
+  return [];
+}
+
+// instanceConfigDir picks the include dir of a named instance for the layout
+// near (a config dir from detection or the OS default): RHEL's for a path
+// below /etc/httpd, else the first. '' when the instance has none.
+export function instanceConfigDir(kind: string, instance: string | undefined, near: string): string {
+  const dirs = instanceConfigDirs(kind, instance);
+  if (dirs.length === 0) return '';
+  const clean = near.trim().replace(/\/+$/, '');
+  if (dirs.includes(clean)) return clean;
+  const rhel = kind === 'apache' && (clean === '/etc/httpd' || clean.startsWith('/etc/httpd/'));
+  return rhel ? dirs[1] : dirs[0];
+}
 
 // Where a value points: the default instance, a named one, or nothing
 // conclusive (a custom user name). A name that looks like an instance's but
@@ -271,17 +299,31 @@ export function existingPermTarget(opts: { kind: string; configDir: string; user
   return { instance, group: own, user: reportedUser || own, sudoersFile: `${SUDOERS_FILE}-${instance}` };
 }
 
-// existingPermInstance names the agent instance a refused permission block
-// should be set up for with `setup --instance`: the reported one, else the one
-// the config directory or the user name points to. Undefined when none is named.
-export function existingPermInstance(opts: { kind: string; configDir: string; user?: string; instance?: string }): string | undefined {
+// What to tell the operator when existingPermTarget refuses: when the agent's
+// user and its reported instance agree on a named instance, only the config
+// dir is wrong, so the instance's own dirs are named (configDirs). Otherwise
+// the agent itself is not set up as one instance and `setup --instance` is
+// the fix, for the instance named by the report, the dir or the user.
+export type ExistingPermFix = { configDirs: string[]; instance?: string };
+
+export function existingPermFix(opts: { kind: string; configDir: string; user?: string; instance?: string }): ExistingPermFix {
+  const user = opts.user?.trim() ?? '';
+  const agent = [
+    user ? instanceOfUser(user) : 'unknown',
+    opts.instance !== undefined ? instanceFromName(opts.instance.trim()) : 'unknown',
+  ].filter((h) => h !== 'unknown');
+  const first = agent[0];
+  if (typeof first === 'object' && agent.every((h) => typeof h === 'object' && h.named === first.named)) {
+    const configDirs = instanceConfigDirs(opts.kind, first.named);
+    if (configDirs.length > 0) return { configDirs, instance: first.named };
+  }
   const hints = [
     instanceFromName(opts.instance?.trim() ?? ''),
     instanceOfConfigDir(opts.kind, opts.configDir),
-    instanceOfUser(opts.user?.trim() ?? ''),
+    instanceOfUser(user),
   ];
-  for (const h of hints) if (typeof h === 'object') return h.named;
-  return undefined;
+  for (const h of hints) if (typeof h === 'object') return { configDirs: [], instance: h.named };
+  return { configDirs: [] };
 }
 
 // existingPermBlock builds the shell commands that let an unprivileged agent

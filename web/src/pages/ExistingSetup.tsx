@@ -9,7 +9,8 @@ import { Field, Input, Select, Textarea } from '../components/Field';
 import { CommandBlock } from '../components/CommandBlock';
 import { api } from '../lib/api';
 import { errMessage } from '../components/toast-context';
-import { existingPermBlock, existingPermInstance, existingPermTarget, permConfigDirAllowed, proxyBinary } from '../lib/install';
+import { existingPermBlock, existingPermFix, existingPermTarget, instanceConfigDir, permConfigDirAllowed, proxyBinary } from '../lib/install';
+import type { ExistingPermFix } from '../lib/install';
 import { usePolling } from '../lib/usePolling';
 import type { Agent, ProxyDetection, PreparedAdminOp } from '../lib/types';
 
@@ -139,6 +140,7 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
   // confirms reality, not a guess. Re-opening also clears any prior prepared op.
   // Detection is read through a ref: the agent list is polled, and a fresh copy
   // of the same detection must not overwrite what was typed or prepared.
+  const agentInstance = agent.instance;
   const detRef = useRef(det);
   useEffect(() => { detRef.current = det; }, [det]);
   useEffect(() => {
@@ -149,13 +151,16 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
     // A reported config dir outside /etc is never taken over: the permission
     // block below would hand the agent group write on it.
     const detDir = detKindMatches && det?.config_dir && permConfigDirAllowed(kind, det.config_dir) ? det.config_dir : '';
-    setConfigDir(detDir || def.configDir);
+    // A named instance manages its own include dir, never the host's default
+    // layout; seed that dir unless detection already reported it.
+    const ownDir = instanceConfigDir(kind, agentInstance, detDir || def.configDir);
+    setConfigDir(ownDir || detDir || def.configDir);
     setLogPaths(((detKindMatches && det?.log_paths) || def.logPaths).join('\n'));
     const bin = proxyBinary(kind, detKindMatches ? det?.binary_path : undefined);
     setReloadCmd(`${bin} ${def.reloadArgs}`);
     setTestCmd(`${bin} ${def.testArgs}`);
     setService(def.service);
-  }, [open, kind]);
+  }, [open, kind, agentInstance]);
 
   // Clearing a prepared op when the dialog closes keeps the next open clean
   // (the code is single-use and short-lived anyway).
@@ -190,7 +195,7 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
     () => existingPermBlock({ kind, configDir, testCmd, reloadCmd, user: runtimeEnv?.user, instance: agent.instance }),
     [kind, configDir, testCmd, reloadCmd, runtimeEnv?.user, agent.instance],
   );
-  const permMismatchInstance = permTarget ? undefined : existingPermInstance(permOpts);
+  const permFix = permTarget ? undefined : existingPermFix(permOpts);
   const testNeedsPath = commandNeedsPath(testCmd);
   const reloadNeedsPath = commandNeedsPath(reloadCmd);
 
@@ -376,7 +381,7 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
               permUnsafe={!agentIsRoot && !permBlock}
               permGroup={permTarget?.group ?? ''}
               permMismatch={!agentIsRoot && !permTarget && (!configDir.trim() || permConfigDirAllowed(kind, configDir))}
-              permMismatchInstance={permMismatchInstance}
+              permFix={permFix}
               applied={applied}
               onCancel={cancel}
             />
@@ -425,7 +430,7 @@ function ResultPanel({
   permUnsafe,
   permGroup,
   permMismatch,
-  permMismatchInstance,
+  permFix,
   applied,
   onCancel,
 }: {
@@ -437,7 +442,7 @@ function ResultPanel({
   permUnsafe: boolean;
   permGroup: string;
   permMismatch: boolean;
-  permMismatchInstance?: string;
+  permFix?: ExistingPermFix;
   applied: boolean;
   onCancel: () => void;
 }) {
@@ -468,10 +473,20 @@ function ResultPanel({
 
       {permBlock ? (
         <CommandBlock text={permBlock} label={t('existing.permsTitle')} explanation={t('existing.permsExplain', { group: permGroup })} />
+      ) : permMismatch && permFix && permFix.configDirs.length > 0 ? (
+        <Callout tone="warning">
+          {t('existing.permsInstanceDir', { instance: permFix.instance })}{' '}
+          {permFix.configDirs.map((d, i) => (
+            <span key={d}>
+              {i > 0 ? ` ${t('existing.permsInstanceDirOr')} ` : ''}
+              <code className="font-mono">{d}</code>
+            </span>
+          ))}
+        </Callout>
       ) : permMismatch ? (
         <Callout tone="warning">
           {t('existing.permsInstanceMismatch')}{' '}
-          <code className="font-mono">{`sudo nurproxy-agent setup --instance ${permMismatchInstance ?? '<name>'}`}</code>
+          <code className="font-mono">{`sudo nurproxy-agent setup --instance ${permFix?.instance ?? '<name>'}`}</code>
         </Callout>
       ) : permUnsafe ? (
         <Callout tone="warning">{t('existing.permsUnsafeDir')}</Callout>
