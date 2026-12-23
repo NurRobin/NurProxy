@@ -8,7 +8,9 @@ name: Integration
 #   - e2e: test/e2e, the in-process orchestrator + agent flows.
 #   - cfips: compares the built-in Cloudflare edge ranges with the lists
 #     Cloudflare publishes. Also runs weekly, because those lists change
-#     without any change in this repository.
+#     without any change in this repository. On pull requests the job only
+#     compiles the check: a new Cloudflare range is drift in the outside
+#     world, not a fault of the PR, and push/schedule/dispatch report it.
 #
 # The integration tests skip themselves when Docker is unusable; the explicit
 # `docker info` step makes sure that never turns this job silently green.
@@ -90,5 +92,8 @@ jobs:
         with:
           go-version: '1.26'
           cache: true
+      - name: Compile the check
+        run: go vet -tags=cfips ./internal/shared/proxymodel/
       - name: Compare with cloudflare.com/ips-v4 and ips-v6
+        if: github.event_name != 'pull_request'
         run: go test -count=1 -tags=cfips -run '^TestCloudflareNetworksMatchPublished$' -v ./internal/shared/proxymodel/

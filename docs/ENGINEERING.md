@@ -55,25 +55,39 @@ This document captures the engineering standards, tooling, and processes for Nur
 
 ## CI/CD Pipeline
 
-### `ci.yml` -- Pull Requests and Push to Main
+### `ci.yml` -- Pull Requests and Pushes
 
-Trigger: on `pull_request` and `push` to `main`.
+Trigger: on `pull_request` and `push` targeting `main`, `dev` or `release/**`.
 
-Steps (target ~5 min total):
+Jobs:
 
 1. **Lint**
    - Go: `golangci-lint run ./...`
-   - Frontend: `npx eslint .` and `npx prettier --check .`
+   - Frontend: `npx eslint src/`
 2. **Test**
-   - Go: `go test -race -tags integration ./...`
-   - Frontend: `npx vitest run`
-3. **Build**
-   - Go: build both `nurproxy-orchestrator` and `nurproxy-agent` binaries.
-   - Frontend: `npm run build` (ensures the production bundle compiles).
+   - Go: `go test -race ./...` (untagged unit tests only; no `integration` or `e2e` tag)
+3. **Sandbox E2E**
+   - `go test -tags=sandbox ./test/sandbox/...` with a pinned Caddy and nginx in Docker
+4. **Build**
+   - Frontend: `npm run build` and `npm test`
+   - Go: build both binaries plus the cross-build release matrix.
 
-Caching:
-- Cache `~/go/pkg/mod` keyed on `go.sum`.
-- Cache `node_modules` keyed on `package-lock.json`.
+### `integration.yml` -- Docker, E2E and Cloudflare ranges
+
+Trigger: `push` to `dev` or `release/**`, `pull_request` that touches Go code or
+test data, a weekly schedule, and `workflow_dispatch`.
+
+Jobs:
+
+1. **Integration (Docker)**: `go test -race -tags=integration ./...` against
+   pinned images (`nginx:1.29-alpine`, `httpd:2.4-alpine`, `caddy:2-alpine`,
+   PowerDNS, BIND). The job fails if Docker is unusable instead of letting the
+   tests skip themselves.
+2. **E2E**: `go test -race -tags=e2e ./test/e2e/...`.
+3. **Cloudflare edge ranges**: compares the built-in Cloudflare networks with
+   cloudflare.com/ips-v4 and ips-v6 (`-tags=cfips`). On pull requests it only
+   compiles the check; the live comparison runs on push, schedule and manual
+   runs, so a new Cloudflare range does not turn unrelated PRs red.
 
 ### `release.yml` -- Tagged Releases
 
