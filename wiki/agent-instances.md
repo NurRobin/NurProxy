@@ -224,8 +224,8 @@ fills in **Settings → Address for agents** or, if that is empty, the address
 your browser uses (see [Orchestrator behind a reverse proxy or
 VPN](agents#orchestrator-behind-a-reverse-proxy-or-vpn)).
 
-Ignore the note **Root helper not set up. Only needed for fixes that need
-root.** in that section. A named instance needs its helper for every change.
+Until the helper is enrolled, that section says **Root helper not set up**. A
+named instance needs its helper for every change.
 
 Check the helper's socket:
 
