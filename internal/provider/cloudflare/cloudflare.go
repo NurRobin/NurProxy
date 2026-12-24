@@ -93,9 +93,10 @@ func (p *CloudflareProvider) Info() provider.ProviderInfo {
 			"Zone → DNS → Edit",
 			"Zone resources: the zones NurProxy should manage (or all zones)",
 		},
-		SetupURL:   "https://dash.cloudflare.com/?to=/:account/api-tokens",
-		HelpPage:   "cloudflare-token",
-		ListsZones: true,
+		SetupURL:      "https://dash.cloudflare.com/?to=/:account/api-tokens",
+		HelpPage:      "cloudflare-token",
+		ListsZones:    true,
+		UniqueZoneIDs: true,
 		// CNAME flattening answers a CNAME at the apex with its addresses.
 		ApexCNAME: true,
 	}

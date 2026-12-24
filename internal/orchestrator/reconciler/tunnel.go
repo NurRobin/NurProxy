@@ -805,13 +805,14 @@ func (r *Reconciler) sendTunnelAssignmentLocked(agentID string) {
 // domain elsewhere keeps the Cloudflare source caddygen gave it. One source
 // per agent also keeps Caddy's per-server trusted proxies unmixed. An agent
 // without the client_ip_header capability gets no ClientIP at all: its root
-// helper decodes strictly. Raw routes are left alone.
+// helper decodes strictly. A raw route of a file backend is left alone; a raw
+// Caddy route may match on client_ip, which the server resolves.
 func ApplyAgentClientIP(agent *models.Agent, route *proxymodel.Route) {
 	if agent == nil || agent.ProxyCapabilities == nil || !agent.ProxyCapabilities.ClientIPHeader {
 		route.ClientIP = nil
 		return
 	}
-	if agent.DNSMode == models.DNSModeTunnel && !route.IsRaw() {
+	if agent.DNSMode == models.DNSModeTunnel && (!route.IsRaw() || route.Raw.Backend == "caddy") {
 		route.ClientIP = &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceTunnel}
 	}
 }

@@ -32,7 +32,7 @@ const EVENT_GROUPS: { id: string; events: (string | string[])[] }[] = [
   { id: 'failover', events: ['failover', 'failover_all_down'] },
   { id: 'certs', events: ['issue_failed', 'renew_failed', 'cert_rate_limited', 'cert_ca_unreachable', 'cert_issued', 'renewed'] },
   { id: 'dns', events: ['dns_create_failed', 'dns_update_failed', 'dns_takeover'] },
-  { id: 'config', events: ['apply_failed', 'route_push_failed', 'drifted', 'drift_detected'] },
+  { id: 'config', events: ['apply_failed', 'route_push_failed', ['config_push_failed', 'config_push_recovered'], 'drifted', 'drift_detected'] },
   { id: 'changes', events: ['adopt', 'delete'] },
 ];
 const actionsOf = (entry: string | string[]) => (Array.isArray(entry) ? entry : [entry]);

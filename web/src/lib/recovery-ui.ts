@@ -2,6 +2,7 @@ import { createElement } from 'react';
 import type { Agent, HardRecoveryAction, HardRecoveryPlan, RecoveryDiagnostic, RecoveryOperation } from './types';
 import type { RecoveryBreaker } from './types';
 import { instanceGrantRoute } from './install.ts';
+import { isDegraded, tunnelDown } from './status.ts';
 
 export interface RepairAvailability {
   enabled: boolean;
@@ -374,11 +375,11 @@ export type AgentProblem = 'offline' | 'error' | 'degraded' | 'outdated';
  * preselection: unreachable, then serving nothing or reporting open error
  * diagnostics, then limited, then outdated.
  */
-export function agentProblem(agent: Pick<Agent, 'status' | 'proxy_mode' | 'caddy_running' | 'open_issues' | 'last_error' | 'proxy_permissions' | 'version_status'>): AgentProblem | null {
+export function agentProblem(agent: Pick<Agent, 'status' | 'proxy_mode' | 'caddy_running' | 'open_issues' | 'last_error' | 'proxy_permissions' | 'version_status' | 'tunnel' | 'config_too_large'>): AgentProblem | null {
   if (agent.status === 'offline') return 'offline';
-  if (agent.status === 'error' || proxyDown(agent) || (agent.open_issues ?? 0) > 0) return 'error';
+  if (agent.status === 'error' || proxyDown(agent) || tunnelDown(agent) || (agent.open_issues ?? 0) > 0) return 'error';
   if (agent.status === 'pending') return null;
-  if (agent.last_error || (agent.proxy_permissions?.checked && !agent.proxy_permissions.ok)) return 'degraded';
+  if (isDegraded(agent)) return 'degraded';
   if (agent.version_status === 'outdated') return 'outdated';
   return null;
 }
@@ -387,12 +388,12 @@ const PROBLEM_RANK: Record<AgentProblem, number> = { offline: 0, error: 1, degra
 
 /**
  * problemRank sorts worst first; healthy agents come last. Among errors, an
- * agent that serves nothing (proxy down) comes before one with open findings.
+ * agent that serves nothing (proxy or tunnel down) comes before one with open findings.
  */
 export function problemRank(agent: Parameters<typeof agentProblem>[0]): number {
   const p = agentProblem(agent);
   if (!p) return 5;
-  if (p === 'error' && agent.status !== 'error' && !proxyDown(agent)) return 2;
+  if (p === 'error' && agent.status !== 'error' && !proxyDown(agent) && !tunnelDown(agent)) return 2;
   return PROBLEM_RANK[p];
 }
 

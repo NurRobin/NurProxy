@@ -98,6 +98,56 @@ func (a *AckTx) ReplaceArtifactTarget(existingID string, art *models.ConfigArtif
 	return a.step(func() error { return replaceConfigArtifactTarget(a.tx, existingID, art, actor, note) })
 }
 
+// ArtifactMove gives a stored artifact a new target. Replaces names the
+// artifact deleted for it, if one holds that target.
+type ArtifactMove struct {
+	ID       string
+	Target   models.Target
+	Replaces string
+}
+
+// MoveArtifactTargets changes the targets of stored artifacts, all or none.
+// The artifacts may take over each other's targets.
+func (a *AckTx) MoveArtifactTargets(moves []ArtifactMove) error {
+	if len(moves) == 0 {
+		return nil
+	}
+	now := a.now.Format(time.RFC3339)
+	err := a.step(func() error {
+		// Targets are unique per agent, so every artifact leaves its old
+		// target before one takes its new target.
+		for _, m := range moves {
+			if m.Replaces != "" {
+				if _, err := a.tx.Exec(`DELETE FROM config_artifacts WHERE id = ?`, m.Replaces); err != nil {
+					return fmt.Errorf("deleting replaced artifact %s: %w", m.Replaces, err)
+				}
+			}
+			if _, err := a.tx.Exec(`UPDATE config_artifacts SET target_path = 'moving:' || id WHERE id = ?`, m.ID); err != nil {
+				return fmt.Errorf("releasing target of artifact %s: %w", m.ID, err)
+			}
+		}
+		for _, m := range moves {
+			if _, err := a.tx.Exec(`UPDATE config_artifacts SET target_kind = ?, target_path = ?, updated_at = ? WHERE id = ?`,
+				m.Target.Kind, m.Target.Path, now, m.ID); err != nil {
+				return fmt.Errorf("moving artifact %s to %s: %w", m.ID, m.Target.Path, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, m := range moves {
+		a.changes = append(a.changes, func(d *DB) {
+			d.artifactChanged(m.ID)
+			if m.Replaces != "" {
+				d.artifactChanged(m.Replaces)
+			}
+		})
+	}
+	return nil
+}
+
 // AppendArtifactVersion is AppendConfigArtifactVersion inside the ACK. It
 // returns the artifact's live version afterwards.
 func (a *AckTx) AppendArtifactVersion(artifactID, content string, source models.ArtifactSource, actor, note string) (int, error) {

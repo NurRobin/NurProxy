@@ -240,6 +240,9 @@ func TestSandboxLiveTraffic(t *testing.T) {
 		t.Fatalf("second domain never served with its own certificate: last error %v, body %q", lastErr, body)
 	}
 
+	liveManualRoute(t, stack, domain2.ID, httpsClient2, fmt.Sprintf("https://%s:%d/", fqdn2, httpsPort))
+	liveCatchAll(t, stack, agentDataDir, server.ID, mustAtoi(t, port), httpsPort)
+
 	// Removing every domain leaves no provided cert: the TLS apply must unload
 	// them (an empty load_files, which Caddy accepts where null is refused), so
 	// a handshake for the removed host finds no certificate any more.
@@ -261,6 +264,80 @@ func TestSandboxLiveTraffic(t *testing.T) {
 	}
 
 	t.Logf("live sandbox: real Caddy on 127.0.0.1:%d/%d served %s and %s via the fake upstream with the dry-issued certs; HTTP redirected to the HTTPS port; updates applied live; certs unloaded after removal (%v)", httpPort, httpsPort, fqdn, fqdn2, handshakeErr)
+}
+
+// liveManualRoute edits a domain's route by hand and checks that the domain is
+// still served over HTTPS with its certificate: a Caddy route cannot load one
+// itself, so the agent has to keep it loaded for a raw route too.
+func liveManualRoute(t *testing.T, stack *sandboxStack, domainID int, client *http.Client, url string) {
+	t.Helper()
+	path := fmt.Sprintf("/api/v1/domains/%d/config", domainID)
+	var current struct {
+		Config map[string]any `json:"config"`
+	}
+	stack.api.get(path, &current)
+	handle, ok := current.Config["handle"].([]any)
+	if !ok {
+		t.Fatalf("domain config has no handlers: %v", current.Config)
+	}
+	mark := map[string]any{"handler": "headers", "response": map[string]any{"set": map[string]any{"X-Manual": []string{"yes"}}}}
+	current.Config["handle"] = append([]any{mark}, handle...)
+	stack.api.put(path, map[string]any{"config": current.Config}, nil)
+	liveHeader(t, client, url, "X-Manual", "yes")
+}
+
+// liveCatchAll creates a catch-all domain and then a single host below it.
+// Caddy serves the first matching route, so the single host must be put in
+// front although it is the newer one. Both domains are removed again.
+func liveCatchAll(t *testing.T, stack *sandboxStack, agentDataDir, serverID string, port, httpsPort int) {
+	t.Helper()
+	create := func(subdomain string) int {
+		var dom struct {
+			ID int `json:"id"`
+		}
+		stack.api.post("/api/v1/domains", map[string]any{
+			"subdomain": subdomain, "zone_id": stack.zone.ID, "server_id": serverID,
+			"port": port, "ssl_mode": "central",
+			"proxy_config": map[string]any{"custom_response_headers": map[string]string{"X-Domain": subdomain}},
+		}, &dom)
+		return dom.ID
+	}
+	for _, tt := range []struct{ subdomain, request, certFile string }{
+		{"*", "anything.sandbox.test", "_wildcard.sandbox.test.crt"},
+		{"late", "late.sandbox.test", "late.sandbox.test.crt"},
+	} {
+		id := create(tt.subdomain)
+		defer stack.api.del(fmt.Sprintf("/api/v1/domains/%d", id))
+		var file string
+		waitFor(t, 90*time.Second, func() bool {
+			file = findFile(agentDataDir, tt.certFile)
+			return file != ""
+		})
+		pem, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := x509.NewCertPool()
+		roots.AppendCertsFromPEM(pem)
+		client, _ := loopbackHTTPSClient(fmt.Sprintf("127.0.0.1:%d", httpsPort), tt.request, roots)
+		liveHeader(t, client, fmt.Sprintf("https://%s:%d/", tt.request, httpsPort), "X-Domain", tt.subdomain)
+	}
+}
+
+// liveHeader waits until url answers with the response header name set to want.
+func liveHeader(t *testing.T, client *http.Client, url, name, want string) {
+	t.Helper()
+	var got string
+	var err error
+	for deadline := time.Now().Add(60 * time.Second); time.Now().Before(deadline); time.Sleep(300 * time.Millisecond) {
+		h := http.Header{}
+		if _, err = get(client, url, h); err == nil {
+			if got = h.Get(name); got == want {
+				return
+			}
+		}
+	}
+	t.Fatalf("%s: %s = %q, want %q (last error %v)", url, name, got, want, err)
 }
 
 // liveProxyRestart kills the agent's real Caddy and then restarts it through

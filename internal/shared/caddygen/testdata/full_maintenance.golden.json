@@ -157,7 +157,7 @@
             {
               "handler": "rate_limit",
               "rate_limits": {
-                "default": {
+                "app.example.com": {
                   "key": "{http.request.remote.host}",
                   "max_events": 5,
                   "window": "1s"
@@ -166,7 +166,7 @@
             },
             {
               "handler": "request_body",
-              "max_size": "50MB"
+              "max_size": 52428800
             },
             {
               "handler": "reverse_proxy",
@@ -218,6 +218,16 @@
             "handle": [
               {
                 "handler": "headers",
+                "request": {
+                  "delete": [
+                    "If-Match",
+                    "If-None-Match",
+                    "If-Modified-Since",
+                    "If-Unmodified-Since",
+                    "If-Range",
+                    "Range"
+                  ]
+                },
                 "response": {
                   "set": {
                     "Cache-Control": [
@@ -236,6 +246,15 @@
               {
                 "handler": "file_server",
                 "root": "/var/lib/nurproxy-agent/errorpages",
+                "status_code": "{http.error.status_code}"
+              }
+            ],
+            "terminal": true
+          },
+          {
+            "handle": [
+              {
+                "handler": "static_response",
                 "status_code": "{http.error.status_code}"
               }
             ]

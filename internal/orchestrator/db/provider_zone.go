@@ -10,6 +10,7 @@ import (
 
 	"github.com/NurRobin/NurProxy/internal/provider"
 	"github.com/NurRobin/NurProxy/internal/shared/crypto"
+	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
 // SameProviderZone reports whether the zone row zoneID certainly stands for
@@ -48,6 +49,10 @@ func (d *DB) sameProviderZone(q queryRower, zoneID, otherZoneID, otherProviderID
 	if providerID == otherProviderID {
 		return true, nil
 	}
+	return d.sameEndpoint(q, providerID, otherProviderID)
+}
+
+func (d *DB) sameEndpoint(q queryRower, providerID, otherProviderID string) (bool, error) {
 	mine, ok, err := d.providerEndpoint(q, providerID)
 	if err != nil || !ok {
 		return false, err
@@ -57,6 +62,23 @@ func (d *DB) sameProviderZone(q queryRower, zoneID, otherZoneID, otherProviderID
 		return false, err
 	}
 	return reflect.DeepEqual(mine, other), nil
+}
+
+// SameZoneSource reports whether an external zone id means the same zone at
+// both provider rows: the same row, two rows of one type whose zone ids are
+// unique (provider.ProviderInfo.UniqueZoneIDs), or two rows for the same
+// server or account (see SameProviderZone).
+func (d *DB) SameZoneSource(a, b *models.Provider) (bool, error) {
+	if a.ID == b.ID {
+		return true, nil
+	}
+	if a.Type != b.Type {
+		return false, nil
+	}
+	if p, err := provider.Get(a.Type); err == nil && p.Info().UniqueZoneIDs {
+		return true, nil
+	}
+	return d.sameEndpoint(d.read, a.ID, b.ID)
 }
 
 // zoneSnapshot returns the provider and external id of a zone row, both ""

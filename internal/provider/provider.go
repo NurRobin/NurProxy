@@ -62,6 +62,10 @@ type ProviderInfo struct {
 	// credentials reach. Without it the operator types zone names in, and the
 	// zone's external ID is its name.
 	ListsZones bool `json:"lists_zones"`
+	// UniqueZoneIDs reports whether a zone's external ID names one zone across
+	// all accounts of this provider (Cloudflare). Elsewhere the ID is the zone
+	// name, and two servers or accounts may each hold a zone of that name.
+	UniqueZoneIDs bool `json:"-"`
 	// ApexCNAME reports whether the provider accepts a CNAME at the zone apex
 	// (Cloudflare flattens it). Without it a domain on the apex is refused,
 	// since every domain record NurProxy writes is a CNAME.

@@ -1,7 +1,10 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -53,5 +56,30 @@ func TestLogin_successResetsFailureCount(t *testing.T) {
 	// not 429).
 	if w := doRequest(t, handler, "POST", "/api/v1/auth/login", map[string]string{"password": "wrong"}); w.Code != http.StatusUnauthorized {
 		t.Fatalf("after a successful login the counter should reset: got %d, want 401", w.Code)
+	}
+}
+
+// TestLogin_locksOutIPv6Prefix: one connection has a whole /64, so guesses
+// from changing addresses in it share one budget.
+func TestLogin_locksOutIPv6Prefix(t *testing.T) {
+	srv, _ := testServer(t)
+	h := srv.Handler()
+	setupAdmin(t, h)
+	attempt := func(remote string) int {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"password":"wrong"}`))
+		r.RemoteAddr = remote
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	last := 0
+	for i := range 8 {
+		last = attempt(fmt.Sprintf("[2001:db8:1:2::%x]:4711", i+1))
+	}
+	if last != http.StatusTooManyRequests {
+		t.Errorf("8th guess from one /64 = %d, want 429", last)
+	}
+	if code := attempt("[2001:db8:1:3::1]:4711"); code != http.StatusUnauthorized {
+		t.Errorf("guess from another /64 = %d, want 401", code)
 	}
 }

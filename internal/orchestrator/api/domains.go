@@ -502,6 +502,26 @@ func (s *Server) handleGetDomain(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, redactDomain(one[0]))
 }
 
+// refuseDeletingDomain answers 409 and returns true when dom is being
+// deleted: its teardown is final, no change may bring it back.
+func refuseDeletingDomain(w http.ResponseWriter, dom *models.Domain) bool {
+	if dom.Status != models.DomainStatusDeleting {
+		return false
+	}
+	writeError(w, http.StatusConflict, "domain is being deleted")
+	return true
+}
+
+// writeDomainUpdateError answers a failed db.UpdateDomain: 409 when the
+// domain was deleted since it was read, else 500 with msg.
+func writeDomainUpdateError(w http.ResponseWriter, err error, msg string) {
+	if errors.Is(err, db.ErrDomainDeleting) {
+		writeError(w, http.StatusConflict, "domain is being deleted")
+		return
+	}
+	writeError(w, http.StatusInternalServerError, msg)
+}
+
 // PUT /api/v1/domains/{id}
 func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(pathParam(r, "id"), 10, 64)
@@ -513,6 +533,9 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	dom, err := s.db.GetDomain(id)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+	if refuseDeletingDomain(w, dom) {
 		return
 	}
 	// Snapshot the stored domain before any requested field is applied: a move
@@ -701,7 +724,7 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	if err := s.db.UpdateDomain(dom); err != nil {
 		s.db.AbortDomainMove(move)
 		s.db.AbortDomainRename(rename)
-		writeError(w, http.StatusInternalServerError, "failed to update domain")
+		writeDomainUpdateError(w, err, "failed to update domain")
 		return
 	}
 
@@ -1265,6 +1288,10 @@ func (s *Server) handleUpdateDomainConfig(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if refuseDeletingDomain(w, dom) {
+		return
+	}
+
 	var req struct {
 		Config json.RawMessage `json:"config"`
 	}
@@ -1324,7 +1351,7 @@ func (s *Server) handleUpdateDomainConfig(w http.ResponseWriter, r *http.Request
 	dom.Status = models.DomainStatusPending
 
 	if err := s.db.UpdateDomain(dom); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to update domain config")
+		writeDomainUpdateError(w, err, "failed to update domain config")
 		return
 	}
 
@@ -1349,7 +1376,7 @@ func (s *Server) pinDomainArtifact(w http.ResponseWriter, r *http.Request, dom *
 		dom.ManualConfig = false
 		dom.ProxyConfig.RawConfig = models.RawConfig{}
 		if err := s.db.UpdateDomain(dom); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to update domain config")
+			writeDomainUpdateError(w, err, "failed to update domain config")
 			return
 		}
 		changed = true
@@ -1408,12 +1435,16 @@ func (s *Server) handleResetDomainConfig(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if refuseDeletingDomain(w, dom) {
+		return
+	}
+
 	dom.ManualConfig = false
 	dom.ProxyConfig.RawConfig = models.RawConfig{}
 	dom.Status = models.DomainStatusPending
 
 	if err := s.db.UpdateDomain(dom); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to reset domain config")
+		writeDomainUpdateError(w, err, "failed to reset domain config")
 		return
 	}
 

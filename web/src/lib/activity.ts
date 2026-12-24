@@ -89,6 +89,7 @@ const RESOLVED_BY: Record<string, string[]> = {
   dns_delete_failed: ['dns_deleted'],
   dns_takeover_failed: ['dns_takeover', 'dns_created', 'dns_updated'],
   apply_failed: ['apply'],
+  config_push_failed: ['config_push_recovered'],
   route_push_failed: ['route_pushed', 'apply'],
   drifted: ['drift_resolved', 'drift_fixed', 'accept', 'reset', 'reset_to_model', 'rollback'],
   drift_detected: ['drift_resolved', 'drift_fixed', 'accept', 'reset', 'reset_to_model', 'rollback'],

@@ -1,7 +1,7 @@
 import { useEffect, useSyncExternalStore } from 'react';
 // Explicit .ts extensions keep this module loadable by the node test runner (test/attention.test.ts).
 import { api, ApiError, type HealthResponse } from './api.ts';
-import { agentHealth, backendApplies, cannotApply, domainBackend, domainServing, proxyDown } from './status.ts';
+import { agentHealth, backendApplies, cannotApply, domainBackend, domainServing, proxyDown, tunnelDown } from './status.ts';
 import { matchesCertFilter, type CertificateView } from './certificates.ts';
 import type { TFunction } from 'i18next';
 import { sourceProblem } from './discovery.ts';
@@ -30,6 +30,11 @@ export interface Attention {
   proxyDownAgentId?: string;
   /** Domains on those agents (not part of `total`, like affectedDomains). */
   proxyDownDomains: number;
+  /** Connected tunnel edges whose tunnel is down: no visitor reaches their domains. */
+  agentsTunnelDown: number;
+  tunnelDownAgentId?: string;
+  /** Domains on those agents (not part of `total`, like affectedDomains). */
+  tunnelDownDomains: number;
   agentErrors: number;
   /** Connected agents with an operational error or a failed permission self-test (except can't-apply, counted below). */
   agentsDegraded: number;
@@ -262,6 +267,7 @@ export function computeAttention({
   const byId = new Map(agents.map((a) => [a.id, a]));
   const offline = agents.filter((_, i) => health_[i] === 'offline');
   const down = agents.filter(proxyDown);
+  const tunnels = agents.filter(tunnelDown);
   const enabled = artifacts.filter((a) => a.enabled);
   const failed = enabled.filter((a) => a.apply_state === 'apply_failed');
   const agentOfServer = (sid: string) => byId.get(serverAgent[sid] ?? '');
@@ -279,7 +285,7 @@ export function computeAttention({
   const discovery = discoverySources.filter((src) => sourceProblem(src) !== null);
   const domainErrors = live.filter((d) => d.status === 'error');
   const limited = live.filter((d, i) => d.status === 'degraded' && serving[i] === 'served');
-  const agentErrors = agents.filter((ag, i) => health_[i] === 'error' && !proxyDown(ag));
+  const agentErrors = agents.filter((ag, i) => health_[i] === 'error' && !proxyDown(ag) && !tunnelDown(ag));
   const agentsLimited = agents.filter((ag, i) => health_[i] === 'degraded' && !cannotApply(ag));
   const driftedArts = enabled.filter((x) => x.drifted || x.apply_state === 'drifted');
   const certProblemHosts = certificates.filter((c) => matchesCertFilter(c as CertificateView, 'problems')).map((c) => c.host);
@@ -299,6 +305,9 @@ export function computeAttention({
     agentsProxyDown: down.length,
     proxyDownAgentId: down.length === 1 ? down[0].id : undefined,
     proxyDownDomains: serving.filter((s) => s === 'proxy_down').length,
+    agentsTunnelDown: tunnels.length,
+    tunnelDownAgentId: tunnels.length === 1 ? tunnels[0].id : undefined,
+    tunnelDownDomains: serving.filter((s) => s === 'tunnel_down').length,
     agentErrors: agentErrors.length,
     agentsDegraded: agentsLimited.length,
     agentsStreamDown: streamDown.length,
@@ -337,6 +346,7 @@ export function computeAttention({
       ca: ['ca'],
       'agents-offline': [...offline.map((ag) => ag.id), ...domainsWhere('agent_offline')],
       'proxy-down': [...down.map((ag) => ag.id), ...domainsWhere('proxy_down')],
+      'tunnel-down': [...tunnels.map((ag) => ag.id), ...domainsWhere('tunnel_down')],
       'domain-errors': domainErrors.map((d) => String(d.id)),
       'agent-errors': agentErrors.map((ag) => ag.id),
       // With the count: a further diagnostic on the same agent is a new problem.
@@ -417,6 +427,7 @@ export function attentionParts(a: Attention): AttentionPart[] {
     { key: 'ca', count: a.caUnreachable ? 1 : 0, severe: true },
     { key: 'agents-offline', count: a.agentsOffline, severe: true },
     { key: 'proxy-down', count: a.agentsProxyDown, severe: true },
+    { key: 'tunnel-down', count: a.agentsTunnelDown, severe: true },
     { key: 'domain-errors', count: a.domainErrors, severe: true },
     { key: 'agent-errors', count: a.agentErrors, severe: true },
     { key: 'agent-problems', count: a.agentsWithIssues, severe: true },

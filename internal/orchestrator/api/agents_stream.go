@@ -246,6 +246,8 @@ func (s *Server) handleAgentRoutesAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	boundAckTexts(&req)
+
 	// The agent answered either way, so a held-back change may go out. A
 	// result that could not be stored is not re-pushed here: with the
 	// database failing that would loop; the next reconcile tick converges it.
@@ -263,6 +265,25 @@ func (s *Server) handleAgentRoutesAck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// maxAckWarnings bounds the dropped options one report lists.
+const maxAckWarnings = 64
+
+// boundAckTexts cuts the free texts of an ACK to maxAgentText: they end up in
+// the activity log, the notifications and the domain list.
+func boundAckTexts(ack *proxymodel.ApplyAck) {
+	ack.ApplyError = truncateRunes(ack.ApplyError, maxAgentText)
+	for i := range ack.Reports {
+		rep := &ack.Reports[i]
+		rep.Error = truncateRunes(rep.Error, maxAgentText)
+		if len(rep.Warnings) > maxAckWarnings {
+			rep.Warnings = rep.Warnings[:maxAckWarnings]
+		}
+		for j := range rep.Warnings {
+			rep.Warnings[j] = truncateRunes(rep.Warnings[j], maxAgentText)
+		}
+	}
 }
 
 // auditDroppedOptions records the backend's silently-dropped options (invariant

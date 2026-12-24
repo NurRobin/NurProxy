@@ -15,6 +15,39 @@ const MaxErrorPageBytes = 64 << 10
 // MaxErrorPagesBytes bounds the HTML of all error pages in one IntentSet.
 const MaxErrorPagesBytes = 1 << 20
 
+// Agents read a push as one line of at most MaxStreamLineBytes, and the
+// answer to a managed apply plan up to 2 MiB. In JSON the characters <, > and
+// & take six bytes each, so pages within MaxErrorPagesBytes can still be too
+// large on the wire. The two limits below bound the encoded pages
+// (ErrorPageWireBytes) and leave the rest for routes and certificates.
+const (
+	// MaxStreamLineBytes is the longest stream line an agent reads.
+	MaxStreamLineBytes = 4 << 20
+	// MaxErrorPagesWireBytes bounds the pages of a push that carries them once.
+	MaxErrorPagesWireBytes = 3584 << 10
+	// MaxManagedErrorPagesWireBytes bounds the pages of a push to an agent
+	// with a root helper: the push carries them twice (the set and the signed
+	// intent), the plan answer once.
+	MaxManagedErrorPagesWireBytes = 1792 << 10
+)
+
+// ErrorPageWireBytes is the size of html as encoding/json writes it.
+func ErrorPageWireBytes(html string) int {
+	n := len(html) + 2
+	for i := 0; i < len(html); i++ {
+		switch c := html[i]; {
+		case c == '<' || c == '>' || c == '&':
+			n += 5
+		case c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == '\b' || c == '\f':
+			n++
+		case c < 0x20:
+			n += 5
+		}
+	}
+	// U+2028 and U+2029, three bytes each, become six.
+	return n + 3*(strings.Count(html, "\u2028")+strings.Count(html, "\u2029"))
+}
+
 // maxErrorPagePathBytes bounds the on-disk error page path a renderer
 // references.
 const maxErrorPagePathBytes = 512

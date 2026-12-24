@@ -8,13 +8,18 @@ import { formatRelativeTime, domainFqdn } from '../lib/utils';
 import { usePolling, useTick } from '../lib/usePolling';
 import { useAttention } from '../lib/attention';
 import { cn } from '../lib/cn';
-import { backendApplies, domainBackend, domainServing, domainUrgency, effectiveDomainStatus } from '../lib/status';
+import { backendApplies, domainBackend, domainServing, domainUrgency, effectiveDomainStatus, type DomainServing } from '../lib/status';
 import StatusBadge, { AttentionChips } from '../components/StatusBadge';
 import { buttonClass } from '../components/button-styles';
 import LoadError, { LoadErrorText } from '../components/LoadError';
 
 interface ServerWithAgent extends Server { agentName: string; agentId: string }
 type SortKey = 'fqdn' | 'target' | 'agent' | 'status' | 'synced';
+
+/** Why an agent serves none of its domains, as a label under their status. */
+const DOWN_REASON: Partial<Record<DomainServing, string>> = {
+  agent_offline: 'attention.agentDown', proxy_down: 'attention.proxyStopped', tunnel_down: 'attention.tunnelDownShort',
+};
 
 function SortHeader({ label, sortKey, current, dir, onSort, right, wide }: {
   label: string; sortKey: SortKey; current: SortKey; dir: 1 | -1; onSort: (k: SortKey) => void; right?: boolean; wide?: boolean;
@@ -183,7 +188,7 @@ export default function SpreadsheetOverview() {
                   <td className="hidden truncate px-4 py-2 text-fg-muted sm:table-cell">{srvOf(d.server_id)?.agentName ?? '—'}</td>
                   <td className="px-4 py-2">
                     <StatusBadge status={shown(d)} />
-                    {(serving(d) === 'proxy_down' || serving(d) === 'agent_offline') && <span className="mt-0.5 block text-xs font-medium text-danger-fg">{t(serving(d) === 'proxy_down' ? 'attention.proxyStopped' : 'attention.agentDown')}</span>}
+                    {DOWN_REASON[serving(d)] && <span className="mt-0.5 block text-xs font-medium text-danger-fg">{t(DOWN_REASON[serving(d)]!)}</span>}
                     {backendApplies(d, serving(d), domainBackend(d, srvOf)) && (
                       <span className={cn('mt-0.5 block text-xs font-medium', shown(d) === 'degraded' ? 'text-warning-fg' : 'text-danger-fg')}>
                         {domainBackend(d, srvOf)?.path !== undefined && `${domainBackend(d, srvOf)?.path}: `}{t('domains.backend.short')}

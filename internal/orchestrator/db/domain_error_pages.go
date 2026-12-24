@@ -140,36 +140,59 @@ func (d *DB) AgentsServingDomain(domainID int64) ([]string, error) {
 	return out, rows.Err()
 }
 
-// AgentDomainErrorPageSizes returns the digest and size of the own error
-// page of every domain agentID serves (primary or standby), by domain id.
-func (d *DB) AgentDomainErrorPageSizes(agentID string) (map[int64]models.DomainErrorPageInfo, error) {
-	return d.agentDomainPageSizes(errorPagesTable, agentID)
+// pageCost is what one page adds to an agent's pages: its size, and its size
+// in a push (proxymodel.ErrorPageWireBytes).
+type pageCost struct {
+	digest     string
+	size, wire int
 }
 
-// agentDomainPageSizes returns the digest and size of the page in table of
-// every domain agentID serves (primary or standby), by domain id.
-func (d *DB) agentDomainPageSizes(table, agentID string) (map[int64]models.DomainErrorPageInfo, error) {
+func costOf(digest, html string) pageCost {
+	return pageCost{digest: digest, size: len(html), wire: proxymodel.ErrorPageWireBytes(html)}
+}
+
+// agentErrorPageCosts returns the cost of the own error page of every domain
+// agentID serves (primary or standby), by domain id.
+func (d *DB) agentErrorPageCosts(agentID string) (map[int64]pageCost, error) {
 	rows, err := d.read.Query(`
-		SELECT p.domain_id, p.digest, p.size FROM `+table+` p
+		SELECT p.domain_id, p.digest, p.html FROM `+errorPagesTable+` p
 		WHERE p.domain_id IN (
 			SELECT d.id FROM domains d JOIN servers s ON s.id = d.server_id WHERE s.agent_id = ?
 			UNION
 			SELECT b.domain_id FROM domain_backups b JOIN servers s ON s.id = b.server_id WHERE s.agent_id = ?)`,
 		agentID, agentID)
 	if err != nil {
-		return nil, fmt.Errorf("listing %s of agent %s: %w", table, agentID, err)
+		return nil, fmt.Errorf("listing error pages of agent %s: %w", agentID, err)
 	}
 	defer rows.Close()
-	out := map[int64]models.DomainErrorPageInfo{}
+	out := map[int64]pageCost{}
 	for rows.Next() {
 		var id int64
-		var info models.DomainErrorPageInfo
-		if err := rows.Scan(&id, &info.Digest, &info.Size); err != nil {
+		var digest, html string
+		if err := rows.Scan(&id, &digest, &html); err != nil {
 			return nil, err
 		}
-		out[id] = info
+		out[id] = costOf(digest, html)
 	}
 	return out, rows.Err()
+}
+
+// pagesWireBudget is how many bytes of encoded pages a push to agentID may
+// carry. A push to an nginx or Apache agent with a root helper is signed and
+// carries its pages twice (reconciler publishIntentSet).
+func (d *DB) pagesWireBudget(agentID string) (int, error) {
+	var managed bool
+	err := d.read.QueryRow(`
+		SELECT EXISTS (
+			SELECT 1 FROM agents a JOIN recovery_helper_instances h ON h.agent_id = a.id
+			WHERE a.id = ? AND a.proxy_mode = 'existing' AND a.detected_proxy_kind IN ('nginx', 'apache'))`, agentID).Scan(&managed)
+	if err != nil {
+		return 0, fmt.Errorf("reading the page budget of agent %s: %w", agentID, err)
+	}
+	if managed {
+		return proxymodel.MaxManagedErrorPagesWireBytes, nil
+	}
+	return proxymodel.MaxErrorPagesWireBytes, nil
 }
 
 // domainErrorPagesByID reads the own error pages of the given domains.
@@ -211,12 +234,12 @@ func (d *DB) readDomainPages(table string, ids []int64, out map[int64]proxymodel
 }
 
 // ErrDomainPagesTooLarge is returned by DomainPagesFit when an agent serving
-// the domain would carry more than proxymodel.MaxErrorPagesBytes of pages.
+// the domain would carry more pages than it can hold.
 var ErrDomainPagesTooLarge = errors.New("the pages of an agent would exceed its limit")
 
 // DomainPagesFit checks that every agent serving domainID stays within
-// proxymodel.MaxErrorPagesBytes of distinct pages when the domain's own error
-// page becomes errorHTML and its own maintenance page maintenanceHTML; nil
+// proxymodel.MaxErrorPagesBytes of distinct pages, and within what a push to it
+// can carry (pagesWireBudget), when the domain's own error page becomes errorHTML and its own maintenance page maintenanceHTML; nil
 // keeps the stored one. It counts what the reconciler loads for a push
 // (errorPageBudget): the global error page, every own error page, the own
 // maintenance pages of the domains switched to maintenance and, once one of
@@ -235,56 +258,67 @@ func (d *DB) DomainPagesFit(domainID int64, errorHTML, maintenanceHTML *string) 
 		global = nil
 	}
 	for _, agentID := range agentIDs {
-		distinct := map[string]int{}
+		distinct := map[string]pageCost{}
+		add := func(c pageCost) { distinct[c.digest] = c }
 		if global != nil {
-			distinct[global.Digest] = len(global.HTML)
+			add(costOf(global.Digest, global.HTML))
 		}
-		errorSizes, err := d.agentDomainPageSizes(errorPagesTable, agentID)
+		errorCosts, err := d.agentErrorPageCosts(agentID)
 		if err != nil {
 			return err
 		}
 		if errorHTML != nil {
-			errorSizes[domainID] = models.DomainErrorPageInfo{Digest: proxymodel.ErrorPageDigest(*errorHTML), Size: len(*errorHTML)}
+			errorCosts[domainID] = costOf(proxymodel.ErrorPageDigest(*errorHTML), *errorHTML)
 		}
-		maintenanceSizes, anyInMaintenance, err := d.agentActiveMaintenancePageSizes(agentID)
+		maintenanceCosts, anyInMaintenance, err := d.agentActiveMaintenancePageCosts(agentID)
 		if err != nil {
 			return err
 		}
 		if maintenanceHTML != nil {
-			maintenanceSizes[domainID] = models.DomainErrorPageInfo{Digest: proxymodel.ErrorPageDigest(*maintenanceHTML), Size: len(*maintenanceHTML)}
+			maintenanceCosts[domainID] = costOf(proxymodel.ErrorPageDigest(*maintenanceHTML), *maintenanceHTML)
 		}
-		for _, sizes := range []map[int64]models.DomainErrorPageInfo{errorSizes, maintenanceSizes} {
-			for _, info := range sizes {
-				distinct[info.Digest] = info.Size
+		for _, costs := range []map[int64]pageCost{errorCosts, maintenanceCosts} {
+			for _, c := range costs {
+				add(c)
 			}
 		}
 		if anyInMaintenance || maintenanceHTML != nil {
 			std := errorpage.DefaultMaintenancePage()
-			distinct[std.Digest] = len(std.HTML)
+			add(costOf(std.Digest, std.HTML))
 		}
-		total := 0
-		for _, n := range distinct {
-			total += n
+		size, wire := 0, 0
+		for _, c := range distinct {
+			size += c.size
+			wire += c.wire
 		}
-		if total > proxymodel.MaxErrorPagesBytes {
-			name := agentID
-			if a, err := d.GetAgent(agentID); err == nil {
-				name = a.Name
-			}
+		wireBudget, err := d.pagesWireBudget(agentID)
+		if err != nil {
+			return err
+		}
+		if size <= proxymodel.MaxErrorPagesBytes && wire <= wireBudget {
+			continue
+		}
+		name := agentID
+		if a, err := d.GetAgent(agentID); err == nil {
+			name = a.Name
+		}
+		if size > proxymodel.MaxErrorPagesBytes {
 			return fmt.Errorf("%w: the error and maintenance pages of agent %s would total %d KiB, more than the %d KiB one agent can hold; use a smaller page or share one page between domains",
-				ErrDomainPagesTooLarge, name, (total+1023)>>10, proxymodel.MaxErrorPagesBytes>>10)
+				ErrDomainPagesTooLarge, name, (size+1023)>>10, proxymodel.MaxErrorPagesBytes>>10)
 		}
+		return fmt.Errorf("%w: the error and maintenance pages of agent %s would take %d KiB to send, more than the %d KiB that fit into one push to it (each <, > and & counts as six characters there); use a page with less markup or share one page between domains",
+			ErrDomainPagesTooLarge, name, (wire+1023)>>10, wireBudget>>10)
 	}
 	return nil
 }
 
-// agentActiveMaintenancePageSizes returns the digest and size of the own
-// maintenance page of every domain agentID serves (primary or standby) that
+// agentActiveMaintenancePageCosts returns the cost of the own maintenance
+// page of every domain agentID serves (primary or standby) that
 // is switched to maintenance, by domain id, and whether any domain it serves
 // is switched to maintenance.
-func (d *DB) agentActiveMaintenancePageSizes(agentID string) (map[int64]models.DomainErrorPageInfo, bool, error) {
+func (d *DB) agentActiveMaintenancePageCosts(agentID string) (map[int64]pageCost, bool, error) {
 	rows, err := d.read.Query(`
-		SELECT d.id, COALESCE(p.digest, ''), COALESCE(p.size, 0)
+		SELECT d.id, COALESCE(p.digest, ''), COALESCE(p.html, '')
 		FROM domains d LEFT JOIN `+maintenancePagesTable+` p ON p.domain_id = d.id
 		WHERE d.maintenance_enabled = 1 AND d.id IN (
 			SELECT d2.id FROM domains d2 JOIN servers s ON s.id = d2.server_id WHERE s.agent_id = ?
@@ -295,17 +329,17 @@ func (d *DB) agentActiveMaintenancePageSizes(agentID string) (map[int64]models.D
 		return nil, false, fmt.Errorf("listing maintenance pages of agent %s: %w", agentID, err)
 	}
 	defer rows.Close()
-	out := map[int64]models.DomainErrorPageInfo{}
+	out := map[int64]pageCost{}
 	inMaintenance := false
 	for rows.Next() {
 		var id int64
-		var info models.DomainErrorPageInfo
-		if err := rows.Scan(&id, &info.Digest, &info.Size); err != nil {
+		var digest, html string
+		if err := rows.Scan(&id, &digest, &html); err != nil {
 			return nil, false, err
 		}
 		inMaintenance = true
-		if info.Digest != "" {
-			out[id] = info
+		if digest != "" {
+			out[id] = costOf(digest, html)
 		}
 	}
 	return out, inMaintenance, rows.Err()

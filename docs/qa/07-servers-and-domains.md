@@ -369,6 +369,7 @@
   `handleArtifactServerMove` (see server-move test).
 - **Access:**
   - REST: `PUT /api/v1/domains/{id}` any subset.
+    A domain in `deleting` answers **409**, also for its config and its resets.
   - CLI: `nurproxy domain update <id> [--subdomain --zone --server --port
     --websocket --force-https --ssl-mode]` (`cli_commands.go:397-433`). **Bool
     caveat:** the CLI only sends `websocket`/`force_https` when the flag was

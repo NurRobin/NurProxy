@@ -30,7 +30,7 @@ import { ErrorPageSettings } from '../components/ErrorPageSettings';
 import DnsCleanupDetails from '../components/DnsCleanupDetails';
 import { serverErrorText } from '../lib/server-errors';
 import { useUnsavedGuard } from '../lib/useUnsavedGuard';
-import { addProviderWithZones, buildConfig, configChanged, initialValues, missingField, parseZoneNames, type ConfigValues, type PendingProvider, type ProviderType } from '../lib/provider-form';
+import { addProviderWithZones, buildConfig, configChanged, initialValues, keptCount, keptZones, missingField, parseZoneNames, type ConfigValues, type KeptZones, type PendingProvider, type ProviderType } from '../lib/provider-form';
 import { ManualZonesInput, ProviderConfigFields, ProviderPermissions, ProviderTypePicker } from '../components/ProviderConfigForm';
 
 // Let's Encrypt staging directory — issued certs are untrusted, but issuance
@@ -327,6 +327,8 @@ export default function Settings() {
     : provZones.filter((z) => selectedZones.has(z.id)).map((z) => ({ external_id: z.id, name: z.name }));
   const provZonesReady = provChosenZones.length > 0 && (!provManual || provManualZones.invalid.length === 0);
 
+  const keptText = (kept: KeptZones[]) => kept.map((k) => t('setup.zonesKept', { provider: k.provider, zones: k.zones.join(', ') })).join(' ');
+
   async function handleSaveZones() {
     if (!provType || !provZonesReady) return;
     setProvSaveLoading(true);
@@ -335,7 +337,13 @@ export default function Settings() {
       const provider = await addProviderWithZones(api, provPending, {
         type: provType.id, name, config: buildConfig(provType, provValues), zones: provChosenZones,
       });
-      toast.success(t('settings.providerAdded', { name: provider.name || name, count: provChosenZones.length }));
+      const kept = keptText(provider.kept);
+      if (provider.id === null) {
+        setProvTestError(`${t('settings.providerNotNeeded')} ${kept}`);
+        return;
+      }
+      toast.success(t('settings.providerAdded', { name: provider.name || name, count: provChosenZones.length - keptCount(provider.kept) }));
+      if (kept) toast.push(kept, 'info');
       setShowAddProvider(false);
       resetProviderModal();
       loadProviders();
@@ -480,8 +488,14 @@ export default function Settings() {
     setZonesSaving(true);
     try {
       const picked = zonesToAdd;
-      await api.createZonesBatch({ provider_id: zonesProvider.id, zones: picked });
-      toast.success(t('setup.zonesAdded', { count: picked.length }));
+      const kept = keptZones(await api.createZonesBatch({ provider_id: zonesProvider.id, zones: picked }));
+      const added = picked.length - keptCount(kept);
+      if (added === 0) {
+        setZoneCandidatesError(keptText(kept));
+        return;
+      }
+      toast.success(t('setup.zonesAdded', { count: added }));
+      if (kept.length > 0) toast.push(keptText(kept), 'info');
       setZonesProvider(null);
       loadProviders();
     } catch (err) {

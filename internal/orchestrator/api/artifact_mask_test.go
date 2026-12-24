@@ -189,6 +189,8 @@ func TestValidateCaddyRouteJSON_types(t *testing.T) {
 		{"handler missing", `{"handle":[{"upstreams":[]}]}`, "needs a \"handler\" name"},
 		{"handle string", `{"handle":["x"]}`, "handle[0] must be a handler object"},
 		{"header value string", `{"handle":[{"handler":"headers","response":{"set":{"X-A":"b"}}}]}`, "handle[0].response.set.X-A must be a list of strings"},
+		{"body limit in bytes", `{"handle":[{"handler":"request_body","max_size":10485760}]}`, ""},
+		{"body limit with unit", `{"handle":[{"handler":"request_body","max_size":"10MB"}]}`, "handle[0].max_size must be a size in bytes"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

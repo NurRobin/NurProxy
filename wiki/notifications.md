@@ -51,6 +51,8 @@ Leaving the URL empty switches notifications off.
 | DNS | Existing DNS record taken over | `dns_takeover` | yes |
 | Config | Config not applied | `apply_failed` | yes |
 | Config | Route not sent to agent | `route_push_failed` | yes |
+| Config | Configuration too large to send | `config_push_failed` | yes |
+| Config | Configuration sent again | `config_push_recovered` | yes |
 | Config | Config changed on the host | `drifted` | yes |
 | Config | Manual config drifted | `drift_detected` | yes |
 | Changes | Agent approved | `adopt` | yes |
@@ -66,8 +68,13 @@ answered again for 60 seconds. A container restart or a deploy sends nothing.
 Each affected [server](servers#backend-outages-in-the-activity-log) gets
 its own message.
 
+`config_push_failed` is written once when an agent's configuration no longer
+fits into one push (4 MiB with all routes, certificates and error pages). The
+agent keeps what it runs but gets no changes and no renewed certificates until
+the configuration is smaller; then `config_push_recovered` follows.
+
 A list of events you chose yourself is never extended: after an upgrade the
-three events above are off there until you tick them. With the default
+events above are off there until you tick them. With the default
 selection they are on.
 
 Every event is also in the activity log. A delivery is tried three times over

@@ -131,7 +131,7 @@ curl --resolve $HOST:443:$AGENT_IP https://$HOST/ -i -w "\nhttp=%{http_code}\n"
 - **Must:** caps the request body size; `"unlimited"` disables the cap.
 - **Access:** Dashboard Advanced tab / `proxy_config.max_body_size:"10MB"`.
 - **Renders to:**
-  - **Caddy:** `request_body` handler with `max_size: "<value>"`; **omitted** when empty or `"unlimited"` (caddygen/generate.go:203-208). Value passed through verbatim.
+  - **Caddy:** `request_body` handler with `max_size: <bytes>` as a JSON number (Caddy refuses the whole route for a string); **omitted** when empty, `0` or `"unlimited"` (`bodyLimit`, caddygen/size.go). Units are 1024-based like nginx's: `10m` and `10MB` are 10485760.
   - **nginx:** `client_max_body_size <size>;` with the value normalized — trailing `b` stripped, lowercased, whitespace removed; `"unlimited"` → `0` (nginxgen `normalizeBodySize`, lines 170-172, 328-340). Test: `"10MB"` → `client_max_body_size 10m;`; `"unlimited"` → `client_max_body_size 0;`.
   - **Apache:** `LimitRequestBody <bytes>` — value parsed to a **byte count** (k/m/g are decimal 1000-based, optional trailing `b`); `"unlimited"` → `0`; an **unparseable** size is DROPPED with warning `max_body_size: could not parse size "…"; LimitRequestBody dropped` (apachegen `normalizeBodySize`/`parseSizeToBytes`, lines 163-165, 321-365).
 - **Steps (render D):** set `{"max_body_size":"10MB"}`, preview each backend.
@@ -145,7 +145,7 @@ curl --resolve $HOST:443:$AGENT_IP https://$HOST/ -i -w "\nhttp=%{http_code}\n"
 - **Must:** sets headers on the request before it reaches the upstream (in addition to default forwarding headers).
 - **Access:** Dashboard **Headers** tab / `proxy_config.custom_request_headers:{"X-Foo":"bar"}`.
 - **Renders to:**
-  - **Caddy:** merged into `reverse_proxy` → `headers.request.set` alongside the defaults `X-Forwarded-Proto`/`X-Real-IP` (caddygen/generate.go:219-231).
+  - **Caddy:** merged into `reverse_proxy` → `headers.request.set` alongside the defaults `X-Forwarded-Proto`/`X-Real-IP` (and `Host` for an https upstream); an operator header of the same name wins, whatever its case (caddygen/generate.go:219-231).
   - **nginx:** `proxy_set_header <K> <V>;` inside `location /`, deterministic sorted order, value quoted if it contains space/tab/`;`/`"` (nginxgen/generate.go:248-251, `quoteHeaderValue`).
   - **Apache:** `RequestHeader set <K> <V>` inside the VirtualHost, sorted, quoted via `quoteValue` (apachegen/generate.go:213-218).
 - **Steps (render D):** set a header; preview; confirm it appears.
@@ -259,8 +259,8 @@ curl --resolve $HOST:443:$AGENT_IP https://$HOST/ -i -w "\nhttp=%{http_code}\n"
 - **Must:** caps per-client sustained throughput in requests/second (float64); `0` = disabled.
 - **Access:** Dashboard Advanced tab / `proxy_config.rate_limit:5`.
 - **Renders to:**
-  - **Caddy:** a `rate_limit` handler (requires the `caddy-ratelimit` module) keyed on `{http.request.remote.host}`, `window: "1s"`, `max_events: int(rps)` (caddygen/generate.go:189-200). Test: rate 25 → `"max_events":25`. **Sub-1 rps truncates to 0** via `int()`.
-  - **nginx:** an http-context `limit_req_zone $binary_remote_addr zone=nurproxy_<slug>:10m rate=<n>r/s;` **preamble** (lives in `Result.HTTPPreamble`, NOT the server block) + `limit_req zone=<zone> burst=<n> nodelay;` in the server block (nginxgen/generate.go:124-131, 201-203). Sub-1 rps is expressed as `r/m` (per minute) to avoid flooring to zero (`formatRate`). burst = `int(rps)` min 1. Test: rate 5 → preamble `rate=5r/s`, server `burst=5 nodelay`.
+  - **Caddy:** a `rate_limit` handler (requires the `caddy-ratelimit` module) keyed on `{http.request.remote.host}`, zone named after the host (zones of one name share their counters), `window: "1s"`, `max_events: int(rps)` (`rateLimitZone`, caddygen/generate.go). Test: rate 25 → `"max_events":25`. A rate below 1 is one event in a longer window: 0.5 → `max_events: 1`, `window: "2s"`.
+  - **nginx:** an http-context `limit_req_zone $binary_remote_addr zone=nurproxy_<slug>:10m rate=<n>r/s;` **preamble** (zone `nurproxy_<slug>__<hash>` for a host with a wildcard, dash or underscore: nginx refuses two zones of one name) (lives in `Result.HTTPPreamble`, NOT the server block) + `limit_req zone=<zone> burst=<n> nodelay;` in the server block (nginxgen/generate.go:124-131, 201-203). Sub-1 rps is expressed as `r/m` (per minute) to avoid flooring to zero (`formatRate`). burst = `int(rps)` min 1. Test: rate 5 → preamble `rate=5r/s`, server `burst=5 nodelay`.
   - **Apache:** **DROPPED with warning** `rate_limit: Apache core has no per-client request rate limiting; option dropped` (apachegen/generate.go:126-128). Apache core has no per-client request-rate equivalent (mod_ratelimit only throttles bandwidth). No directive is emitted.
 - **Steps (render D):** set `{"rate_limit":5}`; preview Caddy (max_events), nginx (preamble must carry the zone — confirm `GET …/config` for nginx includes the `limit_req_zone` line via `joinNginx`), Apache (expect the drop warning, no directive).
 - **Steps (behaviour R):** hammer `curl --resolve $HOST:443:$AGENT_IP https://$HOST/` in a tight loop from one client IP. nginx: excess requests return **503** (not 429!). Caddy: excess return 429 (caddy-ratelimit default).
@@ -303,7 +303,7 @@ curl --resolve $HOST:443:$AGENT_IP https://$HOST/ -i -w "\nhttp=%{http_code}\n"
 
 - **Must:** every structured route adds standard forwarding headers regardless of `custom_request_headers`.
 - **Renders to:**
-  - **Caddy:** `X-Forwarded-Proto: {http.request.scheme}`, `X-Real-IP: {http.request.remote.host}` (caddygen/generate.go:219-222).
+  - **Caddy:** `X-Forwarded-Proto: {http.request.scheme}`, `X-Real-IP: {http.request.remote.host}`, and for an https upstream `Host: {http.request.hostport}`, because Caddy 2.11+ would send the upstream's address (`reverseProxy`, caddygen/generate.go).
   - **nginx:** `proxy_set_header Host $host;`, `X-Real-IP $remote_addr;`, `X-Forwarded-For $proxy_add_x_forwarded_for;`, `X-Forwarded-Proto $scheme;` (nginxgen/generate.go:236-239).
   - **Apache:** `RequestHeader set X-Forwarded-Proto <http|https>` + `ProxyPreserveHost On` (mod_proxy_http auto-adds X-Forwarded-For/Host/Server) (apachegen/generate.go:223-232).
 - **Steps:** preview any route; confirm the forwarding headers present. Behaviour: mini backend echoes them.

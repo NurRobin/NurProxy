@@ -205,6 +205,10 @@ func (d *DB) ListDomains(filter DomainFilter) ([]models.Domain, error) {
 // name from scratch and deletes the old record only if NurProxy created it
 // (#151). Otherwise dns_record_id / dns_managed are never written here; dom's
 // copies are refreshed from the row.
+//
+// A domain being deleted is left unchanged and ErrDomainDeleting returned:
+// writing another status would pull it out of the teardown (see
+// UpdateDomainStatus).
 func (d *DB) UpdateDomain(dom *models.Domain) error {
 	dom.UpdatedAt = time.Now().UTC()
 
@@ -249,12 +253,12 @@ func (d *DB) UpdateDomain(dom *models.Domain) error {
 			status = ?, error_msg = ?, last_synced = ?, updated_at = ?,
 			dns_managed = CASE WHEN ? THEN 0 ELSE dns_managed END,
 			dns_record_content = CASE WHEN ? THEN '' ELSE dns_record_content END, proxied = ?
-		WHERE id = ?`,
+		WHERE id = ? AND status <> ?`,
 		dom.Subdomain, dom.ZoneID, dom.ServerID, dom.Port, string(pcJSON),
 		boolToInt(dom.ManualConfig), boolToInt(dom.WebSocket), boolToInt(dom.ForceHTTPS),
 		string(dom.SSLMode), boolToInt(released), string(dom.Status), dom.ErrorMsg,
 		lastSynced, dom.UpdatedAt.Format(time.RFC3339), boolToInt(released), boolToInt(released),
-		nullableBool(dom.Proxied), dom.ID,
+		nullableBool(dom.Proxied), dom.ID, string(models.DomainStatusDeleting),
 	)
 	if err != nil {
 		return fmt.Errorf("updating domain: %w", err)
@@ -262,6 +266,10 @@ func (d *DB) UpdateDomain(dom *models.Domain) error {
 
 	n, _ := res.RowsAffected()
 	if n == 0 {
+		var exists int
+		if err := tx.QueryRow(`SELECT 1 FROM domains WHERE id = ?`, dom.ID).Scan(&exists); err == nil {
+			return ErrDomainDeleting
+		}
 		return fmt.Errorf("domain not found: %d", dom.ID)
 	}
 	var managed int

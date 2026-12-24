@@ -1,6 +1,7 @@
 package reconciler
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -177,5 +178,44 @@ func TestDomainErrorPagesStayWithinPushBudget(t *testing.T) {
 	// 1 MiB minus the global page holds 15 pages of almost 64 KiB.
 	if own != 15 || fallback != extra-15 {
 		t.Fatalf("own pages %d, global fallback %d; want 15 and %d", own, fallback, extra-15)
+	}
+}
+
+// TestDomainErrorPagesFitTheAgentsLine: pages of mostly tags grow in JSON. A
+// managed push carries them twice in one stream line and the plan answer once
+// more; an agent ends its stream over a longer line and would then get no
+// configuration at all.
+func TestDomainErrorPagesFitTheAgentsLine(t *testing.T) {
+	pub := pushWithErrorPageSetup(t, errorpage.Setting{Mode: errorpage.ModeBuiltin}, true, func(d *db.DB) {
+		for i := range 15 {
+			dom := models.Domain{
+				Subdomain: fmt.Sprintf("page%02d", i), ZoneID: "zone-com", ServerID: "srv-a1", Port: 8000 + i,
+				Status: models.DomainStatusActive, SSLMode: models.SSLModeAuto,
+			}
+			if err := d.CreateDomain(&dom); err != nil {
+				t.Fatal(err)
+			}
+			html := fmt.Sprintf("<p>%02d</p>", i) + strings.Repeat("<tr><td>x</td></tr>", (proxymodel.MaxErrorPageBytes-9)/19)
+			if _, err := d.SetDomainErrorPage(dom.ID, html); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if len(pub.set.ErrorPages) < 5 {
+		t.Fatalf("push carries %d pages, want those that fit", len(pub.set.ErrorPages))
+	}
+	line, err := json.Marshal(helperprotocol.ManagedIntentSetEnvelope{IntentSet: pub.set, Intent: *pub.signed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(line) > proxymodel.MaxStreamLineBytes-256<<10 {
+		t.Errorf("push line is %d KiB, too close to the %d KiB an agent reads", len(line)>>10, proxymodel.MaxStreamLineBytes>>10)
+	}
+	answer, err := json.Marshal(pub.signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(answer) > 2<<20 {
+		t.Errorf("signed intent is %d KiB, an agent reads an answer of at most 2048 KiB", len(answer)>>10)
 	}
 }

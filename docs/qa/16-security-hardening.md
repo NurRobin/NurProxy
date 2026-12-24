@@ -35,7 +35,8 @@
 - [ ] Session-secret model — persistent per-install HMAC key, forge resistance (`server.go` `loadOrCreateSessionKey`).
 - [ ] Agent/admin token separation — agent bearer on admin route vs its own agent route (`middleware.go`).
 - [ ] **Secure cookie scheme (`Secure` only on HTTPS; plain-HTTP keeps working)** — claimed by §2.8; **NOT IMPLEMENTED** in code (`auth.go` cookies set no `Secure` flag at all).
-- [ ] `clientIP` anti-spoof — keyed on `RemoteAddr`, not `X-Forwarded-For` (`helpers.go`, `mcp/server.go`).
+- [ ] Limiter key anti-spoof — keyed on `RemoteAddr`, not `X-Forwarded-For`; IPv6 per /64 (`ratelimit.ClientKey`).
+- [ ] Pending agent — only `status`, `heartbeat`, `recovery/authority` and `admin-ops` claim/ack; every other agent route `403` (`middleware.go`).
 - [ ] Crypto parameters — bcrypt cost 12, AES-256-GCM, token prefixes `np_ag_`/`np_ak_`, HMAC-SHA256 sessions, constant-time compares.
 
 ## Tests
@@ -64,7 +65,7 @@
   ```
 - **Pass:** attempts 1–5 return `401`; the 6th returns `429` with `Retry-After: 901` (≥900). Verified pattern matches `login_ratelimit_test.go:29-33`.
 - **Coverage:** D.
-- **Pitfalls:** Per-IP and in-memory — run on a dry instance, never prod (locks the real login 15 min). `clientIP` keys on `RemoteAddr`, so all loopback curls share one key. To re-test, **restart the process** (no reset API). The window only resets the *count* on a fresh attempt after the window elapses (`ratelimit.go:87-90`); to simulate time passing in unit tests use the injectable `now` clock (`ratelimit_test.go:9`), but over HTTP you must wait or restart.
+- **Pitfalls:** Per-IP and in-memory — run on a dry instance, never prod (locks the real login 15 min). The key is `ratelimit.ClientKey(RemoteAddr)`, so all loopback curls share one key, and so does a whole IPv6 /64. To re-test, **restart the process** (no reset API). The window only resets the *count* on a fresh attempt after the window elapses (`ratelimit.go:87-90`); to simulate time passing in unit tests use the injectable `now` clock (`ratelimit_test.go:9`), but over HTTP you must wait or restart.
 
 ### MCP admin-API-key brute-force lockout
 - **Must:** When MCP is enabled, **10** failed `Authorization: Bearer` attempts from one IP within **15 minutes** lock that IP out for **15 minutes** → `429` + `Retry-After` (≈`int(secs)+1`). A successful auth resets it.
@@ -229,10 +230,9 @@
 - **Coverage:** D.
 - **Pitfalls:** Don't expect `Secure` to appear over HTTPS — it won't in this code. The regression to guard against is the *opposite*: a `Secure` cookie over plain HTTP would silently never be sent back, locking out the dashboard. Confirm login over plain HTTP by IP works end to end.
 
-### clientIP anti-spoof
+### Limiter key anti-spoof
 - **Must:** Rate-limit keys derive from the transport-level `RemoteAddr` (host part), **never** from the client-controllable `X-Forwarded-For` header — otherwise an attacker rotates XFF to dodge per-IP lockout.
-  - REST: `clientIP` uses `net.SplitHostPort(r.RemoteAddr)` only (`helpers.go:43-52`), with the explanatory comment at `helpers.go:43-46`.
-  - MCP: `mcpClientIP` is identical, same rationale (`mcp/server.go:70-77`).
+  - REST and MCP: `ratelimit.ClientKey(r.RemoteAddr)` (`internal/shared/ratelimit/clientkey.go`), the IPv4 address or the /64 of an IPv6 address.
 - **Access:** Internal; observable via the login limiter ignoring XFF.
 - **Steps:**
   ```bash

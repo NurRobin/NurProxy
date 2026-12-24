@@ -410,17 +410,22 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}/adopt", s.requireAuth(s.handleAdoptAgent))
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}/reject", s.requireAuth(s.handleRejectAgent))
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}/auto-reconcile", s.requireAuth(s.handleSetAutoReconcile))
+	// A pending agent may only use the routes marked requireAnyAgentAuth: the
+	// status poll, a heartbeat that reports its address late, the public
+	// recovery key (helper-bootstrap) and the admin ops, which need a code the
+	// operator made.
+	//
 	// Adoption/status poll: the agent dials out to confirm its own adoption
 	// state (agent auth, scoped to itself). Not an admin route — honoring an
 	// agent token here does not re-open the H1 escalation because the handler
 	// rejects any id that is not the caller's own.
-	s.mux.HandleFunc("GET /api/v1/agents/{id}/status", s.requireAgentAuth(s.handleAgentStatus))
-	s.mux.HandleFunc("POST /api/v1/agents/{id}/heartbeat", s.requireAgentAuth(s.handleAgentHeartbeat))
+	s.mux.HandleFunc("GET /api/v1/agents/{id}/status", s.requireAnyAgentAuth(s.handleAgentStatus))
+	s.mux.HandleFunc("POST /api/v1/agents/{id}/heartbeat", s.requireAnyAgentAuth(s.handleAgentHeartbeat))
 	s.mux.HandleFunc("GET /api/v1/agents/{id}/diagnostics", s.requireAuth(s.handleListRecoveryDiagnostics))
 	s.mux.HandleFunc("GET /api/v1/agents/{id}/repairs", s.requireAuth(s.handleListRepairs))
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/repairs", s.requireAuth(s.handleCreateRepair))
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/recovery/report", s.requireAgentAuth(s.handleRecoveryReport))
-	s.mux.HandleFunc("GET /api/v1/agents/{id}/recovery/authority", s.requireAgentAuth(s.handleGetRecoveryAuthority))
+	s.mux.HandleFunc("GET /api/v1/agents/{id}/recovery/authority", s.requireAnyAgentAuth(s.handleGetRecoveryAuthority))
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}/recovery/helper", s.requireAuth(s.handleEnrollRecoveryHelper))
 	s.mux.HandleFunc("GET /api/v1/agents/{id}/recovery/helper", s.requireAgentAuth(s.handleGetRecoveryHelper))
 	s.mux.HandleFunc("GET /api/v1/agents/{id}/recovery/helper-status", s.requireAuth(s.handleGetRecoveryHelperAdmin))
@@ -470,8 +475,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/admin-ops", s.requireAuth(s.handlePrepareAdminOp))
 	s.mux.HandleFunc("GET /api/v1/agents/{id}/admin-ops", s.requireAuth(s.handleListAdminOps))
 	s.mux.HandleFunc("DELETE /api/v1/agents/{id}/admin-ops/{opId}", s.requireAuth(s.handleCancelAdminOp))
-	s.mux.HandleFunc("POST /api/v1/agents/{id}/admin-ops/claim", s.requireAgentAuth(s.handleClaimAdminOp))
-	s.mux.HandleFunc("POST /api/v1/agents/{id}/admin-ops/{opId}/ack", s.requireAgentAuth(s.handleAckAdminOp))
+	s.mux.HandleFunc("POST /api/v1/agents/{id}/admin-ops/claim", s.requireAnyAgentAuth(s.handleClaimAdminOp))
+	s.mux.HandleFunc("POST /api/v1/agents/{id}/admin-ops/{opId}/ack", s.requireAnyAgentAuth(s.handleAckAdminOp))
 
 	// Servers (auth required)
 	s.mux.HandleFunc("GET /api/v1/agents/{id}/servers", s.requireAuth(s.handleListServers))

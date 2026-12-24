@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, type ReactNode } from 'react';
+import { useState, useEffect, useCallback, useRef, type ReactNode } from 'react';
 import { useTranslation, Trans } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../lib/api';
@@ -15,7 +15,7 @@ import MultiSelect from '../components/MultiSelect';
 import { AddAgentBody, ApproveAgentDialog } from '../components/AddAgentPanel';
 import { useHelp } from '../components/help-context';
 import { errMessage } from '../components/toast-context';
-import { buildConfig, initialValues, missingField, parseZoneNames, type ConfigValues, type ProviderType } from '../lib/provider-form';
+import { addProviderWithZones, buildConfig, initialValues, missingField, parseZoneNames, type ConfigValues, type KeptZones, type PendingProvider, type ProviderType } from '../lib/provider-form';
 import { ManualZonesInput, ProviderConfigFields, ProviderPermissions, ProviderTypePicker } from '../components/ProviderConfigForm';
 
 interface SetupWizardProps {
@@ -93,8 +93,9 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
   const [selectedZones, setSelectedZones] = useState<Set<string>>(new Set());
   const [provSaveLoading, setProvSaveLoading] = useState(false);
   const [provError, setProvError] = useState('');
-  // The config the created provider was saved with, so a retry reuses it.
-  const [createdProvider, setCreatedProvider] = useState<{ id: string; config: string } | null>(null);
+  const provPending = useRef<PendingProvider | null>(null);
+  // Zones that were connected before and stay with their provider.
+  const [zonesKept, setZonesKept] = useState<KeptZones[]>([]);
   const [zonesCreated, setZonesCreated] = useState<string[]>([]);
   const [provStep, setProvStep] = useState<'token' | 'zones' | 'saved'>('token');
   const provType = providerTypes.find((p) => p.id === provTypeId) ?? providerTypes[0];
@@ -257,20 +258,12 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     setProvError('');
     try {
       const chosen = provChosenZones;
-      // Zones that are already connected (the same account entered again) are
-      // reused; a provider is only added for zones that are new.
-      const known = new Set((await api.listAllZones()).map((z) => z.external_id));
-      const fresh = chosen.filter((z) => !known.has(z.external_id));
-      if (fresh.length > 0) {
-        // A retry after the zones failed reuses the provider the first attempt created.
-        const config = buildConfig(provType, provValues);
-        const key = JSON.stringify({ type: provType.id, config });
-        const provider = createdProvider?.config === key
-          ? createdProvider
-          : { id: (await api.createProvider({ type: provType.id, name: provType.id, config })).id, config: key };
-        setCreatedProvider(provider);
-        await api.createZonesBatch({ provider_id: provider.id, zones: fresh });
-      }
+      // Zones that are already connected (the same account entered again) stay
+      // where they are; the server says so and no second provider is kept.
+      const { kept } = await addProviderWithZones(api, provPending, {
+        type: provType.id, name: provType.id, config: buildConfig(provType, provValues), zones: chosen,
+      });
+      setZonesKept(kept);
       setZonesCreated(chosen.map((z) => z.name));
       setProvStep('saved');
     } catch (err) {
@@ -463,6 +456,9 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                       ))}
                     </div>
                   </Callout>
+                  {zonesKept.map((k) => (
+                    <Callout key={k.provider} tone="warning">{t('setup.zonesKept', { provider: k.provider, zones: k.zones.join(', ') })}</Callout>
+                  ))}
                   <WizardFooter>
                     <Button onClick={goNext}>{t('common.continue')}</Button>
                   </WizardFooter>

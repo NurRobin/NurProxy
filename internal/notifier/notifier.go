@@ -68,7 +68,7 @@ var DefaultEvents = []string{
 	"cert_issued", "renewed", "renew_failed", "issue_failed",
 	"cert_rate_limited", "cert_ca_unreachable",
 	"dns_create_failed", "dns_update_failed", "dns_takeover",
-	"apply_failed", "route_push_failed", "drift_detected", "drifted",
+	"apply_failed", "route_push_failed", "config_push_failed", "config_push_recovered", "drift_detected", "drifted",
 	"adopt", "delete",
 }
 
