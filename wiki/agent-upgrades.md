@@ -73,19 +73,20 @@ Self-update refuses, and says so on the agent page, when:
 | Install | Why | Upgrade instead with |
 |---|---|---|
 | `.deb` / `.rpm` package | overwriting a package-owned file breaks the package database | `apt upgrade` / `dnf upgrade` |
-| AUR (`nurproxy-agent-bin`) | same | your AUR helper |
+| AUR (`nurproxy-agent-bin`) | same | your AUR helper, then `sudo nurproxy-agent helper-refresh-build` and restart the agents ([Agent instances](agent-instances#aur)) |
 | Homebrew | same | `brew upgrade nurproxy-agent` |
 | Any binary in `/usr/bin` | that directory belongs to the package manager | the package manager |
+| Named agent instance (`nurproxy-agent@NAME`) | it always runs the package's `/usr/bin/nurproxy-agent` | the package manager ([Agent instances](agent-instances#updates)) |
 | Docker / Podman / Kubernetes | the container image is the unit of deployment | pull the new tag, recreate the container |
 | Development builds (`dev`) | no release version to compare against | a release build |
-
-To test what is on `dev` without building it yourself, use the
-[nightly builds](nightly-builds): an apt suite for `.deb` hosts, and signed
-pre-releases that `install.sh` installs and self-update can follow.
 | No systemd, launchd or OpenRC | nothing could restart the agent | a manual upgrade |
 
 So self-update is for agents installed with `install.sh` (binary in
 `/usr/local/bin`, service registered by `nurproxy-agent install`).
+
+To test what is on `dev` without building it yourself, use the
+[nightly builds](nightly-builds): an apt suite for `.deb` hosts, and signed
+pre-releases that `install.sh` installs and self-update can follow.
 
 ## Upgrading
 
@@ -141,7 +142,7 @@ Step by step on the host:
 3. It stages the files under `<data-dir>/self-update/staged/` and writes
    `request.json`. The trigger starts the root applier.
 4. The applier reads the request and the staged files into its own memory,
-   treating them as hostile (see [Root/agent boundary](#rootagent-boundary)), and
+   treating them as hostile (see [Root/agent boundary](#root-agent-boundary)), and
    **verifies that copy again** with its own trust roots. It extracts the binary,
    writes it next to the current one as `root:root` mode `0755`, fsyncs it, and
    runs it with `-version` to make sure it starts on this machine and is the

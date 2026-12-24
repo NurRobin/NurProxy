@@ -15,6 +15,8 @@ import agentUpgrades from '../../../wiki/agent-upgrades.md?raw';
 import nightlyBuilds from '../../../wiki/nightly-builds.md?raw';
 import existingProxies from '../../../wiki/existing-proxies.md?raw';
 import existingProxyPermissions from '../../../wiki/existing-proxy-permissions.md?raw';
+import agentInstances from '../../../wiki/agent-instances.md?raw';
+import agentInstancesMove from '../../../wiki/agent-instances-move.md?raw';
 import configDoc from '../../../wiki/config.md?raw';
 import security from '../../../wiki/security.md?raw';
 import glossary from '../../../wiki/glossary.md?raw';
@@ -51,6 +53,8 @@ export const WIKI_CONTENT: Record<string, string> = {
   'server-discovery': serverDiscovery,
   'existing-proxies': existingProxies,
   'existing-proxy-permissions': existingProxyPermissions,
+  'agent-instances': agentInstances,
+  'agent-instances-move': agentInstancesMove,
   'config': configDoc,
   'activity': activityDoc,
   'notifications': notifications,

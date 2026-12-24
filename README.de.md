@@ -170,7 +170,7 @@ Das Wiki ist auf Englisch.
 | Erster Start, Schritt für Schritt | [Getting started](wiki/getting-started.md) |
 | Domains und Routen-Einstellungen | [Domains](wiki/domains.md) |
 | Agents, Upgrades, Erreichbarkeit | [Agents](wiki/agents.md) · [Upgrades](wiki/agent-upgrades.md) · [Reachability](wiki/agent-reachability.md) |
-| nginx und Apache | [Existing proxies](wiki/existing-proxies.md) · [Permissions](wiki/existing-proxy-permissions.md) |
+| nginx und Apache | [Existing proxies](wiki/existing-proxies.md) · [Permissions](wiki/existing-proxy-permissions.md) · [Agent instances](wiki/agent-instances.md) |
 | Zertifikate: ausstellen, importieren, übernehmen, herunterladen | [Certificates](wiki/certificates.md) |
 | DNS-Modi und dynamisches DNS | [DNS modes](wiki/dns-modes.md) |
 | Server und Proxmox-Erkennung | [Servers](wiki/servers.md) · [Discovery](wiki/server-discovery.md) |

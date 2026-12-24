@@ -168,7 +168,7 @@ Both programs are single binaries without runtime dependencies. On my own setup 
 | First run, step by step | [Getting started](wiki/getting-started.md) |
 | Domains and route settings | [Domains](wiki/domains.md) |
 | Agents, upgrades, reachability | [Agents](wiki/agents.md) · [Upgrades](wiki/agent-upgrades.md) · [Reachability](wiki/agent-reachability.md) |
-| nginx and Apache | [Existing proxies](wiki/existing-proxies.md) · [Permissions](wiki/existing-proxy-permissions.md) |
+| nginx and Apache | [Existing proxies](wiki/existing-proxies.md) · [Permissions](wiki/existing-proxy-permissions.md) · [Agent instances](wiki/agent-instances.md) |
 | Certificates: issue, import, adopt, download | [Certificates](wiki/certificates.md) |
 | DNS modes and dynamic DNS | [DNS modes](wiki/dns-modes.md) |
 | Servers and Proxmox discovery | [Servers](wiki/servers.md) · [Discovery](wiki/server-discovery.md) |
