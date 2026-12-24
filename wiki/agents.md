@@ -260,9 +260,18 @@ remove the service from the host:
 sudo nurproxy-agent uninstall --purge
 ```
 
+`--purge` deletes the default agent's own data in `/var/lib/nurproxy-agent`.
+The data of named instances, and anything else in that directory, stays. The
+command lists what it keeps.
+
 ## Troubleshooting
 
 - Agent never appears → [Agent can't connect](agent-reachability).
+- Service of an agent installed without a package fails right after setup
+  (`226/NAMESPACE` or `permission denied` in `journalctl -u nurproxy-agent`) →
+  versions before 0.8.0 wrote a unit that needs a directory only the packages
+  create. Update the binary and run the same `sudo nurproxy-agent setup` or
+  `install` command again; it repairs the unit and the directory.
 - Agent went **Offline** → its heartbeats stopped arriving. Check the server is up
   and can still reach the orchestrator (outbound).
 - Agent shows **Proxy not running** → read the message on its detail page and open

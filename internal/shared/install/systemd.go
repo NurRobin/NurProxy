@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 )
 
 // systemdManager installs services as hardened systemd units. It is the default
@@ -24,13 +23,9 @@ func (systemdManager) Install(s Service, out io.Writer) error {
 	}
 
 	if s.EnvFile != "" {
-		if err := os.MkdirAll(filepath.Dir(s.EnvFile), 0o755); err != nil {
-			return fmt.Errorf("creating env dir: %w", err)
+		if err := WriteEnvFile(s.EnvFile, s.Env, s.User, out); err != nil {
+			return err
 		}
-		if err := os.WriteFile(s.EnvFile, []byte(RenderEnv(s.Env)), 0o640); err != nil {
-			return fmt.Errorf("writing env file %s: %w", s.EnvFile, err)
-		}
-		fprintf(out, "• env file %s\n", s.EnvFile)
 	}
 
 	if err := os.WriteFile(s.UnitPath(), []byte(RenderUnit(s)), 0o644); err != nil {
