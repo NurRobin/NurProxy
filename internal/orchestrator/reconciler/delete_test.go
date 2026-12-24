@@ -62,7 +62,7 @@ func TestTeardownDomainNow(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := d.UpdateDomainDNSRecord(dom.ID, recID, true); err != nil {
+			if err := d.UpdateDomainDNSRecord(dom.ID, recID, true, ""); err != nil {
 				t.Fatal(err)
 			}
 			if err := d.UpdateDomainStatus(dom.ID, tt.status, ""); err != nil {
@@ -131,7 +131,7 @@ func TestTeardownDomainNow_concurrentCycle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := d.UpdateDomainDNSRecord(dom.ID, recID, true); err != nil {
+		if err := d.UpdateDomainDNSRecord(dom.ID, recID, true, ""); err != nil {
 			t.Fatal(err)
 		}
 		if err := d.UpdateDomainStatus(dom.ID, models.DomainStatusDeleting, ""); err != nil {

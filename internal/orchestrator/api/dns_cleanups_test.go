@@ -40,13 +40,13 @@ func TestListDNSCleanups(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := database.SetAgentAnchorRecord("a-gone", "edge-gone.example.com", "A", "rec-a", "zone-1", true); err != nil {
+	if _, err := database.SetAgentAnchorRecord("a-gone", "edge-gone.example.com", "A", "rec-a", "zone-1", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.DeleteAgent("a-gone"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.SetAgentAnchorRecord("a-2", "edge-new.example.com", "AAAA", "rec-aaaa", "zone-1", true); !strings.Contains(errString(err), "changed") {
+	if _, err := database.SetAgentAnchorRecord("a-2", "edge-new.example.com", "AAAA", "rec-aaaa", "zone-1", true, ""); !strings.Contains(errString(err), "changed") {
 		t.Fatalf("stale anchor: %v", err)
 	}
 	if err := database.CreateServer(&models.Server{ID: "srv-1", AgentID: "a-2", Name: "app", Address: "10.0.0.5"}); err != nil {

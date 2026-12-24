@@ -139,7 +139,7 @@ func TestSetAgentAnchorRecord(t *testing.T) {
 			z := createTestZone(t, d, p.ID)
 			a := createTestAgent(t, d)
 
-			stored, err := d.SetAgentAnchorRecord(a.ID, tc.fqdn, tc.recordType, "rec-1", z.ID, tc.owned)
+			stored, err := d.SetAgentAnchorRecord(a.ID, tc.fqdn, tc.recordType, "rec-1", z.ID, tc.owned, "")
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tc.wantErr)
 			}
@@ -185,7 +185,7 @@ func TestSetAgentAnchorRecord_ReclaimsQueuedRecord(t *testing.T) {
 	z := createTestZone(t, d, p.ID)
 	a := createTestAgent(t, d)
 
-	if _, err := d.SetAgentAnchorRecord(a.ID, a.FQDN, "A", "rec-1", z.ID, true); err != nil {
+	if _, err := d.SetAgentAnchorRecord(a.ID, a.FQDN, "A", "rec-1", z.ID, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	a.FQDN = "agent2.example.com"
@@ -200,7 +200,7 @@ func TestSetAgentAnchorRecord_ReclaimsQueuedRecord(t *testing.T) {
 		t.Fatalf("expected one owned queued record, got %+v", q)
 	}
 
-	stored, err := d.SetAgentAnchorRecord(a.ID, "agent1.example.com", "A", "rec-1", z.ID, false)
+	stored, err := d.SetAgentAnchorRecord(a.ID, "agent1.example.com", "A", "rec-1", z.ID, false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +245,7 @@ func TestUpdateAgent_KeepsAnchorWithoutRename(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.SetAgentAnchorRecord(a.ID, a.FQDN, "A", "rec-1", z.ID, true); err != nil {
+	if _, err := d.SetAgentAnchorRecord(a.ID, a.FQDN, "A", "rec-1", z.ID, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	stale.Name = "renamed display name only"

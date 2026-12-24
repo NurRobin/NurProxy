@@ -54,10 +54,10 @@ func TestReleaseAgentAnchorRecord(t *testing.T) {
 			p := createTestProvider(t, d)
 			z := createTestZone(t, d, p.ID)
 			a := createTestAgent(t, d)
-			if _, err := d.SetAgentAnchorRecord(a.ID, a.FQDN, "A", "rec-a", z.ID, tc.owned); err != nil {
+			if _, err := d.SetAgentAnchorRecord(a.ID, a.FQDN, "A", "rec-a", z.ID, tc.owned, ""); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := d.SetAgentAnchorRecord(a.ID, a.FQDN, "AAAA", "rec-6", z.ID, tc.owned); err != nil {
+			if _, err := d.SetAgentAnchorRecord(a.ID, a.FQDN, "AAAA", "rec-6", z.ID, tc.owned, ""); err != nil {
 				t.Fatal(err)
 			}
 

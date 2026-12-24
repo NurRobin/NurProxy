@@ -11,6 +11,7 @@ import (
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/provider"
+	"github.com/NurRobin/NurProxy/internal/provider/rrset"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
@@ -399,25 +400,16 @@ func (r *Reconciler) cleanupDomainDNS(ctx context.Context, domainID int64) error
 			failing++
 			continue
 		}
-		rec, gErr := dnsProvider.GetRecord(ctx, provConfig, c.RecordID)
+		dErr := r.deleteReleasedRecord(ctx, c, dnsProvider, provConfig)
+		var changed *recordChangedError
+		var held *recordHeldError
 		switch {
-		case errors.Is(gErr, provider.ErrRecordNotFound):
-			r.auditDNS("domain", entityID, "dns_delete_skipped",
-				fmt.Sprintf("record %s at old name %s already absent", c.RecordID, c.FQDN))
-			r.finishDomainDNSCleanup(c, scope)
-			continue
-		case gErr != nil:
-			r.failDomainDNSCleanup(c, "reading record before delete: "+gErr.Error())
-			failing++
-			continue
-		case !sameRecordContent(rec.Name, c.FQDN) || (c.Content != "" && !sameRecordContent(rec.Content, c.Content)):
-			r.auditDNS("domain", entityID, "dns_left_changed",
-				fmt.Sprintf("record %s is now %s -> %s, not the released %s -> %s; left in place", c.RecordID, rec.Name, rec.Content, c.FQDN, c.Content))
-			r.finishDomainDNSCleanup(c, scope)
-			continue
-		}
-		dErr := dnsProvider.DeleteRecord(ctx, provConfig, c.RecordID)
-		switch {
+		case errors.As(dErr, &changed):
+			r.auditDNS("domain", entityID, "dns_left_changed", changed.Error())
+		case errors.As(dErr, &held):
+			r.auditDNS("domain", entityID, "dns_left_in_use", fmt.Sprintf("kept record %s at old name %s: %s", c.RecordID, c.FQDN, held.why))
+		case errors.Is(dErr, errContentUnknown):
+			r.auditDNS("domain", entityID, "dns_left_unknown", leftUnknownDetail(releasedType(c), c.RecordID, c.FQDN))
 		case dErr == nil:
 			r.auditDNS("domain", entityID, "dns_deleted",
 				fmt.Sprintf("deleted record %s at old name %s (domain renamed)", c.RecordID, c.FQDN))
@@ -435,6 +427,48 @@ func (r *Reconciler) cleanupDomainDNS(ctx context.Context, domainID int64) error
 		log.Printf("reconciler: %d old domain DNS record deletion(s) failing, retrying next cycle", failing)
 	}
 	return nil
+}
+
+// recordChangedError reports a released record that no longer has the name or
+// content it was released with.
+type recordChangedError struct {
+	rec *provider.Record
+	c   *db.DomainDNSCleanup
+}
+
+func (e *recordChangedError) Error() string {
+	return fmt.Sprintf("record %s is now %s -> %s, not the released %s -> %s; left in place", e.c.RecordID, e.rec.Name, e.rec.Content, e.c.FQDN, e.c.Content)
+}
+
+// releasedType is the type of the record c stands for. An apex domain's
+// address records are queued like CNAMEs, so it comes from the id.
+func releasedType(c *db.DomainDNSCleanup) string {
+	if id, err := rrset.Parse(c.RecordID); err == nil {
+		return id.Type
+	}
+	return "CNAME"
+}
+
+// deleteReleasedRecord deletes the record c stands for if it still is what was
+// released. c gets the record's current id when the queued one was stale.
+func (r *Reconciler) deleteReleasedRecord(ctx context.Context, c *db.DomainDNSCleanup, p provider.Provider, cfg json.RawMessage) error {
+	if db.IsRecordSetID(c.RecordID) {
+		id, err := deleteOwnRecord(ctx, p, cfg, ownRef{c.RecordID, c.FQDN, releasedType(c), c.Content}, func(id string) (string, error) {
+			return r.db.RecordHolder(id, c.FQDN, c.Content, c.ZoneID, c.ZoneExternalID)
+		})
+		c.RecordID = id
+		return err
+	}
+	rec, err := p.GetRecord(ctx, cfg, c.RecordID)
+	switch {
+	case errors.Is(err, provider.ErrRecordNotFound):
+		return err
+	case err != nil:
+		return fmt.Errorf("reading record before delete: %w", err)
+	case !sameRecordContent(rec.Name, c.FQDN) || (c.Content != "" && !sameRecordContent(rec.Content, c.Content)):
+		return &recordChangedError{rec, c}
+	}
+	return p.DeleteRecord(ctx, cfg, c.RecordID)
 }
 
 // resolveDomainCleanupProvider returns the DNS provider and zone config the

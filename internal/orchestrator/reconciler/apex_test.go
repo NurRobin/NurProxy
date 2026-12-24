@@ -398,16 +398,35 @@ type readbackFailDNS struct {
 	mu    sync.Mutex
 	on    bool
 	armed bool
+	// silentDelete: deleting a value that is not there succeeds, as with
+	// RFC 2136.
+	silentDelete bool
+	// updateErr is returned by updates that were carried out all the same.
+	updateErr error
+	// refuseUpdates is how many of the next updates fail without a change.
+	refuseUpdates int
+}
+
+func (p *readbackFailDNS) DeleteRecord(ctx context.Context, raw json.RawMessage, id string) error {
+	err := p.Provider.DeleteRecord(ctx, raw, id)
+	if p.silentDelete && errors.Is(err, provider.ErrRecordNotFound) {
+		return nil
+	}
+	return err
 }
 
 func (p *readbackFailDNS) UpdateRecord(ctx context.Context, raw json.RawMessage, id string, rec provider.Record) error {
+	if p.refuseUpdates > 0 {
+		p.refuseUpdates--
+		return errors.New("fakedns: too many requests")
+	}
 	if err := p.Provider.UpdateRecord(ctx, raw, id, rec); err != nil {
 		return err
 	}
 	p.mu.Lock()
 	p.armed = p.on
 	p.mu.Unlock()
-	return nil
+	return p.updateErr
 }
 
 func (p *readbackFailDNS) ListRecords(ctx context.Context, raw json.RawMessage, name, typ string) ([]provider.Record, error) {
@@ -471,20 +490,44 @@ func TestApexUnreadUpdateFollowsNextMove(t *testing.T) {
 }
 
 // TestApexUnreadUpdateTeardown: a domain deleted while its record's id is
-// stale from an unread update still deletes the record it created.
+// stale from an unread update still deletes the record it created, also when
+// the provider does not report a missing value and after a restart.
 func TestApexUnreadUpdateTeardown(t *testing.T) {
-	d := testDB(t)
-	fake, dom, _, r := setupApexReadbackFail(t, d)
-	if err := d.UpdateDomainStatus(dom.ID, models.DomainStatusDeleting, ""); err != nil {
-		t.Fatal(err)
+	for _, silent := range []bool{false, true} {
+		for _, restart := range []bool{false, true} {
+			d := testDB(t)
+			fake, dom, _, r := setupApexReadbackFail(t, d)
+			fake.silentDelete = silent
+			if restart {
+				r = New(d, newMockAgentClient(), time.Minute)
+			}
+			if err := d.UpdateDomainStatus(dom.ID, models.DomainStatusDeleting, ""); err != nil {
+				t.Fatal(err)
+			}
+			r.TeardownDomainNow(dom.ID)
+			if _, err := d.GetDomain(dom.ID); err == nil {
+				t.Fatal("domain row still there")
+			}
+			for _, typ := range []string{"A", "AAAA"} {
+				if got := apexContents(t, fake.Provider, typ); len(got) != 0 {
+					t.Fatalf("silent %v, restart %v: managed %s left at the apex: %v", silent, restart, typ, got)
+				}
+			}
+		}
 	}
-	r.TeardownDomainNow(dom.ID)
-	if _, err := d.GetDomain(dom.ID); err == nil {
-		t.Fatal("domain row still there")
-	}
-	for _, typ := range []string{"A", "AAAA"} {
-		if got := apexContents(t, fake.Provider, typ); len(got) != 0 {
-			t.Fatalf("managed %s left at the apex: %v", typ, got)
+}
+
+// TestApexUnreadUpdateRelease: a family the agent no longer publishes loses
+// its record although the stored id is stale.
+func TestApexUnreadUpdateRelease(t *testing.T) {
+	for _, silent := range []bool{false, true} {
+		d := testDB(t)
+		fake, dom, agent, r := setupApexReadbackFail(t, d)
+		fake.silentDelete = silent
+		updateAgent(t, d, agent.ID, func(a *models.Agent) { a.AnchorFamilies = models.AnchorFamiliesV6 })
+		r.reconcileDomainDNSByID(context.Background(), dom.ID)
+		if got := apexContents(t, fake.Provider, "A"); len(got) != 0 {
+			t.Fatalf("silent %v: released A left at the apex: %v", silent, got)
 		}
 	}
 }

@@ -128,7 +128,7 @@ func TestAnchorFamilyDropped(t *testing.T) {
 				t.Fatal(err)
 			}
 			idA := mp.seedRecord(provider.Record{Type: "A", Name: agent.FQDN, Content: ip4})
-			if _, err := d.SetAgentAnchorRecord(agent.ID, agent.FQDN, "A", idA, "zone-1", tc.owned); err != nil {
+			if _, err := d.SetAgentAnchorRecord(agent.ID, agent.FQDN, "A", idA, "zone-1", tc.owned, ""); err != nil {
 				t.Fatal(err)
 			}
 			r := New(d, newMockAgentClient(), time.Minute)

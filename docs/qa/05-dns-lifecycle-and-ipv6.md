@@ -245,7 +245,7 @@ What must already be true before any test in this file:
   - Implicit via agent register + adopt.
   - Observe: `GET /api/v1/agents` → `public_ip`, `public_ip6`, `dns_record_id`,
     `dns_record_id6` (model `internal/shared/models/models.go:234-245`). Audit actions:
-    `a_record_created` / `a_record_adopted`, `aaaa_record_created` / `aaaa_record_adopted`.
+    `a_record_created` / `a_record_adopted` / `a_record_reclaimed`, and the same with `aaaa_`.
 - **Prerequisites:** for AAAA, the agent box must have working **outbound IPv6** (the
   IPv6 detection services resolve over AAAA only — `ddns.go:271-275` — so a request
   succeeds exactly when the host has routable IPv6, which is the precondition for

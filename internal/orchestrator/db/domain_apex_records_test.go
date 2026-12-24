@@ -124,15 +124,14 @@ func TestApexRecordsReleasedOnRename(t *testing.T) {
 	}
 }
 
-// The agent a record holds the address of is stored with it and updated on
-// its own; ApexRecordInZone finds a held record only in its provider zone.
+// The agent a record holds the address of is stored with it; ApexRecordInZone finds a held record only in its provider zone.
 func TestDomainApexRecordAgentAndZone(t *testing.T) {
 	d := testDB(t)
 	dom := apexDomain(t, d)
 	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "A", "rec-a", true, "agent-1", "192.0.2.1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.SetDomainApexRecordAddress(dom.ID, "A", "agent-2", "192.0.2.2"); err != nil {
+	if err := d.SetDomainApexRecordIfNamed(dom.ID, "@", "zone-1", "A", "rec-a", true, "agent-2", "192.0.2.2"); err != nil {
 		t.Fatal(err)
 	}
 	recs, err := d.ListDomainApexRecords(dom.ID)

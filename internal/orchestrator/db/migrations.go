@@ -1169,6 +1169,20 @@ var migrations = []string{
 		PRIMARY KEY (domain_id, type)
 	);
 	`,
+
+	// Migration 56: the content NurProxy last wrote to (or adopted at) an
+	// agent's anchor records and a domain's CNAME, next to id and ownership,
+	// also while an anchor waits for cleanup (domain_dns_cleanups and
+	// domain_apex_records already have it). On providers with record sets the
+	// id changes with the content, so a record whose stored id went stale is
+	// found again by it. '' = not known: such a record set value is never
+	// deleted, and providers with stable ids do not need it.
+	`
+	ALTER TABLE agents ADD COLUMN dns_record_content TEXT NOT NULL DEFAULT '';
+	ALTER TABLE agents ADD COLUMN dns_record_content6 TEXT NOT NULL DEFAULT '';
+	ALTER TABLE domains ADD COLUMN dns_record_content TEXT NOT NULL DEFAULT '';
+	ALTER TABLE agent_anchor_cleanups ADD COLUMN content TEXT NOT NULL DEFAULT '';
+	`,
 }
 
 // migrationRestrictParentFKs is the placeholder text of the migration that

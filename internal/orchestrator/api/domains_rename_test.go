@@ -23,7 +23,7 @@ func TestUpdateDomainRenameSameAgent(t *testing.T) {
 	handler := srv.Handler()
 	cookie := setupAdmin(t, handler)
 	domainID, fqdn := seedDomainTopology(t, srv, cookie)
-	if err := database.UpdateDomainDNSRecord(domainID, "rec-old", true); err != nil {
+	if err := database.UpdateDomainDNSRecord(domainID, "rec-old", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.UpsertCertificate(&models.Certificate{ID: "cert-old", Host: fqdn, Names: []string{fqdn}, CertPEM: "LEAF", KeyPEM: "KEY"}); err != nil {
@@ -106,7 +106,7 @@ func TestUpdateDomainWithoutRenameKeepsRecord(t *testing.T) {
 	handler := srv.Handler()
 	cookie := setupAdmin(t, handler)
 	domainID, fqdn := seedDomainTopology(t, srv, cookie)
-	if err := database.UpdateDomainDNSRecord(domainID, "rec-keep", true); err != nil {
+	if err := database.UpdateDomainDNSRecord(domainID, "rec-keep", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.UpsertCertificate(&models.Certificate{ID: "cert-keep", Host: fqdn, Names: []string{fqdn}, CertPEM: "LEAF", KeyPEM: "KEY"}); err != nil {

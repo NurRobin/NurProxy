@@ -62,7 +62,7 @@ func TestAnchorTTLByMode(t *testing.T) {
 			agent := setupAnchorAgent(t, d, tc.mode, "203.0.113.10")
 			if tc.seedTTL > 0 {
 				id := mp.seedRecord(provider.Record{Type: "A", Name: agent.FQDN, Content: "203.0.113.10", TTL: tc.seedTTL})
-				if _, err := d.SetAgentAnchorRecord(agent.ID, agent.FQDN, "A", id, "zone-1", true); err != nil {
+				if _, err := d.SetAgentAnchorRecord(agent.ID, agent.FQDN, "A", id, "zone-1", true, ""); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -91,7 +91,7 @@ func TestAnchorTTLProxiedLeftAlone(t *testing.T) {
 	mp := registerMockProvider(t)
 	agent := setupAnchorAgent(t, d, models.DNSModeDDNS, "203.0.113.10")
 	id := mp.seedRecord(provider.Record{Type: "A", Name: agent.FQDN, Content: "203.0.113.10", TTL: 1, Proxied: true})
-	if _, err := d.SetAgentAnchorRecord(agent.ID, agent.FQDN, "A", id, "zone-1", true); err != nil {
+	if _, err := d.SetAgentAnchorRecord(agent.ID, agent.FQDN, "A", id, "zone-1", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	r := New(d, newMockAgentClient(), time.Minute)
@@ -207,7 +207,7 @@ func TestDomainTTLFollowsFailover(t *testing.T) {
 		dom, _, _ := setupFailover(t, d)
 		got, _ := d.GetDomain(dom.ID)
 		id := mp.seedRecord(provider.Record{Type: "CNAME", Name: "app.example.com", Content: "agent1.example.com", TTL: 1, Proxied: true})
-		if err := d.SetDomainDNSRecordIfNamed(got.ID, got.Subdomain, got.ZoneID, id, true); err != nil {
+		if err := d.SetDomainDNSRecordIfNamed(got.ID, got.Subdomain, got.ZoneID, id, true, ""); err != nil {
 			t.Fatal(err)
 		}
 		now := time.Now().UTC()
