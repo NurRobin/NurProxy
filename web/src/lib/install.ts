@@ -362,6 +362,36 @@ export function existingPermFix(opts: { kind: string; configDir: string; user?: 
   return { configDirs: [] };
 }
 
+// How an agent gets the rights to manage the host's proxy:
+// - 'grants': group and sudoers grants on its user (existingPermBlock).
+// - 'helper': only through its root helper. That is how `setup --instance`
+//   builds an instance: its unit has NoNewPrivileges and a read-only /etc, so
+//   the grants do nothing, and a group-writable include dir makes the next
+//   setup run stop.
+// - 'either': a named instance whose reports fit both.
+export type InstanceGrantRoute = 'grants' | 'helper' | 'either';
+
+// instanceGrantRoute tells an instance made by `setup --instance` from one
+// built by hand. The instance name and the user cannot: NP_INSTANCE and a user
+// nurproxy-NAME work without setup too. The unit can, but an unprivileged Linux
+// agent does not report it in existing mode, so the reported cert dir has to
+// do: it is the helper's while the agent applies through its helper, and else
+// lies in the data dir, which the template unit fixes. The template's data dir
+// is also the default of NP_INSTANCE alone, so there both remain possible.
+export function instanceGrantRoute(
+  agent: { cert_dir?: string; proxy_permissions?: { runtime_env?: { unit?: string; managed: boolean } } },
+  instance: string,
+): InstanceGrantRoute {
+  const name = instanceFromName(instance.trim());
+  if (typeof name !== 'object') return 'grants';
+  const root = `/var/lib/nurproxy-agent/instances/${name.named}`;
+  const env = agent.proxy_permissions?.runtime_env;
+  const certDir = agent.cert_dir?.replace(/\/+$/, '');
+  if (env?.unit === `nurproxy-agent@${name.named}.service` || certDir === `${root}/certs`) return 'helper';
+  if (env && (env.unit || !env.managed)) return 'grants';
+  return certDir && certDir !== `${root}/state/certs` ? 'grants' : 'either';
+}
+
 // existingPermBlock builds the shell commands that let an unprivileged agent
 // write its proxy config and run exactly the test + reload commands as root.
 // The sudoers line goes to a temp file first and is only installed when

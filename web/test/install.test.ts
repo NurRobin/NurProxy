@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { adoptZonePreselection, agentAddresses, agentReportedInstance, agentInstallCommand, agentInstallInvalid, agentOrchestratorUrl, agentUrlInvalid, existingManagedDirs, existingPermBlock, existingPermFix, existingPermTarget, firstLabel, fqdnInZone, fqdnTaken, instanceConfigDir, instanceConfigDirs, latestAgent, localHostname, permConfigDirAllowed, permInstanceUnreported, proxyBinary, shellQuote, trustedBinaryPath } from '../src/lib/install.ts';
+import { adoptZonePreselection, agentAddresses, agentReportedInstance, agentInstallCommand, agentInstallInvalid, agentOrchestratorUrl, agentUrlInvalid, existingManagedDirs, existingPermBlock, existingPermFix, existingPermTarget, firstLabel, fqdnInZone, fqdnTaken, instanceConfigDir, instanceConfigDirs, instanceGrantRoute, latestAgent, localHostname, permConfigDirAllowed, permInstanceUnreported, proxyBinary, shellQuote, trustedBinaryPath } from '../src/lib/install.ts';
 
 test('existingManagedDirs mirrors the agent layouts and never returns the whole config root', () => {
   const cases: [string, string, string[]][] = [
@@ -443,4 +443,25 @@ test('agentUrlInvalid mirrors the server rule for agent_url', () => {
   ]) {
     assert.equal(agentUrlInvalid(bad), true, bad);
   }
+});
+
+test('instanceGrantRoute sends an instance from setup --instance to its root helper', () => {
+  const root = '/var/lib/nurproxy-agent/instances/work';
+  const unit = (u?: string, managed = true) => ({ proxy_permissions: { runtime_env: { unit: u, managed } } });
+  const cases: [string, Parameters<typeof instanceGrantRoute>[0], string, string][] = [
+    ['default instance', { cert_dir: '/var/lib/nurproxy-agent/state/certs' }, '', 'grants'],
+    ['default instance by name', {}, 'default', 'grants'],
+    ['template unit', unit('nurproxy-agent@work.service'), 'work', 'helper'],
+    ['another instance\'s template unit', unit('nurproxy-agent@other.service'), 'work', 'grants'],
+    ['applies through its helper', { cert_dir: `${root}/certs` }, 'work', 'helper'],
+    ['applies through its helper, trailing slash', { cert_dir: `${root}/certs/` }, 'work', 'helper'],
+    ['hand-built unit', { ...unit('nurproxy-agent-work.service'), cert_dir: `${root}/state/certs` }, 'work', 'grants'],
+    ['started by hand', unit(undefined, false), 'work', 'grants'],
+    ['data dir the template unit never uses', { cert_dir: '/var/lib/nurproxy-agent-work/certs' }, 'work', 'grants'],
+    // The template's data dir is the default of NP_INSTANCE alone as well.
+    ['data dir both use', { cert_dir: `${root}/state/certs` }, 'work', 'either'],
+    ['service with an unknown unit', { ...unit(undefined), cert_dir: `${root}/state/certs` }, 'work', 'either'],
+    ['nothing reported', {}, 'work', 'either'],
+  ];
+  for (const [name, agent, instance, want] of cases) assert.equal(instanceGrantRoute(agent, instance), want, name);
 });
