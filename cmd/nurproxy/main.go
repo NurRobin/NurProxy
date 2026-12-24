@@ -176,21 +176,6 @@ func main() {
 		log.Fatalf("encryption key name changed during startup")
 	}
 
-	// The helper grant authority is distinct from both database encryption and
-	// session signing. Only its public key is provisioned onto agent hosts.
-	recoveryAuthorityFile, authorityCreated, err := dataRoot.OpenOrCreateRegularWith(recoveryAuthorityName, recoveryauth.GenerateSeed)
-	if err != nil {
-		log.Fatalf("failed to securely open recovery authority key: %v", err)
-	}
-	defer recoveryAuthorityFile.Close()
-	recoveryAuthority, err := recoveryauth.Load(recoveryAuthorityFile)
-	if err != nil {
-		log.Fatalf("failed to load recovery authority: %v", err)
-	}
-	if same, err := dataRoot.SameFile(recoveryAuthorityName, recoveryAuthorityFile); err != nil || !same {
-		log.Fatalf("recovery authority key name changed during startup")
-	}
-
 	// Open database
 	databaseFile, _, err := dataRoot.OpenOrCreateRegular("nurproxy.db")
 	if err != nil {
@@ -210,11 +195,29 @@ func main() {
 		_ = database.Close()
 		log.Fatalf("database name changed during startup")
 	}
-	if _, err := dataRoot.Harden(); err != nil {
-		log.Fatalf("failed to harden runtime data files: %v", err)
+
+	// The helper grant authority is distinct from both database encryption and
+	// session signing. Only its public key is provisioned onto agent hosts.
+	// It is created only once the database is open, so the start that creates it
+	// is also the one that can warn about helpers trusting an older key.
+	recoveryAuthorityFile, authorityCreated, err := dataRoot.OpenOrCreateRegularWith(recoveryAuthorityName, recoveryauth.GenerateSeed)
+	if err != nil {
+		log.Fatalf("failed to securely open recovery authority key: %v", err)
 	}
+	defer recoveryAuthorityFile.Close()
 	if warning := newAuthorityWarning(authorityCreated, database.CountRecoveryHelpers); warning != "" {
 		log.Printf("WARNING: %s", warning)
+	}
+	recoveryAuthority, err := recoveryauth.Load(recoveryAuthorityFile)
+	if err != nil {
+		log.Fatalf("failed to load recovery authority: %v", err)
+	}
+	if same, err := dataRoot.SameFile(recoveryAuthorityName, recoveryAuthorityFile); err != nil || !same {
+		log.Fatalf("recovery authority key name changed during startup")
+	}
+
+	if _, err := dataRoot.Harden(); err != nil {
+		log.Fatalf("failed to harden runtime data files: %v", err)
 	}
 	// After a large prune (the audit cleanup of migration 48) most of the file
 	// is free pages; give them back once. A failure (disk space) is not fatal.

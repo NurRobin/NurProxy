@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -188,5 +190,33 @@ func TestNewAuthorityWarning(t *testing.T) {
 				t.Errorf("warning = %q, want it to contain %q", got, test.want)
 			}
 		})
+	}
+}
+
+// A start that fails on the database must not create the key: the next start
+// would find it and no longer warn about the helpers that trust the old one.
+func TestFailedStartLeavesRecoveryAuthorityMissing(t *testing.T) {
+	dir, _ := seedDataDir(t)
+	enrollHelper(t, dir)
+	conn, err := sql.Open("sqlite", filepath.Join(dir, dbFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec("INSERT INTO schema_version (version) VALUES (999999)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), helpChildEnv+"=1", helpChildArgs+"=-dry-run",
+		"NP_DATA_DIR="+dir, "NP_LISTEN=127.0.0.1:1", "NP_PPROF_ADDR=")
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || !strings.Contains(string(out), "failed to open database") {
+		t.Fatalf("start on a newer schema: %v, want a database error:\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, recoveryAuthorityName)); !os.IsNotExist(err) {
+		t.Errorf("failed start left %s behind (stat: %v)", recoveryAuthorityName, err)
 	}
 }
