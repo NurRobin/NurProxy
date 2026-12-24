@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
 )
 
 // managedPrefix namespaces the files this backend owns under the config dir. A
@@ -93,9 +95,11 @@ func ResolveLayout(configDir string) Layout {
 // ManagedFileName returns the file name a managed vhost for host occupies:
 // nurproxy-<host>.conf. The host is sanitized to a safe file-name base so a
 // crafted host can never escape the config dir or collide with a path separator.
-// It is pure and unit-testable.
+// A wildcard host's file sorts after every other managed file, because httpd
+// would otherwise serve the wildcard for a host with its own vhost (see
+// helperprotocol.ManagedApacheVhostKey). It is pure and unit-testable.
 func ManagedFileName(host string) string {
-	return managedPrefix + sanitizeHostForFile(host) + confSuffix
+	return managedPrefix + helperprotocol.ManagedApacheVhostKey(host) + confSuffix
 }
 
 // AvailablePath is the absolute path of the managed vhost file for host in the
@@ -118,17 +122,4 @@ func (l Layout) EnabledPath(host string) string {
 // own vhosts. It is pure and unit-testable.
 func IsManagedFile(name string) bool {
 	return strings.HasPrefix(name, managedPrefix) && strings.HasSuffix(name, confSuffix)
-}
-
-// sanitizeHostForFile turns an FQDN into a safe file-name component, mapping a
-// leading wildcard "*." to "_wildcard." and stripping path separators / parent
-// refs so the resulting name stays inside the config dir. It mirrors the cert
-// store's host sanitation so a host maps to a consistent base everywhere.
-func sanitizeHostForFile(host string) string {
-	h := strings.TrimSpace(host)
-	h = strings.ReplaceAll(h, "*.", "_wildcard.")
-	h = strings.ReplaceAll(h, "/", "_")
-	h = strings.ReplaceAll(h, "\\", "_")
-	h = strings.ReplaceAll(h, "..", "_")
-	return h
 }

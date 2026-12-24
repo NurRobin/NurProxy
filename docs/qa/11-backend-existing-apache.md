@@ -209,11 +209,18 @@
 - **Access:** automatic (`Render` sets the target to `layout.AvailablePath(host)`,
   `apache.go:253`).
 - **Steps (D, unit):** `go test ./internal/agent/proxy/apache/ -run ManagedFile -v`.
-- **Pass:** file name = `nurproxy-` + sanitized host + `.conf` (`paths.go:84-86`).
-  Sanitation (`paths.go:114-121`): `*.` → `_wildcard.`, `/`→`_`, `\`→`_`, `..`→`_`.
+- **Pass:** file name = `nurproxy-` + sanitized host + `.conf` (`ManagedFileName`).
+  Sanitation (`helperprotocol.ManagedVhostKey`): `*.` → `_wildcard.`, `/`→`_`, `\`→`_`, `..`→`_`.
+  A wildcard host gets a sort key in front, `*.example.com` →
+  `nurproxy-~997_wildcard.example.com.conf` (`helperprotocol.ManagedApacheVhostKey`).
   `IsManagedFile` matches `nurproxy-` prefix AND `.conf` suffix (`paths.go:106-108`).
 - **Coverage:** D.
-- **Pitfalls:** on RHEL conf.d the `.conf` suffix is load-bearing (only `*.conf`
+- **Pitfalls:** httpd gives an exact name no precedence over a wildcard alias, the
+  first matching vhost in load order (file names in byte order) wins. The `~` loads
+  wildcards after every other managed file and the number puts the deeper wildcard
+  first. An operator's own vhost file that sorts after `nurproxy-~` still loses to
+  the wildcard for its hosts.
+  On RHEL conf.d the `.conf` suffix is load-bearing (only `*.conf`
   auto-include) — the in-flight temp suffix `.nurproxy-tmp` deliberately does NOT
   end in `.conf` so a stray temp is never auto-included mid-apply
   (`apache.go:49-54`).
@@ -359,6 +366,10 @@
   - force-https → a dedicated `<VirtualHost *:80>` with `Redirect permanent /
     https://<host>/` — **only when TLS is enabled**; otherwise dropped with warning
     `force_https: …redirect dropped` (`generate.go:136-145`).
+  - wildcard host → `ServerName _wildcard.<zone>` + `ServerAlias *.<zone>` in both
+    vhosts (httpd refuses `*` in `ServerName`); force-https redirects with a
+    `RewriteRule` to `https://%{SERVER_NAME}%{REQUEST_URI}` (`wildcard.go`). Real
+    httpd: `go test -tags integration ./internal/shared/apachegen/ -run Wildcards -v`.
   - custom response headers → `Header always set …` (sorted, deterministic)
     (`generate.go:204-209`).
   - custom request headers → `RequestHeader set …` (`generate.go:213-218`).
@@ -366,7 +377,10 @@
     1000-based; unparseable → dropped with `max_body_size` warning
     (`generate.go:162-165,321-335`).
   - IP allow/block → `<RequireAll>` with `Require ip …` (allowlist) or `Require all
-    granted` + `Require not ip …` (blocklist) (`generate.go:171-183`).
+    granted` + `Require not ip …` (blocklist) (`generate.go:171-183`). A `/0` range is
+    written as its two `/1` halves and an IPv4-mapped IPv6 entry as IPv4, here and in
+    the maintenance allow list: httpd does not start on the original forms
+    (`networks.go`).
   - upstream scheme https → `ProxyPass https://…` (`generate.go:234-238`).
   - timeouts → `ProxyPass … connectiontimeout=<write> timeout=<read>` (seconds)
     (`generate.go:270-277`).

@@ -471,7 +471,7 @@ func (b *Backend) Remove(ctx context.Context, target proxy.Target) error {
 
 // removeCerts deletes the cert store artifacts for the host a managed config
 // path belongs to. Managed files are named nurproxy-<base>.conf where <base> is
-// the cert store's sanitized host; an operator-authored config (no nurproxy-
+// the cert store's sanitized host (behind a sort key for a wildcard); an operator-authored config (no nurproxy-
 // prefix) has no NurProxy-issued cert, so it is skipped. A nil cert store (no
 // CertDir configured) is a no-op. Errors are logged, not fatal: failing to
 // scrub a stale key must not block the domain removal/reload.
@@ -483,8 +483,8 @@ func (b *Backend) removeCerts(ctx context.Context, configPath string) {
 	if !IsManagedFile(name) {
 		return
 	}
-	base := strings.TrimSuffix(strings.TrimPrefix(name, managedPrefix), confSuffix)
-	if err := b.certs.Remove(base); err != nil {
+	host := recoveryHostFromFileBase(strings.TrimSuffix(strings.TrimPrefix(name, managedPrefix), confSuffix))
+	if err := b.certs.Remove(host); err != nil {
 		slog.WarnContext(ctx, "apache: could not remove cert artifacts for removed vhost",
 			slog.String("config", configPath), slog.Any("err", err))
 	}

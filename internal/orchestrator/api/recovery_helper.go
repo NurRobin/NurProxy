@@ -157,7 +157,9 @@ func (s *Server) withoutLiveDomainFiles(agentID, files string) (string, error) {
 			zoneName = zone.Name
 			zoneNames[domain.ZoneID] = zoneName
 		}
-		live["nurproxy-"+helperprotocol.ManagedVhostKey(domain.FQDN(zoneName))+".conf"] = struct{}{}
+		fqdn := domain.FQDN(zoneName)
+		live["nurproxy-"+helperprotocol.ManagedVhostKey(fqdn)+".conf"] = struct{}{}
+		live["nurproxy-"+helperprotocol.ManagedApacheVhostKey(fqdn)+".conf"] = struct{}{}
 	}
 	tail := ""
 	if index := strings.LastIndex(files, " and "); index >= 0 && strings.HasSuffix(files, " more") {

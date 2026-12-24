@@ -211,7 +211,12 @@ func recoveryLinkTargets(identity proxy.RecoveryPathIdentity, parent, target str
 	return filepath.Clean(resolved) == target
 }
 
+// recoveryHostFromFileBase reverses ManagedFileName's host part. A wildcard
+// file without the "~" sort key was written before that existed.
 func recoveryHostFromFileBase(base string) string {
+	if len(base) > 4 && base[0] == '~' {
+		base = base[4:]
+	}
 	if strings.HasPrefix(base, "_wildcard.") {
 		return "*." + strings.TrimPrefix(base, "_wildcard.")
 	}

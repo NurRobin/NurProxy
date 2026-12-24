@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"path"
 	"sort"
@@ -906,7 +907,9 @@ const MaxManagedReceiptContentBytes = MaxFrameBytes / 8
 // agent's nginx and Apache backends derive for host (nurproxy-<key>.conf).
 // Two hosts collide on disk exactly when their keys are equal; the comparison
 // is case-sensitive like the file system. It must stay in step with
-// sanitizeHostForFile in internal/agent/proxy/{nginx,apache}.
+// sanitizeHostForFile in internal/agent/proxy/nginx. Apache names a wildcard
+// host's file differently (ManagedApacheVhostKey); the hosts that collide there
+// also collide here.
 func ManagedVhostKey(host string) string {
 	key := strings.TrimSpace(host)
 	key = strings.ReplaceAll(key, "*.", "_wildcard.")
@@ -915,11 +918,84 @@ func ManagedVhostKey(host string) string {
 	return strings.ReplaceAll(key, "..", "_")
 }
 
+// ManagedApacheVhostKey is ManagedVhostKey for the Apache backend. httpd serves
+// a request from the first vhost in load order whose ServerName or ServerAlias
+// matches, and an exact name does not beat a wildcard. It loads the files of a
+// directory in byte order, so a wildcard host's file starts with "~", which
+// sorts after every host name, followed by a number that puts the deeper of two
+// wildcards first: *.sub.example.com before *.example.com.
+func ManagedApacheVhostKey(host string) string {
+	key := ManagedVhostKey(host)
+	if !strings.HasPrefix(strings.TrimSpace(host), "*.") {
+		return key
+	}
+	return fmt.Sprintf("~%03d%s", max(999-strings.Count(key, "."), 0), key)
+}
+
 // ManagedLeftoverVhostsNote introduces, inside a managed apply receipt's
 // sanitized_result, the list of NurProxy-named vhost files the apply left on
 // disk without a desired route. The orchestrator looks for it to surface the
 // leftovers; the list runs to the next "; " or the end of the message.
 const ManagedLeftoverVhostsNote = "vhost file(s) with no route in this apply, left in place: "
+
+// managedWithheldRoutesNote introduces, inside a managed apply receipt's
+// sanitized_result, the JSON list of routes the helper held back. The result
+// carries it because a new receipt field would be refused by an orchestrator
+// that predates it.
+const managedWithheldRoutesNote = "; raw config(s) held back: "
+
+// maxManagedWithheldNoteBytes keeps the note inside the 4096-byte result next
+// to the bounded lists in front of it.
+const maxManagedWithheldNoteBytes = 2048
+
+// WithheldRoute is a raw route the helper's policy refused. The helper leaves
+// the host's file for it as it is and applies every other route.
+type WithheldRoute struct {
+	ArtifactID string `json:"id"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+// ManagedWithheldRoutes renders routes for a receipt's sanitized_result, or "" without any. Routes that do not fit are left out;
+// the agent still sees them missing from the attested artifacts.
+func ManagedWithheldRoutes(routes []WithheldRoute) string {
+	if len(routes) == 0 {
+		return ""
+	}
+	size, fit := len(managedWithheldRoutesNote)+2, make([]WithheldRoute, 0, len(routes))
+	for _, route := range routes {
+		item, err := json.Marshal(route)
+		if err != nil || size+len(item)+1 > maxManagedWithheldNoteBytes {
+			continue
+		}
+		size += len(item) + 1
+		fit = append(fit, route)
+	}
+	list, err := json.Marshal(fit)
+	if err != nil {
+		return ""
+	}
+	return managedWithheldRoutesNote + string(list)
+}
+
+// ParseManagedWithheldRoutes reads the routes ManagedWithheldRoutes put into a
+// receipt's sanitized_result, by artifact ID. ok is false when the helper held
+// nothing back.
+func ParseManagedWithheldRoutes(result string) (reasons map[string]string, ok bool) {
+	index := strings.Index(result, managedWithheldRoutesNote)
+	if index < 0 {
+		return nil, false
+	}
+	var routes []WithheldRoute
+	reasons = map[string]string{}
+	list := strings.NewReader(result[index+len(managedWithheldRoutesNote):])
+	if err := json.NewDecoder(list).Decode(&routes); err != nil {
+		return reasons, true
+	}
+	for _, route := range routes {
+		reasons[route.ArtifactID] = route.Reason
+	}
+	return reasons, true
+}
 
 type ManagedArtifactReceipt struct {
 	ArtifactID string   `json:"artifact_id"`
