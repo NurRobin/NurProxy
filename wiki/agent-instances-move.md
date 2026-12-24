@@ -1,23 +1,23 @@
 # Moving a hand-built agent
 
-Before `setup --instance` existed, a second agent on a host had to be set up by
-hand: its own copy of the unit (for example `nurproxy-agent-work.service`), its
-own user and a sudoers rule. This page moves such an agent to the [agent
-instance](agent-instances) `nurproxy-agent@work`. It keeps its identity, so you
-do not approve it again.
+This page moves a second agent you set up by hand to the [agent
+instance](agent-instances) `nurproxy-agent@work`. Before `setup --instance`
+existed, such an agent needed its own copy of the unit (for example
+`nurproxy-agent-work.service`), its own user and a sudoers rule. It keeps its
+identity in the move, so you do not approve it again.
 
-These are manual steps, not a tested migration script. Read the page once
-before you start.
+Read the whole page before you start. These are manual steps, not a tested
+migration script.
 
-- **Traffic.** nginx keeps serving the existing vhosts while no agent runs;
-  only changes from the dashboard wait.
+- **Traffic.** nginx keeps serving the existing vhosts while no agent runs. Only
+  changes from the dashboard wait.
 - **Failover.** If the agent's domains use [failover](failover), they move to
   their backup about two minutes after the agent stops (step 2 or 4) and come
   back when it runs again (step 9). If that will take longer, raise **Agent
   offline after** under **Settings → Sync** first (see [Failover
   settings](failover#settings)).
-- **Way back.** You can return to the old agent until step 10. Everything
-  needed for it goes to `/root/nurproxy-work-old`.
+- **Way back.** You can return to the old agent until step 10. Everything you need
+  for that goes to `/root/nurproxy-work-old`.
 - **Apache.** The commands are for nginx. The directories, the include line and
   the test command for Apache are under [Proxy
   files](agent-instances#proxy-files).
@@ -29,14 +29,14 @@ systemctl cat nurproxy-agent-work.service
 sudo ls -l /etc/sudoers.d/
 ```
 
-Note from the output:
+Write down from the output:
 
 - `User=`, `EnvironmentFile=` and the data dir (`--data-dir`, or `NP_DATA_DIR`
   in the env file);
 - the name of the sudoers file for this agent.
 
 Then look at the user, the data dir, the env file and the include directory
-(`NP_PROXY_CONFIG_DIR`), with your own names and paths:
+(`NP_PROXY_CONFIG_DIR`). Use your own names and paths:
 
 ```bash
 id nurproxy-work
@@ -46,10 +46,10 @@ ls -ld /etc/nginx/nurproxy-work /etc/nginx/nurproxy-work/conf.d
 sudo grep -rn 'nurproxy-work/conf.d' /etc/nginx
 ```
 
-Keep the whole output: the way back needs the user's groups, the owners and
-modes, and the place of the include line.
+Keep the whole output. You need the user's groups, the owners and modes, and the
+place of the include line if you go back.
 
-Now pick the instance name. It fixes the include directory
+Now pick the instance name. It determines the include directory
 (`/etc/nginx/nurproxy-<name>/conf.d`) and the data dir
 (`/var/lib/nurproxy-agent/instances/<name>/state`). If the old include directory
 is `/etc/nginx/nurproxy-<something>/conf.d`, take `<something>`. The example
@@ -57,18 +57,19 @@ uses `work`.
 
 ## 2. Install or upgrade the package
 
-Check the [requirements](agent-instances#requirements). If they say to stop,
+Check the [requirements](agent-instances#requirements). If they tell you to stop
 because the default agent came from `install.sh`, stop here too.
 
 If the package already ships the template unit, go on with step 3. Otherwise
-the old data dir decides how to upgrade:
+upgrade it. The right way depends on where the old data dir is:
 
 - **Below `/var/lib/nurproxy-agent/instances/`, or outside
   `/var/lib/nurproxy-agent`:** upgrade now. The upgrade does not move it.
 - **Directly in `/var/lib/nurproxy-agent`**, for example
   `/var/lib/nurproxy-agent/work`: a `.deb` or `.rpm` upgrade moves it into the
-  default agent's `state/`. The old vhosts still name certificates at the old
-  path, so `nginx -t` would fail for every agent on the host. Do this instead:
+  default agent's `state/`. The old vhosts still name certificates at the
+  old path, so `nginx -t` would fail for every agent on the host. Do this
+  instead:
 
   1. Do [step 4](#4-stop-the-old-agent-and-back-it-up) now.
   2. Upgrade the package.
@@ -80,8 +81,8 @@ sudo cp -a /root/nurproxy-work-old/data /var/lib/nurproxy-agent/work
 sudo nginx -t
 ```
 
-Leave it there until step 11, and do not upgrade the package again before then:
-every upgrade moves it again.
+Leave it there until step 11, and do not upgrade the package again before then.
+Every upgrade moves it again.
 
 ## 3. Create the user
 
@@ -116,7 +117,7 @@ sudo install -d -m 0700 /root/nurproxy-work-old
 sudo cp -a /path/to/old/data-dir /root/nurproxy-work-old/data
 ```
 
-The old agent must stay stopped: two agents with the same identity must never
+Keep the old agent stopped, because two agents with the same identity must never
 run at once.
 
 ## 5. Put the identity in place
@@ -151,13 +152,14 @@ done
 sudo chown -R nurproxy-work:nurproxy-work "$NEW"
 ```
 
-Leave the old data dir where it is: the old vhosts still point to certificates
-in it.
+Leave the old data dir where it is. The old vhosts still point to certificates in
+it.
 
 ## 6. Carry over your own settings
 
-setup writes some settings itself, others go into the instance's `extra.env`
-with the same name and value, and a few have to go:
+Go through the old env file line by line. setup writes some settings itself, some
+you drop, and the rest go into the instance's `extra.env` with the same name and
+value:
 
 | Line in the old env file | Where it goes |
 |---|---|
@@ -171,8 +173,8 @@ with the same name and value, and a few have to go:
 | Everything else, for example `NP_LOG_LEVEL=debug` | `extra.env` |
 
 If lines are left for `extra.env`, create that file and the drop-in that reads
-it now, as in [Your own settings](agent-instances#your-own-settings); create the
-directory first and leave out the restart:
+it now, as in [Your own settings](agent-instances#your-own-settings), but leave
+out the restart. Create the directory first:
 
 ```bash
 sudo install -d -o root -g root -m 0755 /etc/nurproxy-agent/instances /etc/nurproxy-agent/instances/work
@@ -189,8 +191,8 @@ sudo install -o nurproxy-work -g nurproxy-work -m 0600 /root/nurproxy-work-old/d
 
 ## 7. Take away the sudo rule
 
-The instance does not use `sudo`; its root helper does that work. Move the
-sudoers file you noted in step 1 to the backup:
+Move the sudoers file from step 1 to the backup. The instance does not use
+`sudo`, its root helper does that work:
 
 ```bash
 sudo mv /etc/sudoers.d/nurproxy-agent-work /root/nurproxy-work-old/sudoers
@@ -212,9 +214,9 @@ sudo cp -p "$OLDINC"/nurproxy-*.conf /etc/nginx/nurproxy-work/conf.d/
 ```
 
 **If others use the directory too**, for example `/etc/nginx/conf.d` or
-`/etc/nginx/sites-available`, the default agent's vhosts have the same prefix.
-Copy only this agent's files: they are named `nurproxy-<domain>.conf`, and its
-dashboard lists its domains.
+`/etc/nginx/sites-available`, copy only this agent's files, because the default
+agent's vhosts have the same prefix. The files are named `nurproxy-<domain>.conf`,
+and this agent's dashboard lists its domains.
 
 ```bash
 OLDINC=/etc/nginx/conf.d
@@ -235,8 +237,8 @@ sudo find /etc/nginx/nurproxy-work/conf.d -type f -exec chmod 0644 {} +
 ### Switch the include
 
 nginx must read each vhost exactly once, through an include in `nginx.conf`.
-Without one, the next reload by any agent drops every `work` domain. With two,
-nginx serves the same names twice.
+Without that include, the next reload by any agent drops every `work` domain.
+With two, nginx serves the same names twice.
 
 - **`nginx.conf` already includes `/etc/nginx/nurproxy-work/conf.d`:** nothing
   to do.
@@ -244,7 +246,7 @@ nginx serves the same names twice.
   two lines from [The include line](agent-instances#the-include-line) to
   `nginx.conf` and remove the old include line.
 - **`OLDINC` is shared:** add the two lines to `nginx.conf`. Keep the old
-  include line and the directory; other sites need them. Move only this agent's
+  include line and the directory, other sites need them. Move only this agent's
   files out:
 
 ```bash
@@ -255,10 +257,10 @@ done
 ```
 
 With `sites-available`, also remove the links of the same names in
-`sites-enabled`. Leave `.htpasswd` files in `OLDINC` for now: the copied vhosts
-still point to them.
+`sites-enabled`. Leave `.htpasswd` files in `OLDINC` for now, because the copied
+vhosts still point to them.
 
-Do the change in one sitting and test it with `sudo nginx -t`.
+Make the whole change in one go and then test it with `sudo nginx -t`.
 
 ## 9. Run setup
 
@@ -272,17 +274,17 @@ sudo nurproxy-agent setup --instance work \
   --fqdn edge-work.example.com
 ```
 
-You can ignore the closing hint to approve the agent. Check the log instead:
+Ignore the closing hint to approve the agent. Check the log instead:
 
 ```bash
 sudo journalctl -u nurproxy-agent@work.service -n 30 --no-pager
 ```
 
-- **`Agent adopted (status: ...)`:** done. The dashboard shows the agent online
+- **`Agent adopted (status: ...)`:** it worked. The dashboard shows the agent online
   under its old name. The failover clock stops here.
 - **`Waiting for adoption...` with a new agent ID:** the agent did not find its
-  identity. Reject the new pending agent in the dashboard and put the files back
-  from the backup:
+  identity. Reject the new pending agent in the dashboard and copy the files from
+  the backup again:
 
 ```bash
 sudo systemctl stop nurproxy-agent@work.service
@@ -295,9 +297,8 @@ sudo systemctl start nurproxy-agent@work.service
 
 ## 10. Set up the root helper
 
-After this step there is no way back to the old agent. Put
-`sudo env HTTPS_PROXY=<url>` in place of `sudo` if you passed `--proxy` in
-step 9:
+After this step you cannot return to the old agent. If you passed `--proxy` in
+step 9, use `sudo env HTTPS_PROXY=<url>` in place of `sudo`:
 
 ```bash
 sudo nurproxy-agent helper-bootstrap --instance work \
@@ -312,9 +313,9 @@ helper](agent-instances#3-set-up-its-root-helper).
 
 ## 11. Check and clean up
 
-Make the helper write all vhosts of the agent again: edit one of its domains in
-the dashboard, set **Max body size** to `1g`, save, then set it back and save.
-Each save sends the agent all its domains, not only the one you changed.
+Make the helper write all vhosts of the agent again. Edit one of its domains in
+the dashboard, set **Max body size** to `1g` and save, then set it back and save.
+One domain is enough, because each save sends the agent all its domains.
 
 Then look for certificates and password files outside the instance's directory:
 
@@ -332,7 +333,7 @@ No output means every vhost is rewritten. If a file is listed:
 - **No domain of this agent has that name:** the file is a leftover. Move it to
   `/root/nurproxy-work-old`.
 
-Do not clean up before the list is empty: a missing certificate makes
+Do not clean up before the list is empty, because a missing certificate makes
 `nginx -t` fail for every agent on the host. Then:
 
 1. Set **Agent offline after** back if you raised it.
@@ -344,13 +345,13 @@ Do not clean up before the list is empty: a missing certificate makes
 4. Remove the old data dir, unless it is the instance's.
 5. Remove the old user if it is not `nurproxy-work` and nothing else runs as
    it. Never remove `nurproxy`, the default agent's user.
-6. Run `sudo nginx -t`. If it passes, remove `/root/nurproxy-work-old`; it holds
-   the agent's token and keys.
+6. Run `sudo nginx -t`. If it passes, remove `/root/nurproxy-work-old`. It holds the
+   agent's token and keys.
 
 ## Going back
 
-Until step 10 you can return to the old agent, with the output from step 1. Go
-through these in order and skip what you had not reached yet.
+Until step 10 you can return to the old agent. You need the output from step 1.
+Go through these in order and skip what you had not reached yet.
 
 **Stop the instance.**
 
@@ -402,9 +403,9 @@ sudo usermod -aG nurproxy nurproxy-work
 sudo systemctl enable --now nurproxy-agent-work.service
 ```
 
-Once the helper is enrolled, the orchestrator only sends this agent changes that
-need its helper, and an enrollment cannot be withdrawn. The hand-built agent
-cannot apply them.
+After step 10 this no longer works. Once the helper is enrolled, the orchestrator
+only sends this agent changes that need its helper, and the hand-built agent
+cannot apply them. You cannot withdraw an enrollment.
 
 See also: [Agent instances](agent-instances), [Existing-mode
 permissions](existing-proxy-permissions).

@@ -92,11 +92,10 @@ sudo chgrp nurproxy /etc/nginx/sites-available /etc/nginx/sites-enabled
 sudo chmod g+ws /etc/nginx/sites-available /etc/nginx/sites-enabled
 ```
 
-These steps are for the default agent. An instance set up with
-`setup --instance` needs neither this one nor the next, see [Agent
-instances](agent-instances#the-unit). For a named agent you set up by hand, use
-its own group `nurproxy-<name>` on its own include directory;
-`nurproxy-agent apply` prints the right one.
+This step and the next are for the default agent. An instance set up with
+`setup --instance` needs neither, see [Agent instances](agent-instances#the-unit).
+For a named agent you set up by hand, use its own group `nurproxy-<name>` on its
+own include directory. `nurproxy-agent apply` prints the right group.
 
 The agent only ever writes its own `nurproxy-*.conf` files (plus the matching
 `sites-enabled` symlink on Debian). It never rewrites your hand-written vhosts
@@ -188,8 +187,8 @@ version to the orchestrator (agent page: *Built-in (Caddy 2.8.4)*).
 
 Two operators can share one nginx or Apache, each with its own agent and
 orchestrator (for example a private one and a company one). The second agent
-is a **named instance**, `nurproxy-agent@<name>`, and one command sets it up
-with its own user, data dir, API port, include directory and root helper:
+is a **named instance**, `nurproxy-agent@<name>`. One command sets it up with its
+own user, data dir, API port and include directory:
 
 ```bash
 sudo nurproxy-agent setup --instance work \
@@ -197,12 +196,13 @@ sudo nurproxy-agent setup --instance work \
   --fqdn edge-work.example.com
 ```
 
-Setup step by step, updates, removal and error messages: [Agent
-instances](agent-instances). Second agent already set up by hand: [Moving a
-hand-built agent](agent-instances-move).
+Afterwards you approve it and set up its root helper. [Agent
+instances](agent-instances) has every step, updates, removal and error messages.
+If you already set up a second agent by hand, see [Moving a hand-built
+agent](agent-instances-move).
 
-Every agent on a shared host follows these rules; `setup --instance` sets up
-the config dir, data dir and API port for you.
+These rules apply to every agent on a shared host. `setup --instance` takes care
+of the config dir, data dir and API port for you.
 
 - **Own config dir per agent.** Point each agent at its own directory with
   `NP_PROXY_CONFIG_DIR` and include that directory from the main config:
@@ -212,9 +212,9 @@ the config dir, data dir and API port for you.
   - Apache on RHEL-family systems: `/etc/httpd/nurproxy-<name>/conf.d`, with
     `IncludeOptional` from `httpd.conf`.
 - **Never share a config dir.** An agent only adopts, checks and removes files
-  in its own directory. Two agents in the same one would each take the
-  other's `nurproxy-*.conf` for its own and remove the ones its orchestrator
-  does not know. The packages guard against this, see [The config dir
+  in its own directory. If two agents share one, each takes the other's
+  `nurproxy-*.conf` for its own and removes the ones its orchestrator does not
+  know. The packages guard against this, see [The config dir
   lock](#the-config-dir-lock).
 - **Never add an instance user to the group `nurproxy`.** That group opens the
   default agent's root helper socket and its `agent.env`.
@@ -227,28 +227,28 @@ the config dir, data dir and API port for you.
   only in `agent.yaml`: the agent looks for `agent.yaml` in the instance's
   data dir, so a name found only in the first agent's file is refused too.
 - **Own API port.** The local agent API listens on 127.0.0.1:8780 by default.
-  Every other agent needs its own `NP_API_PORT`; setup picks a free one from
+  Every other agent needs its own `NP_API_PORT`. setup picks a free one from
   8781 on.
 - **Own Caddy admin port.** An agent in built-in mode talks to its bundled
-  Caddy on 127.0.0.1:2019. A second built-in agent, which `setup --instance`
-  does not set up, needs another one in `NP_CADDY_ADMIN_PORT` (and its own
-  `NP_CADDY_HTTP_PORT`/`NP_CADDY_HTTPS_PORT` or `NP_CADDY_LISTEN_HOST`, since
-  only one process can bind :80/:443 on an address). Agents in existing mode
-  do not use it.
+  Caddy on 127.0.0.1:2019. Give a second built-in agent another one with
+  `NP_CADDY_ADMIN_PORT`. It also needs its own
+  `NP_CADDY_HTTP_PORT`/`NP_CADDY_HTTPS_PORT` or `NP_CADDY_LISTEN_HOST`, because
+  only one process can bind :80/:443 on an address. `setup --instance` does not
+  set up such an agent. Agents in existing mode do not use the admin port.
 - **Named agents see only their own directory.** A named agent in existing
   mode refuses to start without its own `NP_PROXY_CONFIG_DIR`, and refuses a
   switch to any other directory from the dashboard. It reports only what is in
-  its own directory to its orchestrator: no upstreams or certificates from
-  `conf.d`, `nginx.conf`, certbot or acme.sh, which belong to the other
-  operator.
+  its own directory to its orchestrator. Upstreams and certificates from
+  `conf.d`, `nginx.conf`, certbot or acme.sh are left out, because they belong
+  to the other operator.
 - **One configuration check for all.** `nginx -t` checks the whole host
   configuration, so a broken file of one operator also stops the other's
   changes until it is fixed.
 
 ### The config dir lock
 
-An agent is refused a config dir that belongs to another agent, with a health
-message that says why. Two checks decide:
+An agent cannot use a config dir that belongs to another agent. It is refused,
+and a health message says why. Two checks decide:
 
 - **By path.** The directories under `/etc/nginx/nurproxy-<name>`,
   `/etc/apache2/nurproxy-<name>` and `/etc/httpd/nurproxy-<name>` belong to the
@@ -257,14 +257,14 @@ message that says why. Two checks decide:
   the default agent. Any other agent is always refused there, lock or not.
 - **By lock.** An agent locks the directory it manages with a file in
   `/run/nurproxy-agent-locks`. A second agent that asks for the same
-  directory, also through a symlink or another name for it, is refused; the
+  directory, also through a symlink or another name for it, is refused, and the
   message names the owner of the lock file. The lock is released when the
   agent stops or switches to built-in or to another directory.
 
-The lock reports a misconfiguration; it is not a security boundary, so it
-never keeps an agent off its own directory. If the owner finds its lock held
-by someone else, or created by another user, it still starts and shows a
-warning in its health: look for the process that holds the lock.
+The lock reports a misconfiguration. It is not a security boundary, so it never
+keeps an agent off its own directory. If the owner finds its lock held by someone
+else, or created by another user, it still starts and shows a warning in its
+health. Look for the process that holds the lock in that case.
 
 The packages set up what the lock needs:
 

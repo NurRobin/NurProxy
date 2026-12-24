@@ -226,8 +226,8 @@ profile, on a host where you trust every local account. See
   a sudoers line scoped to exactly the test + reload commands, never blanket
   `sudo`. Full setup and a copy-paste sudoers snippet:
   [Existing-mode permissions](existing-proxy-permissions). A named agent
-  instance set up with `setup --instance` gets neither: its root helper does
-  the privileged steps ([Agent instances](agent-instances)).
+  instance set up with `setup --instance` gets neither, because its root helper
+  does the privileged steps ([Agent instances](agent-instances)).
 - With **central TLS**, certificate private keys are pushed to the agent and
   stored encrypted at rest. Prefer **per-host certs** (default) over a shared
   **wildcard**, which puts one private key on every agent that serves it. See the
@@ -254,7 +254,7 @@ be `active (listening)`.
 A named agent instance has its own helper, `nurproxy-agent-helper@NAME.service`
 with the socket `nurproxy-agent-helper@NAME.socket`, set up with
 `helper-bootstrap --instance NAME`. It may only write into that instance's own
-directories and reload the shared proxy; see
+directories and reload the shared proxy. See
 [Agent instances](agent-instances#the-root-helper).
 
 The idle period is set in `/etc/nurproxy-agent/root-helper.json`:

@@ -17,12 +17,12 @@ Fix the grant and the error clears on the next heartbeat. (This mirrors the
 built-in Caddy behavior when ports 80/443 are already taken: report, don't die.)
 
 The examples below are for the **default agent**. An instance set up with
-`setup --instance` needs none of these grants: its include directory stays owned
-by root, and its root helper writes, tests and reloads for it (see [Agent
-instances](agent-instances)). For a named agent you set up by hand, use its own
-group `nurproxy-<name>` on its own include directory. Never put its user into the
-group `nurproxy`, which opens the default agent's root helper socket and
-`agent.env`.
+`setup --instance` needs none of these grants, because its include directory
+stays owned by root and its root helper writes, tests and reloads for it (see
+[Agent instances](agent-instances)). For a named agent you set up by hand, use
+its own group `nurproxy-<name>` on its own include directory. Never put its user
+into the group `nurproxy`, because that group opens the default agent's root
+helper socket and `agent.env`.
 
 ## 1. Write access — via group/ownership, not sudo
 

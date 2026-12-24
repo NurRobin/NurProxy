@@ -224,8 +224,8 @@ offline notice shows.
 
 One edge server can run more than one agent, for example when a private
 orchestrator and a company orchestrator share the host's nginx or Apache. The
-second agent is a named instance, set up with
-`sudo nurproxy-agent setup --instance <name>` and run as
+second agent is a named instance. You set it up with
+`sudo nurproxy-agent setup --instance <name>`, and it runs as
 `nurproxy-agent@<name>`. Each orchestrator sees only its own agent. See
 [Agent instances](agent-instances).
 
@@ -252,7 +252,7 @@ certificates are removed too). Type the agent's name to confirm. Afterwards
 remove the service from the host:
 
 - **Named instance** (`nurproxy-agent@<name>`): follow [Removing an
-  instance](agent-instances#removing-an-instance). Do not run `uninstall`, it
+  instance](agent-instances#removing-an-instance). Do not run `uninstall`. It
   removes the default agent.
 - **Default agent:**
 

@@ -1,14 +1,15 @@
 # Agent instances
 
 An **agent instance** is a second (or third) NurProxy agent on a host that
-already runs one. The agents share the host's nginx or Apache; everything else
-is separate: name, system user, data, local API port and orchestrator.
+already runs one. The agents share the host's nginx or Apache. Each one has
+its own name, system user, data, local API port and orchestrator.
 
 The agent you install first is the **default agent** (`nurproxy-agent.service`).
-A named instance runs as `nurproxy-agent@<name>.service`, and one command
-creates it: `nurproxy-agent setup --instance <name>`.
+You create a named instance with one command,
+`nurproxy-agent setup --instance <name>`, and it runs as
+`nurproxy-agent@<name>.service`.
 
-What do you want to do?
+Go straight to what you need:
 
 - [Set up a new instance](#setting-it-up)
 - [Move a second agent you built by hand](agent-instances-move)
@@ -16,32 +17,33 @@ What do you want to do?
 - Fix one that [does not start](#the-unit-does-not-start) or [does not apply
   changes](#other-problems)
 
-Three terms used on this page:
+Terms on this page:
 
 - **vhost**: the nginx or Apache configuration file of one domain.
 - **include directory**: the instance's own directory for its vhosts. The main
   nginx or Apache configuration includes it. The agent's settings call it
   `NP_PROXY_CONFIG_DIR`, its health messages "config dir".
 - **root helper**: a small service that runs as root. It writes the vhosts and
-  certificates for the agent and tests and reloads nginx or Apache.
+  certificates and tests and reloads nginx or Apache, because the instance's
+  agent has no rights to do that itself.
 
 ## When you need it
 
-- Two operators share one edge server, each with their own orchestrator. A
-  typical case: your private NurProxy already runs on the host, and a company
-  wants to manage its own domains on the same nginx with its own NurProxy.
-- The host runs nginx or Apache for other things already, and both NurProxy
-  setups should drive it rather than replace it.
+- Two operators share one edge server and each has their own orchestrator. For
+  example, your private NurProxy already runs on the host, and a company wants
+  to manage its own domains on the same nginx with its own NurProxy.
+- nginx or Apache already serves other things on the host, and both NurProxy
+  setups should use it instead of replacing it.
 
 ## When you don't
 
-- **One orchestrator.** One agent serves all domains that orchestrator assigns
-  to the host. Add domains to it instead of adding an agent.
-- **Built-in Caddy.** An instance drives the host's nginx or Apache, so that
-  proxy has to be the one on ports 80 and 443. A default agent with the
-  built-in Caddy holds those ports itself; switch it to [existing
-  mode](existing-proxies) on the same nginx or Apache first. `setup --instance`
-  never sets up a second built-in Caddy agent.
+- **You have one orchestrator.** Add the domains to the agent you already have,
+  because one agent serves all domains that orchestrator assigns to the host.
+- **You want a second agent with the built-in Caddy.** `setup --instance` never
+  sets one up. An instance uses the host's nginx or Apache, so that proxy has
+  to be the one on ports 80 and 443. If your default agent runs the built-in
+  Caddy, it holds those ports itself: switch it to [existing
+  mode](existing-proxies) on the same nginx or Apache first.
 
 ## Requirements
 
@@ -50,7 +52,7 @@ Three terms used on this page:
 - Root.
 - nginx or Apache, with its main configuration in the usual place (see [Proxy
   files](#proxy-files)). `sudo ss -ltnp 'sport = :443'` shows who holds
-  port 443: `caddy` means the built-in Caddy, see above.
+  port 443. `caddy` means the built-in Caddy, see above.
 - The `nurproxy-agent` package (`.deb`, `.rpm` or AUR) in version 0.8.0 or
   newer. It ships `nurproxy-agent@.service`, the unit file systemd starts for
   every instance name. Check both:
@@ -67,18 +69,18 @@ systemctl cat nurproxy-agent.service | grep ExecStart
 | "No files found", and `ExecStart` is `/usr/local/bin/nurproxy-agent` | The default agent came from `install.sh`. Stop here: instances need the package, and moving that agent to the package is not covered by this wiki. [Open an issue](https://github.com/NurRobin/NurProxy/issues) before you try. |
 | "No files found" for both | No agent is installed as a system service. Install the package as the [README](https://github.com/NurRobin/NurProxy#install) describes. Homebrew and container installs cannot run instances. |
 
-An upgrade of the package restarts the agents, see [Updates](#updates).
+Upgrading the package restarts the agents, see [Updates](#updates).
 
 **At the orchestrator**
 
-- It has to be reachable **from this host**.
+- **This host** has to reach it.
 - It should run the agent's release or a newer one, as for every agent. An
-  older one does not know instances and shows the command for
+  older one does not know instances, so it shows the command for
   [step 3](#3-set-up-its-root-helper) without `--instance`.
 - The new agent needs an FQDN inside one of that orchestrator's DNS zones (see
   [DNS anchor](agents#dns-anchor-fqdn)). Do not reuse the default agent's
-  FQDN: each orchestrator manages the records of its agent's FQDN. Both names
-  may point at the same IP.
+  FQDN, because each orchestrator manages the records of its agent's FQDN. Both
+  names may point at the same IP.
 
 **A name for the instance**
 
@@ -87,8 +89,8 @@ dash. `default` means the default agent; `helper` and `locks` are reserved.
 
 ## Setting it up
 
-The example on this page: a Debian host runs nginx and a default agent for a
-private orchestrator. A second agent named `work` joins, for the orchestrator
+The example on this page is a Debian host with nginx and a default agent for a
+private orchestrator. You add a second agent named `work` for the orchestrator
 at `https://orchestrator.example.com`, with the FQDN `edge-work.example.com`.
 
 ### 1. Run setup
@@ -99,18 +101,19 @@ sudo nurproxy-agent setup --instance work \
   --fqdn edge-work.example.com
 ```
 
-Add these flags if they apply (details under [Options](#options)):
+Add these flags if they apply (more under [Options](#options)):
 
 - `--proxy <url>` if the host reaches the orchestrator only through an outbound
   proxy. Pass it on every later run too.
 - `--proxy-type nginx|apache` if both are configured on the host.
 
-Without `--orchestrator` or `--fqdn` setup asks for them. It checks whether
-the orchestrator answers from this host. A failure there is only a warning,
-but it is the most common reason a new agent never shows up in the
-dashboard: see [Agent can't connect](agent-reachability).
+If you leave out `--orchestrator` or `--fqdn`, setup asks for them. It also
+checks whether the orchestrator answers from this host. If it does not, you only
+get a warning. Follow it up anyway, because this is the most common reason a new
+agent never shows up in the dashboard (see [Agent can't
+connect](agent-reachability)).
 
-On the first run the output looks like this (shortened):
+The first run prints this (shortened):
 
 ```text
 ✓ reached https://orchestrator.example.com (HTTP 200)
@@ -130,20 +133,20 @@ Open the dashboard and approve (adopt) it to finish.
 Once it is approved, pin its root helper with: sudo nurproxy-agent helper-bootstrap --instance work --orchestrator <URL> --proxy-kind <nginx|apache>
 ```
 
-The last line is [step 3](#3-set-up-its-root-helper), after the approval.
+The last line is [step 3](#3-set-up-its-root-helper). Do it after the approval.
 
-An error ends the run with `setup failed: ...` and the reason. Fix it (see
-[Troubleshooting](#troubleshooting)) and run the same command again; setup
+If something fails, setup stops with `setup failed: ...` and the reason. Fix it
+(see [Troubleshooting](#troubleshooting)) and run the same command again. setup
 continues where it stopped.
 
-Check that the agent runs and waits for approval:
+Then check that the agent runs and waits for approval:
 
 ```bash
 systemctl is-active nurproxy-agent@work.service
 sudo journalctl -u nurproxy-agent@work.service -n 30 --no-pager
 ```
 
-The first prints `active`. The log contains, among the startup lines:
+The first command prints `active`. Among the startup lines in the log you find:
 
 ```text
   Instance:     work (reports only its own proxy config dir)
@@ -157,29 +160,29 @@ start](#the-unit-does-not-start).
 
 Open the dashboard of the orchestrator you gave setup
 (`https://orchestrator.example.com`). Under **Agents** the new agent is
-**Pending**. Approve it as any other agent (see [Agents](agents#lifecycle);
-older texts and log lines call this "adopt"). In the dialog:
+**Pending**. Approve it like any other agent (see [Agents](agents#lifecycle)).
+Older texts and log lines call this "adopt". In the dialog:
 
-- The name is free. `edge-work` is prefilled from the FQDN; it does not have
+- Choose any name. `edge-work` is prefilled from the FQDN, and it does not have
   to match the instance name.
 - Pick the zone that contains the instance's FQDN and the same [DNS
-  mode](dns-modes) you would pick for this host anyway: the instance has the
-  host's public address.
+  mode](dns-modes) you would pick for this host anyway, because the instance has
+  the host's public address.
 
 The agent's log then shows `Agent adopted (status: ...)`.
 
-The default agent's orchestrator never sees the `work` agent, and the other way
-round.
+The default agent's orchestrator never sees the `work` agent, and the `work`
+agent's orchestrator never sees the default agent.
 
-Do not click **Set up Existing (nginx)** on the instance's page. setup has done
-that part already, and the permissions its dialog suggests make the next setup
-run refuse the include directory.
+Do not click **Set up Existing (nginx)** on the instance's page. setup has
+already done that part. If you apply the permissions the dialog suggests, the
+next setup run refuses the include directory.
 
 ### 3. Set up its root helper
 
-Only the root helper can write the instance's vhosts (see [The
-unit](#the-unit)). Until it is enrolled, the agent cannot apply any change, so
-do this right after approving it.
+Do this right after approving the agent. Only the root helper can write the
+instance's vhosts (see [The unit](#the-unit)), so the agent cannot apply any
+change until the helper is enrolled.
 
 ```bash
 sudo nurproxy-agent helper-bootstrap --instance work \
@@ -187,11 +190,11 @@ sudo nurproxy-agent helper-bootstrap --instance work \
   --proxy-kind nginx
 ```
 
-- `--proxy-kind apache` on an Apache host.
+- On an Apache host, use `--proxy-kind apache`.
 - `--orchestrator` must be exactly the `NP_ORCHESTRATOR` in
-  `/etc/nurproxy-agent/instances/work/agent.env`; the command does not read
-  that file.
-- With an outbound proxy, set it for this command too:
+  `/etc/nurproxy-agent/instances/work/agent.env`. The command does not read that
+  file itself.
+- If you use an outbound proxy, set it for this command too:
 
 ```bash
 sudo env HTTPS_PROXY=http://proxy.example.com:3128 \
@@ -201,29 +204,28 @@ sudo env HTTPS_PROXY=http://proxy.example.com:3128 \
 ```
 
 The command logs in at the orchestrator as the agent, fetches the
-orchestrator's signing key and **pins** it: from then on the helper accepts
-only requests signed with that key.
+orchestrator's signing key and **pins** it. From then on the helper accepts only
+requests signed with that key.
 
-It prints one line of JSON, the helper's **Hello**: its ID, build and
-public key, which the orchestrator uses to check the helper's answers from
-then on. Then, in the dashboard:
+It prints one line of JSON, the helper's **Hello**, with its ID, build and
+public key. The orchestrator uses them to check the helper's answers from then
+on. Enter the line in the dashboard:
 
 1. Open the agent and go to **Diagnosis & recovery**.
 2. Click **Enroll helper…** and paste the whole JSON line.
 3. Click **Verify and enroll helper**.
 
-The dashboard confirms with **Recovery helper enrolled**. The helper's private
-key never leaves the host.
+The dashboard then shows **Recovery helper enrolled**. The helper's private key
+never leaves the host.
 
-The same section shows the `helper-bootstrap` command to copy. Compare its
-`--orchestrator` with `NP_ORCHESTRATOR` first: the dashboard fills in
-**Settings → Address for agents** or, if that is empty, the address your
-browser uses (see [Orchestrator behind a reverse proxy or
+You can also copy the `helper-bootstrap` command from that section. Compare its
+`--orchestrator` with `NP_ORCHESTRATOR` before you run it, because the dashboard
+fills in **Settings → Address for agents** or, if that is empty, the address
+your browser uses (see [Orchestrator behind a reverse proxy or
 VPN](agents#orchestrator-behind-a-reverse-proxy-or-vpn)).
 
-The note **Root helper not set up. Only needed for fixes that need root.** in
-that section does not apply to a named instance: it needs its helper for every
-change.
+Ignore the note **Root helper not set up. Only needed for fixes that need
+root.** in that section. A named instance needs its helper for every change.
 
 Check the helper's socket:
 
@@ -231,12 +233,13 @@ Check the helper's socket:
 systemctl is-active nurproxy-agent-helper@work.socket
 ```
 
-It prints `active`. The helper service itself (`nurproxy-agent-helper@work.service`)
-starts on demand and is usually inactive.
+It prints `active`. The helper service itself
+(`nurproxy-agent-helper@work.service`) starts on demand and is usually
+inactive.
 
 ### 4. Add domains
 
-Add servers and domains for the agent in its dashboard as usual. Their vhosts
+Add servers and domains for the agent in its dashboard as usual. The vhosts
 appear as `nurproxy-*.conf` files in the instance's include directory (for
 Apache see [Proxy files](#proxy-files)):
 
@@ -254,15 +257,15 @@ ls -l /etc/nginx/nurproxy-work/conf.d/
   It never takes 8780 (the default agent's), a port another instance uses, or
   a port that something else on the host listens on.
 - `--proxy URL`: an outbound proxy for the agent's connection to its
-  orchestrator. It has nothing to do with nginx or Apache.
+  orchestrator. This has nothing to do with nginx or Apache.
   - Schemes: `http`, `https`, `socks5`, `socks5h`.
   - setup writes `HTTPS_PROXY`, `HTTP_PROXY` and
     `NO_PROXY=localhost,127.0.0.1,::1` into the instance's `agent.env`.
   - `--proxy -` reads the URL from stdin, which keeps it out of the shell
     history.
-  - A URL with spaces, quotes, `\`, `$` or a backtick is refused;
-    percent-encode those characters.
-- `--data-dir`, `--user` and `--bin` cannot be combined with `--instance`: the
+  - A URL with spaces, quotes, `\`, `$` or a backtick is refused.
+    Percent-encode those characters.
+- `--data-dir`, `--user` and `--bin` cannot be combined with `--instance`. The
   instance's unit fixes them.
 
 ### Running setup again
@@ -275,8 +278,8 @@ sudo nurproxy-agent setup --instance work \
   --fqdn edge-work.example.com
 ```
 
-setup writes `agent.env` anew on every run. What happens to a flag you leave
-out:
+setup writes `agent.env` anew on every run, so a flag you leave out can change
+something:
 
 | Flag | Without it |
 |---|---|
@@ -285,14 +288,14 @@ out:
 | `--api-port` | the port stays as it is |
 | `--proxy-type` | setup detects the proxy again, so pass it if both are configured |
 
-The current values are in `/etc/nurproxy-agent/instances/work/agent.env`. With
-the same answers setup changes nothing; otherwise it restarts the agent. Two
-setup runs on one host wait for each other.
+The current values are in `/etc/nurproxy-agent/instances/work/agent.env`. If
+the answers are the same, setup changes nothing. Otherwise it restarts the
+agent. Two setup runs on one host wait for each other.
 
 ### Your own settings
 
-Do not add lines to `agent.env`: the next setup run removes them. Put settings
-that setup does not write into a second file, in the same `NAME=value` form:
+Do not add lines to `agent.env`. The next setup run removes them. Put your
+settings into a second file, in the same `NAME=value` form:
 
 ```bash
 sudoedit /etc/nurproxy-agent/instances/work/extra.env
@@ -311,12 +314,12 @@ opens an editor; add:
 EnvironmentFile=/etc/nurproxy-agent/instances/work/extra.env
 ```
 
-Restart the agent with `sudo systemctl restart nurproxy-agent@work.service`,
-also after every later change to the file.
+Restart the agent with `sudo systemctl restart nurproxy-agent@work.service`, now
+and after every later change to the file.
 
 `extra.env` wins over `agent.env`, so leave out what setup writes (see
-[The env file](#the-env-file)). The one exception is a `NO_PROXY` of your own next to
-`--proxy`: it replaces setup's value, so start it with
+[The env file](#the-env-file)). The one exception is a `NO_PROXY` of your own
+next to `--proxy`. It replaces setup's value, so start it with
 `localhost,127.0.0.1,::1`.
 
 `agent.yaml` in the data dir works too, for the settings that have a key there.
@@ -349,8 +352,8 @@ For the instance `work`:
 | Configuration test | `sudo nginx -t` | `sudo apache2ctl configtest` | `sudo apachectl configtest` |
 | Reload | `sudo systemctl reload nginx` | `sudo systemctl reload apache2` | `sudo systemctl reload httpd` |
 
-Before setup adds the include line it saves the main configuration next to it,
-with `.nurproxy-work.bak` appended to the name.
+Before setup adds the include line, it saves a copy of the main configuration
+next to the original, with `.nurproxy-work.bak` appended to the name.
 
 ### The data dir
 
@@ -373,8 +376,8 @@ Once the helper is enrolled, it installs the certificates nginx reads into
 Tunnel](agents#tunnel-edge-cloudflare-tunnel).
 
 `/var/lib/nurproxy-agent/instances` and `/var/lib/nurproxy-agent/instances/work`
-belong to root and are not writable by the agent. Keep it that way: setup and
-`helper-bootstrap` refuse to continue if one of them is owned by someone else
+belong to root, and the agent cannot write to them. Keep it that way. setup
+and `helper-bootstrap` refuse to continue if one of them is owned by someone else
 or writable by a group.
 
 ### The env file
@@ -391,7 +394,7 @@ NP_PROXY_MODE=existing
 NP_PROXY_TYPE=nginx
 ```
 
-With `--proxy` also `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`.
+With `--proxy` it also contains `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`.
 
 ### The include line
 
@@ -410,31 +413,31 @@ http {
 
 In Apache it goes at the end of the file, with the same marker line above it.
 
-After the change setup runs the configuration test. If it fails, setup puts the
-original file back and stops. It does not reload the proxy; the include takes
+After the change, setup runs the configuration test. If it fails, setup puts the
+original file back and stops. setup does not reload the proxy. The include takes
 effect at the next reload, which the root helper does with the first change it
 applies.
 
-setup only looks at the main configuration file. An include of the same
-directory somewhere else (for example in a file in `/etc/nginx/conf.d`) is not
-seen, and setup adds a second one.
+setup only looks at the main configuration file. If another file already includes
+the directory (for example one in `/etc/nginx/conf.d`), setup does not see that
+and adds a second include.
 
 ### The unit
 
-The instance's unit runs as `nurproxy-work` with a tight sandbox: `/etc` and
-most of the system are read-only, it may only write its `state/` and
-`helper-staging/` directories and the lock directory, and it sets
+The instance's unit runs as `nurproxy-work` in a tight sandbox. `/etc` and most
+of the system are read-only. The agent may only write its `state/` and
+`helper-staging/` directories and the lock directory. The unit also sets
 `NoNewPrivileges`, so `sudo` cannot work inside it.
 
-So group write on the include directory and a sudoers rule, which
-[Existing-mode permissions](existing-proxy-permissions) describes for other
-setups, have no effect here. Everything that needs root goes through the root
-helper.
+Everything that needs root therefore goes through the root helper. Group write on
+the include directory and a sudoers rule, which [Existing-mode
+permissions](existing-proxy-permissions) describes for other setups, have no
+effect here.
 
 ## The root helper
 
 Each instance has its own root helper, set up with `helper-bootstrap --instance`.
-It is narrower than the default agent's helper:
+It may do less than the default agent's helper:
 
 - It may write only into its own include directory and its own directories in
   `/var/lib/nurproxy-agent/instances/work/` (`helper/`, `certs/`, `auth/`,
@@ -445,26 +448,27 @@ It is narrower than the default agent's helper:
   staging directory. The drop-in adds writable paths that are missing in the
   agent unit's sandbox.
 - It may not start or restart the proxy, install packages or open firewall
-  ports. Those are host-wide: the default agent's helper does them, or you do
-  them on the host. When a fix on the agent page would need one of them, the
-  page says so.
+  ports. Those affect the whole host, so the default agent's helper does
+  them, or you do them on the host. If a fix on the agent page needs one of
+  them, the page says so.
 
-Like the default agent's helper it starts on demand and exits when idle; the
+Like the default agent's helper, it starts on demand and exits when idle. The
 idle time is `idle_exit_seconds` in
 `/etc/nurproxy-agent/instances/work/root-helper.json` (see [Root
 helper](security#root-helper)).
 
 Running `helper-bootstrap` again for the same agent only refreshes the build
 it is pinned to. If the agent, its user, the orchestrator's key, the proxy kind
-or the proxy binary differ from what is pinned, it refuses with `Root helper
-bootstrap refuses implicit trust or target rotation`: NurProxy never moves an
-enrolled helper to another agent, orchestrator or proxy on its own.
+or the proxy binary differ from what is pinned, it refuses with
+`Root helper bootstrap refuses implicit trust or target rotation`, because
+NurProxy never moves an enrolled helper to another agent, orchestrator or proxy
+on its own.
 
 ## Updates
 
-Upgrade named instances with the package manager. Self-update from the
-dashboard does not work for them: the instance runs `/usr/bin/nurproxy-agent`,
-which belongs to the package manager, and the agent page says so (see [Agent
+Upgrade named instances with the package manager. Self-update from the dashboard
+does not work for them, because they run `/usr/bin/nurproxy-agent`, which belongs
+to the package manager. The agent page says so too (see [Agent
 upgrades](agent-upgrades#hosts-that-refuse)).
 
 ### .deb and .rpm
@@ -479,8 +483,8 @@ An upgrade with `apt upgrade` or `dnf upgrade`:
 3. starts the agents and helper sockets that ran before.
 
 The script starts only what was running when it began. After an aborted or
-repeated run (also `dpkg --configure -a`) the agents that were down by then stay
-down, although the upgrade succeeds. Start them yourself:
+repeated run (also `dpkg --configure -a`), agents that were already down stay
+down, even though the upgrade succeeds. Start them yourself:
 
 ```bash
 sudo systemctl start nurproxy-agent.service nurproxy-agent-helper@work.socket nurproxy-agent@work.service
@@ -489,13 +493,13 @@ sudo systemctl start nurproxy-agent.service nurproxy-agent-helper@work.socket nu
 If one instance fails to refresh or start, the others still come back, and the
 script ends with `NurProxy agent upgrade finished with errors`. Then:
 
-1. Fix the instance the lines above that message name.
-2. On `.deb`, run `sudo dpkg --configure -a`: apt has left the package
-   half-configured. On `.rpm`, run `sudo nurproxy-agent helper-refresh-build`.
+1. Fix the instance named in the lines above that message.
+2. On `.deb`, apt has left the package half-configured. Run
+   `sudo dpkg --configure -a`. On `.rpm`, run `sudo nurproxy-agent helper-refresh-build`.
 3. Start the units with the command above.
 
-The closing message of the package only talks about the default agent. Check
-the instances after every upgrade:
+Check the instances after every upgrade, because the package's closing message
+only covers the default agent:
 
 ```bash
 systemctl list-units --all 'nurproxy-agent@*' 'nurproxy-agent-helper@*'
@@ -506,9 +510,9 @@ Every `nurproxy-agent@<name>.service` and every helper `.socket` should be
 
 ### AUR
 
-The AUR package runs no upgrade script. After the upgrade with your AUR helper,
-do its work by hand, naming every instance in the `stop`, `start` and `restart`
-commands:
+The AUR package runs no upgrade script, so you do its work by hand after the
+upgrade with your AUR helper. Name every instance in the `stop`, `start` and
+`restart` commands:
 
 ```bash
 sudo nurproxy-agent helper-refresh-build
@@ -518,14 +522,15 @@ sudo systemctl start nurproxy-agent-helper.socket nurproxy-agent-helper@work.soc
 sudo systemctl restart nurproxy-agent.service nurproxy-agent@work.service
 ```
 
-Until then the root helpers are pinned to the old build and refuse to work, and
-restarting only the agents does not change that.
+Until you do this, the root helpers are pinned to the old build and refuse to
+work. Restarting only the agents does not change that.
 
 ## Removing an instance
 
-There is no command for this. `nurproxy-agent uninstall` only removes the
-default agent; do not run it for an instance. These steps undo what setup and
-`helper-bootstrap` created, for the instance `work` on nginx:
+Do not run `nurproxy-agent uninstall` for an instance. It only removes the
+default agent. There is no command that removes an instance. These steps undo by
+hand what setup and `helper-bootstrap` created, here for the instance `work` on
+nginx.
 
 ### 1. Delete the agent in its dashboard
 
@@ -564,8 +569,9 @@ sudo rm -rf /etc/systemd/system/nurproxy-agent@work.service.d
 sudo systemctl daemon-reload
 ```
 
-The last directory exists only if you or the helper added a drop-in to the
-unit. A later instance with the same name would pick it up.
+The directory `nurproxy-agent@work.service.d` exists only if you or the helper
+added a drop-in to the unit. If you leave it, a later instance with the same
+name picks it up.
 
 ### 5. Remove the user and its group
 
@@ -574,11 +580,11 @@ sudo userdel nurproxy-work
 getent group nurproxy-work >/dev/null && sudo groupdel nurproxy-work
 ```
 
-Keep the group `nurproxy-locks`: the default agent and other instances use it.
+Keep the group `nurproxy-locks`. The default agent and other instances use it.
 
-Removing the `.deb` or `.rpm` package stops and disables every instance's
-units, but leaves their users, files and include lines in place. Removing the
-AUR package stops nothing; do step 2 for every instance first.
+If you remove the `.deb` or `.rpm` package, it stops and disables every
+instance's units but leaves their users, files and include lines in place.
+Removing the AUR package stops nothing, so do step 2 for every instance first.
 
 ## Troubleshooting
 
@@ -639,11 +645,10 @@ systemctl is-active nurproxy-agent@work.service
 
 Health messages appear on the agent's page in its dashboard.
 
-- **The agent never appears as Pending.** It cannot reach the orchestrator.
-  Read its log (`sudo journalctl -u nurproxy-agent@work.service -n 50 --no-pager`)
+- **The agent never appears as Pending.** It cannot reach the orchestrator. Read
+  its log (`sudo journalctl -u nurproxy-agent@work.service -n 50 --no-pager`)
   and see [Agent can't connect](agent-reachability).
-- **Changes are not applied** after approval. Go through the causes in this
-  order:
+- **Changes are not applied** after approval. Check these causes in this order:
   - The helper is not enrolled: do [step 3](#3-set-up-its-root-helper).
   - `systemctl is-active nurproxy-agent-helper@work.socket` does not print
     `active`: run `sudo systemctl reset-failed nurproxy-agent-helper@work.socket`
@@ -668,14 +673,14 @@ Health messages appear on the agent's page in its dashboard.
   took the instance's API port. The agent keeps working, but `nurproxy-agent
   apply` cannot reach it. Run setup again with another `--api-port`.
 - **One operator's broken file stops the other's changes.** `nginx -t` checks
-  the whole host configuration, so every agent on the host waits until it is
-  fixed.
+  the whole host configuration, so no agent on the host can apply changes until
+  the file is fixed.
 
 ### The root helper breaker is open
 
 An apply failed and the helper could not prove that it undid everything, so it
-refuses every further change. The paths in the dashboard's message are the
-default agent's. For the instance:
+refuses every further change. The dashboard's message shows the default agent's
+paths. For an instance, do this instead:
 
 1. Fix the cause the message names until `sudo nginx -t` passes, then reload
    nginx.

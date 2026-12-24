@@ -6,7 +6,8 @@ Short definitions for the terms you'll see around NurProxy.
 configuration and tells agents what to do.
 
 **Agent** — the NurProxy daemon on an edge server. It runs its own Caddy or
-manages the host's nginx or Apache, and applies the config the orchestrator sends. See [Agents](agents).
+manages the host's nginx or Apache, and applies the config the orchestrator
+sends. See [Agents](agents).
 
 **Agent instance** — a second agent on a host that already runs one, with its
 own name, user, orchestrator and root helper, sharing the host's nginx or
