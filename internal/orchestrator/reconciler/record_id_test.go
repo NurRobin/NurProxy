@@ -1192,6 +1192,92 @@ func TestReclaimedAnchorCorrectionRetried(t *testing.T) {
 	}
 }
 
+// queuedRetry leaves a static agent, whose domain points at it, with its own
+// record at the old address in the cleanup queue: it was taken back after a
+// rename and the correction to next failed.
+func (f *recordSetFixture) queuedRetry(t *testing.T, next string) {
+	t.Helper()
+	updateAgent(t, f.d, f.agent, func(a *models.Agent) { a.DNSMode = models.DNSModeStatic })
+	f.setAddress(t, apexIP4, "")
+	f.r.anchorRenameGrace = time.Hour
+	f.runAnchors(t)
+	updateAgent(t, f.d, f.agent, func(a *models.Agent) { a.FQDN = "edge2." + apexZone })
+	f.runAnchors(t)
+	updateAgent(t, f.d, f.agent, func(a *models.Agent) { a.FQDN, a.PublicIP = setAnchor, next })
+	f.domainPass()
+	f.dns.refuseUpdates = 1
+	f.runAnchors(t)
+	f.dns.refuseUpdates = 0
+	// The other name's record leaves the queue at once, the retry row waits.
+	f.r.anchorRenameGrace = 0
+	if a := f.getAgent(t); a.DNSRecordID != "" || !strings.Contains(a.DNSError, "could not update") {
+		t.Fatalf("setup: stored id %q, dns_error %q", a.DNSRecordID, a.DNSError)
+	}
+	if recs := f.records(t, setApp, "CNAME"); len(recs) != 1 || recs[0].Content != setAnchor {
+		t.Fatalf("setup: CNAME = %+v", recs)
+	}
+}
+
+// TestQueuedAnchorAtCurrentName: a row for the agent's current name does not
+// wait for the agent's domains, which always point there. Left in the queue, it
+// would claim a record the operator creates later with the old address.
+func TestQueuedAnchorAtCurrentName(t *testing.T) {
+	const next = "203.0.113.11"
+	wantEmpty := func(t *testing.T, f *recordSetFixture) {
+		t.Helper()
+		if rows, err := f.d.ListAgentAnchorCleanups(); err != nil || len(rows) != 0 {
+			t.Fatalf("queue = %+v (%v), want it empty", rows, err)
+		}
+	}
+	t.Run("operator removed the old record", func(t *testing.T) {
+		f := newRecordSetFixture(t)
+		f.queuedRetry(t, next)
+		for _, rec := range f.records(t, setAnchor, "A") {
+			if err := f.dns.DeleteRecord(context.Background(), apexFakeConfig, rec.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.runAnchors(t)
+		wantEmpty(t, f)
+		f.create(t, "A", setAnchor, apexIP4)
+		if err := f.d.DeleteDomain(f.dom); err != nil {
+			t.Fatal(err)
+		}
+		f.runAnchors(t)
+		if got := f.contents(t, string(apexFakeConfig), setAnchor, "A"); got != apexIP4+","+next && got != next+","+apexIP4 {
+			t.Fatalf("A = %q, want the operator's %s kept", got, apexIP4)
+		}
+	})
+	t.Run("family deselected", func(t *testing.T) {
+		f := newRecordSetFixture(t)
+		f.queuedRetry(t, next)
+		updateAgent(t, f.d, f.agent, func(a *models.Agent) {
+			a.AnchorFamilies, a.PublicIP6 = models.AnchorFamiliesV6, "2001:db8::11"
+		})
+		f.runAnchors(t)
+		wantEmpty(t, f)
+		if recs := f.records(t, setAnchor, "A"); len(recs) != 0 {
+			t.Fatalf("A = %+v, want none", recs)
+		}
+	})
+	t.Run("address already there", func(t *testing.T) {
+		f := newRecordSetFixture(t)
+		f.queuedRetry(t, next)
+		f.create(t, "A", setAnchor, next)
+		f.runAnchors(t)
+		wantEmpty(t, f)
+		a := f.getAgent(t)
+		f.wantRecord(t, setAnchor, "A", next, a.DNSRecordID)
+		if a.DNSRecordOwned {
+			t.Fatal("the operator's record counts as NurProxy's own")
+		}
+		// Adopted once, and the released own record is not reported as adopted.
+		if n := auditCount(t, f.d, "a_record_adopted"); n != 1 {
+			t.Fatalf("a_record_adopted audited %d times, want 1", n)
+		}
+	})
+}
+
 // twoServersDNS is two name servers with their own copy of the same zones,
 // told apart by the server in the configuration.
 type twoServersDNS struct {

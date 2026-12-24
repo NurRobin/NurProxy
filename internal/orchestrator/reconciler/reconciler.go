@@ -1773,7 +1773,11 @@ func (r *Reconciler) reclaimAgentAnchor(ctx context.Context, a *models.Agent, dn
 		return
 	}
 	if r.moveAgentAnchor(ctx, a, dnsProvider, provConfig, own, rec, zoneID) || a.DNSMode == models.DNSModeDDNS {
-		r.auditStoredAnchor(a, recordType, own.Content)
+		// Otherwise a record already holding the address took its place, and
+		// replaceAgentAnchor recorded that.
+		if anchorOf(a, recordType).owned {
+			r.auditStoredAnchor(a, recordType, own.Content)
+		}
 		return
 	}
 	ok, err := r.db.ReleaseAgentAnchorRecord(a.ID, a.FQDN, recordType, anchorOf(a, recordType).id, db.AnchorReleaseRetry)
