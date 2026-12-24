@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { adoptZonePreselection, agentAddresses, agentInstallCommand, agentInstallInvalid, agentOrchestratorUrl, agentUrlInvalid, existingManagedDirs, existingPermBlock, firstLabel, fqdnInZone, fqdnTaken, latestAgent, localHostname, permConfigDirAllowed, proxyBinary, shellQuote, trustedBinaryPath } from '../src/lib/install.ts';
+import { adoptZonePreselection, agentAddresses, agentReportedInstance, agentInstallCommand, agentInstallInvalid, agentOrchestratorUrl, agentUrlInvalid, existingManagedDirs, existingPermBlock, existingPermFix, existingPermTarget, firstLabel, fqdnInZone, fqdnTaken, instanceConfigDir, instanceConfigDirs, latestAgent, localHostname, permConfigDirAllowed, permInstanceUnreported, proxyBinary, shellQuote, trustedBinaryPath } from '../src/lib/install.ts';
 
 test('existingManagedDirs mirrors the agent layouts and never returns the whole config root', () => {
   const cases: [string, string, string[]][] = [
@@ -27,12 +27,12 @@ test('existingPermBlock checks the sudoers line with visudo before installing it
 });
 
 test('existingPermBlock resolves bare binaries on the host and drops a leading sudo', () => {
-  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: 'nginx -t', reloadCmd: 'sudo nginx -s reload' });
+  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: 'nginx -t', reloadCmd: 'sudo nginx -s reload', instance: '' });
   assert.ok(block.includes(`printf '%s\\n' 'nurproxy ALL=(root) NOPASSWD: '"$(command -v nginx)"' -t, '"$(command -v nginx)"' -s reload' > "$f"`), block);
 });
 
 test('existingPermBlock without commands only grants the directories', () => {
-  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx/conf.d', testCmd: '', reloadCmd: ' ' });
+  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx/conf.d', testCmd: '', reloadCmd: ' ', instance: '' });
   assert.doesNotMatch(block, /sudoers/);
   assert.match(block, /sudo chgrp -h nurproxy \/etc\/nginx\/conf.d$/m);
 });
@@ -106,7 +106,7 @@ test('shellQuote leaves plain words alone and quotes everything else', () => {
 });
 
 test('existingPermBlock keeps quotes and shell syntax in a command literal', () => {
-  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: "/usr/sbin/nginx -t -g 'daemon off;'", reloadCmd: 'nginx -s reload; $(id)', user: 'np-user' });
+  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: "/usr/sbin/nginx -t -g 'daemon off;'", reloadCmd: 'nginx -s reload; $(id)', user: 'np-user', instance: '' });
   const printf = block.split('\n').find((l) => l.startsWith('printf'))!;
   // The inner apostrophes are closed and reopened, so the word never ends early.
   assert.ok(printf.includes(`-g '\\''daemon off;'\\'', `), printf);
@@ -116,7 +116,7 @@ test('existingPermBlock keeps quotes and shell syntax in a command literal', () 
 });
 
 test('existingPermBlock escapes what sudoers reads as its own syntax in arguments', () => {
-  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: '/usr/sbin/nginx -t -c /etc/nginx/a=b,c.conf', reloadCmd: '' });
+  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: '/usr/sbin/nginx -t -c /etc/nginx/a=b,c.conf', reloadCmd: '', instance: '' });
   assert.ok(block.includes('-c /etc/nginx/a\\=b\\,c.conf'), block);
 });
 
@@ -150,7 +150,7 @@ test('existingPermBlock writes no sudoers line for a user or binary sudoers woul
     { user: 'nurproxy', testCmd: 'ngi:nx -t' },
   ];
   for (const c of cases) {
-    const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: c.testCmd, reloadCmd: '', user: c.user });
+    const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: c.testCmd, reloadCmd: '', user: c.user, instance: '' });
     assert.ok(!block.includes('printf'), JSON.stringify(c));
     assert.match(block, /^sudo chgrp -h nurproxy /m);
   }
@@ -176,7 +176,7 @@ test('existingPermBlock writes no sudoers line for glob characters in arguments'
 });
 
 test('existingPermBlock stops before chgrp when a managed directory is a symlink', () => {
-  const lines = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: '', reloadCmd: '' }).split('\n');
+  const lines = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: '', reloadCmd: '', instance: '' }).split('\n');
   assert.equal(lines[0], '(');
   assert.equal(lines[1], 'set -e');
   assert.equal(lines[lines.length - 1], ')');
@@ -197,13 +197,210 @@ test('existingPermBlock offers nothing for a config directory outside the proxy 
   ];
   for (const [kind, dir] of refused) {
     assert.equal(permConfigDirAllowed(kind, dir), false, `${kind} ${dir}`);
-    assert.equal(existingPermBlock({ kind, configDir: dir, testCmd: '/usr/sbin/nginx -t', reloadCmd: '' }), '', `${kind} ${dir}`);
+    assert.equal(existingPermBlock({ kind, configDir: dir, testCmd: '/usr/sbin/nginx -t', reloadCmd: '', instance: '' }), '', `${kind} ${dir}`);
   }
   const allowed: [string, string][] = [
     ['nginx', '/etc/nginx'], ['nginx', '/etc/nginx/'], ['nginx', '/etc/nginx/conf.d'], ['nginx', '/etc/nginx/sites-available'],
     ['apache', '/etc/httpd/conf.d'], ['apache', '/etc/apache2'], ['caddy', '/etc/caddy'],
   ];
   for (const [kind, dir] of allowed) assert.equal(permConfigDirAllowed(kind, dir), true, `${kind} ${dir}`);
+});
+
+test('existingPermBlock never puts an instance user into the group nurproxy', () => {
+  const cmds = { testCmd: '/usr/sbin/apachectl configtest', reloadCmd: '/usr/sbin/apachectl graceful' };
+  const block = existingPermBlock({ kind: 'apache', configDir: '/etc/apache2/nurproxy-edge', user: 'nurproxy-edge', ...cmds });
+  assert.notEqual(block, '');
+  assert.doesNotMatch(block, /(groupadd -f|usermod -aG|chgrp -h) nurproxy(?!-edge)/);
+  assert.match(block, /^sudo groupadd -f nurproxy-edge$/m);
+  assert.match(block, /^sudo usermod -aG nurproxy-edge nurproxy-edge$/m);
+  assert.match(block, /^sudo chgrp -h nurproxy-edge /m);
+  assert.match(block, /printf '%s\\n' 'nurproxy-edge ALL=\(root\) NOPASSWD: /);
+  assert.match(block, /"\$f" \/etc\/sudoers\.d\/nurproxy-agent-edge$/m);
+  // The reported instance alone, without a user, picks the instance's user too.
+  const reported = existingPermBlock({ kind: 'apache', configDir: '/etc/apache2/nurproxy-edge', instance: 'edge', ...cmds });
+  assert.equal(reported, block);
+});
+
+test('existingPermBlock offers nothing when user, instance and directory disagree', () => {
+  const cases: { configDir: string; user?: string; instance?: string }[] = [
+    { configDir: '/etc/apache2/nurproxy-edge', user: 'nurproxy' },
+    { configDir: '/etc/apache2/nurproxy-edge', user: 'nurproxy-web' },
+    { configDir: '/etc/apache2', user: 'nurproxy-edge' },
+    { configDir: '/etc/apache2/sites-available', user: 'nurproxy-edge' },
+    { configDir: '/etc/apache2', instance: 'edge' },
+    { configDir: '/etc/apache2', user: 'np-agent', instance: 'edge' },
+    { configDir: '/etc/apache2/nurproxy-edge', instance: 'web' },
+    { configDir: '/etc/apache2/nurproxy-edge', instance: '' },
+    { configDir: '/etc/apache2/nurproxy-edge', user: 'nurproxy-edge', instance: 'default' },
+    { configDir: '/etc/apache2/nurproxy-Edge', user: 'nurproxy-edge' },
+    { configDir: '/etc/apache2/nurproxy-helper' },
+    { configDir: '/etc/apache2/nurproxy-locks' },
+    { configDir: '/etc/apache2', user: 'nurproxy-locks' },
+    { configDir: '/etc/apache2', instance: 'locks' },
+    { configDir: '/etc/apache2/nurproxy-default' },
+    { configDir: '/etc/apache2', user: 'nurproxy-default' },
+    { configDir: '/etc/apache2', instance: 'Bad Name' },
+  ];
+  for (const c of cases) {
+    assert.equal(existingPermTarget({ kind: 'apache', ...c }), null, JSON.stringify(c));
+    assert.equal(existingPermBlock({ kind: 'apache', testCmd: '/usr/sbin/apachectl configtest', reloadCmd: '', ...c }), '', JSON.stringify(c));
+  }
+});
+
+test('existingPermTarget picks the instance group and sudoers file like BuildRemediation', () => {
+  assert.deepEqual(existingPermTarget({ kind: 'nginx', configDir: '/etc/nginx', instance: '' }),
+    { instance: '', group: 'nurproxy', user: 'nurproxy', sudoersFile: '/etc/sudoers.d/nurproxy-agent' });
+  assert.deepEqual(existingPermTarget({ kind: 'nginx', configDir: '/etc/nginx', user: 'np-agent', instance: 'default' }),
+    { instance: '', group: 'nurproxy', user: 'np-agent', sudoersFile: '/etc/sudoers.d/nurproxy-agent' });
+  assert.deepEqual(existingPermTarget({ kind: 'apache', configDir: '/etc/apache2/nurproxy-edge/', user: 'np-agent' }),
+    { instance: 'edge', group: 'nurproxy-edge', user: 'np-agent', sudoersFile: '/etc/sudoers.d/nurproxy-agent-edge' });
+  assert.deepEqual(existingPermTarget({ kind: 'apache', configDir: '/etc/apache2/nurproxy-edge', user: 'nurproxy-edge', instance: 'edge' }),
+    { instance: 'edge', group: 'nurproxy-edge', user: 'nurproxy-edge', sudoersFile: '/etc/sudoers.d/nurproxy-agent-edge' });
+});
+
+test('the shared lock group nurproxy-locks is never an instance', () => {
+  // instance.Validate reserves "locks": nurproxy-locks is the group every
+  // instance user joins, so no grant may hand it to a foreign user.
+  const cases: { kind: string; configDir: string; user?: string; instance?: string }[] = [
+    { kind: 'nginx', configDir: '/etc/nginx/nurproxy-locks/conf.d', user: 'np-agent' },
+    { kind: 'nginx', configDir: '/etc/nginx', user: 'nurproxy-locks' },
+    { kind: 'apache', configDir: '/etc/apache2/nurproxy-locks', user: 'nurproxy-locks', instance: 'locks' },
+  ];
+  for (const c of cases) assert.equal(existingPermTarget(c), null, JSON.stringify(c));
+  assert.deepEqual(instanceConfigDirs('nginx', 'locks'), []);
+});
+
+test('existingPermFix names the instance dir when only the config dir is wrong', () => {
+  // The common case: an instance agent whose dialog still shows the default layout.
+  assert.deepEqual(existingPermFix({ kind: 'apache', configDir: '/etc/apache2', user: 'nurproxy-edge', instance: 'edge' }),
+    { configDirs: ['/etc/apache2/nurproxy-edge', '/etc/httpd/nurproxy-edge/conf.d'], instance: 'edge' });
+  assert.deepEqual(existingPermFix({ kind: 'apache', configDir: '/etc/apache2/sites-available', instance: 'edge' }),
+    { configDirs: ['/etc/apache2/nurproxy-edge', '/etc/httpd/nurproxy-edge/conf.d'], instance: 'edge' });
+  assert.deepEqual(existingPermFix({ kind: 'nginx', configDir: '/etc/nginx/nurproxy-web/conf.d', user: 'nurproxy-edge' }),
+    { configDirs: ['/etc/nginx/nurproxy-edge/conf.d'], instance: 'edge' });
+  // A custom user name does not contradict the reported instance.
+  assert.deepEqual(existingPermFix({ kind: 'nginx', configDir: '/etc/nginx', user: 'np-agent', instance: 'edge' }),
+    { configDirs: ['/etc/nginx/nurproxy-edge/conf.d'], instance: 'edge' });
+});
+
+test('existingPermFix points to setup --instance when user and instance disagree', () => {
+  assert.deepEqual(existingPermFix({ kind: 'apache', configDir: '/etc/apache2', user: 'nurproxy-web', instance: 'edge' }), { configDirs: [], instance: 'edge' });
+  assert.deepEqual(existingPermFix({ kind: 'apache', configDir: '/etc/apache2/nurproxy-edge', user: 'nurproxy' }), { configDirs: [], instance: 'edge' });
+  assert.deepEqual(existingPermFix({ kind: 'apache', configDir: '/etc/apache2/nurproxy-web', instance: 'default', user: 'nurproxy' }), { configDirs: [], instance: 'web' });
+  assert.deepEqual(existingPermFix({ kind: 'apache', configDir: '/etc/apache2', user: 'nurproxy-Edge' }), { configDirs: [] });
+  // Caddy has no instance include dir, so only setup is left.
+  assert.deepEqual(existingPermFix({ kind: 'caddy', configDir: '/etc/caddy', instance: 'edge' }), { configDirs: [], instance: 'edge' });
+});
+
+test('an instance include dir gets the instance block', () => {
+  const nginx = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx/nurproxy-edge/conf.d', user: 'nurproxy-edge', instance: 'edge', testCmd: '/usr/sbin/nginx -t', reloadCmd: '/usr/sbin/nginx -s reload' });
+  assert.match(nginx, /^sudo mkdir -p \/etc\/nginx\/nurproxy-edge\/conf\.d$/m);
+  assert.match(nginx, /^sudo chgrp -h nurproxy-edge \/etc\/nginx\/nurproxy-edge\/conf\.d$/m);
+  const rhel = existingPermBlock({ kind: 'apache', configDir: '/etc/httpd/nurproxy-edge/conf.d', instance: 'edge', testCmd: '/usr/sbin/apachectl configtest', reloadCmd: '' });
+  assert.match(rhel, /^sudo chgrp -h nurproxy-edge \/etc\/httpd\/nurproxy-edge\/conf\.d$/m);
+  // Only an instance's own conf.d two levels down is allowed, nothing like it.
+  const refused: [string, string][] = [
+    ['nginx', '/etc/nginx/nurproxy-edge/sites-available'],
+    ['nginx', '/etc/nginx/nurproxy-Edge/conf.d'],
+    ['nginx', '/etc/nginx/nurproxy-helper/conf.d'],
+    ['nginx', '/etc/nginx/nurproxy-locks/conf.d'],
+    ['apache', '/etc/apache2/nurproxy-locks'],
+    ['apache', '/etc/apache2/nurproxy-helper'],
+    ['nginx', '/etc/nginx/other/conf.d'],
+    ['apache', '/etc/apache2/nurproxy-edge/conf.d'],
+    ['apache', '/etc/httpd/nurproxy-edge/conf.d/x'],
+    ['caddy', '/etc/caddy/nurproxy-edge/conf.d'],
+  ];
+  for (const [kind, dir] of refused) assert.equal(permConfigDirAllowed(kind, dir), false, `${kind} ${dir}`);
+  for (const [kind, dir] of [['nginx', '/etc/nginx/nurproxy-edge/conf.d'], ['apache', '/etc/httpd/nurproxy-edge/conf.d/'], ['apache', '/etc/apache2/nurproxy-edge']]) {
+    assert.equal(permConfigDirAllowed(kind, dir), true, `${kind} ${dir}`);
+  }
+});
+
+test('instanceConfigDir seeds a named instance with its own include dir', () => {
+  assert.deepEqual(instanceConfigDirs('nginx', 'edge'), ['/etc/nginx/nurproxy-edge/conf.d']);
+  assert.deepEqual(instanceConfigDirs('nginx', undefined), []);
+  assert.deepEqual(instanceConfigDirs('nginx', 'default'), []);
+  assert.deepEqual(instanceConfigDirs('apache', 'Bad Name'), []);
+  assert.deepEqual(instanceConfigDirs('caddy', 'edge'), []);
+  assert.equal(instanceConfigDir('apache', 'edge', '/etc/apache2/sites-available'), '/etc/apache2/nurproxy-edge');
+  assert.equal(instanceConfigDir('apache', 'edge', '/etc/httpd/conf.d'), '/etc/httpd/nurproxy-edge/conf.d');
+  assert.equal(instanceConfigDir('apache', 'edge', '/etc/httpd/nurproxy-edge/conf.d/'), '/etc/httpd/nurproxy-edge/conf.d');
+  assert.equal(instanceConfigDir('nginx', 'edge', '/etc/nginx/sites-available'), '/etc/nginx/nurproxy-edge/conf.d');
+  assert.equal(instanceConfigDir('nginx', '', '/etc/nginx/sites-available'), '');
+  // The seeded dir gives the instance its block right away.
+  const seeded = instanceConfigDir('apache', 'edge', '/etc/apache2/sites-available');
+  assert.notEqual(existingPermTarget({ kind: 'apache', configDir: seeded, user: 'nurproxy-edge', instance: 'edge' }), null);
+});
+
+test('existingPermBlock stays unchanged for the default instance', () => {
+  const block = existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: '/usr/sbin/nginx -t', reloadCmd: '/usr/sbin/nginx -s reload', user: 'nurproxy' });
+  assert.equal(block, [
+    '(',
+    'set -e',
+    'sudo groupadd -f nurproxy',
+    'sudo usermod -aG nurproxy nurproxy',
+    'sudo mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled',
+    'for d in /etc/nginx/sites-available /etc/nginx/sites-enabled; do if [ -L "$d" ] || [ "$(readlink -f -- "$d")" != "$d" ]; then echo "nurproxy: $d is a symlink or resolves elsewhere, stopping" >&2; exit 1; fi; done',
+    'sudo chgrp -h nurproxy /etc/nginx/sites-available /etc/nginx/sites-enabled',
+    'sudo chmod g+ws /etc/nginx/sites-available /etc/nginx/sites-enabled',
+    'f=$(mktemp)',
+    "printf '%s\\n' 'nurproxy ALL=(root) NOPASSWD: /usr/sbin/nginx -t, /usr/sbin/nginx -s reload' > \"$f\"",
+    'sudo visudo -cf "$f" && sudo install -m 0440 -o root -g root "$f" /etc/sudoers.d/nurproxy-agent',
+    'rm -f "$f"',
+    ')',
+  ].join('\n'));
+  assert.equal(existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', testCmd: '/usr/sbin/nginx -t', reloadCmd: '/usr/sbin/nginx -s reload', user: 'nurproxy', instance: 'default' }), block);
+});
+
+// An agent that reported no instance (an older version, an invalid name) is
+// not the default agent: its user might be a named instance's, and the group
+// nurproxy opens the default agent's helper socket, agent.env and staging.
+test('existingPermBlock never gives the group nurproxy to an agent that did not report its instance', () => {
+  const cmds = { testCmd: '/usr/sbin/nginx -t', reloadCmd: '/usr/sbin/nginx -s reload' };
+  const unreported: { kind: string; configDir: string; user?: string }[] = [
+    { kind: 'nginx', configDir: '/etc/nginx' },
+    { kind: 'nginx', configDir: '/etc/nginx/conf.d', user: 'np-agent' },
+    { kind: 'nginx', configDir: '/etc/nginx', user: '   ' },
+    { kind: 'apache', configDir: '/etc/apache2/sites-available', user: 'www-agent' },
+    { kind: 'apache', configDir: '' },
+    { kind: 'caddy', configDir: '/etc/caddy', user: 'edge' },
+  ];
+  for (const c of unreported) {
+    const label = JSON.stringify(c);
+    assert.equal(existingPermBlock({ ...c, ...cmds }), '', label);
+    assert.equal(existingPermTarget(c), null, label);
+    assert.equal(permInstanceUnreported(c), true, label);
+    assert.deepEqual(existingPermFix(c), { configDirs: [], unreported: true }, label);
+  }
+  // The same agents that explicitly report the default instance keep today's block.
+  for (const c of unreported) {
+    const block = existingPermBlock({ ...c, ...cmds, instance: '' });
+    assert.match(block, /^sudo usermod -aG nurproxy /m, JSON.stringify(c));
+    assert.equal(permInstanceUnreported({ ...c, instance: '' }), false, JSON.stringify(c));
+  }
+  // The user or the config dir still names the instance without a report.
+  assert.match(existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx', user: 'nurproxy', ...cmds }), /^sudo usermod -aG nurproxy nurproxy$/m);
+  assert.match(existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx/nurproxy-edge/conf.d', user: 'nurproxy-edge', ...cmds }), /^sudo usermod -aG nurproxy-edge nurproxy-edge$/m);
+  assert.match(existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx/nurproxy-edge/conf.d', user: 'np-agent', ...cmds }), /^sudo usermod -aG nurproxy-edge np-agent$/m);
+  assert.match(existingPermBlock({ kind: 'nginx', configDir: '/etc/nginx/nurproxy-edge/conf.d', ...cmds }), /^sudo usermod -aG nurproxy-edge nurproxy-edge$/m);
+  // A user that names an instance with a default-layout dir is a mismatch, not "unreported".
+  assert.equal(permInstanceUnreported({ kind: 'nginx', configDir: '/etc/nginx', user: 'nurproxy-edge' }), false);
+  assert.deepEqual(existingPermFix({ kind: 'nginx', configDir: '/etc/nginx', user: 'nurproxy-edge' }), { configDirs: ['/etc/nginx/nurproxy-edge/conf.d'], instance: 'edge' });
+});
+
+test('agentReportedInstance tells "default instance" from "not reported"', () => {
+  assert.equal(agentReportedInstance({}), undefined);
+  assert.equal(agentReportedInstance({ instance: '' }), undefined);
+  assert.equal(agentReportedInstance({ instance_reported: false }), undefined);
+  assert.equal(agentReportedInstance({ instance_reported: true }), '');
+  assert.equal(agentReportedInstance({ instance: 'edge', instance_reported: true }), 'edge');
+  // A stored name is a validated report even before the next beat after a restart.
+  assert.equal(agentReportedInstance({ instance: 'edge' }), 'edge');
+  // Fed into the block: only the explicit default report gets the group nurproxy.
+  const cmds = { kind: 'nginx', configDir: '/etc/nginx', testCmd: '/usr/sbin/nginx -t', reloadCmd: '', user: 'np-agent' };
+  assert.equal(existingPermBlock({ ...cmds, instance: agentReportedInstance({}) }), '');
+  assert.match(existingPermBlock({ ...cmds, instance: agentReportedInstance({ instance_reported: true }) }), /^sudo usermod -aG nurproxy np-agent$/m);
 });
 
 test('latestAgent follows the agent list so late reports reach an open dialog', () => {

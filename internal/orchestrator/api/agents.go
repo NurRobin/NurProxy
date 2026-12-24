@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -789,6 +790,10 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// Backend checks and the proxy's restart state are kept in memory: they
 	// describe the last minute and mean nothing after a restart.
 	s.live.record(id, time.Now(), req.BackendProbes, req.ProxyRetry, req.Features)
+	// Only an agent that announces the instance report and sent a valid name
+	// tells the default instance apart from "not reported": the dashboard
+	// hands the default agent's group only to the former.
+	s.live.noteInstance(id, slices.Contains(req.Features, models.AgentFeatureInstance) && instance.Validate(req.Instance) == nil)
 	if t, ok := s.pusher.(routeSyncTracker); ok {
 		t.NoteAgentSync(id, models.AgentSyncReport{
 			Features: req.Features, AppliedRevision: req.AppliedRevision,

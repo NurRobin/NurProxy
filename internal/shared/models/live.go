@@ -32,6 +32,10 @@ const (
 	// last applied state before it reaches the orchestrator, and reports a
 	// start without the orchestrator once in offline_start.
 	AgentFeatureOfflineStart = "offline_start"
+	// AgentFeatureInstance: the agent names its instance in every heartbeat
+	// and leaves the name out only for the default instance. Without it an
+	// empty instance says nothing: an older agent never reports one.
+	AgentFeatureInstance = "instance"
 )
 
 // OfflineStart is the heartbeat report of an agent that started from its

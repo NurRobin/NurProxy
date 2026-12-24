@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import i18n from '../lib/i18n';
 import { Check, ChevronDown, ChevronRight, Loader2 } from 'lucide-react';
@@ -7,9 +8,11 @@ import Button from '../components/Button';
 import Callout from '../components/Callout';
 import { Field, Input, Select, Textarea } from '../components/Field';
 import { CommandBlock } from '../components/CommandBlock';
+import { HelpContext } from '../components/help-context';
 import { api } from '../lib/api';
 import { errMessage } from '../components/toast-context';
-import { existingPermBlock, permConfigDirAllowed, proxyBinary } from '../lib/install';
+import { agentReportedInstance, existingPermBlock, existingPermFix, existingPermTarget, instanceConfigDir, permConfigDirAllowed, proxyBinary } from '../lib/install';
+import type { ExistingPermFix } from '../lib/install';
 import { usePolling } from '../lib/usePolling';
 import type { Agent, ProxyDetection, PreparedAdminOp } from '../lib/types';
 
@@ -139,6 +142,7 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
   // confirms reality, not a guess. Re-opening also clears any prior prepared op.
   // Detection is read through a ref: the agent list is polled, and a fresh copy
   // of the same detection must not overwrite what was typed or prepared.
+  const agentInstance = agent.instance;
   const detRef = useRef(det);
   useEffect(() => { detRef.current = det; }, [det]);
   useEffect(() => {
@@ -149,13 +153,16 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
     // A reported config dir outside /etc is never taken over: the permission
     // block below would hand the agent group write on it.
     const detDir = detKindMatches && det?.config_dir && permConfigDirAllowed(kind, det.config_dir) ? det.config_dir : '';
-    setConfigDir(detDir || def.configDir);
+    // A named instance manages its own include dir, never the host's default
+    // layout; seed that dir unless detection already reported it.
+    const ownDir = instanceConfigDir(kind, agentInstance, detDir || def.configDir);
+    setConfigDir(ownDir || detDir || def.configDir);
     setLogPaths(((detKindMatches && det?.log_paths) || def.logPaths).join('\n'));
     const bin = proxyBinary(kind, detKindMatches ? det?.binary_path : undefined);
     setReloadCmd(`${bin} ${def.reloadArgs}`);
     setTestCmd(`${bin} ${def.testArgs}`);
     setService(def.service);
-  }, [open, kind]);
+  }, [open, kind, agentInstance]);
 
   // Clearing a prepared op when the dialog closes keeps the next open clean
   // (the code is single-use and short-lived anyway).
@@ -182,10 +189,20 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
   // installer's default. A root agent needs no group or sudoers grant.
   const runtimeEnv = agent.proxy_permissions?.runtime_env;
   const agentIsRoot = runtimeEnv?.is_root === true;
+  // A named instance gets its own group; when the agent's user, its instance
+  // and the config dir name different instances, no commands are shown. An
+  // agent that did not report its instance is not taken for the default one.
+  const instanceReported = agent.instance_reported;
+  const permOpts = { kind, configDir, user: runtimeEnv?.user, instance: agentReportedInstance(agent) };
+  const permTarget = existingPermTarget(permOpts);
   const permBlock = useMemo(
-    () => existingPermBlock({ kind, configDir, testCmd, reloadCmd, user: runtimeEnv?.user }),
-    [kind, configDir, testCmd, reloadCmd, runtimeEnv?.user],
+    () => existingPermBlock({
+      kind, configDir, testCmd, reloadCmd, user: runtimeEnv?.user,
+      instance: agentReportedInstance({ instance: agentInstance, instance_reported: instanceReported }),
+    }),
+    [kind, configDir, testCmd, reloadCmd, runtimeEnv?.user, agentInstance, instanceReported],
   );
+  const permFix = permTarget ? undefined : existingPermFix(permOpts);
   const testNeedsPath = commandNeedsPath(testCmd);
   const reloadNeedsPath = commandNeedsPath(reloadCmd);
 
@@ -369,6 +386,9 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
               dockerCmd={dockerCmd}
               permBlock={agentIsRoot ? '' : permBlock}
               permUnsafe={!agentIsRoot && !permBlock}
+              permGroup={permTarget?.group ?? ''}
+              permMismatch={!agentIsRoot && !permTarget && (!configDir.trim() || permConfigDirAllowed(kind, configDir))}
+              permFix={permFix}
               applied={applied}
               onCancel={cancel}
             />
@@ -405,6 +425,18 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
 
 const NOOP = () => {};
 
+// The wiki page on setting existing-mode permissions by hand: in the help
+// panel when there is one, otherwise the help page.
+const PERMS_HELP_PAGE = 'existing-proxy-permissions';
+
+function PermsGuideLink({ children }: { children: React.ReactNode }) {
+  const help = useContext(HelpContext);
+  const cls = 'font-medium text-accent hover:underline';
+  return help
+    ? <button type="button" onClick={() => help.openHelp(PERMS_HELP_PAGE)} className={cls}>{children}</button>
+    : <Link to={`/help/${PERMS_HELP_PAGE}`} className={cls}>{children}</Link>;
+}
+
 // ResultPanel renders the §19 prepare result: the one-time code, the two apply
 // commands, the least-privilege permission grants, and a live pending/applied
 // status with a Cancel affordance while pending.
@@ -415,6 +447,9 @@ function ResultPanel({
   dockerCmd,
   permBlock,
   permUnsafe,
+  permGroup,
+  permMismatch,
+  permFix,
   applied,
   onCancel,
 }: {
@@ -424,6 +459,9 @@ function ResultPanel({
   dockerCmd: string;
   permBlock: string;
   permUnsafe: boolean;
+  permGroup: string;
+  permMismatch: boolean;
+  permFix?: ExistingPermFix;
   applied: boolean;
   onCancel: () => void;
 }) {
@@ -453,7 +491,27 @@ function ResultPanel({
       </div>
 
       {permBlock ? (
-        <CommandBlock text={permBlock} label={t('existing.permsTitle')} explanation={t('existing.permsExplain')} />
+        <CommandBlock text={permBlock} label={t('existing.permsTitle')} explanation={t('existing.permsExplain', { group: permGroup })} />
+      ) : permMismatch && permFix?.unreported ? (
+        <Callout tone="warning">
+          {t('existing.permsInstanceUnreported')}{' '}
+          <PermsGuideLink>{t('existing.permsManualGuide')}</PermsGuideLink>
+        </Callout>
+      ) : permMismatch && permFix && permFix.configDirs.length > 0 ? (
+        <Callout tone="warning">
+          {t('existing.permsInstanceDir', { instance: permFix.instance })}{' '}
+          {permFix.configDirs.map((d, i) => (
+            <span key={d}>
+              {i > 0 ? ` ${t('existing.permsInstanceDirOr')} ` : ''}
+              <code className="font-mono">{d}</code>
+            </span>
+          ))}
+        </Callout>
+      ) : permMismatch ? (
+        <Callout tone="warning">
+          {t('existing.permsInstanceMismatch')}{' '}
+          <code className="font-mono">{`sudo nurproxy-agent setup --instance ${permFix?.instance ?? '<name>'}`}</code>
+        </Callout>
       ) : permUnsafe ? (
         <Callout tone="warning">{t('existing.permsUnsafeDir')}</Callout>
       ) : (
