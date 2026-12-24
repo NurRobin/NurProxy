@@ -322,3 +322,28 @@ func TestDomainPagesFitCountsOnlyActiveMaintenancePages(t *testing.T) {
 		t.Fatalf("maintenance page of a domain in maintenance not counted: %v", err)
 	}
 }
+
+// TestUpdateDomainLeavesDeletingDomain: an edit built from a row read before
+// the delete must not take the domain out of its teardown.
+func TestUpdateDomainLeavesDeletingDomain(t *testing.T) {
+	d, dom, _ := maintenanceFixture(t)
+	if err := d.UpdateDomainStatus(dom.ID, models.DomainStatusDeleting, ""); err != nil {
+		t.Fatal(err)
+	}
+	stale := *dom
+	stale.Status, stale.Port = models.DomainStatusPending, 9999
+	if err := d.UpdateDomain(&stale); !errors.Is(err, ErrDomainDeleting) {
+		t.Fatalf("update of a deleting domain: %v, want ErrDomainDeleting", err)
+	}
+	got, err := d.GetDomain(dom.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != models.DomainStatusDeleting || got.Port != dom.Port {
+		t.Fatalf("domain = %s port %d, want it unchanged", got.Status, got.Port)
+	}
+	stale.ID = 4711
+	if err := d.UpdateDomain(&stale); err == nil || errors.Is(err, ErrDomainDeleting) {
+		t.Fatalf("update of a missing domain: %v", err)
+	}
+}

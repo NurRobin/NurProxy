@@ -17,7 +17,8 @@ import (
 var ErrCertNotFound = errors.New("certificate not found")
 
 // ErrDomainDeleting rejects writing a certificate for a domain that is gone or
-// being torn down; the teardown would never clean the new row up.
+// being torn down (the teardown would never clean the new row up), and an
+// UpdateDomain that would take a domain out of its teardown.
 var ErrDomainDeleting = errors.New("domain is missing or being deleted")
 
 // UpsertCertificate inserts or replaces the certificate for a host. The private
