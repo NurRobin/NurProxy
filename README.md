@@ -158,7 +158,7 @@ Packages and tarballs are on the [releases page](https://github.com/NurRobin/Nur
 
 Without a package manager: unpack the tarball and run `./nurproxy --port 8080` or `./nurproxy-agent --orchestrator <URL> --fqdn <host.zone>`.
 
-Remove a component with `sudo nurproxy uninstall` or `sudo nurproxy-agent uninstall` (`--purge` also deletes its data).
+Remove a component with `sudo nurproxy uninstall` or `sudo nurproxy-agent uninstall` (`--purge` also deletes its data, but never that of named agent instances).
 
 Nightly builds from `dev` for testing: the apt suite `nightly`, or `install.sh --channel nightly`. See [Nightly builds](wiki/nightly-builds.md).
 

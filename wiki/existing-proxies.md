@@ -37,12 +37,24 @@ host-file mutator on its own; see [Why a code, not a toggle](#why-a-code-not-a-t
 Run **one** of the two commands, matching how the agent is installed:
 
 ```bash
-# binary / systemd install:
-nurproxy-agent apply <CODE>
+# package or install script:
+sudo nurproxy-agent apply <CODE>
+
+# a named instance (nurproxy-agent@work):
+sudo nurproxy-agent apply <CODE> --instance work
 
 # docker install:
-docker exec <container> nurproxy-agent apply <CODE>
+docker exec <container> nurproxy-agent apply <CODE> --data-dir /data
 ```
+
+The command finds the data directory of the installed service. If you run the
+agent with a `--data-dir` of its own, add the same option here. Started with
+`sudo`, it continues as the user that owns the data directory, so it never
+writes the agent's files as root.
+
+If it stops with `permission denied` on `agent.yaml`, an older version left that
+file to root. The message contains the `chown` command that fixes it. The code
+is still valid afterwards.
 
 The agent authenticates with its **local identity** (the token in its data dir)
 plus the code, pulls the change you prepared, writes it into `agent.yaml`, and

@@ -92,6 +92,21 @@ jobs:
           NP_SANDBOX_DOCKER: '1'
         run: go test -count=1 -tags=sandbox -timeout=1200s -v ./test/sandbox/...
 
+  fresh-install:
+    name: Fresh install (Debian, Alpine)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          cache: true
+      # The only job that runs the agent's root-only tests: install.sh, install,
+      # setup, uninstall --purge and apply as root in unprivileged containers.
+      - name: Install paths and apply as root on empty images
+        run: test/freshinstall/run.sh
+
   build:
     name: Build
     runs-on: ubuntu-latest

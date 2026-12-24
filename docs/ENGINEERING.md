@@ -68,7 +68,10 @@ Jobs:
    - Go: `go test -race ./...` (untagged unit tests only; no `integration` or `e2e` tag)
 3. **Sandbox E2E**
    - `go test -tags=sandbox ./test/sandbox/...` with a pinned Caddy and nginx in Docker
-4. **Build**
+4. **Fresh install (Debian, Alpine)**
+   - `test/freshinstall/run.sh`: the agent's install paths and the root-only
+     `apply` test in unprivileged containers of empty images
+5. **Build**
    - Frontend: `npm run build` and `npm test`
    - Go: build both binaries plus the cross-build release matrix.
 

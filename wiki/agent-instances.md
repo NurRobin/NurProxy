@@ -538,7 +538,8 @@ work. Restarting only the agents does not change that.
 ## Removing an instance
 
 Do not run `nurproxy-agent uninstall` for an instance. It only removes the
-default agent. There is no command that removes an instance. These steps undo by
+default agent, with `--purge` including that agent's data, and leaves every
+instance alone. There is no command that removes an instance. These steps undo by
 hand what setup and `helper-bootstrap` created, here for the instance `work` on
 nginx.
 

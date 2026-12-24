@@ -158,7 +158,7 @@ Pakete und Tarballs liegen auf der [Release-Seite](https://github.com/NurRobin/N
 
 Ohne Paketmanager: Tarball entpacken und `./nurproxy --port 8080` oder `./nurproxy-agent --orchestrator <URL> --fqdn <host.zone>` starten.
 
-Entfernen: `sudo nurproxy uninstall` oder `sudo nurproxy-agent uninstall` (`--purge` löscht auch die Daten).
+Entfernen: `sudo nurproxy uninstall` oder `sudo nurproxy-agent uninstall` (`--purge` löscht auch die Daten, aber nie die benannter Agent-Instanzen).
 
 Nightly-Builds aus `dev` zum Testen: apt-Suite `nightly` oder `install.sh --channel nightly`, siehe [Nightly builds](wiki/nightly-builds.md).
 

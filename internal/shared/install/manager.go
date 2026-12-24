@@ -1,14 +1,17 @@
 package install
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -46,6 +49,7 @@ func Detect() Manager {
 
 // Install installs s using the manager detected for this host.
 func Install(s Service, out io.Writer) error {
+	UseSystemPath()
 	m := Detect()
 	if err := checkEnvExposure(m.Name(), s); err != nil {
 		return err
@@ -77,7 +81,23 @@ func checkEnvExposure(manager string, s Service) error {
 }
 
 // Uninstall removes s using the manager detected for this host.
-func Uninstall(s Service, purge bool, out io.Writer) error { return Detect().Uninstall(s, purge, out) }
+func Uninstall(s Service, purge bool, out io.Writer) error {
+	UseSystemPath()
+	return Detect().Uninstall(s, purge, out)
+}
+
+// UseSystemPath appends the system administration directories to this process's
+// PATH. Root from a plain `su` on Debian keeps the user's PATH, which lacks
+// them, and with them useradd and other tools an install runs.
+func UseSystemPath() {
+	dirs := filepath.SplitList(os.Getenv("PATH"))
+	for _, dir := range []string{"/usr/local/sbin", "/usr/sbin", "/sbin"} {
+		if !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	_ = os.Setenv("PATH", strings.Join(dirs, string(os.PathListSeparator)))
+}
 
 // hasOpenRC reports whether the host uses OpenRC (Alpine and friends).
 func hasOpenRC() bool {
@@ -103,7 +123,16 @@ func requireRoot() error {
 // Both are handed to Service.User: the installer runs as root, so without the
 // chown a non-root service user cannot write its data dir (or read its config)
 // and the service dies at first boot.
+//
+// The service user owns the data dir, so it may hold links that user planted.
+// Everything here goes through directory descriptors and never follows them
+// (see dataperms.OpenServiceDir).
 func ensureDataDir(s Service, out io.Writer) error {
+	if s.CreateUser {
+		if err := ensureSystemUser(s.User, s.DataDir, out); err != nil {
+			return err
+		}
+	}
 	if s.DataDir != "" {
 		mode := os.FileMode(0o750)
 		if s.PrivateData {
@@ -128,34 +157,13 @@ func ensureDataDir(s Service, out io.Writer) error {
 			if err != nil {
 				return fmt.Errorf("restricting data dir %s: %w", s.DataDir, err)
 			}
-		} else {
-			if err := os.MkdirAll(s.DataDir, mode); err != nil {
-				return fmt.Errorf("creating data dir %s: %w", s.DataDir, err)
-			}
-			if err := chownForServiceUser(s, s.DataDir); err != nil {
-				return err
-			}
+		} else if err := ensureServiceDataDir(s, mode); err != nil {
+			return err
 		}
 		fprintf(out, "• data dir %s\n", s.DataDir)
 	}
 	if s.ConfigFile != "" {
-		confDir := filepath.Dir(s.ConfigFile)
-		_, statErr := os.Stat(confDir)
-		confDirCreated := os.IsNotExist(statErr)
-		if err := os.MkdirAll(confDir, 0o750); err != nil {
-			return fmt.Errorf("creating config dir: %w", err)
-		}
-		if err := os.WriteFile(s.ConfigFile, []byte(s.ConfigData), 0o640); err != nil {
-			return fmt.Errorf("writing config file %s: %w", s.ConfigFile, err)
-		}
-		// The config file must be readable by the service user (mode 0640); its
-		// parent is only re-owned when this install created it, so a shared
-		// pre-existing directory keeps its ownership.
-		paths := []string{s.ConfigFile}
-		if confDirCreated {
-			paths = append(paths, confDir)
-		}
-		if err := chownForServiceUser(s, paths...); err != nil {
+		if err := writeServiceConfig(s); err != nil {
 			return err
 		}
 		fprintf(out, "• config %s\n", s.ConfigFile)
@@ -163,21 +171,117 @@ func ensureDataDir(s Service, out io.Writer) error {
 	return nil
 }
 
-// chownForServiceUser hands paths to Service.User so a non-root service can
-// use the files the (root) installer laid out. Root or an unset user needs no
-// change.
-func chownForServiceUser(s Service, paths ...string) error {
+// ensureServiceDataDir creates or takes over a data dir that belongs to
+// Service.User, below s.RootDir when that is set.
+func ensureServiceDataDir(s Service, mode os.FileMode) (err error) {
+	uid, gid, change, err := serviceUserIDs(s)
+	if err != nil {
+		return err
+	}
+	parentSafe := true
+	if s.RootDir != "" {
+		var restore func() error
+		if parentSafe, restore, err = ensureRootDir(s.RootDir); err != nil {
+			return err
+		}
+		// Otherwise the next run would find a directory of root and trust
+		// what this one refused.
+		defer func() {
+			if err != nil {
+				err = errors.Join(err, restore())
+			}
+		}()
+	}
+	dir, info, err := dataperms.OpenServiceDir(s.DataDir, true)
+	if err != nil {
+		return fmt.Errorf("creating data dir %s: %w", s.DataDir, err)
+	}
+	defer dir.Close()
+	if info.Created {
+		if err := dir.SetMode(mode); err != nil {
+			return fmt.Errorf("setting the mode of data dir %s: %w", s.DataDir, err)
+		}
+	}
+	if !change {
+		return nil
+	}
+	// Another user could have moved one of root's directories here.
+	if !info.Created && info.UID == 0 && (!info.RootOnlyPath || !parentSafe) {
+		// The advice must not end in a chown that user can redirect: take the
+		// parent back first, and never follow a link.
+		return fmt.Errorf("refusing to hand %[1]s to %[2]s: it belongs to root, but lies in a directory another user can change. "+
+			"First give that directory back to root and take write access from group and others (chown -h root, chmod go-w), "+
+			"then look at what is in %[1]s. If it is the agent's own, run chown -h %[2]s %[1]s and try again", s.DataDir, s.User)
+	}
+	if err := dir.SetOwner(uid, gid); err != nil {
+		return fmt.Errorf("chowning %s to %s: %w", s.DataDir, s.User, err)
+	}
+	return nil
+}
+
+// ensureRootDir makes path a directory of root that everybody can pass
+// through. safe is false when another user could write in it until now and may
+// have prepared what is in it; restore then puts its owner and mode back.
+func ensureRootDir(path string) (safe bool, restore func() error, err error) {
+	dir, info, err := dataperms.OpenServiceDir(path, true)
+	if err != nil {
+		return false, nil, fmt.Errorf("creating %s: %w", path, err)
+	}
+	defer dir.Close()
+	before, err := dir.Stat()
+	if err != nil {
+		return false, nil, err
+	}
+	if os.Geteuid() == 0 {
+		if err := dir.SetOwner(0, 0); err != nil {
+			return false, nil, fmt.Errorf("chowning %s to root: %w", path, err)
+		}
+	}
+	if err := dir.SetMode(0o755); err != nil {
+		return false, nil, fmt.Errorf("setting the mode of %s: %w", path, err)
+	}
+	if info.UID == 0 && !info.OthersWrite {
+		return true, func() error { return nil }, nil
+	}
+	return false, func() error {
+		dir, _, err := dataperms.OpenServiceDir(path, false)
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		return errors.Join(dir.SetMode(before.Mode()), dir.SetOwner(info.UID, info.GID))
+	}, nil
+}
+
+// writeServiceConfig writes s.ConfigFile for the service user (mode 0640).
+// Its directory is only handed over when this call created it, so a shared
+// pre-existing directory keeps its ownership.
+func writeServiceConfig(s Service) error {
 	uid, gid, change, err := serviceUserIDs(s)
 	if err != nil {
 		return err
 	}
 	if !change {
-		return nil
+		uid, gid = -1, -1
 	}
-	for _, p := range paths {
-		if err := os.Chown(p, uid, gid); err != nil {
-			return fmt.Errorf("chowning %s to %s: %w", p, s.User, err)
+	confDir := filepath.Dir(s.ConfigFile)
+	dir, info, err := dataperms.OpenServiceDir(confDir, true)
+	if err != nil {
+		return fmt.Errorf("creating config dir: %w", err)
+	}
+	defer dir.Close()
+	if info.Created {
+		if err := dir.SetMode(0o750); err != nil {
+			return fmt.Errorf("setting the mode of %s: %w", confDir, err)
 		}
+		if change {
+			if err := dir.SetOwner(uid, gid); err != nil {
+				return fmt.Errorf("chowning %s to %s: %w", confDir, s.User, err)
+			}
+		}
+	}
+	if err := dir.ReplaceFile(filepath.Base(s.ConfigFile), []byte(s.ConfigData), 0o640, uid, gid); err != nil {
+		return fmt.Errorf("writing config file %s: %w", s.ConfigFile, err)
 	}
 	return nil
 }
@@ -188,7 +292,7 @@ func serviceUserIDs(s Service) (uid, gid int, change bool, err error) {
 	}
 	u, err := user.Lookup(s.User)
 	if err != nil {
-		return 0, 0, false, fmt.Errorf("looking up service user %q (create the user first, or install without --user): %w", s.User, err)
+		return 0, 0, false, fmt.Errorf("looking up service user %q (create the user first, or pass --user root): %w", s.User, err)
 	}
 	uid, err = strconv.Atoi(u.Uid)
 	if err != nil {
@@ -205,7 +309,11 @@ func serviceUserIDs(s Service) (uid, gid int, change bool, err error) {
 // then prints the closing line. Shared by every manager's Uninstall.
 func removeData(s Service, purge bool, out io.Writer) error {
 	if purge {
-		for _, p := range []string{s.EnvFile, s.ConfigFile, s.DataDir} {
+		paths := []string{s.EnvFile, s.ConfigFile}
+		if s.DataEntries == nil {
+			paths = append(paths, s.DataDir)
+		}
+		for _, p := range paths {
 			if p == "" {
 				continue
 			}
@@ -215,11 +323,83 @@ func removeData(s Service, purge bool, out io.Writer) error {
 			}
 			fprintf(out, "• removed %s\n", p)
 		}
+		if s.DataEntries != nil {
+			if err := removeDataEntries(s.DataDir, s.DataEntries, out); err != nil {
+				fprintf(out, "! could not remove the data in %s: %v\n", s.DataDir, err)
+			}
+		}
 	} else if s.DataDir != "" {
 		fprintf(out, "• kept data dir %s (use --purge to remove)\n", s.DataDir)
 	}
 	fprintf(out, "✓ %s uninstalled.\n", s.Name)
 	return nil
+}
+
+// removeDataEntries removes only the named entries of dataDir, and dataDir
+// itself when nothing else is in it. What stays is reported.
+func removeDataEntries(dataDir string, names []string, out io.Writer) error {
+	root, err := openServiceRoot(dataDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for _, name := range names {
+		if _, err := root.Lstat(name); errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		p := filepath.Join(dataDir, name)
+		if err := root.RemoveAll(name); err != nil {
+			fprintf(out, "! could not remove %s: %v\n", p, err)
+			continue
+		}
+		fprintf(out, "• removed %s\n", p)
+	}
+	left, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return err
+	}
+	if len(left) == 0 {
+		if err := os.Remove(dataDir); err != nil {
+			return err
+		}
+		fprintf(out, "• removed %s\n", dataDir)
+		return nil
+	}
+	kept := make([]string, len(left))
+	for i, e := range left {
+		kept[i] = e.Name()
+	}
+	fprintf(out, "• kept %s, which holds more than this service's own data: %s\n", dataDir, strings.Join(kept, ", "))
+	return nil
+}
+
+// openServiceRoot opens dataDir as an os.Root under the link rules of
+// dataperms.OpenServiceDir.
+func openServiceRoot(dataDir string) (*os.Root, error) {
+	dir, _, err := dataperms.OpenServiceDir(dataDir, false)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	root, err := os.OpenRoot(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	held, err := dir.Stat()
+	if err == nil {
+		var opened os.FileInfo
+		if opened, err = root.Stat("."); err == nil && !os.SameFile(held, opened) {
+			err = fmt.Errorf("%s was replaced while it was being opened", dataDir)
+		}
+	}
+	if err != nil {
+		_ = root.Close()
+		return nil, err
+	}
+	return root, nil
 }
 
 // noopManager lays out files but cannot register a service; it tells the user

@@ -210,6 +210,20 @@ export function helperBootstrapCommand(orchestratorUrl: string, proxyKind?: stri
 }
 
 /**
+ * The commands that apply a prepared change on the agent's host. A package or
+ * install script agent is found by the command itself, a named instance by its
+ * name. The container's data directory is spelled out for images whose apply
+ * does not look in /data yet.
+ */
+export function applyCommands(code: string, container: string, instance?: string): { binary: string; docker: string } {
+  const name = namedInstance(instance);
+  return {
+    binary: `sudo nurproxy-agent apply ${code}${name ? ` --instance ${shellWord(name)}` : ''}`,
+    docker: `docker exec ${container} nurproxy-agent apply ${code} --data-dir /data`,
+  };
+}
+
+/**
  * The breaker file and units of an agent's root helper, mirroring instance.For
  * in internal/agent/instance: the default agent's, or a named instance's own.
  */
