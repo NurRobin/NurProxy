@@ -95,7 +95,13 @@ func (c *managedCompilation) withhold(routeIntent proxymodel.RouteIntent, paths 
 	if reason == "" || !routeIntent.Route.IsRaw() {
 		return false
 	}
-	c.Withheld = append(c.Withheld, helperprotocol.WithheldRoute{ArtifactID: routeIntent.ArtifactID, Reason: reason})
+	noFile := true
+	for _, path := range paths {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			noFile = false
+		}
+	}
+	c.Withheld = append(c.Withheld, helperprotocol.WithheldRoute{ArtifactID: routeIntent.ArtifactID, Reason: reason, NoFile: noFile})
 	if c.withheldFiles == nil {
 		c.withheldFiles = make(map[string]struct{})
 	}

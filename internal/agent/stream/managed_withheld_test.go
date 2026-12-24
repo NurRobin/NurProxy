@@ -43,6 +43,32 @@ func TestManagedAckReportsWithheldRouteAlone(t *testing.T) {
 	}
 }
 
+func TestManagedWithheldMessageNamesWhatTheHostServes(t *testing.T) {
+	const previous, none = "keeps its previous one", "no config file for this domain"
+	for _, tt := range []struct {
+		name          string
+		route         helperprotocol.WithheldRoute
+		known         bool
+		want, without []string
+	}{
+		{"live file", helperprotocol.WithheldRoute{Reason: "refused"}, true, []string{previous, "refused"}, []string{none}},
+		{"no file", helperprotocol.WithheldRoute{Reason: "refused", NoFile: true}, true, []string{none, "refused"}, []string{previous}},
+		{"details cut", helperprotocol.WithheldRoute{}, false, []string{"was not applied"}, []string{previous, none}},
+	} {
+		message := managedWithheldMessage(tt.route, tt.known)
+		for _, want := range tt.want {
+			if !strings.Contains(message, want) {
+				t.Errorf("%s: message %q lacks %q", tt.name, message, want)
+			}
+		}
+		for _, without := range tt.without {
+			if strings.Contains(message, without) {
+				t.Errorf("%s: message %q claims %q", tt.name, message, without)
+			}
+		}
+	}
+}
+
 // managedApacheBackend is an Apache agent whose files the root helper owns.
 type managedApacheBackend struct{ managedLiveFileBackend }
 

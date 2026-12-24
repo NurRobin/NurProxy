@@ -953,6 +953,9 @@ const maxManagedWithheldNoteBytes = 2048
 type WithheldRoute struct {
 	ArtifactID string `json:"id"`
 	Reason     string `json:"reason,omitempty"`
+	// NoFile reports that the host has no config file for the route's domain,
+	// so there is no previous config that keeps serving it.
+	NoFile bool `json:"no_file,omitempty"`
 }
 
 // ManagedWithheldRoutes renders routes for a receipt's sanitized_result, or "" without any. Routes that do not fit are left out;
@@ -980,21 +983,21 @@ func ManagedWithheldRoutes(routes []WithheldRoute) string {
 // ParseManagedWithheldRoutes reads the routes ManagedWithheldRoutes put into a
 // receipt's sanitized_result, by artifact ID. ok is false when the helper held
 // nothing back.
-func ParseManagedWithheldRoutes(result string) (reasons map[string]string, ok bool) {
+func ParseManagedWithheldRoutes(result string) (withheld map[string]WithheldRoute, ok bool) {
 	index := strings.Index(result, managedWithheldRoutesNote)
 	if index < 0 {
 		return nil, false
 	}
 	var routes []WithheldRoute
-	reasons = map[string]string{}
+	withheld = map[string]WithheldRoute{}
 	list := strings.NewReader(result[index+len(managedWithheldRoutesNote):])
 	if err := json.NewDecoder(list).Decode(&routes); err != nil {
-		return reasons, true
+		return withheld, true
 	}
 	for _, route := range routes {
-		reasons[route.ArtifactID] = route.Reason
+		withheld[route.ArtifactID] = route
 	}
-	return reasons, true
+	return withheld, true
 }
 
 type ManagedArtifactReceipt struct {

@@ -14,10 +14,10 @@ func TestManagedWithheldRoutesRoundTrip(t *testing.T) {
 		t.Fatal("result without a note parsed as withheld")
 	}
 	reason := `raw apache config for a.example.com: "<IfModule>" is not allowed; fix it`
-	result := "applied" + ManagedWithheldRoutes([]WithheldRoute{{ArtifactID: "dom-1", Reason: reason}}) + "; " + ManagedLeftoverVhostsNote + "x.conf"
-	reasons, ok := ParseManagedWithheldRoutes(result)
-	if !ok || len(reasons) != 1 || reasons["dom-1"] != reason {
-		t.Fatalf("parsed %v, %v from %q", reasons, ok, result)
+	result := "applied" + ManagedWithheldRoutes([]WithheldRoute{{ArtifactID: "dom-1", Reason: reason}, {ArtifactID: "dom-2", NoFile: true}}) + "; " + ManagedLeftoverVhostsNote + "x.conf"
+	routes, ok := ParseManagedWithheldRoutes(result)
+	if !ok || len(routes) != 2 || routes["dom-1"].Reason != reason || routes["dom-1"].NoFile || !routes["dom-2"].NoFile {
+		t.Fatalf("parsed %v, %v from %q", routes, ok, result)
 	}
 }
 

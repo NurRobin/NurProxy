@@ -868,9 +868,17 @@ func managedApplyFailureMessage(err error) string {
 }
 
 // managedWithheldMessage is the artifact error of a raw config the root
-// helper held back while it applied the agent's other routes.
-func managedWithheldMessage(reason string) string {
-	return withRefusalReason("this config was not applied, the host keeps its previous one", reason)
+// helper held back while it applied the agent's other routes. known is false
+// when the receipt had no room for the route's details.
+func managedWithheldMessage(route helperprotocol.WithheldRoute, known bool) string {
+	switch {
+	case !known:
+		return "this config was not applied"
+	case route.NoFile:
+		return withRefusalReason("this config was not applied, and the host has no config file for this domain, so it does not serve it", route.Reason)
+	default:
+		return withRefusalReason("this config was not applied, the host keeps its previous one", route.Reason)
+	}
 }
 
 // withRefusalReason appends the helper's bounded refusal reason to message.
@@ -943,7 +951,8 @@ func (c *Client) managedAckReportsFromReceipt(set proxymodel.IntentSet, attested
 		report := proxymodel.ArtifactReport{ArtifactID: intent.ArtifactID, Host: intent.Route.Host, Backend: intent.Backend}
 		artifact, found := byID[intent.ArtifactID]
 		if !invalidSet && !found && anyWithheld && intent.Route.IsRaw() {
-			report.Error = managedWithheldMessage(withheld[intent.ArtifactID])
+			route, known := withheld[intent.ArtifactID]
+			report.Error = managedWithheldMessage(route, known)
 			reports = append(reports, report)
 			continue
 		}
@@ -1508,7 +1517,8 @@ func (c *Client) apply(ctx context.Context, set proxymodel.IntentSet, rev string
 	// Prune file-backed orphans before validating the desired batch. A deleted
 	// TLS vhost can otherwise keep referencing a certificate that deletion has
 	// already scrubbed; nginx -t then fails before the post-apply prune can remove
-	// that same vhost, leaving the agent permanently wedged.
+	// that same vhost, leaving the agent permanently wedged. A wanted host's file
+	// under a previous name is not an orphan; Apply replaces it in its batch.
 	fileKeep := make([]proxy.Target, 0, len(fileArts)+len(set.Keep))
 	for _, fa := range fileArts {
 		fileKeep = append(fileKeep, fa.art.Target)

@@ -371,6 +371,11 @@ and directive, for example:
 this config was not applied, the host keeps its previous one: raw nginx config for app.example.com refused by the helper policy: line 12: nginx directive "include" is not allowed in the server block
 ```
 
+If the host has no config file for the domain yet, the message says so and the
+domain is not served. That also happens when you rename a domain whose manual
+config still names the old host: the old name is removed, and the new one works
+once you change the host name in the config or reset it to the settings.
+
 The agent's other domains are applied as usual. An agent older than 0.8.0
 applies nothing until the refused config is changed or reset.
 

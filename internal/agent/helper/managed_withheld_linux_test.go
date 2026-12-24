@@ -94,14 +94,36 @@ func TestManagedApplyHoldsBackOnlyTheRefusedRawRoute(t *testing.T) {
 			if len(result.ManagedArtifacts) != 1 || result.ManagedArtifacts[0].ArtifactID != "domain-2" {
 				t.Fatalf("attested artifacts = %+v, want only domain-2", result.ManagedArtifacts)
 			}
-			reasons, ok := helperprotocol.ParseManagedWithheldRoutes(result.SanitizedResult)
-			if !ok || len(reasons) != 1 || !strings.Contains(reasons["domain-1"], "app.example.com") {
-				t.Fatalf("withheld routes = %v, %v from %q", reasons, ok, result.SanitizedResult)
+			withheld, ok := helperprotocol.ParseManagedWithheldRoutes(result.SanitizedResult)
+			if !ok || len(withheld) != 1 || !strings.Contains(withheld["domain-1"].Reason, "app.example.com") || withheld["domain-1"].NoFile {
+				t.Fatalf("withheld routes = %v, %v from %q", withheld, ok, result.SanitizedResult)
 			}
 			if strings.Contains(result.SanitizedResult, helperprotocol.ManagedLeftoverVhostsNote) {
 				t.Fatalf("held-back route reported as a leftover: %q", result.SanitizedResult)
 			}
 		})
+	}
+}
+
+// TestManagedApplyReportsHeldBackRenameWithoutFile renames a domain whose raw
+// config still names the old host. The deletion of the old name goes through,
+// so the receipt must not suggest that a previous config still serves the
+// domain.
+func TestManagedApplyReportsHeldBackRenameWithoutFile(t *testing.T) {
+	test := newApacheManagedApplyTest(t)
+	test.set(boundedApacheRaw)
+	test.apply()
+	if got, want := test.files(), managedFileName("apache", "app.example.com"); got != want {
+		t.Fatalf("files before the rename = %q, want %q", got, want)
+	}
+
+	test.intent.OperationID = "apply-operation-2"
+	test.intent.Routes[0].Route.Host = "new.example.com"
+	test.intent.DeletionSet = []helperprotocol.ManagedDeletion{{ResourceID: "tombstone-1", Backend: "apache", Host: "app.example.com"}}
+	result, _ := test.apply()
+	withheld, _ := helperprotocol.ParseManagedWithheldRoutes(result.SanitizedResult)
+	if route := withheld["domain-1"]; !route.NoFile || !strings.Contains(route.Reason, "new.example.com") || test.files() != "" {
+		t.Fatalf("files = %q, withheld = %+v from %q", test.files(), withheld, result.SanitizedResult)
 	}
 }
 
