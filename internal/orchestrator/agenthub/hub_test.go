@@ -524,3 +524,23 @@ func TestCheckReport(t *testing.T) {
 		})
 	}
 }
+
+// TestPublishSkipsOversizedSnapshot: an agent ends its stream over a line it
+// cannot read, so a desired state that large is not sent at all.
+func TestPublishSkipsOversizedSnapshot(t *testing.T) {
+	set := func(n int) proxymodel.IntentSet {
+		return proxymodel.IntentSet{Keep: []string{strings.Repeat("k", n)}}
+	}
+	h := New()
+	ch, unsubscribe := h.Subscribe("a")
+	defer unsubscribe()
+	if h.PublishIntentSet("a", set(proxymodel.MaxStreamLineBytes)) {
+		t.Error("oversized set reported as published")
+	}
+	if len(ch) != 0 {
+		t.Fatal("oversized set reached the stream")
+	}
+	if !h.PublishIntentSet("a", set(proxymodel.MaxStreamLineBytes-1024)) {
+		t.Error("a set within the limit was not published")
+	}
+}

@@ -44,6 +44,9 @@ type AgentPushSnapshot struct {
 	// Standby, by domain id. Without one a domain in maintenance shows
 	// errorpage.DefaultMaintenancePage.
 	DomainMaintenancePages map[int64]proxymodel.ErrorPage
+	// PagesWireBudget bounds the pages of one push as sent
+	// (proxymodel.ErrorPageWireBytes).
+	PagesWireBudget int
 }
 
 // ErrorPageByDigest returns the global error page, a domain's own error or
@@ -175,6 +178,13 @@ func (d *DB) LoadAgentPushSnapshot(agentID string) (*AgentPushSnapshot, error) {
 		// A broken setting must not stop the push: serve without the page.
 		log.Printf("db: global error page setting is unreadable, pushing without it: %v", err)
 		snap.ErrorPage = nil
+	}
+	snap.PagesWireBudget = proxymodel.MaxErrorPagesWireBytes
+	if len(snap.DomainErrorPages)+len(snap.DomainMaintenancePages) > 0 {
+		// Only own pages can use the budget up.
+		if snap.PagesWireBudget, err = d.pagesWireBudget(agentID); err != nil {
+			return nil, err
+		}
 	}
 	return snap, nil
 }

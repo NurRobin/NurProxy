@@ -11,6 +11,7 @@ package agenthub
 
 import (
 	"encoding/json"
+	"log"
 	"sync"
 	"time"
 
@@ -172,7 +173,7 @@ func (h *Hub) PublishManagedIntentSetRev(agentID string, envelope helperprotocol
 	if err != nil {
 		return false
 	}
-	return h.Publish(agentID, Event{Type: EventManagedRoutes, Data: data, ID: rev})
+	return h.publishSnapshot(agentID, Event{Type: EventManagedRoutes, Data: data, ID: rev})
 }
 
 // Hub tracks live agent connections and fans events out to them. It is safe for
@@ -366,7 +367,19 @@ func (h *Hub) PublishIntentSetRev(agentID string, set proxymodel.IntentSet, rev 
 	if err != nil {
 		return false
 	}
-	return h.Publish(agentID, Event{Type: EventRoutes, Data: data, ID: rev})
+	return h.publishSnapshot(agentID, Event{Type: EventRoutes, Data: data, ID: rev})
+}
+
+// publishSnapshot publishes a desired state unless its line is longer than
+// the agent reads. Sending it would end the agent's stream, and again after
+// every reconnect; without it the agent keeps what it runs and stays reachable.
+func (h *Hub) publishSnapshot(agentID string, ev Event) bool {
+	if n := len("data: \n") + len(ev.Data); n > proxymodel.MaxStreamLineBytes {
+		log.Printf("agenthub: agent %s: its configuration is not sent, it takes %d KiB and the agent reads at most %d KiB; use fewer or smaller error pages, or fewer domains on this agent",
+			agentID, (n+1023)>>10, proxymodel.MaxStreamLineBytes>>10)
+		return false
+	}
+	return h.Publish(agentID, ev)
 }
 
 // PublishUpgrade pushes a self-update command. It reports whether a live

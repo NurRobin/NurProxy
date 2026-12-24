@@ -52,11 +52,14 @@ while the backend is down, so it cannot load anything from it.
   you save it.
 - **1 MiB per agent** for all distinct pages it serves: the global page plus
   every domain's own page. Domains with the same HTML share one page and count
-  it once. Saving a domain page that would cross the limit on one of its agents
-  is refused with `409`, naming the agent. A domain whose page no longer fits
-  later, for example after a move to a fuller agent, shows the global page
-  instead; the orchestrator logs which domains that are. The global page is
-  always counted first, so it always fits.
+  it once. Pages made almost entirely of tags can reach a second limit earlier:
+  a push carries at most 3.5 MiB of pages as sent, 1.75 MiB for nginx and Apache
+  with the root helper, and each `<`, `>` and `&` takes six bytes there. Saving
+  a domain page that would cross the limit on one of its agents is refused with
+  `409`, naming the agent. A domain whose page no longer fits later, for example
+  after a move to a fuller agent, shows the global page instead; the
+  orchestrator logs which domains that are. The global page is always counted
+  first, so it always fits.
 
 ## How each backend serves it
 
