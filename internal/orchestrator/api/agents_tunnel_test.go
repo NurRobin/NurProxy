@@ -459,6 +459,7 @@ func TestListAgentsTunnelState(t *testing.T) {
 		{"pending", models.AgentTunnelPending, 0, nil, false},
 		{"active", models.AgentTunnelActive, 4, connected, false},
 		{"down", models.AgentTunnelDown, 0, nil, true},
+		{"down after a cleared error, connected", models.AgentTunnelDown, 0, connected, false},
 		{"error, never connected", models.AgentTunnelError, 0, nil, true},
 		{"error, was connected", models.AgentTunnelError, 4, nil, false},
 		{"error, connected", models.AgentTunnelError, 0, connected, false},
@@ -473,6 +474,10 @@ func TestListAgentsTunnelState(t *testing.T) {
 				map[string]any{"features": []string{models.AgentFeatureTunnelCloudflared}, "tunnel": tc.report}, liveTestToken)
 		} else {
 			doRequestWithAuth(t, h, http.MethodPost, "/api/v1/agents/agent-1/heartbeat", map[string]any{}, liveTestToken)
+		}
+		// The reconciler writes the row between two heartbeats.
+		if err := database.SetAgentTunnelStatus("agent-1", tc.status, "detail", tc.connections, time.Now()); err != nil {
+			t.Fatal(err)
 		}
 		w := doRequest(t, h, http.MethodGet, "/api/v1/agents", nil, cookie)
 		if strings.Contains(w.Body.String(), tunnelTestSecret) {

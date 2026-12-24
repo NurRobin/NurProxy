@@ -660,7 +660,13 @@ func (s *Server) tunnelStates() map[string]*agentTunnelState {
 		st := &agentTunnelState{Status: row.Status, StatusDetail: row.StatusDetail}
 		switch row.Status {
 		case models.AgentTunnelDown:
+			// The reconciler also sets down when it clears an error; until the
+			// next heartbeat only the report knows the connector never dropped.
 			st.Down = true
+			if rep := s.tunnelWatch.report(row.AgentID); rep != nil {
+				status, _, _ := tunnelStatusFromReport(rep, row.ExternalID)
+				st.Down = status == models.AgentTunnelDown
+			}
 		case models.AgentTunnelError:
 			if rep := s.tunnelWatch.report(row.AgentID); rep != nil {
 				status, _, _ := tunnelStatusFromReport(rep, row.ExternalID)
