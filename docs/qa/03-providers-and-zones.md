@@ -319,6 +319,15 @@
     deSEC, RFC 2136, PowerDNS) only for the same server or account
     (`db.SameZoneSource`). The answer then carries `existing`, `provider_id` and
     `provider_name`, and the dashboard, the wizard and the CLI say where it stays.
+  - For Hetzner and deSEC the token is the whole configuration, so only the same token
+    counts as the same account: a second provider row with a new token for that account
+    adds the zone again (`201`). A token is replaced on the existing row
+    (`provider update`), not with a new one.
+  - Two assigned zones of the same name: an agent's anchor goes to the one created
+    first (`ListAgentZones` order, `matchZoneForFQDN`). Changing the assignment alone
+    does not move a stored anchor record in static mode, nor one with an opaque record
+    ID (Cloudflare) in DDNS mode; renaming the agent's FQDN does. The move to another
+    provider is described in `wiki/cli.md`.
   - `domains` uniqueness is `UNIQUE(subdomain, zone_id)` (`migrations.go:175`) — the
     same subdomain can exist once per zone, not globally.
 
