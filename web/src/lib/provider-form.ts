@@ -105,10 +105,40 @@ export function parseZoneNames(text: string): ZoneParse {
   return { zones, invalid };
 }
 
+/** One zone of a POST /zones/batch answer. */
+export interface ZoneResult {
+  id: string;
+  name: string;
+  existing?: boolean;
+  /** Set when the zone belongs to another provider than the one asked for: it was not added there. */
+  provider_id?: string;
+  provider_name?: string;
+}
+
+/** Zones that stay with another provider, whose name they are listed under. */
+export type KeptZones = { provider: string; zones: string[] };
+
+/** The zones of a batch answer that were not added because another provider has them, by that provider. */
+export function keptZones(results: readonly ZoneResult[]): KeptZones[] {
+  const byProvider = new Map<string, KeptZones>();
+  for (const z of results) {
+    if (!z.provider_id) continue;
+    const kept = byProvider.get(z.provider_id) ?? { provider: z.provider_name || z.provider_id, zones: [] };
+    kept.zones.push(z.name);
+    byProvider.set(z.provider_id, kept);
+  }
+  return [...byProvider.values()];
+}
+
+/** How many zones keptZones names. */
+export function keptCount(kept: readonly KeptZones[]): number {
+  return kept.reduce((n, k) => n + k.zones.length, 0);
+}
+
 /** The calls addProviderWithZones makes, so it can run without a server. */
 export interface ProviderZoneCalls {
   createProvider: (data: { type: string; name: string; config: unknown }) => Promise<{ id: string; name: string }>;
-  createZonesBatch: (data: { provider_id: string; zones: Array<{ external_id: string; name: string }> }) => Promise<unknown>;
+  createZonesBatch: (data: { provider_id: string; zones: Array<{ external_id: string; name: string }> }) => Promise<ZoneResult[]>;
   deleteProvider: (id: string) => Promise<unknown>;
 }
 
@@ -123,12 +153,16 @@ export type PendingProvider = { id: string; name: string; key: string };
  * zones that holds the secret. Only when that removal fails is the provider
  * kept in `pending.current`, and a retry with the same type and config reuses
  * it instead of storing another one.
+ *
+ * Zones another provider already has stay there (`kept`). When that is all of
+ * them, the new provider would have none, so it is removed as well and `id` is
+ * null.
  */
 export async function addProviderWithZones(
   calls: ProviderZoneCalls,
   pending: { current: PendingProvider | null },
   req: { type: string; name: string; config: Record<string, string>; zones: Array<{ external_id: string; name: string }> },
-): Promise<{ id: string; name: string }> {
+): Promise<{ id: string | null; name: string; kept: KeptZones[] }> {
   const key = JSON.stringify({ type: req.type, config: req.config });
   let provider = pending.current?.key === key ? pending.current : null;
   if (!provider) {
@@ -136,15 +170,24 @@ export async function addProviderWithZones(
     provider = { id: created.id, name: created.name, key };
   }
   pending.current = null;
-  try {
-    await calls.createZonesBatch({ provider_id: provider.id, zones: req.zones });
-  } catch (err) {
+  const stored = provider;
+  const removeAgain = async () => {
     try {
-      await calls.deleteProvider(provider.id);
+      await calls.deleteProvider(stored.id);
     } catch {
-      pending.current = provider;
+      pending.current = stored;
     }
+  };
+  let kept: KeptZones[];
+  try {
+    kept = keptZones(await calls.createZonesBatch({ provider_id: stored.id, zones: req.zones }));
+  } catch (err) {
+    await removeAgain();
     throw err;
   }
-  return { id: provider.id, name: provider.name };
+  if (keptCount(kept) === req.zones.length) {
+    await removeAgain();
+    return { id: null, name: stored.name, kept };
+  }
+  return { id: stored.id, name: stored.name, kept };
 }

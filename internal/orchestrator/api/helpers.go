@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+
+	"github.com/NurRobin/NurProxy/internal/shared/ratelimit"
 )
 
 // writeJSON writes a JSON response with the given status code.
@@ -60,10 +62,17 @@ func pathParam(r *http.Request, name string) string {
 	return r.PathValue(name)
 }
 
-// clientIP returns the peer's IP for rate-limiting keys. It deliberately uses
-// the transport-level RemoteAddr and NOT X-Forwarded-For: a brute-force client
-// could spoof XFF to dodge per-IP lockout. Operators terminating TLS at a
-// trusted reverse proxy accept that the limiter keys on the proxy's address.
+// limiterKey is the rate-limiting key of the request's peer
+// (ratelimit.ClientKey). It deliberately uses the transport-level RemoteAddr
+// and NOT X-Forwarded-For: a brute-force client could spoof XFF to dodge the
+// lockout. Operators terminating TLS at a trusted reverse proxy accept that
+// the limiter keys on the proxy's address.
+func limiterKey(r *http.Request) string {
+	return ratelimit.ClientKey(r.RemoteAddr)
+}
+
+// clientIP returns the peer's IP address from the transport-level RemoteAddr.
+// Rate limits use limiterKey instead.
 func clientIP(r *http.Request) string {
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return host

@@ -90,6 +90,9 @@ function attentionChipList(a: Attention, t: TFunction): Chip[] {
   const stopped = t('attention.proxyDown', { count: a.agentsProxyDown });
   add('proxy-down', a.agentsProxyDown, agentLink(a.proxyDownAgentId, '/agents?status=error'), 'danger',
     a.proxyDownDomains ? `${stopped} · ${t('attention.affected', { count: a.proxyDownDomains })}` : stopped);
+  const tunnels = t('attention.tunnelDown', { count: a.agentsTunnelDown });
+  add('tunnel-down', a.agentsTunnelDown, agentLink(a.tunnelDownAgentId, '/agents?status=error'), 'danger',
+    a.tunnelDownDomains ? `${tunnels} · ${t('attention.affected', { count: a.tunnelDownDomains })}` : tunnels);
   add('domain-errors', a.domainErrors, '/domains?status=error', 'danger', t('attention.domainErrors', { count: a.domainErrors }));
   add('agent-errors', a.agentErrors, '/agents?status=error', 'danger', t('attention.agentErrors', { count: a.agentErrors }));
   // Only open findings: land on the agent's recovery section, not its header.

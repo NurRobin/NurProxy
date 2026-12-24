@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/NurRobin/NurProxy/internal/agent/instance"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/agenthub"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/shared/auth"
 	"github.com/NurRobin/NurProxy/internal/shared/dnsname"
@@ -52,6 +53,18 @@ func detectionTooLarge(d *models.ProxyDetection) bool {
 		len(d.DiscoveredCerts) > maxProxyDetectionEntries
 }
 
+// maxRegisterBody bounds a registration: the endpoint is open, and what it
+// takes is stored until an operator rejects the agent.
+const maxRegisterBody = 1 << 20
+
+// maxAgentVersion and maxAgentText bound, in characters, the version and the
+// error and warning texts an agent reports. They are stored, audited and sent
+// with every agent or domain list.
+const (
+	maxAgentVersion = 128
+	maxAgentText    = 4096
+)
+
 // GET /api/v1/agents
 func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	agents, err := s.db.ListAgents()
@@ -74,7 +87,13 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		// list can color an agent that is online but has something broken.
 		OpenIssues int              `json:"open_issues"`
 		Connection *agentConnection `json:"connection,omitempty"`
+		// Tunnel is set for a tunnel edge.
+		Tunnel *agentTunnelState `json:"tunnel,omitempty"`
+		// ConfigTooLarge is set while the agent's desired state is longer than
+		// it reads: it keeps what it runs and gets no change.
+		ConfigTooLarge *agenthub.Oversize `json:"config_too_large,omitempty"`
 	}
+	tunnels := s.tunnelStates()
 	resp := make([]agentResponse, len(agents))
 	for i, a := range agents {
 		zones, err := s.db.ListAgentZones(a.ID)
@@ -90,6 +109,12 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 			Zones:      zones,
 			OpenIssues: s.openIssueCount(a.ID),
 			Connection: s.connectionOf(a),
+			Tunnel:     tunnels[a.ID],
+		}
+		if s.hub != nil {
+			if o, over := s.hub.Oversized(a.ID); over {
+				resp[i].ConfigTooLarge = &o
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -119,7 +144,7 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 	// call (a uniqueness scan + a pending-row insert), so cap how fast one peer
 	// can hit it. Each attempt consumes budget (there is no credential to verify
 	// and clear on), so N attempts from one IP trip the lockout.
-	ip := clientIP(r)
+	ip := limiterKey(r)
 	if ok, retryAfter := registerLimiter.Allow(ip); !ok {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
 		writeError(w, http.StatusTooManyRequests, "too many registration attempts; try again later")
@@ -138,10 +163,11 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 		ProxyDetection    *models.ProxyDetection    `json:"proxy_detection"`
 		ProxyCapabilities *models.ProxyCapabilities `json:"proxy_capabilities"`
 	}
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSONLimit(r, &req, maxRegisterBody); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	req.Version = truncateRunes(req.Version, maxAgentVersion)
 
 	if req.ID == "" || req.FQDN == "" || req.Token == "" {
 		writeError(w, http.StatusBadRequest, "id, fqdn, and token are required")
@@ -682,7 +708,8 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.logUnknownRecoveryActions(id, req.RecoveryCapability)
+	req.Version = truncateRunes(req.Version, maxAgentVersion)
+	req.LastError = truncateRunes(req.LastError, maxAgentText)
 
 	// Snapshot the prior state so we can detect and audit transitions.
 	prev, err := s.db.GetAgent(id)
@@ -690,6 +717,11 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "agent not found")
 		return
 	}
+	if prev.Status == models.AgentStatusPending {
+		s.pendingHeartbeat(w, prev, req.PublicIP, req.PublicIP6, req.Version)
+		return
+	}
+	s.logUnknownRecoveryActions(id, req.RecoveryCapability)
 
 	caddyRunning := prev.CaddyRunning
 	if req.CaddyRunning != nil {
@@ -705,7 +737,7 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// life: an agent marked offline is back. Adoption itself is owned by the
 	// operator, so only the offline<->adopted axis flips here.
 	// A refused address counts as not reported: the stored one stays.
-	req.PublicIP, req.PublicIP6 = s.reportedAddresses(id, prev.Status != models.AgentStatusPending, req.PublicIP, req.PublicIP6)
+	req.PublicIP, req.PublicIP6 = s.reportedAddresses(id, true, req.PublicIP, req.PublicIP6)
 	update := db.HeartbeatUpdate{
 		PublicIP: req.PublicIP, PublicIP6: req.PublicIP6,
 		CaddyRunning: caddyRunning, LastError: req.LastError, ProxyMode: req.ProxyMode,
@@ -832,6 +864,30 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		resp["stream_reconnect"] = true
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// pendingHeartbeat takes the heartbeat of an agent nobody approved yet. Anyone
+// can register one, so it keeps only the addresses and the version (an agent
+// whose lookup outlasts the registration reports them this way) and writes
+// nothing to the activity log, which also feeds the notifications.
+func (s *Server) pendingHeartbeat(w http.ResponseWriter, prev *models.Agent, ip4, ip6, version string) {
+	ip4, ip6 = s.reportedAddresses(prev.ID, false, ip4, ip6)
+	agent, err := s.db.ApplyHeartbeat(prev, db.HeartbeatUpdate{
+		PublicIP: ip4, PublicIP6: ip6, Version: version,
+		CaddyRunning: prev.CaddyRunning, LastError: prev.LastError, Permissions: prev.ProxyPermissions,
+		CertDir: prev.CertDir, Instance: prev.Instance,
+	})
+	if err != nil {
+		log.Printf("heartbeat: agent %s: %v", prev.ID, err)
+		writeError(w, http.StatusNotFound, "agent not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":                     agent.Status,
+		"last_seen":                  agent.LastSeen,
+		"safe_auto_repair_effective": agent.SafeAutoRepairEffective,
+		"features":                   models.OrchestratorFeatures(),
+	})
 }
 
 // PUT /api/v1/agents/{id}/safe-auto-repair

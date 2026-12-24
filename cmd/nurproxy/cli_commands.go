@@ -207,7 +207,26 @@ func cmdProvider(args []string) {
 		c.emit(raw, "provider deleted: "+id)
 
 	case "zones":
-		c, _, id := parseClient("provider zones", rest, "provider id", nil)
+		var available bool
+		c, _, id := parseClient("provider zones", rest, "provider id", func(fs *flag.FlagSet) {
+			fs.BoolVar(&available, "available", false, "Ask the provider which zones its credentials can manage, with their IDs")
+		})
+		if available {
+			raw, zones, err := availableZones(c, id)
+			if err != nil {
+				fatalf("%v", err)
+			}
+			if c.asJSON {
+				c.emit(raw, "")
+				return
+			}
+			rows := make([][]string, len(zones))
+			for i, z := range zones {
+				rows[i] = []string{z.ID, z.Name, boolStr(z.Added)}
+			}
+			printTable([]string{"EXTERNAL_ID", "NAME", "ADDED"}, rows)
+			return
+		}
 		var zones []models.Zone
 		if err := c.getInto("/api/v1/providers/"+id+"/zones", &zones); err != nil {
 			fatalf("%v", err)
@@ -215,7 +234,7 @@ func cmdProvider(args []string) {
 		printZones(c, zones)
 
 	default:
-		usage("provider", "list", "add", "update <id> [--name] [--config]", "delete <id>", "zones <id>")
+		usage("provider", "list", "add", "update <id> [--name] [--config]", "delete <id>", "zones <id> [--available]")
 	}
 }
 
@@ -318,7 +337,7 @@ func cmdZone(args []string) {
 		c, _, _ := parseClient("zone add", rest, "", func(fs *flag.FlagSet) {
 			fs.StringVar(&provider, "provider", "", "Provider ID")
 			fs.StringVar(&name, "name", "", "Zone name (e.g. example.com)")
-			fs.StringVar(&externalID, "external-id", "", "Provider-side zone ID (optional)")
+			fs.StringVar(&externalID, "external-id", "", "Provider-side zone ID (default: looked up by name)")
 		})
 		if provider == "" || name == "" {
 			fatalf("--provider and --name are required")
@@ -329,7 +348,12 @@ func cmdZone(args []string) {
 		if err != nil {
 			fatalf("%v", err)
 		}
-		c.emit(raw, "zone created: "+gjson(raw, "id"))
+		msg, elsewhere := zoneAddMessage(raw)
+		c.emit(raw, msg)
+		if elsewhere && c.asJSON {
+			// The JSON answer looks like success to a script that reads the id.
+			fmt.Fprintln(os.Stderr, msg)
+		}
 
 	case "delete":
 		var cascade *bool
@@ -349,6 +373,61 @@ func cmdZone(args []string) {
 	default:
 		usage("zone", "list", "add", "delete <id> [--cascade]")
 	}
+}
+
+// zoneAddMessage says what a zone create did. elsewhere is true when the zone
+// was not added because another provider has it.
+func zoneAddMessage(raw []byte) (msg string, elsewhere bool) {
+	var z struct {
+		ID           string `json:"id"`
+		Name         string `json:"name"`
+		Existing     bool   `json:"existing"`
+		ProviderID   string `json:"provider_id"`
+		ProviderName string `json:"provider_name"`
+	}
+	_ = json.Unmarshal(raw, &z)
+	switch {
+	case z.ProviderID != "":
+		return fmt.Sprintf("zone not added: %s is already connected through provider %q (%s) and stays there: %s", z.Name, z.ProviderName, z.ProviderID, z.ID), true
+	case z.Existing:
+		return "zone already exists: " + z.ID, false
+	}
+	return "zone created: " + z.ID, false
+}
+
+// availableZone is a zone the provider's credentials reach.
+type availableZone struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Added bool   `json:"added"`
+}
+
+// availableZones asks the provider for the zones its stored credentials reach.
+func availableZones(c *client, providerID string) (json.RawMessage, []availableZone, error) {
+	raw, err := c.do(http.MethodPost, "/api/v1/providers/"+providerID+"/test", nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var res struct {
+		Valid      bool             `json:"valid"`
+		Message    string           `json:"message"`
+		ListsZones *bool            `json:"lists_zones"`
+		Zones      *json.RawMessage `json:"zones"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, nil, fmt.Errorf("unexpected answer: %w", err)
+	}
+	if res.ListsZones != nil && !*res.ListsZones {
+		return nil, nil, fmt.Errorf("this provider cannot list its zones; add one by name with: nurproxy zone add --provider %s --name <zone>", providerID)
+	}
+	if !res.Valid || res.Zones == nil {
+		return nil, nil, fmt.Errorf("the provider's zones could not be listed: %s", res.Message)
+	}
+	var zones []availableZone
+	if err := json.Unmarshal(*res.Zones, &zones); err != nil {
+		return nil, nil, fmt.Errorf("unexpected answer: %w", err)
+	}
+	return *res.Zones, zones, nil
 }
 
 // --- agent ---------------------------------------------------------------

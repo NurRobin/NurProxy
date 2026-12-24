@@ -589,6 +589,9 @@ func (s *Server) handleResetArtifactToModel(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "artifact is not model-backed (no domain); cannot reset to model")
 		return
 	}
+	if dom, dErr := s.db.GetDomain(*art.DomainID); dErr == nil && refuseDeletingDomain(w, dom) {
+		return
+	}
 
 	backend := s.artifactBackend(art)
 	content, err := s.renderModelContent(*art.DomainID, backend)
@@ -623,7 +626,7 @@ func (s *Server) handleResetArtifactToModel(w http.ResponseWriter, r *http.Reque
 		dom.ManualConfig = false
 		dom.ProxyConfig.RawConfig = models.RawConfig{}
 		if uErr := s.db.UpdateDomain(dom); uErr != nil {
-			writeError(w, http.StatusInternalServerError, "failed to clear the domain's manual config")
+			writeDomainUpdateError(w, uErr, "failed to clear the domain's manual config")
 			return
 		}
 		s.audit(r, "domain", strconv.FormatInt(dom.ID, 10), "reset_config", "manual config cleared")

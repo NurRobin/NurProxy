@@ -120,6 +120,43 @@ test('a stopped built-in proxy is an agent error and its domains are not served'
   assert.equal(a.severe, true);
 });
 
+test('a tunnel edge without its tunnel is an outage and its domains are not served', () => {
+  const input = {
+    agents: [agent('a1', 'adopted', { dns_mode: 'tunnel', tunnel: { status: 'down', down: true } }), agent('a2', 'adopted')],
+    domains: [domain(1, 'active', 's1'), domain(2, 'active', 's1', { cert_only: true }), domain(3, 'active', 's2')],
+    artifacts: [],
+    serverAgent: { s1: 'a1', s2: 'a2' },
+  };
+  const a = computeAttention(input);
+  assert.equal(a.agentsTunnelDown, 1);
+  assert.equal(a.tunnelDownAgentId, 'a1');
+  assert.equal(a.tunnelDownDomains, 1, 'a cert-only domain has no visitors');
+  assert.equal(a.agentErrors, 0, 'counted once');
+  assert.equal(a.total, 1);
+  assert.equal(a.severe, true);
+  assert.deepEqual(a.refs['tunnel-down'], ['a1', 'domain:1']);
+  const refs = openProblemRefs(input);
+  assert.ok(refs.has('agent:a1') && refs.has('domain:1') && !refs.has('domain:2') && !refs.has('domain:3'));
+});
+
+test('a tunnel that is connected but refused a change is limited, an offline agent stays offline', () => {
+  const refused = computeAttention({ ...healthy, agents: [agent('a1', 'adopted', { tunnel: { status: 'error', down: false } })] });
+  assert.equal(refused.agentsTunnelDown, 0);
+  assert.equal(refused.agentsDegraded, 1);
+  assert.equal(refused.severe, false);
+  const off = computeAttention({ ...healthy, agents: [agent('a1', 'offline', { tunnel: { status: 'down', down: true } })] });
+  assert.equal(off.agentsOffline, 1);
+  assert.equal(off.agentsTunnelDown, 0);
+});
+
+test('an agent whose configuration is too large to send counts once', () => {
+  const a = computeAttention({ ...healthy, agents: [agent('a1', 'adopted', { config_too_large: { bytes: 5 << 20, limit: 4 << 20, since: '' } })], serverAgent: { s1: 'a1' } });
+  assert.equal(a.agentsCantApply, 1);
+  assert.equal(a.agentsDegraded, 0);
+  assert.equal(a.notAppliedDomains, 1);
+  assert.equal(a.total, 1);
+});
+
 test('open error diagnostics count for reachable agents only', () => {
   const a = computeAttention({ ...healthy, agents: [agent('a1', 'adopted'), agent('a2', 'offline')], diagnostics: { a1: 2, a2: 1 } });
   assert.equal(a.agentsWithIssues, 1);

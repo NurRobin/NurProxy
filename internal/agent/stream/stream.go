@@ -44,7 +44,7 @@ import (
 const (
 	maxBackoff = 30 * time.Second
 	// maxLine bounds a single SSE data line; route snapshots can be large.
-	maxLine = 4 << 20 // 4 MiB
+	maxLine = proxymodel.MaxStreamLineBytes
 	// suppressionTTL bounds how long an unchanged push may skip the apply phase.
 	// Suppression works off the agent's in-memory record of its last clean apply,
 	// so out-of-band divergence it cannot see (a proxy restarted empty, a managed

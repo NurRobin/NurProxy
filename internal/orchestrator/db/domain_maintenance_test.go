@@ -322,3 +322,83 @@ func TestDomainPagesFitCountsOnlyActiveMaintenancePages(t *testing.T) {
 		t.Fatalf("maintenance page of a domain in maintenance not counted: %v", err)
 	}
 }
+
+// TestDomainPagesFitCountsWhatIsSent: pages of mostly tags are refused before
+// a push outgrows what the agent reads. An agent with a root helper gets its
+// pages twice in one push, so it holds fewer of them than one without.
+func TestDomainPagesFitCountsWhatIsSent(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		mode          string
+		kind          string
+		helper        bool
+		tenth, atMany bool // whether the 10th and the 15th page fit
+	}{
+		{"nginx with root helper", "existing", "nginx", true, false, false},
+		{"nginx without helper", "existing", "nginx", false, true, true},
+		{"back on built-in Caddy", "built-in", "nginx", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, dom, _ := maintenanceFixture(t)
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(d.UpdateAgentHealth("a1", "", "", "", false, tc.mode))
+			must(d.UpdateAgentDetection("a1", &models.ProxyDetection{Installed: true, Kind: tc.kind}))
+			if tc.helper {
+				must(d.EnrollRecoveryHelper("a1", helperHello(), strings.Repeat("a", 64), time.Now().UTC()))
+			}
+			page := func(i int) string {
+				return fmt.Sprintf("<p>%02d</p>", i) + strings.Repeat("<tr><td>x</td></tr>", (proxymodel.MaxErrorPageBytes-9)/19)
+			}
+			fits := func(i int) bool {
+				html := page(i)
+				err := d.DomainPagesFit(dom.ID, &html, nil)
+				if err != nil && !errors.Is(err, ErrDomainPagesTooLarge) {
+					t.Fatal(err)
+				}
+				return err == nil
+			}
+			for i := 1; i < 15; i++ {
+				if i == 10 && fits(i) != tc.tenth {
+					t.Fatalf("10th page fits = %t, want %t", !tc.tenth, tc.tenth)
+				}
+				dm := &models.Domain{Subdomain: "d" + strconv.Itoa(i), ZoneID: "z", ServerID: "s1", Port: 1000 + i, SSLMode: models.SSLModeAuto, Status: models.DomainStatusActive}
+				must(d.CreateDomain(dm))
+				_, err := d.SetDomainErrorPage(dm.ID, page(i))
+				must(err)
+			}
+			if fits(15) != tc.atMany {
+				t.Fatalf("15th page fits = %t, want %t", !tc.atMany, tc.atMany)
+			}
+		})
+	}
+}
+
+// TestUpdateDomainLeavesDeletingDomain: an edit built from a row read before
+// the delete must not take the domain out of its teardown.
+func TestUpdateDomainLeavesDeletingDomain(t *testing.T) {
+	d, dom, _ := maintenanceFixture(t)
+	if err := d.UpdateDomainStatus(dom.ID, models.DomainStatusDeleting, ""); err != nil {
+		t.Fatal(err)
+	}
+	stale := *dom
+	stale.Status, stale.Port = models.DomainStatusPending, 9999
+	if err := d.UpdateDomain(&stale); !errors.Is(err, ErrDomainDeleting) {
+		t.Fatalf("update of a deleting domain: %v, want ErrDomainDeleting", err)
+	}
+	got, err := d.GetDomain(dom.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != models.DomainStatusDeleting || got.Port != dom.Port {
+		t.Fatalf("domain = %s port %d, want it unchanged", got.Status, got.Port)
+	}
+	stale.ID = 4711
+	if err := d.UpdateDomain(&stale); err == nil || errors.Is(err, ErrDomainDeleting) {
+		t.Fatalf("update of a missing domain: %v", err)
+	}
+}

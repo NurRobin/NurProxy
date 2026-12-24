@@ -24,6 +24,15 @@ func (d *DB) CreateZone(z *models.Zone) error {
 	return nil
 }
 
+// SetZoneExternalID stores the provider-side id of a zone that has none. A
+// zone that has one keeps it.
+func (d *DB) SetZoneExternalID(id, externalID string) error {
+	if _, err := d.sql.Exec(`UPDATE zones SET external_id = ? WHERE id = ? AND external_id = ''`, externalID, id); err != nil {
+		return fmt.Errorf("storing zone id of %s: %w", id, err)
+	}
+	return nil
+}
+
 // GetZone retrieves a zone by ID.
 func (d *DB) GetZone(id string) (*models.Zone, error) {
 	var z models.Zone

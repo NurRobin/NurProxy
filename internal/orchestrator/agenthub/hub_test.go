@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -522,5 +523,43 @@ func TestCheckReport(t *testing.T) {
 				t.Errorf("Connected = %t with %d streams left", h.Connected("agent-1"), tc.wantLeft)
 			}
 		})
+	}
+}
+
+// TestPublishSkipsOversizedSnapshot: an agent ends its stream over a line it
+// cannot read, so a desired state that large is not sent at all.
+func TestPublishSkipsOversizedSnapshot(t *testing.T) {
+	set := func(n int) proxymodel.IntentSet {
+		return proxymodel.IntentSet{Keep: []string{strings.Repeat("k", n)}}
+	}
+	h := New()
+	ch, unsubscribe := h.Subscribe("a")
+	defer unsubscribe()
+	var events []bool
+	h.OnOversize(func(id string, _ Oversize, over bool) {
+		if id != "a" {
+			t.Errorf("event for %q", id)
+		}
+		events = append(events, over)
+	})
+	for range 2 {
+		if h.PublishIntentSet("a", set(proxymodel.MaxStreamLineBytes)) {
+			t.Error("oversized set reported as published")
+		}
+	}
+	if o, over := h.Oversized("a"); !over || o.Bytes <= o.Limit || o.Since.IsZero() {
+		t.Errorf("Oversized = %+v, %t", o, over)
+	}
+	if len(ch) != 0 {
+		t.Fatal("oversized set reached the stream")
+	}
+	if !h.PublishIntentSet("a", set(proxymodel.MaxStreamLineBytes-1024)) {
+		t.Error("a set within the limit was not published")
+	}
+	if _, over := h.Oversized("a"); over {
+		t.Error("still oversized after a push went out")
+	}
+	if !slices.Equal(events, []bool{true, false}) {
+		t.Errorf("events = %v, want one per change", events)
 	}
 }

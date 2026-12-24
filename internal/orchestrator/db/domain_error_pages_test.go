@@ -85,9 +85,9 @@ func TestDomainErrorPagesStore(t *testing.T) {
 	if !slices.Equal(agents, []string{"a1", "a2"}) {
 		t.Fatalf("agents = %v", agents)
 	}
-	sizes, err := d.AgentDomainErrorPageSizes("a2")
+	sizes, err := d.agentErrorPageCosts("a2")
 	must(err)
-	if len(sizes) != 1 || sizes[dom.ID].Digest != info.Digest {
+	if len(sizes) != 1 || sizes[dom.ID].digest != info.Digest {
 		t.Fatalf("a2 sizes = %+v", sizes)
 	}
 	snap, err := d.LoadAgentPushSnapshot("a2")

@@ -37,6 +37,9 @@ func pushProxied(t *testing.T, capable bool) goldenPublish {
 	}
 	proxied := true
 	for i := range doms {
+		if doms[i].Status == models.DomainStatusDeleting {
+			continue
+		}
 		doms[i].Proxied = &proxied
 		if err := d.UpdateDomain(&doms[i]); err != nil {
 			t.Fatal(err)

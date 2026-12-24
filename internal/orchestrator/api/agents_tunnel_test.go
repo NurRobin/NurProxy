@@ -438,3 +438,68 @@ func TestTunnelWatchShortDelay(t *testing.T) {
 		}
 	}
 }
+
+// TestListAgentsTunnelState: a dead tunnel takes every domain of its agent
+// down, so the agent list must say so. An error at the provider's API with
+// the connector still connected does not.
+func TestListAgentsTunnelState(t *testing.T) {
+	_, database, h, cookie, _ := tunnelTopology(t)
+	row, err := database.AssignAgentTunnel("agent-1", "tp-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	connected := &models.TunnelReport{Type: "cloudflare", TunnelID: "tun-1", State: models.TunnelConnectorConnected, Connections: 4}
+	for _, tc := range []struct {
+		name        string
+		status      string
+		connections int
+		report      *models.TunnelReport
+		wantDown    bool
+	}{
+		{"pending", models.AgentTunnelPending, 0, nil, false},
+		{"active", models.AgentTunnelActive, 4, connected, false},
+		{"down", models.AgentTunnelDown, 0, nil, true},
+		{"down after a cleared error, connected", models.AgentTunnelDown, 0, connected, false},
+		{"error, never connected", models.AgentTunnelError, 0, nil, true},
+		{"error, was connected", models.AgentTunnelError, 4, nil, false},
+		{"error, connected", models.AgentTunnelError, 0, connected, false},
+	} {
+		row.ExternalID, row.Target, row.Token = "tun-1", "tun-1.cfargotunnel.com", tunnelTestSecret
+		row.Status, row.StatusDetail, row.Connections = tc.status, "detail", tc.connections
+		if err := database.UpsertAgentTunnel(row); err != nil {
+			t.Fatal(err)
+		}
+		if tc.report != nil {
+			doRequestWithAuth(t, h, http.MethodPost, "/api/v1/agents/agent-1/heartbeat",
+				map[string]any{"features": []string{models.AgentFeatureTunnelCloudflared}, "tunnel": tc.report}, liveTestToken)
+		} else {
+			doRequestWithAuth(t, h, http.MethodPost, "/api/v1/agents/agent-1/heartbeat", map[string]any{}, liveTestToken)
+		}
+		// The reconciler writes the row between two heartbeats.
+		if err := database.SetAgentTunnelStatus("agent-1", tc.status, "detail", tc.connections, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		w := doRequest(t, h, http.MethodGet, "/api/v1/agents", nil, cookie)
+		if strings.Contains(w.Body.String(), tunnelTestSecret) {
+			t.Fatal("the agent list leaks the tunnel token")
+		}
+		var agents []struct {
+			ID     string            `json:"id"`
+			Tunnel *agentTunnelState `json:"tunnel"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &agents); err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range agents {
+			if a.ID != "agent-1" {
+				if a.Tunnel != nil {
+					t.Errorf("%s: %s has a tunnel state", tc.name, a.ID)
+				}
+				continue
+			}
+			if a.Tunnel == nil || a.Tunnel.Status != tc.status || a.Tunnel.Down != tc.wantDown {
+				t.Errorf("%s: tunnel = %+v, want down = %t", tc.name, a.Tunnel, tc.wantDown)
+			}
+		}
+	}
+}
