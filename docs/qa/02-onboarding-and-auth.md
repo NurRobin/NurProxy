@@ -111,7 +111,7 @@
   ```
 - **Pass:** wrong → 401; correct → 200 + cookie; the 6th wrong attempt → 429 with a `Retry-After` header (≈901).
 - **Coverage:** D.
-- **Pitfalls:** run lockout on a **dry/throwaway instance** — it locks that client IP's login for **15 min** (RELEASE-QA §2.8). The limiter keys on `clientIP(r)`, so all of localhost shares one bucket.
+- **Pitfalls:** run lockout on a **dry/throwaway instance** — it locks that client IP's login for **15 min** (RELEASE-QA §2.8). The limiter keys on `ratelimit.ClientKey` (IPv6: the /64), so all of localhost shares one bucket.
 
 ### `POST /api/v1/auth/logout`
 - **Must:** clears the cookie by sending `nurproxy_session=""` with `MaxAge:-1`, `HttpOnly`, `SameSite=Lax` (`auth.go:181-190`). Always 200 `{"message":"logged out"}` (no auth gate on the route — `server.go:139`).

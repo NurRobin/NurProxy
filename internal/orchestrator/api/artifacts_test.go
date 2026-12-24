@@ -271,6 +271,9 @@ func TestHeartbeat_ChecksumFlagsAndClearsDrift(t *testing.T) {
 	if w.Code != http.StatusCreated {
 		t.Fatalf("register: %d %s", w.Code, w.Body.String())
 	}
+	if err := database.UpdateAgentStatus("agent-1", models.AgentStatusAdopted); err != nil {
+		t.Fatal(err)
+	}
 
 	art := seedArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
 

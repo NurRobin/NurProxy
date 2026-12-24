@@ -182,10 +182,10 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 }
 
 // POST /api/v1/auth/login — admin login. Failed attempts are rate-limited per
-// client IP to blunt online password guessing (bcrypt slows each attempt, but
+// client (limiterKey) to blunt online password guessing (bcrypt slows each attempt, but
 // the lockout caps the total).
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := limiterKey(r)
 	if ok, retryAfter := s.loginLimiter.Allow(ip); !ok {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
 		writeError(w, http.StatusTooManyRequests, "too many failed login attempts; try again later")

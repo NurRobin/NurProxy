@@ -151,7 +151,7 @@ func (s *Server) handleConfirmRecoveryExecutionPlan(w http.ResponseWriter, r *ht
 			return
 		}
 		if hardActionNeedsFreshAuthentication(plan.Action) && r.Context().Value(ctxSource) == models.AuditSourceUI {
-			ip := clientIP(r)
+			ip := limiterKey(r)
 			if ok, retryAfter := s.loginLimiter.Allow(ip); !ok {
 				w.Header().Set("Retry-After", stringDurationSeconds(retryAfter))
 				writeRecoveryError(w, http.StatusTooManyRequests, "fresh_authentication_rate_limited", "too many failed authentication attempts")

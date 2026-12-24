@@ -230,6 +230,7 @@ func (s *Server) handleAckAdminOp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	req.Result = truncateRunes(req.Result, maxAgentText)
 	if err := s.db.AckAdminOp(r.Context(), opID, req.Result); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to ack admin op")
 		return
