@@ -7,8 +7,10 @@ import (
 	"strconv"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
+	"github.com/NurRobin/NurProxy/internal/shared/apachegen"
 	"github.com/NurRobin/NurProxy/internal/shared/configeq"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
+	"github.com/NurRobin/NurProxy/internal/shared/nginxgen"
 )
 
 // This file implements the drift-review API (§11, Phase 3): list config
@@ -184,6 +186,8 @@ const artifactAlreadyCurrent = "already_current"
 // manual (see db.RollbackConfigArtifact): a domain's settings stop applying to
 // it until "reset to model", so the next reconcile cannot silently undo it.
 // A version equal to the config in effect is refused with 409 "already_current".
+// The custom error page and maintenance parts of an nginx or Apache version are
+// left out (restorableContent).
 func (s *Server) handleRollbackArtifact(w http.ResponseWriter, r *http.Request) {
 	id := pathParam(r, "id")
 	var body struct {
@@ -214,7 +218,10 @@ func (s *Server) handleRollbackArtifact(w http.ResponseWriter, r *http.Request) 
 	// Restoring what is already in effect would write no version and change
 	// nothing on the host, yet still pin the artifact as manual: the history
 	// would say "generated" while the domain's settings silently stop applying.
-	if configeq.Equal(art.Backend, art.Content, target.Content) {
+	backend := s.artifactBackend(art)
+	restore := func(content string) string { return restorableContent(backend, content) }
+	restored := restore(target.Content)
+	if configeq.Equal(art.Backend, art.Content, target.Content) || configeq.Equal(art.Backend, art.Content, restored) {
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"error":  fmt.Sprintf("version %d is the same as the config in effect; nothing to restore", body.Version),
 			"reason": artifactAlreadyCurrent,
@@ -223,17 +230,35 @@ func (s *Server) handleRollbackArtifact(w http.ResponseWriter, r *http.Request) 
 	}
 	note := versionNote(noteRollback, map[string]string{"version": strconv.Itoa(body.Version)},
 		art.Source == models.ArtifactSourceGenerated && art.DomainID != nil)
-	ver, err := s.db.RollbackConfigArtifact(id, body.Version, actorFromCtx(r), note)
+	ver, err := s.db.RollbackConfigArtifact(id, body.Version, restore, actorFromCtx(r), note)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.audit(r, "config_artifact", id, "rollback", fmt.Sprintf("rolled back to version %d (new live version %d, pinned as manual)", body.Version, ver.Version))
+	detail := fmt.Sprintf("rolled back to version %d (new live version %d, pinned as manual)", body.Version, ver.Version)
+	if restored != target.Content {
+		detail += "; its error page and maintenance parts were left out, a pinned config cannot carry them"
+	}
+	s.audit(r, "config_artifact", id, "rollback", detail)
 
 	if art, gErr := s.db.GetConfigArtifact(id); gErr == nil {
 		s.reapplyArtifact(art)
 	}
 	writeJSON(w, http.StatusOK, ver)
+}
+
+// restorableContent is a version's content as a rollback pushes it. A restored
+// version goes to the agent as raw config, which cannot carry the custom error
+// page or maintenance: their page files only travel with a rendered route, and
+// the root helper refuses the directives.
+func restorableContent(backend, content string) string {
+	switch backend {
+	case "nginx":
+		return nginxgen.StripPages(content)
+	case "apache":
+		return apachegen.StripPages(content)
+	}
+	return content
 }
 
 // POST /api/v1/artifacts/bulk — combined accept / reject over the set of

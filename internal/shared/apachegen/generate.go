@@ -184,9 +184,9 @@ func Render(in Input) (Result, error) {
 	if route.ForceHTTPS {
 		if tlsEnabled {
 			fmt.Fprintf(&b, "<VirtualHost *:80>\n")
-			fmt.Fprintf(&b, "    ServerName %s\n", route.Host)
+			writeServerName(&b, route.Host)
 			writeLogDirectives(&b, route)
-			fmt.Fprintf(&b, "    Redirect permanent / https://%s/\n", route.Host)
+			writeHTTPSRedirect(&b, route.Host)
 			fmt.Fprintf(&b, "</VirtualHost>\n\n")
 		} else {
 			warn("force_https", "no TLS certificate available for this route; HTTP→HTTPS redirect dropped")
@@ -199,7 +199,7 @@ func Render(in Input) (Result, error) {
 		port = "443"
 	}
 	fmt.Fprintf(&b, "<VirtualHost *:%s>\n", port)
-	fmt.Fprintf(&b, "    ServerName %s\n", route.Host)
+	writeServerName(&b, route.Host)
 
 	if tlsEnabled {
 		fmt.Fprintf(&b, "\n")
@@ -548,11 +548,11 @@ func writeAccessControl(b *strings.Builder, route proxymodel.Route, authFile str
 	b.WriteString("        <RequireAll>\n")
 	switch {
 	case len(route.IPAllowlist) > 0:
-		fmt.Fprintf(b, "            Require ip %s\n", strings.Join(route.IPAllowlist, " "))
+		fmt.Fprintf(b, "            Require ip %s\n", strings.Join(httpdNetworks(route.IPAllowlist), " "))
 	case authFile == "":
 		b.WriteString("            Require all granted\n")
 	}
-	for _, cidr := range route.IPBlocklist {
+	for _, cidr := range httpdNetworks(route.IPBlocklist) {
 		fmt.Fprintf(b, "            Require not ip %s\n", cidr)
 	}
 	if authFile != "" {
@@ -726,17 +726,18 @@ func writeMaintenance(b *strings.Builder, route proxymodel.Route, hasPage bool) 
 	} else {
 		b.WriteString("\n    RewriteEngine On\n")
 	}
-	for _, cidr := range route.IPBlocklist {
+	for _, cidr := range httpdNetworks(route.IPBlocklist) {
 		fmt.Fprintf(b, "    RewriteCond expr \"! -R '%s'\"\n", cidr)
 	}
-	for i, cidr := range route.IPAllowlist {
+	allowlist := httpdNetworks(route.IPAllowlist)
+	for i, cidr := range allowlist {
 		or := " [OR]"
-		if i == len(route.IPAllowlist)-1 {
+		if i == len(allowlist)-1 {
 			or = ""
 		}
 		fmt.Fprintf(b, "    RewriteCond expr \"-R '%s'\"%s\n", cidr, or)
 	}
-	for _, cidr := range route.Maintenance.Allow {
+	for _, cidr := range httpdNetworks(route.Maintenance.Allow) {
 		fmt.Fprintf(b, "    RewriteCond expr \"! -R '%s'\"\n", cidr)
 	}
 	fmt.Fprintf(b, "    RewriteRule ^ - [R=%d]\n", proxymodel.MaintenanceStatus)

@@ -190,7 +190,7 @@ func TestManagedRawRouteNeverGetsErrorPage(t *testing.T) {
 	routes[0].Route = proxymodel.Route{Host: "app.example.com", Raw: proxymodel.RawConfig{Backend: "nginx", Content: raw},
 		RequestHeaders: map[string]string{}, ResponseHeaders: map[string]string{}, IPAllowlist: []string{}, IPBlocklist: []string{}}
 	intent.Routes = routes
-	if _, err := action.compile(intent); err == nil {
+	if err := planOrWithheld(t, action, intent); err == nil {
 		t.Fatal("raw config with the error page directives compiled")
 	}
 }

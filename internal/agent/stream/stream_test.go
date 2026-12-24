@@ -872,7 +872,7 @@ func TestManagedAckUsesAttestedHelperArtifactWhenAgentCannotReadRootOwnedConfig(
 		Content: live, Checksum: checksum(live), Enabled: true,
 	}}
 
-	reports, managed := client.managedAckReportsFromReceipt(set, attested)
+	reports, managed := client.managedAckReportsFromReceipt(set, attested, "")
 	if len(reports) != 1 || reports[0].Error != "" || reports[0].Content != live || reports[0].Checksum != checksum(live) {
 		t.Fatalf("reports = %#v", reports)
 	}

@@ -39,6 +39,7 @@ func TestHelperStatusReportsManagedApplyBreaker(t *testing.T) {
 		state         helperprotocol.JournalState
 		note          string // appended to the receipt message
 		liveDomain    string // subdomain of example.com kept live on agent-1
+		liveFile      string // file the live domain's artifact was applied to
 		wantOpen      bool
 		wantLeftovers string
 	}{
@@ -54,6 +55,13 @@ func TestHelperStatusReportsManagedApplyBreaker(t *testing.T) {
 			wantLeftovers: "nurproxy-b.example.com.conf and 3 more"},
 		{name: "only live domain files leaves nothing to report", state: helperprotocol.JournalSucceeded, liveDomain: "a",
 			note: "; " + helperprotocol.ManagedLeftoverVhostsNote + "nurproxy-a.example.com.conf"},
+		{name: "previous name of a renamed wildcard is a leftover", state: helperprotocol.JournalSucceeded, liveDomain: "*",
+			liveFile:      "nurproxy-~997_wildcard.example.com.conf",
+			note:          "; " + helperprotocol.ManagedLeftoverVhostsNote + "nurproxy-_wildcard.example.com.conf, nurproxy-~997_wildcard.example.com.conf",
+			wantLeftovers: "nurproxy-_wildcard.example.com.conf"},
+		{name: "wildcard still live under its previous name", state: helperprotocol.JournalSucceeded, liveDomain: "*",
+			liveFile: "nurproxy-_wildcard.example.com.conf",
+			note:     "; " + helperprotocol.ManagedLeftoverVhostsNote + "nurproxy-_wildcard.example.com.conf"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -65,6 +73,17 @@ func TestHelperStatusReportsManagedApplyBreaker(t *testing.T) {
 			srv.SetRecoveryAuthority(authority)
 			if tc.liveDomain != "" {
 				seedLiveDomain(t, database, tc.liveDomain)
+			}
+			if tc.liveFile != "" {
+				domains, err := database.ListDomainsByAgent("agent-1")
+				if err != nil || len(domains) != 1 {
+					t.Fatalf("live domains = %v, %v", domains, err)
+				}
+				if err := database.CreateConfigArtifact(&models.ConfigArtifact{ID: artifactIDForDomainID(domains[0].ID), AgentID: "agent-1", Backend: "apache",
+					Target: models.Target{Kind: "file", Path: "/etc/apache2/sites-available/" + tc.liveFile},
+					Source: models.ArtifactSourceGenerated, DomainID: &domains[0].ID, Content: "x", Enabled: true}, "test", "seed"); err != nil {
+					t.Fatal(err)
+				}
 			}
 			_, signedPlan, helperPrivate := managedApplyAPIFixture(t, database, authority)
 			basePath := "/api/v1/agents/agent-1/recovery/applies/apply-operation-1"

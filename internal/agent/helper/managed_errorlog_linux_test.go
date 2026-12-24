@@ -3,7 +3,6 @@
 package helper
 
 import (
-	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -118,7 +117,7 @@ func TestManagedApplyChecksErrorLogTargetBeforeWriting(t *testing.T) {
 			if tt.raw != "" {
 				intent.Routes[0].Route.Raw = proxymodel.RawConfig{Backend: "nginx", Content: tt.raw}
 			}
-			_, err := action.Plan(context.Background(), intent)
+			err := planOrWithheld(t, action, intent)
 			if (checked > 0) != tt.wantCheck {
 				t.Fatalf("error log check ran %d times, want run=%v", checked, tt.wantCheck)
 			}

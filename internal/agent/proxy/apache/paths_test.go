@@ -74,7 +74,8 @@ func TestManagedFileName(t *testing.T) {
 		want string
 	}{
 		{"app.example.com", "nurproxy-app.example.com.conf"},
-		{"*.example.com", "nurproxy-_wildcard.example.com.conf"},
+		{"*.example.com", "nurproxy-~997_wildcard.example.com.conf"},
+		{"*.sub.example.com", "nurproxy-~996_wildcard.sub.example.com.conf"},
 		{"a/b", "nurproxy-a_b.conf"},
 		{"../etc", "nurproxy-__etc.conf"},
 	}

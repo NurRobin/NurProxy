@@ -186,6 +186,7 @@
   ```
 - **Pass:** a new live version whose content equals version 1's, noted `rollback to version 1 (new live version M)` in audit; history shows the appended rollback version (newest first).
 - **Coverage:** D.
+- **nginx/Apache:** the restored text goes out as raw config, so its custom error page and maintenance parts are stripped (`restorableContent`, `nginxgen.StripPages`, `apachegen.StripPages`); the audit entry says so and the history keeps the original. What the root helper still refuses (e.g. nginx `auth_basic` or `limit_req`) is held back for that domain alone: its artifact goes `apply_failed` with the reason, a live file stays (without one, the message says that the host has no config file for the domain), every other domain of the agent is applied.
 - **Pitfalls:** a non-existent target version returns `400` (the version lookup fails, `artifacts.go:158-160`). `version:0` or negative is rejected up front. If version 1 equals the current live content, the rollback no-ops on the version gate (returns the existing live version, no append).
 
 ### Bulk accept-all / reject-all — `POST /artifacts/bulk`
