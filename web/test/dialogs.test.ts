@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { createElement, type ComponentType, type Context } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
+import { agentCheckCommands, agentRemovalCommand } from '../src/lib/recovery-ui.ts';
 
 let vite: ViteDevServer;
 before(async () => {
@@ -53,4 +54,23 @@ test('the maintenance panel shows the draft the dialog holds', async () => {
   const html = renderToStaticMarkup(createElement(ToastContext.Provider, { value: {} }, createElement(Panel, { draft, manualConfig: false })));
   assert.match(html, /192\.0\.2\.7/);
   assert.match(html, /&lt;p&gt;own&lt;\/p&gt;/);
+});
+
+test('host commands after a delete never touch the default agent of another instance', () => {
+  assert.equal(agentRemovalCommand({ instance_reported: true }), 'sudo nurproxy-agent uninstall --purge');
+  assert.equal(agentRemovalCommand({ instance: 'work', instance_reported: true }),
+    'sudo systemctl disable --now nurproxy-agent@work.service nurproxy-agent-helper@work.socket\nsudo systemctl stop nurproxy-agent-helper@work.service');
+  // Not reported, or a name the agent itself would refuse: nothing is removed.
+  for (const agent of [{}, { instance_reported: false }, { instance: 'x; rm -rf /', instance_reported: true }]) {
+    assert.equal(agentRemovalCommand(agent), "systemctl list-units --all 'nurproxy-agent*'");
+  }
+});
+
+test('the offline check looks at the service of the agent instance', () => {
+  assert.equal(agentCheckCommands({ instance_reported: true }),
+    'sudo systemctl status nurproxy-agent\nsudo journalctl -u nurproxy-agent -n 50 --no-pager');
+  assert.equal(agentCheckCommands({ instance: 'work', instance_reported: true }),
+    'sudo systemctl status nurproxy-agent@work\nsudo journalctl -u nurproxy-agent@work -n 50 --no-pager');
+  assert.equal(agentCheckCommands({}),
+    "sudo systemctl status 'nurproxy-agent*'\nsudo journalctl -u 'nurproxy-agent*' -n 50 --no-pager");
 });

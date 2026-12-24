@@ -17,8 +17,6 @@ import {
   newestHardPlan,
   parseHelperHello,
   helperBootstrapCommand,
-  agentCheckCommands,
-  agentRemovalCommand,
   agentLogPaths,
   agentErrorInfo,
   portCheckCommand,
@@ -388,23 +386,4 @@ test('helperMissingNoteKey calls the helper optional only where it is', () => {
   assert.equal(helperMissingNoteKey({ instance: 'work' }), 'recovery.helperNeededInstance');
   assert.equal(helperMissingNoteKey({ instance: 'work', cert_dir: '/var/lib/nurproxy-agent/instances/work/state/certs' }), 'recovery.helperNeededInstance');
   assert.equal(helperMissingNoteKey({ instance: 'work', cert_dir: '/srv/nurproxy-work/certs' }), 'recovery.helperOptional');
-});
-
-test('host commands after a delete never touch the default agent of another instance', () => {
-  assert.equal(agentRemovalCommand({ instance_reported: true }), 'sudo nurproxy-agent uninstall --purge');
-  assert.equal(agentRemovalCommand({ instance: 'work', instance_reported: true }),
-    'sudo systemctl disable --now nurproxy-agent@work.service nurproxy-agent-helper@work.socket\nsudo systemctl stop nurproxy-agent-helper@work.service');
-  // Not reported, or a name the agent itself would refuse: nothing is removed.
-  for (const agent of [{}, { instance_reported: false }, { instance: 'x; rm -rf /', instance_reported: true }]) {
-    assert.equal(agentRemovalCommand(agent), "systemctl list-units --all 'nurproxy-agent*'");
-  }
-});
-
-test('the offline check looks at the service of the agent instance', () => {
-  assert.equal(agentCheckCommands({ instance_reported: true }),
-    'sudo systemctl status nurproxy-agent\nsudo journalctl -u nurproxy-agent -n 50 --no-pager');
-  assert.equal(agentCheckCommands({ instance: 'work', instance_reported: true }),
-    'sudo systemctl status nurproxy-agent@work\nsudo journalctl -u nurproxy-agent@work -n 50 --no-pager');
-  assert.equal(agentCheckCommands({}),
-    "sudo systemctl status 'nurproxy-agent*'\nsudo journalctl -u 'nurproxy-agent*' -n 50 --no-pager");
 });
