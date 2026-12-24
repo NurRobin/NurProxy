@@ -961,7 +961,7 @@ func TestReconcileDNS_FixDrift(t *testing.T) {
 	mp.mu.Unlock()
 
 	// Store the record ID on the domain.
-	if err := d.UpdateDomainDNSRecord(dom.ID, recordID, true); err != nil {
+	if err := d.UpdateDomainDNSRecord(dom.ID, recordID, true, ""); err != nil {
 		t.Fatalf("UpdateDomainDNSRecord: %v", err)
 	}
 
@@ -1037,7 +1037,7 @@ func TestReconcileDNS_TransientGetRecordPreservesManaged(t *testing.T) {
 				Name:    "app.example.com",
 				Content: "agent1.example.com",
 			})
-			if err := d.UpdateDomainDNSRecord(dom.ID, recordID, true); err != nil {
+			if err := d.UpdateDomainDNSRecord(dom.ID, recordID, true, ""); err != nil {
 				t.Fatalf("UpdateDomainDNSRecord: %v", err)
 			}
 
@@ -1073,7 +1073,7 @@ func TestReconcileDNS_TransientGetRecordReportedAfterLimit(t *testing.T) {
 	mp := registerMockProvider(t)
 	_, _, _, _, dom := setupScenario(t, d)
 	recordID := mp.seedRecord(provider.Record{Type: "CNAME", Name: "app.example.com", Content: "agent1.example.com"})
-	if err := d.UpdateDomainDNSRecord(dom.ID, recordID, true); err != nil {
+	if err := d.UpdateDomainDNSRecord(dom.ID, recordID, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	r := New(d, newMockAgentClient(), time.Minute)
@@ -1209,7 +1209,7 @@ func TestReconcileDeletions_RemovesRecordRouteAndRow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRecord: %v", err)
 	}
-	if err := d.UpdateDomainDNSRecord(dom.ID, recID, true); err != nil {
+	if err := d.UpdateDomainDNSRecord(dom.ID, recID, true, ""); err != nil {
 		t.Fatalf("UpdateDomainDNSRecord: %v", err)
 	}
 	if err := d.UpdateDomainStatus(dom.ID, models.DomainStatusDeleting, ""); err != nil {
@@ -1281,7 +1281,7 @@ func TestReconcileDeletions_recordAlreadyGone_completesTeardown(t *testing.T) {
 	mp := registerMockProvider(t)
 	_, _, _, _, dom := setupScenario(t, d)
 
-	if err := d.UpdateDomainDNSRecord(dom.ID, "rec-gone", true); err != nil {
+	if err := d.UpdateDomainDNSRecord(dom.ID, "rec-gone", true, ""); err != nil {
 		t.Fatalf("UpdateDomainDNSRecord: %v", err)
 	}
 	if err := d.UpdateDomainStatus(dom.ID, models.DomainStatusDeleting, ""); err != nil {
@@ -1305,7 +1305,7 @@ func TestReconcileDeletions_transientError_keepsDomainForRetry(t *testing.T) {
 	mp := registerMockProvider(t)
 	_, _, _, _, dom := setupScenario(t, d)
 
-	if err := d.UpdateDomainDNSRecord(dom.ID, "rec-x", true); err != nil {
+	if err := d.UpdateDomainDNSRecord(dom.ID, "rec-x", true, ""); err != nil {
 		t.Fatalf("UpdateDomainDNSRecord: %v", err)
 	}
 	if err := d.UpdateDomainStatus(dom.ID, models.DomainStatusDeleting, ""); err != nil {
@@ -1929,7 +1929,7 @@ func TestReconcileDeletions_KeepsAdoptedRecord(t *testing.T) {
 		t.Fatalf("CreateRecord: %v", err)
 	}
 	// Adopted, not created by NurProxy.
-	if err := d.UpdateDomainDNSRecord(dom.ID, recID, false); err != nil {
+	if err := d.UpdateDomainDNSRecord(dom.ID, recID, false, ""); err != nil {
 		t.Fatalf("UpdateDomainDNSRecord: %v", err)
 	}
 	if err := d.UpdateDomainStatus(dom.ID, models.DomainStatusDeleting, ""); err != nil {
@@ -2060,7 +2060,7 @@ func TestReconcileDeletions_unresolvableProvider(t *testing.T) {
 			if err := d.CreateDomain(dom); err != nil {
 				t.Fatalf("CreateDomain: %v", err)
 			}
-			if err := d.UpdateDomainDNSRecord(dom.ID, "rec-leak", tt.managed); err != nil {
+			if err := d.UpdateDomainDNSRecord(dom.ID, "rec-leak", tt.managed, ""); err != nil {
 				t.Fatalf("UpdateDomainDNSRecord: %v", err)
 			}
 			if err := d.UpdateDomainStatus(dom.ID, models.DomainStatusDeleting, ""); err != nil {

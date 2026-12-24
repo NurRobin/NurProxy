@@ -75,7 +75,8 @@ const auditSeveritySQL = `(CASE
 		OR action IN ('failover_all_down', 'cert_ca_unreachable', 'cert_rate_limited', 'backend_down', 'tunnel_down')
 		THEN 'error'
 	WHEN action IN ('drifted', 'drift_detected', 'failover', 'option_dropped', 'unmanaged_route',
-			'renew_repush_deferred', 'dns_left_changed')
+			'renew_repush_deferred', 'dns_left_changed',
+			'dns_left_unknown', 'a_record_left_unknown', 'aaaa_record_left_unknown')
 		OR (entity_type = 'recovery_diagnostic' AND action IN ('detected', 'reactivated'))
 		OR (action = 'status_change' AND details LIKE 'marked offline%')
 		OR (action = 'caddy_state' AND details = 'caddy_running=false')

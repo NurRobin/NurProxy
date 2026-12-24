@@ -323,13 +323,18 @@ type Agent struct {
 	// DNSRecordZoneID / DNSRecordZoneID6 name the zone each record lives in.
 	// These are owned by the DB layer: UpdateAgent never writes them from the
 	// struct (see db.SetAgentAnchorRecord).
-	DNSRecordOwned   bool        `json:"dns_record_owned"`
-	DNSRecordOwned6  bool        `json:"dns_record_owned6"`
-	DNSRecordZoneID  string      `json:"dns_record_zone_id,omitempty"`
-	DNSRecordZoneID6 string      `json:"dns_record_zone_id6,omitempty"`
-	Status           AgentStatus `json:"status"`
-	LastSeen         *time.Time  `json:"last_seen,omitempty"`
-	Version          string      `json:"version,omitempty"`
+	DNSRecordOwned   bool   `json:"dns_record_owned"`
+	DNSRecordOwned6  bool   `json:"dns_record_owned6"`
+	DNSRecordZoneID  string `json:"dns_record_zone_id,omitempty"`
+	DNSRecordZoneID6 string `json:"dns_record_zone_id6,omitempty"`
+	// DNSRecordContent / DNSRecordContent6 are the addresses NurProxy last
+	// wrote to or adopted at these records, "" when unknown. A record whose id
+	// changed with its content is found again by them.
+	DNSRecordContent  string      `json:"-"`
+	DNSRecordContent6 string      `json:"-"`
+	Status            AgentStatus `json:"status"`
+	LastSeen          *time.Time  `json:"last_seen,omitempty"`
+	Version           string      `json:"version,omitempty"`
 	// VersionStatus is a COMPUTED, non-persisted comparison of the agent's version
 	// against the orchestrator's, set by the API when listing/showing an agent so
 	// the dashboard can flag skew: "current" | "outdated" | "ahead" | "unknown"
@@ -727,6 +732,10 @@ type Domain struct {
 	// records are removed from the provider — an adopted record predates NurProxy
 	// and must not be destroyed.
 	DNSManaged bool `json:"dns_managed"`
+	// DNSRecordContent is the target NurProxy last wrote to or adopted at the
+	// record, "" when unknown. Like the id and DNSManaged it is written by the
+	// reconciler only.
+	DNSRecordContent string `json:"-"`
 	// CertOnly marks a domain NurProxy issues + renews a TLS certificate for and
 	// installs on the agent's cert store, WITHOUT rendering or serving a vhost
 	// (§7). The operator hand-writes the engine config and points it at the stable

@@ -14,26 +14,70 @@ import (
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
+// storedAnchor is an agent's stored anchor record of one family.
+type storedAnchor struct {
+	id      string // "" when there is none
+	owned   bool
+	zoneID  string // "" when not known
+	content string // "" when not known
+}
+
+func anchorOf(a *models.Agent, recordType string) storedAnchor {
+	if recordType == "AAAA" {
+		return storedAnchor{a.DNSRecordID6, a.DNSRecordOwned6, a.DNSRecordZoneID6, a.DNSRecordContent6}
+	}
+	return storedAnchor{a.DNSRecordID, a.DNSRecordOwned, a.DNSRecordZoneID, a.DNSRecordContent}
+}
+
+func putAnchor(a *models.Agent, recordType string, s storedAnchor) {
+	if recordType == "AAAA" {
+		a.DNSRecordID6, a.DNSRecordOwned6, a.DNSRecordZoneID6, a.DNSRecordContent6 = s.id, s.owned, s.zoneID, s.content
+		return
+	}
+	a.DNSRecordID, a.DNSRecordOwned, a.DNSRecordZoneID, a.DNSRecordContent = s.id, s.owned, s.zoneID, s.content
+}
+
 // persistAgentAnchor stores a created/adopted anchor record on the agent row.
-// It returns the ownership actually stored (adopting a record that was still
-// queued for cleanup keeps its original ownership) and whether the agent row
-// was updated. When the agent was renamed or deleted meanwhile, the DB layer
-// queues an owned record for cleanup instead and ok is false.
-func (r *Reconciler) persistAgentAnchor(a *models.Agent, recordType, recordID, zoneID string, owned bool) (stored, ok bool) {
-	stored, err := r.db.SetAgentAnchorRecord(a.ID, a.FQDN, recordType, recordID, zoneID, owned)
+// content is the address it holds. a gets the ownership actually stored:
+// adopting a record that was still queued for cleanup keeps its original one.
+// It reports whether the agent row was updated: when the agent was renamed or
+// deleted meanwhile, the DB layer queues an owned record for cleanup instead.
+func (r *Reconciler) persistAgentAnchor(a *models.Agent, recordType, recordID, zoneID string, owned bool, content string) bool {
+	stored, err := r.db.SetAgentAnchorRecord(a.ID, a.FQDN, recordType, recordID, zoneID, owned, content)
+	if err == nil {
+		putAnchor(a, recordType, storedAnchor{recordID, stored, zoneID, content})
+		return true
+	}
+	r.anchorNotStored(a, recordType, recordID, stored, err)
+	return false
+}
+
+// updateAgentAnchor stores a new id or content of the agent's stored anchor
+// record, keeping its ownership, and reports whether the agent still has it.
+func (r *Reconciler) updateAgentAnchor(a *models.Agent, recordType, recordID, zoneID, content string) bool {
+	cur := anchorOf(a, recordType)
+	next := storedAnchor{recordID, cur.owned, zoneID, content}
+	err := r.db.UpdateAgentAnchorRecord(a.ID, a.FQDN, cur.id, db.AnchorRecord{
+		RecordType: recordType, RecordID: recordID, Owned: cur.owned, ZoneID: zoneID, Content: content,
+	})
+	if err == nil {
+		putAnchor(a, recordType, next)
+		return true
+	}
+	r.anchorNotStored(a, recordType, recordID, cur.owned, err)
+	return false
+}
+
+func (r *Reconciler) anchorNotStored(a *models.Agent, recordType, recordID string, owned bool, err error) {
 	switch {
-	case err == nil:
-		return stored, true
 	case errors.Is(err, db.ErrAnchorStale):
 		log.Printf("reconciler: agent %s changed FQDN or was deleted while resolving its %s record %s; not storing it", a.ID, recordType, recordID)
-		if stored {
+		if owned {
 			r.auditDNS("agent", a.ID, anchorAction(recordType, "cleanup_queued"),
 				fmt.Sprintf("%s record %s at %s queued for deletion: agent anchor moved", recordType, recordID, a.FQDN))
 		}
-		return stored, false
 	default:
 		log.Printf("reconciler: failed to persist %s record id for agent %s: %v", recordType, a.ID, err)
-		return false, false
 	}
 }
 
@@ -52,8 +96,9 @@ const anchorCleanupWarnEvery = time.Hour
 // removed only once the delete succeeded or the record is already gone, so any
 // other failure is retried next cycle (same rule as domain teardown).
 //
-// Records released because the agent stopped publishing their family keep
-// the agent's name and are deleted at once.
+// Records released because the agent stopped publishing their family, or
+// because another record took their place, keep the agent's name and are
+// deleted at once.
 //
 // A record released by a rename (or created for a name the agent already left)
 // is only deleted once nothing NurProxy can see still depends on it: the grace
@@ -90,7 +135,23 @@ func (r *Reconciler) reconcileAgentAnchorCleanups(ctx context.Context) error {
 			r.removeAnchorCleanup(c)
 			continue
 		}
-		if c.Reason != "delete" && c.Reason != db.AnchorReleaseFamily && c.Reason != db.AnchorReleaseAddressGone {
+		if c.Reason == db.AnchorReleaseZone {
+			gone, gErr := r.cleanupProviderGone(c)
+			if gErr != nil {
+				r.failAnchorCleanup(c, gErr.Error())
+				failing = append(failing, *c)
+				continue
+			}
+			if gone {
+				r.auditDNS("agent", c.AgentID, anchorAction(c.RecordType, "left_unknown"),
+					fmt.Sprintf("kept %s record %s at %s: its zone or DNS provider was removed from NurProxy; delete it at the provider if it is no longer needed", c.RecordType, c.RecordID, c.FQDN))
+				r.removeAnchorCleanup(c)
+				continue
+			}
+		}
+		switch c.Reason {
+		case "delete", db.AnchorReleaseFamily, db.AnchorReleaseAddressGone, db.AnchorReleaseReplaced:
+		default:
 			if wait := r.renamedAnchorStillNeeded(ctx, c, agentsByID[c.AgentID], now, stillTargeted); wait != "" {
 				log.Printf("reconciler: keeping old %s record %s at %s for agent %s: %s", c.RecordType, c.RecordID, c.FQDN, c.AgentID, wait)
 				continue
@@ -118,8 +179,19 @@ func (r *Reconciler) reconcileAgentAnchorCleanups(ctx context.Context) error {
 			failing = append(failing, *c)
 			continue
 		}
-		dErr := dnsProvider.DeleteRecord(ctx, provConfig, c.RecordID)
+		// The queue may know the record only by a stale id, and the same value
+		// at the same name may belong to someone else by now.
+		usedID, dErr := deleteOwnRecord(ctx, dnsProvider, provConfig, ownRef{c.RecordID, c.FQDN, c.RecordType, c.Content}, func(id string) (string, error) {
+			return r.db.RecordHolder(id, c.FQDN, c.Content, c.ZoneID, c.ZoneExternalID)
+		})
+		c.RecordID = usedID
+		var heldBy *recordHeldError
 		switch {
+		case errors.As(dErr, &heldBy):
+			r.auditDNS("agent", c.AgentID, anchorAction(c.RecordType, "left_in_use"),
+				fmt.Sprintf("kept %s record %s at %s: %s", c.RecordType, c.RecordID, c.FQDN, heldBy.why))
+		case errors.Is(dErr, errContentUnknown):
+			r.auditDNS("agent", c.AgentID, anchorAction(c.RecordType, "left_unknown"), leftUnknownDetail(c.RecordType, c.RecordID, c.FQDN))
 		case dErr == nil:
 			r.auditDNS("agent", c.AgentID, anchorAction(c.RecordType, "deleted"),
 				fmt.Sprintf("deleted %s record %s at %s (agent %s)", c.RecordType, c.RecordID, c.FQDN, c.Reason))
@@ -138,8 +210,9 @@ func (r *Reconciler) reconcileAgentAnchorCleanups(ctx context.Context) error {
 }
 
 // renamedAnchorStillNeeded returns why an owned anchor released by a rename
-// must stay for now, or "" when it may be deleted. agent is nil when the agent
-// row is gone; its domains went with it, so only the grace period applies.
+// or a move to another zone must stay for now, or "" when it may be deleted.
+// agent is nil when the agent row is gone; its domains went with it, so only
+// the grace period applies.
 func (r *Reconciler) renamedAnchorStillNeeded(ctx context.Context, c *db.AgentAnchorCleanup, agent *models.Agent, now time.Time, stillTargeted map[string]string) string {
 	if now.Before(c.CreatedAt.Add(r.anchorRenameGrace)) {
 		return "grace period after rename"
@@ -152,12 +225,28 @@ func (r *Reconciler) renamedAnchorStillNeeded(ctx context.Context, c *db.AgentAn
 	// first, or names that CNAME to it would stop resolving. A family the agent
 	// no longer reports an address for will never get one; don't wait for it.
 	// A tunnel edge never gets an anchor again.
-	ip, current := agent.PublicIP, agent.DNSRecordID
+	ip, current := agent.PublicIP, anchorOf(agent, c.RecordType)
 	if c.RecordType == "AAAA" {
-		ip, current = agent.PublicIP6, agent.DNSRecordID6
+		ip = agent.PublicIP6
 	}
-	if agent.DNSMode != models.DNSModeTunnel && ip != "" && agent.AnchorFamilies.Publishes(c.RecordType) && (current == "" || current == c.RecordID) {
+	// Record set ids do not name the zone: the same id in another zone is
+	// another record.
+	inOtherZone := db.IsRecordSetID(current.id) && current.zoneID != "" && current.zoneID != c.ZoneID
+	missing := current.id == "" || (current.id == c.RecordID && !inOtherZone)
+	if agent.DNSMode != models.DNSModeTunnel && ip != "" && agent.AnchorFamilies.Publishes(c.RecordType) && missing {
 		return "agent has no " + c.RecordType + " record at " + agent.FQDN + " yet"
+	}
+
+	if sameRecordContent(agent.FQDN, c.FQDN) {
+		// The agent has the name, still or again, so its domains keep
+		// pointing at it and would hold the row for good. A record in another
+		// zone, or another value of the record set, answers for the name; or
+		// the operator deselected the family.
+		answered := agent.DNSMode != models.DNSModeTunnel &&
+			(current.id != "" || !agent.AnchorFamilies.Publishes(c.RecordType))
+		if c.Reason == db.AnchorReleaseZone || db.IsRecordSetID(c.RecordID) && answered {
+			return ""
+		}
 	}
 
 	key := c.AgentID + "|" + c.FQDN
@@ -186,12 +275,22 @@ func (r *Reconciler) domainRecordsTargeting(ctx context.Context, agentID, oldFQD
 		if !ok {
 			return fmt.Sprintf("cannot resolve DNS provider for domain %d", dom.ID)
 		}
-		rec, gErr := dnsProvider.GetRecord(ctx, mergeZoneIDIntoConfig(prov.Config, zone.ExternalID), dom.DNSRecordID)
+		cfg := mergeZoneIDIntoConfig(prov.Config, zone.ExternalID)
+		rec, gErr := dnsProvider.GetRecord(ctx, cfg, dom.DNSRecordID)
 		if gErr != nil {
-			if errors.Is(gErr, provider.ErrRecordNotFound) {
+			if !errors.Is(gErr, provider.ErrRecordNotFound) {
+				return fmt.Sprintf("cannot read DNS record of domain %d: %v", dom.ID, gErr)
+			}
+			// The stored id may be stale after an update: look
+			// for a CNAME at the domain's name that still has the old one.
+			recs, lErr := lookupRecordsByName(ctx, dnsProvider, cfg, dom.FQDN(zone.Name))
+			if lErr != nil {
+				return fmt.Sprintf("cannot read DNS records of domain %d: %v", dom.ID, lErr)
+			}
+			if matchingRecord(recs, "CNAME", oldFQDN) == nil {
 				continue
 			}
-			return fmt.Sprintf("cannot read DNS record of domain %d: %v", dom.ID, gErr)
+			rec = &provider.Record{Content: oldFQDN}
 		}
 		if sameRecordContent(rec.Content, oldFQDN) {
 			return fmt.Sprintf("domain %d (%s) still points at %s", dom.ID, dom.FQDN(zone.Name), oldFQDN)
@@ -212,6 +311,24 @@ func (r *Reconciler) warnFailingAnchorCleanups(failing []db.AgentAnchorCleanup, 
 	log.Printf("reconciler: WARN %d agent anchor record deletion(s) failing; oldest: %s record %s at %s (agent %s, queued %s, %d attempt(s)): %s",
 		len(failing), oldest.RecordType, oldest.RecordID, oldest.FQDN, oldest.AgentID,
 		oldest.CreatedAt.Format(time.RFC3339), oldest.Attempts, oldest.LastError)
+}
+
+// cleanupProviderGone reports whether the provider zone of c can never be
+// reached again: its provider row, or a zone row whose provider was not stored
+// with c, is deleted.
+func (r *Reconciler) cleanupProviderGone(c *db.AgentAnchorCleanup) (bool, error) {
+	if c.ProviderID != "" {
+		_, err := r.db.GetProvider(c.ProviderID)
+		if errors.Is(err, db.ErrProviderNotFound) {
+			return true, nil
+		}
+		return false, err
+	}
+	_, err := r.db.GetZone(c.ZoneID)
+	if errors.Is(err, db.ErrZoneNotFound) {
+		return true, nil
+	}
+	return false, err
 }
 
 // resolveAnchorCleanupProvider returns the DNS provider and zone config the
@@ -267,9 +384,9 @@ func (r *Reconciler) removeAnchorCleanup(c *db.AgentAnchorCleanup) {
 // the record in DDNS mode; a static anchor is never changed by itself.
 // Callers hold the agent's DNS lock.
 func (r *Reconciler) releaseAnchorFamily(a *models.Agent, recordType string) {
-	recordID, ip := a.DNSRecordID, a.PublicIP
+	recordID, ip := anchorOf(a, recordType).id, a.PublicIP
 	if recordType == "AAAA" {
-		recordID, ip = a.DNSRecordID6, a.PublicIP6
+		ip = a.PublicIP6
 	}
 	if recordID == "" {
 		return
@@ -281,21 +398,37 @@ func (r *Reconciler) releaseAnchorFamily(a *models.Agent, recordType string) {
 		}
 		reason, why = db.AnchorReleaseAddressGone, "the agent reports no "+familyWord(recordType)+" address any more"
 	}
+	r.releaseAnchor(a, recordType, reason, why)
+}
+
+// releaseAnchor queues the agent's stored record of recordType for cleanup and
+// clears it on the agent. why says so in the audit log. It reports false when
+// the record could not be released or the agent no longer has it.
+func (r *Reconciler) releaseAnchor(a *models.Agent, recordType, reason, why string) bool {
+	recordID := anchorOf(a, recordType).id
 	ok, err := r.db.ReleaseAgentAnchorRecord(a.ID, a.FQDN, recordType, recordID, reason)
 	if err != nil {
 		log.Printf("reconciler: releasing %s record %s of agent %s: %v", recordType, recordID, a.ID, err)
-		return
+		return false
 	}
 	if !ok {
-		return
+		return false
 	}
-	if recordType == "AAAA" {
-		a.DNSRecordID6, a.DNSRecordOwned6, a.DNSRecordZoneID6 = "", false, ""
-	} else {
-		a.DNSRecordID, a.DNSRecordOwned, a.DNSRecordZoneID = "", false, ""
-	}
+	putAnchor(a, recordType, storedAnchor{})
 	r.auditDNS("agent", a.ID, anchorAction(recordType, "released"),
 		fmt.Sprintf("%s record %s at %s released: %s", recordType, recordID, a.FQDN, why))
+	return true
+}
+
+// anchorZoneMoved reports whether the zone storedID, which holds the agent's
+// record, is another provider zone than zoneID (db.SameProviderZone). A zone
+// row that is gone proves nothing and counts as another zone.
+func (r *Reconciler) anchorZoneMoved(storedID, zoneID string) (bool, error) {
+	if storedID == "" {
+		return false, nil
+	}
+	same, err := r.db.SameProviderZone(zoneID, storedID, "", "")
+	return !same && err == nil, err
 }
 
 // familyWord names the address family of an anchor record type.

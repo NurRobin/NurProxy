@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Reac
 import { HelpCircle, ChevronDown, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { HelpContext } from './help-context';
-import { TOPICS, getTopic, DEFAULT_SLUG } from '../lib/wiki';
+import { TOPICS, getTopic, parseHelpLink, DEFAULT_SLUG, type HelpTarget } from '../lib/wiki';
 import Markdown from './Markdown';
 import { useTopicContent } from '../lib/useWikiContent';
 import { ChunkLoadFailed, DelayedSpinner } from './ChunkBoundary';
@@ -28,7 +28,10 @@ function readWidth(): number {
 export function HelpProvider({ children }: { children: ReactNode }) {
   const { t: tr } = useTranslation();
   const [open, setOpen] = useState(false);
-  const [slug, setSlug] = useState<string | null>(null);
+  // Where the panel points. Every jump makes a new object, so following the
+  // same link twice scrolls to its section again.
+  const [target, setTarget] = useState<HelpTarget | null>(null);
+  const slug = target?.slug ?? null;
   const [width, setWidth] = useState(readWidth);
   const [dragging, setDragging] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -46,7 +49,8 @@ export function HelpProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('mousedown', onClick);
   }, [menuOpen]);
 
-  const openHelp = useCallback((s?: string) => { setSlug(s ?? DEFAULT_SLUG); setOpen(true); }, []);
+  const goTo = useCallback((href: string) => setTarget((cur) => parseHelpLink(href, cur?.slug ?? DEFAULT_SLUG)), []);
+  const openHelp = useCallback((s?: string) => { goTo(s ?? DEFAULT_SLUG); setOpen(true); }, [goTo]);
   const closeHelp = useCallback(() => setOpen(false), []);
 
   // Escape closes the panel, and only the panel: it is the top layer, so a
@@ -138,7 +142,7 @@ export function HelpProvider({ children }: { children: ReactNode }) {
                           type="button"
                           role="option"
                           aria-selected={t.slug === topic.slug}
-                          onClick={() => { setSlug(t.slug); setMenuOpen(false); }}
+                          onClick={() => { goTo(t.slug); setMenuOpen(false); }}
                           className={`block w-full rounded-md px-3 py-2 text-left text-sm transition-colors ${
                             t.slug === topic.slug ? 'bg-accent-soft font-medium text-fg' : 'text-fg-muted hover:bg-surface-2 hover:text-fg'
                           }`}
@@ -153,9 +157,7 @@ export function HelpProvider({ children }: { children: ReactNode }) {
                   <X className="h-5 w-5" />
                 </button>
               </header>
-              <div lang="en" className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
-                <TopicBody slug={topic.slug} onLink={(s) => setSlug(s)} />
-              </div>
+              <TopicBody slug={topic.slug} target={target} onLink={goTo} />
             </aside>
           </>
         )}
@@ -165,10 +167,25 @@ export function HelpProvider({ children }: { children: ReactNode }) {
 }
 
 /** The panel's page text, fetched with the wiki chunk on first open. */
-function TopicBody({ slug, onLink }: { slug: string; onLink: (slug: string) => void }) {
+function TopicBody({ slug, target, onLink }: { slug: string; target: HelpTarget | null; onLink: (href: string) => void }) {
   const { t } = useTranslation();
   const { content, failed, retry } = useTopicContent(slug);
-  if (failed) return <ChunkLoadFailed message={t('chunk.helpFailed')} onRetry={retry} />;
-  if (content === null) return <DelayedSpinner />;
-  return <Markdown source={content} onLink={onLink} />;
+  const ref = useRef<HTMLDivElement>(null);
+
+  // Each jump starts at its section, or at the top. Searched inside the panel:
+  // the help page behind it may show the same headings.
+  useEffect(() => {
+    const box = ref.current;
+    if (!box || content === null) return;
+    const el = target?.anchor ? box.querySelector(`#${CSS.escape(target.anchor)}`) : null;
+    box.scrollTop = el ? box.scrollTop + el.getBoundingClientRect().top - box.getBoundingClientRect().top - 16 : 0;
+  }, [target, content]);
+
+  return (
+    <div ref={ref} lang="en" className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
+      {failed ? <ChunkLoadFailed message={t('chunk.helpFailed')} onRetry={retry} />
+        : content === null ? <DelayedSpinner />
+        : <Markdown source={content} onLink={onLink} />}
+    </div>
+  );
 }

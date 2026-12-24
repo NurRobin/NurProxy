@@ -224,8 +224,8 @@ fills in **Settings → Address for agents** or, if that is empty, the address
 your browser uses (see [Orchestrator behind a reverse proxy or
 VPN](agents#orchestrator-behind-a-reverse-proxy-or-vpn)).
 
-Ignore the note **Root helper not set up. Only needed for fixes that need
-root.** in that section. A named instance needs its helper for every change.
+Until the helper is enrolled, that section says **Root helper not set up**. A
+named instance needs its helper for every change.
 
 Check the helper's socket:
 
@@ -482,21 +482,31 @@ An upgrade with `apt upgrade` or `dnf upgrade`:
    helper-refresh-build`);
 3. starts the agents and helper sockets that ran before.
 
-The script starts only what was running when it began. After an aborted or
-repeated run (also `dpkg --configure -a`), agents that were already down stay
-down, even though the upgrade succeeds. Start them yourself:
+If the upgrade stops early, for example because a unit does not stop, the script
+starts the units that ran before again. If one agent or socket does not start,
+the others still come back. A failed upgrade ends with an error, and the lines
+above it name the cause. Then:
+
+1. Fix what those lines name.
+2. Run the package script again: `sudo dpkg --configure -a` on `.deb`,
+   `sudo dnf reinstall nurproxy-agent` on `.rpm`.
+
+The second run also starts the units the first one left stopped. It leaves out
+units that are disabled and instances you have removed, and says so. To run a disabled unit anyway, start it yourself:
 
 ```bash
-sudo systemctl start nurproxy-agent.service nurproxy-agent-helper@work.socket nurproxy-agent@work.service
+sudo systemctl start nurproxy-agent-helper@work.socket nurproxy-agent@work.service
 ```
 
-If one instance fails to refresh or start, the others still come back, and the
-script ends with `NurProxy agent upgrade finished with errors`. Then:
+**Exception:** if the script says `NurProxy keeps nurproxy-agent.service
+stopped`, do not start the default agent by hand and do not reboot before the
+second run has succeeded. Its data may be only partly moved to
+`/var/lib/nurproxy-agent/state`. Started now, it could register as a new agent or
+create a second key.
 
-1. Fix the instance named in the lines above that message.
-2. On `.deb`, apt has left the package half-configured. Run
-   `sudo dpkg --configure -a`. On `.rpm`, run `sudo nurproxy-agent helper-refresh-build`.
-3. Start the units with the command above.
+The script moves only the default agent's own data into `state/`. It leaves
+anything else directly in `/var/lib/nurproxy-agent` where it is and names it with
+`NurProxy leaves <path> alone`. That is not an error.
 
 Check the instances after every upgrade, because the package's closing message
 only covers the default agent:
@@ -611,7 +621,9 @@ again](#running-setup-again).
 | `Root helper bootstrap cannot read agent identity` | The instance's data dir has no `agent-id`: the agent has never started, or `--instance` names another instance. See [The unit does not start](#the-unit-does-not-start). |
 | `Root helper bootstrap cannot authenticate recovery authority` | The host cannot log in at the orchestrator URL you gave. Compare it with `NP_ORCHESTRATOR` in `agent.env`, and on a host behind an outbound proxy pass `HTTPS_PROXY` as in [step 3](#3-set-up-its-root-helper). |
 | `Root helper bootstrap refuses implicit trust or target rotation` | The helper is already pinned to another agent, orchestrator or proxy; see [The root helper](#the-root-helper). |
-| `NurProxy agent upgrade finished with errors` | One instance did not come back after a package upgrade; see [.deb and .rpm](#deb-and-rpm). |
+| `NurProxy agent upgrade finished with errors`, `NurProxy agent upgrade failed` | A package upgrade did not finish or a unit did not come back; see [.deb and .rpm](#deb-and-rpm). |
+| `NurProxy keeps nurproxy-agent.service stopped` | Do not start the agent by hand. Fix the error in the lines above and run the package script again; see [.deb and .rpm](#deb-and-rpm). |
+| `NurProxy leaves <path> alone` | Nothing, if you know the directory. The upgrade does not touch data that is not the default agent's. For a hand-built agent see [Moving a hand-built agent](agent-instances-move). |
 
 ### The unit does not start
 

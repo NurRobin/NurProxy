@@ -50,7 +50,7 @@ func (d *DB) GetProvider(id string) (*models.Provider, error) {
 		FROM providers WHERE id = ?`, id,
 	).Scan(&p.ID, &p.Type, &p.Name, &encConfig, &isDefault, &createdAt)
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("provider not found: %s", id)
+		return nil, fmt.Errorf("%w: %s", ErrProviderNotFound, id)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("querying provider: %w", err)

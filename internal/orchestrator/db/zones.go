@@ -91,9 +91,18 @@ func (d *DB) ListZonesByProvider(providerID string) ([]models.Zone, error) {
 }
 
 // DeleteZone removes a zone by ID. It fails with ErrParentInUse while domains
-// still reference the zone.
+// still reference the zone. Agents' own anchor records in it are released with
+// it (releaseZoneAnchorsTx).
 func (d *DB) DeleteZone(id string) error {
-	res, err := d.sql.Exec("DELETE FROM zones WHERE id = ?", id)
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return fmt.Errorf("beginning zone delete: %w", err)
+	}
+	defer tx.Rollback()
+	if err := releaseZoneAnchorsTx(tx, id); err != nil {
+		return err
+	}
+	res, err := tx.Exec("DELETE FROM zones WHERE id = ?", id)
 	if err != nil {
 		return parentDeleteError("zone", id, err)
 	}
@@ -101,6 +110,9 @@ func (d *DB) DeleteZone(id string) error {
 	n, _ := res.RowsAffected()
 	if n == 0 {
 		return fmt.Errorf("zone not found: %s", id)
+	}
+	if err := tx.Commit(); err != nil {
+		return parentDeleteError("zone", id, err)
 	}
 	return nil
 }

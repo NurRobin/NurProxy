@@ -11,8 +11,10 @@ import { CommandBlock } from '../components/CommandBlock';
 import { HelpContext } from '../components/help-context';
 import { api } from '../lib/api';
 import { errMessage } from '../components/toast-context';
-import { agentReportedInstance, existingPermBlock, existingPermFix, existingPermTarget, instanceConfigDir, permConfigDirAllowed, proxyBinary } from '../lib/install';
-import type { ExistingPermFix } from '../lib/install';
+import { agentOrchestratorUrl, agentReportedInstance, existingPermBlock, existingPermFix, existingPermRefusal, existingPermTarget, instanceConfigDir, instanceGrantRoute, permConfigDirAllowed, proxyBinary } from '../lib/install';
+import type { ExistingPermFix, InstanceGrantRoute } from '../lib/install';
+import { helperBootstrapCommand } from '../lib/recovery-ui';
+import { useAgentUrl } from '../lib/useAgentUrl';
 import { usePolling } from '../lib/usePolling';
 import type { Agent, ProxyDetection, PreparedAdminOp } from '../lib/types';
 
@@ -202,7 +204,11 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
     }),
     [kind, configDir, testCmd, reloadCmd, runtimeEnv?.user, agentInstance, instanceReported],
   );
-  const permFix = permTarget ? undefined : existingPermFix(permOpts);
+  const permInstance = agentInstance || permTarget?.instance || existingPermFix(permOpts).instance || '';
+  const permRoute = agentIsRoot ? 'grants' : instanceGrantRoute(agent, permInstance);
+  const permFix = agentIsRoot || permBlock ? null : existingPermRefusal(permOpts, permRoute);
+  const agentUrl = useAgentUrl(open && permRoute !== 'grants');
+  const helperCmd = helperBootstrapCommand(agentOrchestratorUrl(agentUrl, window.location.origin), kind, permTarget?.instance);
   const testNeedsPath = commandNeedsPath(testCmd);
   const reloadNeedsPath = commandNeedsPath(reloadCmd);
 
@@ -387,7 +393,9 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
               permBlock={agentIsRoot ? '' : permBlock}
               permUnsafe={!agentIsRoot && !permBlock}
               permGroup={permTarget?.group ?? ''}
-              permMismatch={!agentIsRoot && !permTarget && (!configDir.trim() || permConfigDirAllowed(kind, configDir))}
+              permInstance={permTarget?.instance ?? ''}
+              permRoute={permRoute}
+              helperCmd={helperCmd}
               permFix={permFix}
               applied={applied}
               onCancel={cancel}
@@ -429,12 +437,17 @@ const NOOP = () => {};
 // panel when there is one, otherwise the help page.
 const PERMS_HELP_PAGE = 'existing-proxy-permissions';
 
-function PermsGuideLink({ children }: { children: React.ReactNode }) {
+// The section of that page on a named agent built by hand, and the step that
+// sets up the root helper of an instance from `setup --instance`.
+const INSTANCE_BY_HAND_HELP = `${PERMS_HELP_PAGE}#named-agent-instances`;
+const INSTANCE_HELPER_HELP = 'agent-instances#3-set-up-its-root-helper';
+
+function PermsGuideLink({ page = PERMS_HELP_PAGE, children }: { page?: string; children: React.ReactNode }) {
   const help = useContext(HelpContext);
   const cls = 'font-medium text-accent hover:underline';
   return help
-    ? <button type="button" onClick={() => help.openHelp(PERMS_HELP_PAGE)} className={cls}>{children}</button>
-    : <Link to={`/help/${PERMS_HELP_PAGE}`} className={cls}>{children}</Link>;
+    ? <button type="button" onClick={() => help.openHelp(page)} className={cls}>{children}</button>
+    : <Link to={`/help/${page}`} className={cls}>{children}</Link>;
 }
 
 // ResultPanel renders the §19 prepare result: the one-time code, the two apply
@@ -448,7 +461,9 @@ function ResultPanel({
   permBlock,
   permUnsafe,
   permGroup,
-  permMismatch,
+  permInstance,
+  permRoute,
+  helperCmd,
   permFix,
   applied,
   onCancel,
@@ -460,8 +475,11 @@ function ResultPanel({
   permBlock: string;
   permUnsafe: boolean;
   permGroup: string;
-  permMismatch: boolean;
-  permFix?: ExistingPermFix;
+  permInstance: string;
+  permRoute: InstanceGrantRoute;
+  helperCmd: string;
+  // Why there is no block; null when only the directory is outside the roots.
+  permFix: ExistingPermFix | null;
   applied: boolean;
   onCancel: () => void;
 }) {
@@ -491,13 +509,39 @@ function ResultPanel({
       </div>
 
       {permBlock ? (
-        <CommandBlock text={permBlock} label={t('existing.permsTitle')} explanation={t('existing.permsExplain', { group: permGroup })} />
-      ) : permMismatch && permFix?.unreported ? (
+        <div className="space-y-3">
+          {permRoute !== 'grants' && (
+            <>
+              <Callout tone="info">
+                {t(permRoute === 'helper' ? 'existing.permsHelperOnly' : 'existing.permsHelperOrGrants', { instance: permInstance })}{' '}
+                <PermsGuideLink page={INSTANCE_HELPER_HELP}>{t('existing.permsInstanceGuide')}</PermsGuideLink>
+              </Callout>
+              <CommandBlock
+                text={helperCmd}
+                label={t(permRoute === 'helper' ? 'existing.permsHelperCmd' : 'existing.permsHelperCmdSetup')}
+                explanation={t('existing.permsHelperExplain')}
+              />
+            </>
+          )}
+          {permRoute !== 'helper' && (
+            <CommandBlock
+              text={permBlock}
+              label={t(permRoute === 'either' ? 'existing.permsTitleByHand' : 'existing.permsTitle')}
+              explanation={t('existing.permsExplain', { group: permGroup })}
+            />
+          )}
+          {permRoute === 'either' && (
+            <p className="text-xs">
+              <PermsGuideLink page={INSTANCE_BY_HAND_HELP}>{t('existing.permsManualGuide')}</PermsGuideLink>
+            </p>
+          )}
+        </div>
+      ) : permFix?.unreported ? (
         <Callout tone="warning">
           {t('existing.permsInstanceUnreported')}{' '}
           <PermsGuideLink>{t('existing.permsManualGuide')}</PermsGuideLink>
         </Callout>
-      ) : permMismatch && permFix && permFix.configDirs.length > 0 ? (
+      ) : permFix && permFix.configDirs.length > 0 ? (
         <Callout tone="warning">
           {t('existing.permsInstanceDir', { instance: permFix.instance })}{' '}
           {permFix.configDirs.map((d, i) => (
@@ -507,10 +551,10 @@ function ResultPanel({
             </span>
           ))}
         </Callout>
-      ) : permMismatch ? (
+      ) : permFix ? (
         <Callout tone="warning">
           {t('existing.permsInstanceMismatch')}{' '}
-          <code className="font-mono">{`sudo nurproxy-agent setup --instance ${permFix?.instance ?? '<name>'}`}</code>
+          <code className="font-mono">{`sudo nurproxy-agent setup --instance ${permFix.instance ?? '<name>'}`}</code>
         </Callout>
       ) : permUnsafe ? (
         <Callout tone="warning">{t('existing.permsUnsafeDir')}</Callout>

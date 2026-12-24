@@ -253,6 +253,8 @@ export interface Agent {
    * absent `instance` says nothing.
    */
   instance_reported?: boolean;
+  /** The directory the agent's proxy loads pushed certificates from; absent for older agents. */
+  cert_dir?: string;
   last_error?: string;
   dns_error?: string;
   proxy_detection?: ProxyDetection;

@@ -281,7 +281,7 @@ func (r *Reconciler) TakeoverDomainDNS(ctx context.Context, domID int64, expectD
 		}
 	case plan.Action == models.DNSTakeoverAdopt:
 		adopt := matchingRecord(t.existing, "CNAME", plan.Target)
-		if dErr := r.db.SetDomainDNSRecordIfNamed(dom.ID, dom.Subdomain, dom.ZoneID, adopt.ID, true); dErr != nil {
+		if dErr := r.db.SetDomainDNSRecordIfNamed(dom.ID, dom.Subdomain, dom.ZoneID, adopt.ID, true, adopt.Content); dErr != nil {
 			if errors.Is(dErr, db.ErrDomainRenamed) {
 				return nil, fmt.Errorf("domain %d was renamed or deleted during the takeover; nothing was changed at %s", dom.ID, plan.FQDN)
 			}
@@ -311,7 +311,7 @@ func (r *Reconciler) TakeoverDomainDNS(ctx context.Context, domID int64, expectD
 				FQDN: plan.FQDN, Target: plan.Target, Deleted: t.existing, Err: cErr,
 			})
 		}
-		if dErr := r.db.SetDomainDNSRecordIfNamed(dom.ID, dom.Subdomain, dom.ZoneID, recordID, true); dErr != nil {
+		if dErr := r.db.SetDomainDNSRecordIfNamed(dom.ID, dom.Subdomain, dom.ZoneID, recordID, true, plan.Target); dErr != nil {
 			if errors.Is(dErr, db.ErrDomainRenamed) {
 				return nil, r.takeoverLostName(ctx, dom, t, recordID)
 			}
