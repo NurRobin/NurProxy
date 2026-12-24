@@ -21,18 +21,108 @@ type apexAddress struct {
 	ip         string
 }
 
+// reportedAddress returns the address of recordType's family the agent last
+// reported, "" when it has none.
+func reportedAddress(a *models.Agent, recordType string) string {
+	if recordType == "AAAA" {
+		return a.PublicIP6
+	}
+	return a.PublicIP
+}
+
 // apexAddresses returns the records an apex domain pointing at agent should
-// have: one per family the agent's anchor publishes, with the address the
-// agent reported. Empty when the agent has no known address.
-func apexAddresses(a *models.Agent) []apexAddress {
+// have, one per family the agent's anchor publishes: the reported address in
+// DDNS mode, otherwise the one of its anchor (staticApexAddress), as a CNAME
+// to the agent would resolve. stored are the domain's apex records. Empty when
+// no address is known; an error means that the anchor could not be read and
+// nothing may be written.
+func (r *Reconciler) apexAddresses(ctx context.Context, a *models.Agent, stored []models.DomainApexRecord) ([]apexAddress, error) {
 	var out []apexAddress
-	if a.PublicIP != "" && a.AnchorFamilies.Publishes("A") {
-		out = append(out, apexAddress{"A", a.PublicIP})
+	for _, recordType := range []string{"A", "AAAA"} {
+		if !a.AnchorFamilies.Publishes(recordType) {
+			continue
+		}
+		ip := reportedAddress(a, recordType)
+		if a.DNSMode != models.DNSModeDDNS {
+			var err error
+			if ip, err = r.staticApexAddress(ctx, a, recordType, stored); err != nil {
+				return nil, err
+			}
+		}
+		if ip != "" {
+			out = append(out, apexAddress{recordType, ip})
+		}
 	}
-	if a.PublicIP6 != "" && a.AnchorFamilies.Publishes("AAAA") {
-		out = append(out, apexAddress{"AAAA", a.PublicIP6})
+	return out, nil
+}
+
+// staticApexAddress returns the address of an agent outside DDNS mode for one
+// family: what its anchor holds at the provider, so a change the operator made
+// there counts and one the agent merely reports does not, whichever agent the
+// domain pointed at before. When the anchor cannot be read, the address the
+// domain's record already holds for this agent stays, then the one stored with
+// the anchor; with neither it is an error, not a reason to trust the report.
+// Without an anchor the domain's record keeps its address for this agent, and
+// only a record that was not this agent's gets the reported one.
+func (r *Reconciler) staticApexAddress(ctx context.Context, a *models.Agent, recordType string, stored []models.DomainApexRecord) (string, error) {
+	row := ""
+	for i := range stored {
+		if stored[i].Type == recordType && stored[i].AgentID == a.ID {
+			row = stored[i].Content
+		}
 	}
-	return out
+	reported := reportedAddress(a, recordType)
+	if mine := anchorOf(a, recordType); mine.id != "" {
+		recs, err := r.anchorRecords(ctx, a, mine.zoneID)
+		if err != nil {
+			if row != "" {
+				return row, nil
+			}
+			if mine.content != "" {
+				return mine.content, nil
+			}
+			return "", fmt.Errorf("cannot read the %s record of agent %s at %s, whose address is not known: %w", recordType, a.Name, a.FQDN, err)
+		}
+		if own := ownRecord(recs, ownRef{mine.id, a.FQDN, recordType, mine.content}); own != nil {
+			return own.Content, nil
+		}
+		// With record sets the operator's change gives the record another id.
+		recs = slices.DeleteFunc(recs, func(rec provider.Record) bool { return !strings.EqualFold(rec.Type, recordType) })
+		if len(recs) == 1 {
+			return recs[0].Content, nil
+		}
+		if mine.content != "" {
+			return mine.content, nil
+		}
+		if row == "" {
+			log.Printf("reconciler: the %s anchor record %s of agent %s is not at %s and its address is not known; using the reported address %s", recordType, mine.id, a.ID, a.FQDN, reported)
+		}
+	}
+	if row != "" && reported != "" {
+		return row, nil
+	}
+	return reported, nil
+}
+
+// anchorRecords returns the provider's records at the agent's name, read from
+// zoneID, or from the agent's zone that covers the name when zoneID is "".
+func (r *Reconciler) anchorRecords(ctx context.Context, a *models.Agent, zoneID string) ([]provider.Record, error) {
+	if zoneID == "" {
+		zones, err := r.db.ListAgentZones(a.ID)
+		if err != nil {
+			return nil, err
+		}
+		zone := matchZoneForFQDN(a.FQDN, zones)
+		if zone == nil {
+			return nil, errors.New("none of the agent's DNS zones covers the name")
+		}
+		zoneID = zone.ID
+	}
+	zone, prov, p, ok := r.resolveDNS(zoneID)
+	if !ok {
+		return nil, fmt.Errorf("DNS zone %s or its provider is not available", zoneID)
+	}
+	return lookupRecordsByName(ctx, p, mergeZoneIDIntoConfig(prov.Config, zone.ExternalID), a.FQDN)
 }
 
 // apexAddressList renders the addresses for messages and the takeover plan.
@@ -63,20 +153,24 @@ func noApexAddressMessage(fqdn string, a *models.Agent) string {
 
 // reconcileApexAddresses converges the A/AAAA records of an apex domain on a
 // provider without CNAME flattening (REQ-778): one record per family the
-// target agent publishes, with the agent's current address. A family the
+// target agent publishes, with the agent's address (apexAddresses). A family the
 // agent no longer publishes loses its record (deleted at the provider only
 // when NurProxy created it). Like the CNAME, a foreign record is never
 // replaced: a different address of the same family, or a CNAME, is a
 // conflict that only a takeover resolves. Callers hold the domain's DNS lock.
 func (r *Reconciler) reconcileApexAddresses(ctx context.Context, dom *models.Domain, fqdn string, target *dnsTarget, p provider.Provider, cfg json.RawMessage) {
 	agent := target.agent
-	want := apexAddresses(agent)
 	stored, err := r.db.ListDomainApexRecords(dom.ID)
 	if err != nil {
 		r.failDomainDNS(dom, fmt.Sprintf("DNS records for %s not checked: cannot read the stored apex records, retrying next cycle: %v", fqdn, err), "")
 		return
 	}
 	if !r.apexClear(dom, fqdn, apexRecordIDs(stored, nil)) {
+		return
+	}
+	want, err := r.apexAddresses(ctx, agent, stored)
+	if err != nil {
+		r.apexReadFailed(dom, fmt.Sprintf("DNS records for %s not checked, retrying next cycle: %v", fqdn, err))
 		return
 	}
 	if len(want) == 0 {
@@ -99,12 +193,7 @@ func (r *Reconciler) reconcileApexAddresses(ctx context.Context, dom *models.Dom
 	}
 	existing, err := lookupRecordsByName(ctx, p, cfg, fqdn)
 	if err != nil {
-		msg := fmt.Sprintf("cannot read the DNS records at %s, retrying next cycle: %v", fqdn, err)
-		if n := r.noteDNSReadFailure(dom.ID); n < dnsReadFailureLimit {
-			log.Printf("reconciler: domain %d: %s (attempt %d of %d before it is reported)", dom.ID, msg, n, dnsReadFailureLimit)
-			return
-		}
-		r.failDomainDNS(dom, msg, "")
+		r.apexReadFailed(dom, fmt.Sprintf("cannot read the DNS records at %s, retrying next cycle: %v", fqdn, err))
 		return
 	}
 	r.dnsReadFailures.Delete(dom.ID)
@@ -143,6 +232,16 @@ func (r *Reconciler) reconcileApexAddresses(ctx context.Context, dom *models.Dom
 	}
 }
 
+// apexReadFailed reports msg, a failed read at a provider, as the domain's DNS
+// error once it happened dnsReadFailureLimit times in a row.
+func (r *Reconciler) apexReadFailed(dom *models.Domain, msg string) {
+	if n := r.noteDNSReadFailure(dom.ID); n < dnsReadFailureLimit {
+		log.Printf("reconciler: domain %d: %s (attempt %d of %d before it is reported)", dom.ID, msg, n, dnsReadFailureLimit)
+		return
+	}
+	r.failDomainDNS(dom, msg, "")
+}
+
 // apexReleaseReason decides whether the domain's stored record of a family
 // agent has no wanted address for may be released, and says why. It may when
 // the operator took the family out of the agent's anchor, when the agent is
@@ -150,7 +249,7 @@ func (r *Reconciler) reconcileApexAddresses(ctx context.Context, dom *models.Dom
 // record holds another agent's address. A static agent that merely stopped
 // reporting an address of the family keeps the record and its stored
 // address, like its static anchor: releasing it would let the agent leave
-// the address out once and then report any new one, which updateApexAddress
+// the address out once and then report any new one, which staticApexAddress
 // otherwise holds back.
 func apexReleaseReason(agent *models.Agent, rec *models.DomainApexRecord) (string, bool) {
 	switch {
@@ -224,12 +323,7 @@ func (r *Reconciler) ensureApexAddress(ctx context.Context, dom *models.Domain, 
 			return r.updateApexAddress(ctx, dom, fqdn, agent, w, ttl, mine, rec, p, cfg)
 		}
 		// The stored record is gone. Resolve by name below; a record someone
-		// else put there is adopted at most. A static agent's record is looked
-		// for, or created again, with the address it holds, not a newly
-		// reported one (updateApexAddress).
-		if ip, held := heldApexAddress(agent, w, mine); held {
-			w.ip = ip
-		}
+		// else put there is adopted at most.
 		log.Printf("reconciler: %s record %s of domain %d not found at %s, resolving by name", w.recordType, mine.RecordID, dom.ID, fqdn)
 	}
 
@@ -319,21 +413,20 @@ func (r *Reconciler) storeApexAddress(dom *models.Domain, fqdn string, w apexAdd
 	return true
 }
 
-// updateApexAddress moves the domain's record to agent's current address w
-// and TTL. Like the agent's own anchor, a record written for an agent outside
-// DDNS mode keeps the address stored with it when that agent reports a new
-// one: only DDNS follows an address, while a move to another agent
-// (failover, another server) always takes the record along. A record that no
-// longer holds the address it should have was changed at the provider and is
-// set back. The record's id is read again after an address change, since
-// providers that keep record sets derive it from the value.
+// updateApexAddress moves the domain's record to w, agent's address as
+// apexAddresses worked it out, and its TTL. An agent outside DDNS mode that
+// reports another address does not move it; that is audited once per reported
+// address. A record that no longer holds the address it should have was
+// changed at the provider and is set back. The record's id is read again after
+// an address change, since providers that keep record sets derive it from the
+// value.
 func (r *Reconciler) updateApexAddress(ctx context.Context, dom *models.Domain, fqdn string, agent *models.Agent, w apexAddress, ttl int, mine *models.DomainApexRecord, rec *provider.Record, p provider.Provider, cfg json.RawMessage) bool {
 	key := apexKey{dom.ID, w.recordType}
 	ref := fmt.Sprintf("%d", dom.ID)
-	target, held := heldApexAddress(agent, w, mine)
-	if held {
-		if prev, seen := r.apexHeld.Swap(key, w.ip); !seen || prev.(string) != w.ip {
-			r.auditDNS("domain", ref, "dns_address_held", fmt.Sprintf("agent %s reports %s, %s %s keeps %s: only an agent in DDNS mode moves the record to a new address", agent.Name, w.ip, w.recordType, fqdn, target))
+	target, reported := w.ip, reportedAddress(agent, w.recordType)
+	if reported != "" && !sameRecordContent(reported, target) {
+		if prev, seen := r.apexHeld.Swap(key, reported); !seen || prev.(string) != reported {
+			r.auditDNS("domain", ref, "dns_address_held", fmt.Sprintf("agent %s reports %s, %s %s keeps %s: only an agent in DDNS mode moves the record to a new address", agent.Name, reported, w.recordType, fqdn, target))
 		}
 	} else {
 		r.apexHeld.Delete(key)
@@ -376,17 +469,6 @@ func (r *Reconciler) updateApexAddress(ctx context.Context, dom *models.Domain, 
 		return r.storeApexAddress(dom, fqdn, apexAddress{w.recordType, target}, id, mine.Managed, false, agent.ID)
 	}
 	return true
-}
-
-// heldApexAddress returns the address the family's record should hold for
-// agent: the one stored with it when the record was written for this agent
-// and the agent is not in DDNS mode (held true, when it differs from the
-// reported w.ip), otherwise w.ip.
-func heldApexAddress(agent *models.Agent, w apexAddress, mine *models.DomainApexRecord) (string, bool) {
-	if mine != nil && agent.DNSMode != models.DNSModeDDNS && mine.AgentID == agent.ID && mine.Content != "" && !sameRecordContent(mine.Content, w.ip) {
-		return mine.Content, true
-	}
-	return w.ip, false
 }
 
 // apexKey names one family's record of one domain.
