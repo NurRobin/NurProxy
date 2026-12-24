@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
@@ -107,13 +108,6 @@ func ConfigFromDomain(d models.Domain, fqdn, upstreamAddr string, routeAddrs map
 			PasswordHash: d.ProxyConfig.BasicAuth.Password,
 		}
 	}
-	// An explicitly proxied record sends every request through a Cloudflare
-	// edge, so the visitor is in CF-Connecting-IP. "Not set" may be either
-	// and keeps the TCP peer. The reconciler drops ClientIP again for an
-	// agent without the client_ip_header capability.
-	if d.Proxied != nil && *d.Proxied && d.ProxyConfig.RawConfig.IsZero() {
-		route.ClientIP = &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceCloudflare}
-	}
 	if !d.ProxyConfig.RawConfig.IsZero() {
 		backend := d.ProxyConfig.RawConfig.Backend
 		if backend == "" {
@@ -121,7 +115,40 @@ func ConfigFromDomain(d models.Domain, fqdn, upstreamAddr string, routeAddrs map
 		}
 		route.Raw = proxymodel.RawConfig{Backend: backend, Content: d.ProxyConfig.RawConfig.Content}
 	}
+	if !route.IsRaw() || route.Raw.Backend == backendCaddy {
+		route.ClientIP = ClientIPForDomain(d)
+	}
 	return route
+}
+
+// ManualRoute is the intent for a domain whose stored config the operator
+// edited: content is applied as it is. A raw Caddy route cannot carry its
+// certificate or the trusted proxies its client_ip matchers rely on, because
+// Caddy keeps both on the server, so the intent still names the domain's TLS
+// policy and client address source. The config files of the other backends
+// hold everything themselves.
+func ManualRoute(d models.Domain, fqdn, backend, content string) proxymodel.Route {
+	route := proxymodel.Route{
+		Host: fqdn,
+		Raw:  proxymodel.RawConfig{Backend: backend, Content: content},
+	}
+	if backend == backendCaddy {
+		route.TLS.Policy = tlsPolicyFromDomain(d)
+		route.ClientIP = ClientIPForDomain(d)
+	}
+	return route
+}
+
+// ClientIPForDomain is where the visitor's address of a domain comes from, or
+// nil for the TCP peer. An explicitly proxied record sends every request
+// through a Cloudflare edge, so the visitor is in CF-Connecting-IP. "Not set"
+// may be either and keeps the TCP peer. The reconciler drops ClientIP again
+// for an agent without the client_ip_header capability.
+func ClientIPForDomain(d models.Domain) *proxymodel.ClientIP {
+	if d.Proxied == nil || !*d.Proxied {
+		return nil
+	}
+	return &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceCloudflare}
 }
 
 // TLSPolicyForDomain resolves a domain's public-listener TLS provisioning policy
@@ -178,6 +205,35 @@ func slugify(fqdn string) string {
 	return s
 }
 
+// routeID is the admin-API @id of a host's route. Caddy refuses a second route
+// with the same @id, so a host whose slug another host can share gets a hash
+// behind a double dash, which no slug contains. legacy keeps the bare slug.
+func routeID(host string, legacy bool) string {
+	id := "domain-" + slugify(host)
+	if suffix := proxymodel.HostNameSuffix(host); suffix != "" && !legacy {
+		id += "--" + suffix
+	}
+	return id
+}
+
+// IsWildcardHost reports whether host is a catch-all such as "*.example.com".
+// Caddy serves a request with the first route that matches, unlike nginx, so
+// catch-all routes must come after the routes of single hosts.
+func IsWildcardHost(host string) bool {
+	return strings.HasPrefix(host, "*")
+}
+
+// rateLimitZone returns the events and window of caddy-ratelimit for a rate
+// per second. The module counts whole events, so a rate below 1 is one event
+// in a longer window, at most a day.
+func rateLimitZone(perSecond float64) (events int, window string) {
+	if perSecond >= 1 {
+		return int(perSecond), "1s"
+	}
+	seconds := min(1/perSecond, (24 * time.Hour).Seconds())
+	return 1, time.Duration(seconds * float64(time.Second)).String()
+}
+
 // pathRewrites returns the rewrite handlers for the route's own path rules,
 // which apply to the default upstream only.
 func pathRewrites(route proxymodel.Route) []interface{} {
@@ -219,15 +275,26 @@ func reverseProxy(route proxymodel.Route, upstream proxymodel.Upstream, scheme p
 		},
 	}
 
-	// Default forwarding headers.
-	requestHeaders := map[string][]string{
-		"X-Forwarded-Proto": {"{http.request.scheme}"},
-		"X-Real-IP":         {clientAddrPlaceholder(route)},
-	}
-
-	// Merge custom request headers.
+	requestHeaders := make(map[string][]string, len(route.RequestHeaders)+3)
 	for k, v := range route.RequestHeaders {
 		requestHeaders[k] = []string{v}
+	}
+	// Default forwarding headers. The operator's value wins whatever the case
+	// of its name: Caddy applies two spellings of one header in random order.
+	setDefault := func(name, value string) {
+		for k := range route.RequestHeaders {
+			if strings.EqualFold(k, name) {
+				return
+			}
+		}
+		requestHeaders[name] = []string{value}
+	}
+	setDefault("X-Forwarded-Proto", "{http.request.scheme}")
+	setDefault("X-Real-IP", clientAddrPlaceholder(route))
+	// Since 2.11 Caddy sends an HTTPS upstream its own address as Host. Older
+	// versions, nginx and Apache pass the visitor's Host on.
+	if scheme == proxymodel.SchemeHTTPS {
+		setDefault("Host", "{http.request.hostport}")
 	}
 
 	rp.Headers = &HeaderOps{
@@ -308,6 +375,10 @@ type RouteOptions struct {
 	// Maintenance. A route in maintenance without a path still answers
 	// proxymodel.MaintenanceStatus, with an empty body.
 	MaintenancePagePath string
+	// LegacyRouteID keeps the @id every host had before colliding hosts got
+	// their own (routeID). An agent from before then finds the route it
+	// replaces or deletes over its local API by that ID.
+	LegacyRouteID bool
 }
 
 // GenerateRoute produces a Caddy JSON route configuration from a backend-neutral
@@ -384,24 +455,27 @@ func GenerateRouteWith(route proxymodel.Route, opts RouteOptions) (json.RawMessa
 
 	// Rate limiting (requires the caddy-ratelimit module).
 	if route.RateLimit.RequestsPerSecond > 0 {
+		events, window := rateLimitZone(route.RateLimit.RequestsPerSecond)
 		innerHandlers = append(innerHandlers, map[string]interface{}{
 			"handler": "rate_limit",
 			"rate_limits": map[string]interface{}{
-				"default": map[string]interface{}{
+				// Zones of one name share their counters across all routes.
+				strings.ToLower(route.Host): map[string]interface{}{
 					"key":        clientAddrPlaceholder(route),
-					"window":     "1s",
-					"max_events": int(route.RateLimit.RequestsPerSecond),
+					"window":     window,
+					"max_events": events,
 				},
 			},
 		})
 	}
 
 	// Body size limit handler (before reverse_proxy).
-	if route.MaxBodySize != "" && route.MaxBodySize != "unlimited" {
-		innerHandlers = append(innerHandlers, Handler{
-			Handler: "request_body",
-			MaxSize: route.MaxBodySize,
-		})
+	maxBody, err := bodyLimit(route.MaxBodySize)
+	if err != nil {
+		return nil, err
+	}
+	if maxBody > 0 {
+		innerHandlers = append(innerHandlers, Handler{Handler: "request_body", MaxSize: maxBody})
 	}
 
 	rp := reverseProxy(route, route.Upstream, route.EffectiveScheme(), route.WebSocket)
@@ -508,7 +582,7 @@ func GenerateRouteWith(route proxymodel.Route, opts RouteOptions) (json.RawMessa
 	topHandlers = append(topHandlers, subroute)
 
 	caddyRoute := CaddyRoute{
-		ID:       "domain-" + slugify(route.Host),
+		ID:       routeID(route.Host, opts.LegacyRouteID),
 		Match:    []Match{{Host: []string{route.Host}}},
 		Handle:   topHandlers,
 		Terminal: true,
@@ -526,9 +600,12 @@ func GenerateRouteWith(route proxymodel.Route, opts RouteOptions) (json.RawMessa
 // page is served by file_server from its file: a static_response body would
 // expand placeholders such as {env.*} or {file.*} in the HTML.
 //
-// Only errors reverse_proxy returns reach these routes (upstream unreachable,
-// no upstream available, timeout). An error status the upstream itself sends
-// is a normal response and passes through unchanged.
+// Every error a handler of the route returns reaches these routes: an
+// unreachable upstream, but also a missing password (401), a request body over
+// the limit (413) or a rate limit (429). Errors without a matching route would
+// end as an empty 200, so the last route answers them with their own status.
+// An error status the upstream itself sends is a normal response and passes
+// through unchanged.
 func errorPageRoutes(route proxymodel.Route, pagePath string) (*ErrorRoutes, error) {
 	if route.ErrorPage == nil || pagePath == "" {
 		return nil, nil
@@ -550,13 +627,14 @@ func errorPageRoutes(route proxymodel.Route, pagePath string) (*ErrorRoutes, err
 		}
 	}
 	headers["Cache-Control"] = []string{"no-store"}
-	return &ErrorRoutes{Routes: []Route{{
+	page := Route{
 		Match: []map[string]interface{}{{
 			"expression": "{http.error.status_code} in [" + strings.Join(statuses, ", ") + "]",
 		}},
 		Handle: []interface{}{
 			map[string]interface{}{
 				"handler":  "headers",
+				"request":  map[string]interface{}{"delete": partialRequestHeaders},
 				"response": map[string]interface{}{"set": headers},
 			},
 			map[string]interface{}{
@@ -569,13 +647,18 @@ func errorPageRoutes(route proxymodel.Route, pagePath string) (*ErrorRoutes, err
 				"status_code": "{http.error.status_code}",
 			},
 		},
-	}}}, nil
+		Terminal: true,
+	}
+	other := Route{Handle: []interface{}{
+		StaticResponse{Handler: "static_response", StatusCode: "{http.error.status_code}"},
+	}}
+	return &ErrorRoutes{Routes: []Route{page, other}}, nil
 }
 
-// maintenanceRequestHeaders are the request headers that would let
-// file_server answer the maintenance page with 304, 412 or a partial body
-// instead of the whole page.
-var maintenanceRequestHeaders = []string{"If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since", "If-Range", "Range"}
+// partialRequestHeaders are the request headers that would let file_server
+// answer the error or maintenance page with an empty or partial body instead
+// of the whole page.
+var partialRequestHeaders = []string{"If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since", "If-Range", "Range"}
 
 // maintenanceRoute renders the terminal route that answers every client
 // outside the route's maintenance allow list with proxymodel.MaintenanceStatus
@@ -612,7 +695,7 @@ func maintenanceRoute(route proxymodel.Route, pagePath string) (*Route, error) {
 		handle = []interface{}{
 			map[string]interface{}{
 				"handler":  "headers",
-				"request":  map[string]interface{}{"delete": maintenanceRequestHeaders},
+				"request":  map[string]interface{}{"delete": partialRequestHeaders},
 				"response": map[string]interface{}{"set": headers},
 			},
 			// file_server answers only GET and HEAD; any other method would

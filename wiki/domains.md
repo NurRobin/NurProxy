@@ -61,11 +61,13 @@ body size and the log options are in **Advanced**, above the raw config.
   support keeps the connection's address, as before.
 - **Max body size** — the largest request the proxy accepts: a number with an
   optional unit, e.g. `10m`, `1g`; `0` means unlimited. Raise it for large
-  uploads; leave blank for the default.
+  uploads; leave blank for the default. A larger request gets `413`. On the
+  built-in Caddy and on nginx `10m` is 10 × 1024 × 1024 bytes.
 
 The **Headers** tab has two parts: **Request** headers are added to every
 request sent to your server, **Response** headers (with **HSTS**) to every
-answer sent to visitors.
+answer sent to visitors. Your server gets the visitor's `Host`, over HTTP and
+HTTPS alike; on the built-in Caddy a `Host` request header replaces it.
 
 ## Access
 
@@ -84,7 +86,9 @@ browser never sees it. Domains with a password or an *Allow only* list show a
   `10.0.0.5`, `fd00::/8`); when the list is not empty, everyone else gets `403`.
   *Block*: these addresses get `403`, even when they are also allowed.
 - **Limits** — *Rate limit*: requests per second per visitor IP (built-in Caddy
-  needs the `rate_limit` module; without it the field is greyed out).
+  needs the `rate_limit` module; without it the field is greyed out). Every
+  domain counts for itself. The API also takes values below 1: `0.5` allows one
+  request every two seconds.
   *Read / Write / Idle timeout*: seconds the proxy waits for the backend; empty
   keeps the proxy default.
 
@@ -234,6 +238,9 @@ the same as with a per-host certificate.
 - A catch-all domain (subdomain `*`) has the name `*.<zone>` itself, so it uses
   the same certificate. The certificate stays as long as either the catch-all
   or a wildcard domain of the zone exists.
+- A catch-all only serves names without a domain of their own. `app.example.com`
+  keeps its own route and settings next to `*.example.com`, whichever was
+  created first.
 
 API: the field is `proxy_config.tls_wildcard` (boolean). `POST /api/v1/domains`
 and `PUT /api/v1/domains/{id}` also accept a top-level `tls_wildcard` as a
@@ -260,6 +267,13 @@ manual version of the domain's `dom-<id>` config, the one the Config page
 lists. A domain whose agent has not applied it yet has no such entry; the
 config is then kept on the domain until the first apply.
 `POST /api/v1/domains/{id}/config/reset` returns to the generated config.
+
+A Caddy route does not contain the certificate or the trusted proxies; Caddy
+keeps both outside the routes. A manual route therefore still uses the domain's
+TLS setting and certificate, and on a *Proxied* domain or a tunnel edge its
+`client_ip` matchers see the visitor's address. `max_size` of a `request_body`
+handler is a number of bytes, such as `10485760`; a text like `"10MB"` is
+refused.
 
 ## Advanced: raw nginx config
 

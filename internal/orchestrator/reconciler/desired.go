@@ -127,10 +127,7 @@ func buildDesired(agent *models.Agent, snap *db.AgentPushSnapshot, now time.Time
 			// The operator's accepted hand-edit is authoritative: push the stored
 			// content verbatim as a raw intent so the agent re-applies exactly
 			// those bytes instead of re-rendering from the domain (§6/§11).
-			intent = proxymodel.Route{
-				Host: fqdn,
-				Raw:  proxymodel.RawConfig{Backend: backend, Content: storedArt.Content},
-			}
+			intent = caddygen.ManualRoute(*dom, fqdn, backend, storedArt.Content)
 		} else {
 			routeAddrs, rErr := snap.PathRouteAddrs(*dom)
 			intent = caddygen.ConfigFromDomain(*dom, fqdn, srv.Address, routeAddrs)
@@ -176,9 +173,10 @@ func buildDesired(agent *models.Agent, snap *db.AgentPushSnapshot, now time.Time
 		}
 
 		// route (Caddy JSON) feeds only the inbound same-host fallback; the stream
-		// path uses intent. A raw intent for a file backend can't render to Caddy
+		// path uses intent. It keeps the old route ID, by which an older agent
+		// finds the route it replaces. A raw intent for a file backend can't render to Caddy
 		// JSON, so fall back to the raw bytes there.
-		route, gErr := caddygen.GenerateRoute(intent)
+		route, gErr := caddygen.GenerateRouteWith(intent, caddygen.RouteOptions{LegacyRouteID: true})
 		if gErr != nil {
 			if intent.IsRaw() {
 				route = json.RawMessage(intent.Raw.Content)

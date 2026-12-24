@@ -81,7 +81,8 @@ func TestGenerateRoute_errorPageRefusesHostileInput(t *testing.T) {
 
 // TestGenerateRoute_errorPageNeverInlinesHTML pins that the page is served
 // from its file: a static_response body would expand {env.*} and {file.*}
-// placeholders in the HTML.
+// placeholders in the HTML. The only static_response answers other errors and
+// has no body.
 func TestGenerateRoute_errorPageNeverInlinesHTML(t *testing.T) {
 	r := goldenFullRoute()
 	r.ErrorPage = &proxymodel.ErrorPageRef{Digest: proxymodel.ErrorPageDigest("<p>{env.HOME}</p>")}
@@ -93,7 +94,7 @@ func TestGenerateRoute_errorPageNeverInlinesHTML(t *testing.T) {
 	if i < 0 {
 		t.Fatalf("route has no error routes:\n%s", raw)
 	}
-	for _, s := range []string{"static_response", `"body"`, `"templates"`, "env.HOME"} {
+	for _, s := range []string{"<p>", `"body"`, `"templates"`, "env.HOME"} {
 		if strings.Contains(string(raw)[i:], s) {
 			t.Errorf("error routes contain %s:\n%s", s, raw[i:])
 		}

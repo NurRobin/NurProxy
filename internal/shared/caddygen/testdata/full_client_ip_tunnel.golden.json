@@ -102,7 +102,7 @@
             {
               "handler": "rate_limit",
               "rate_limits": {
-                "default": {
+                "app.example.com": {
                   "key": "{http.vars.client_ip}",
                   "max_events": 5,
                   "window": "1s"
@@ -111,7 +111,7 @@
             },
             {
               "handler": "request_body",
-              "max_size": "50MB"
+              "max_size": 52428800
             },
             {
               "handler": "reverse_proxy",

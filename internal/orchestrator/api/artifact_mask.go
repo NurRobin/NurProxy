@@ -366,9 +366,7 @@ func checkCaddyHandler(raw any, path string) error {
 		}
 	case "request_body":
 		if v, ok := h["max_size"]; ok {
-			switch v.(type) {
-			case float64, string:
-			default:
+			if _, isNumber := v.(float64); !isNumber {
 				return typeErr(path+".max_size", "a size in bytes", v)
 			}
 		}
