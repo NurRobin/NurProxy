@@ -42,12 +42,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   package's postinstall script fails with `NurProxy refuses <path>` before it
   stops the running agent. Replace a link with a real directory or a bind
   mount before upgrading. `/var/lib/nurproxy-agent` itself is not checked.
-- **Apex domains on a static agent do not follow a new address.** This
-  concerns domains on the bare zone name at DNS providers without CNAME
-  flattening (RFC 2136, Hetzner, deSEC, PowerDNS), which now get A/AAAA
-  records (see Added). When an agent in static mode reports another address,
-  the records keep the old one and the activity log says so once
-  (`dns_address_held`). Switch the agent to DDNS if its address can change.
+- **More than one agent on a host: one config directory each.** This concerns
+  agents that manage an existing nginx or Apache. An agent without an
+  instance name is refused on a directory below `/etc/nginx/nurproxy-NAME`,
+  `/etc/apache2/nurproxy-NAME` or `/etc/httpd/nurproxy-NAME`, and so is the
+  second of two agents that share a directory of your own choice. A refused
+  agent no longer manages the proxy after the upgrade; its health status says
+  why. Before upgrading, give each agent its own `NP_PROXY_CONFIG_DIR`. An
+  agent that uses a `nurproxy-NAME` directory needs `NP_INSTANCE=NAME` and a
+  data dir of its own, or another directory.
+- **Built-in Caddy behind an outbound proxy:** Caddy no longer uses the proxy
+  variables in the agent's environment (see Changed). If Caddy on such an
+  edge obtains certificates itself and reaches the ACME server only through
+  the proxy, switch those domains to central TLS before upgrading. Otherwise
+  their certificates can no longer be issued or renewed.
 - **First-run setup always needs the setup token**, in the dashboard, for
   `POST /api/v1/auth/setup` and for `nurproxy auth setup`, also on
   `localhost`. The orchestrator prints the token in its log and writes it to
@@ -123,11 +131,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     looks for upstreams and certificates only there, not in `conf.d`, the
     main config file, certbot or acme.sh, and refuses a switch to another
     directory.
-  - Root helper: `nurproxy-agent helper-bootstrap --instance NAME` sets up a
-    separate one, bound to the instance's paths. It can apply configs,
-    reload the proxy and repair the instance's own service sandbox and
-    staging access. Package installation, firewall and proxy start or restart
-    stay with the default agent's helper.
+  - Root helper: `setup` does not set it up. After the agent is approved, run
+    `sudo nurproxy-agent helper-bootstrap --instance NAME --orchestrator <URL>
+    --proxy-kind nginx|apache`; it sets up a separate one, bound to the
+    instance's paths. It can apply configs, reload the proxy and repair the
+    instance's own service sandbox and staging access. Package installation,
+    firewall and proxy start or restart stay with the default agent's helper.
   - Packages ship the units `nurproxy-agent@.service`,
     `nurproxy-agent-helper@.socket` and `nurproxy-agent-helper@.service`. An
     upgrade restarts the instances that were running; if one fails, the
@@ -136,15 +145,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The permission commands in the dashboard and from `nurproxy-agent apply`
     use the instance's group, directory and
     `/etc/sudoers.d/nurproxy-agent-NAME`. The dashboard shows no commands
-    when it cannot tell which instance an agent is, for example an older
-    agent.
-- Two agents can no longer manage the same nginx or Apache config directory:
-  an agent locks its directory in `/run/nurproxy-agent-locks`, and a second
-  one is refused with a message in its health status. The default directories
-  always belong to the default agent and `nurproxy-NAME` directories to that
-  instance. The packages create the lock directory and the group
-  `nurproxy-locks` for it; an agent installed with `install.sh` has neither
-  and only logs a warning.
+    when the agent's user, instance and directory do not match, or when it
+    cannot tell the instance, for example an older agent that runs as a user
+    other than `nurproxy`.
+- Protection against two agents on the same nginx or Apache config directory:
+  an agent locks the directory it manages in `/run/nurproxy-agent-locks`. The
+  default directories belong to the default agent and `nurproxy-NAME`
+  directories to that instance; any other agent is refused there. For any
+  other directory the second agent is refused. The refusal is shown in the
+  health status. An agent on its own directory always starts and only shows a
+  warning when the lock is taken, so two agents without an instance name on
+  the default directory are reported, not stopped. The packages create the
+  lock directory and the group `nurproxy-locks` for it; an agent installed
+  with `install.sh` has neither and only logs a warning that it cannot detect
+  a second agent.
 - Maintenance mode per domain (domain dialog → General): visitors get 503 with
   a maintenance page instead of the backend, for every path and method. An
   optional end time switches it off again and is sent as `Retry-After`;
@@ -162,8 +176,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Apex domains (the bare zone name) on DNS providers without CNAME flattening:
   on RFC 2136, Hetzner, deSEC and PowerDNS they get A and AAAA records with
   the agent's addresses instead of a CNAME. The records follow a failover and
-  the address of an agent in DDNS mode, not that of a static agent (see
-  Upgrade notes). Records NurProxy did not write are never replaced without a
+  the address of an agent in DDNS mode. With an agent in static mode they keep
+  the old address when the agent reports another one, and the activity log
+  says so once (`dns_address_held`); switch the agent to DDNS if its address
+  can change. Records NurProxy did not write are never replaced without a
   DNS takeover. An apex domain on a tunnel edge is still refused, and an apex
   domain cannot have the same name as an agent (409). Domain responses and
   `nurproxy domain get` show the records (`apex_records`).
@@ -204,84 +220,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The stream sends `X-Accel-Buffering: no` and keepalive comments, so nginx
   and other reverse proxies pass it through unbuffered; a proxy read timeout
   must be longer than 20 s. No migration.
-- Tunnel accesses (groundwork for tunnel edges): a new tunnel
-  provider registry (`internal/tunnel`) with Cloudflare Tunnel as the first
-  type and an interface that does not assume the tunnel and the zone's DNS
-  are at the same company. A tunnel access is kept apart from the DNS
-  providers, with its own token stored AES-256-GCM encrypted and its own
-  permission check (Account · Cloudflare Tunnel · Edit and Zone · Zone ·
-  Read; a missing one is named in the answer as `code: tunnel_permission`).
-  REST: `/api/v1/tunnel-providers` (list, create, get, update, delete,
-  `/test`, `/types`); no answer carries the token, and an access that still
-  carries agent tunnels cannot be deleted (409 `tunnel_provider_in_use`) or
-  moved to another account (409 `tunnel_provider_account_in_use`); a new token
-  for the same account is fine.
-  `NP_TUNNEL_DRY_RUN` (on with `NP_DRY_RUN`) simulates every tunnel call,
-  `NP_DRY_RUN_FAIL=tunnel_account` makes every zone look like it belongs to
-  another account; `/api/v1/health` reports `tunnel_dry_run`.
-- Dashboard: manage tunnel accesses under Settings, choose tunnel mode in
-  the agent dialog and see the connector state on the agent page. If a
-  domain cannot use the tunnel, the dialog explains why and how to fix it.
-  The dashboard also warns when the agent cannot use the real visitor IP
-  for a proxied domain. See the wiki page "Cloudflare Tunnel" for setup.
-  The dry development sandbox seeds a tunnel edge by default (`TUNNEL=0`
-  disables it).
-- Tunnel edges in the orchestrator: `PUT /api/v1/agents/{id}/tunnel`
-  with `{"tunnel_provider_id": ...}` makes an adopted agent a tunnel edge
-  (`dns_mode` `tunnel`), `GET` shows the tunnel and its state, `DELETE`
-  (`?dns_mode=static|ddns`) makes it an anchored edge again. The reconciler
-  creates the tunnel at the provider, sets its ingress from the agent's
-  domains (`https://localhost:443` with the domain as TLS server name, so the
-  local proxy serves the domain's own certificate; a domain with TLS off goes
-  to `http://localhost:80`), and sends the connector token to the agent on
-  its stream (event `tunnel`, only to an agent that announces the connector,
-  e.g. `tunnel_cloudflared`; an empty one tells it to stop). The domains'
-  CNAMEs point at the tunnel target (`<id>.cfargotunnel.com`) instead of the
-  agent's anchor, written by the zone's own DNS provider and always proxied.
-  A tunnel edge has no anchor: its A/AAAA records go into the anchor cleanup
-  queue and are deleted after the rename grace period, once no domain record
-  points at them; switching back takes them back if they are still there.
-  Assigning a tunnel, creating a domain on a tunnel edge or moving one onto
-  it is refused with 409 and a reason code when the tunnel cannot route it:
-  `tunnel_zone_not_in_account` (Cloudflare only routes zones of the tunnel's
-  own account), `tunnel_zone_provider_unsupported`, `tunnel_proxied_required`
-  (domain set to DNS only), `tunnel_force_https_without_tls`,
-  `tunnel_wildcard_unsupported`, `tunnel_failover_unsupported` (no failover
-  between tunnel edges and other edges). A name more than one level below
-  the zone is allowed with the warning `tunnel_multilevel_subdomain`
-  (Cloudflare's Universal SSL does not cover it). The MCP domain tools apply
-  the same checks. Every route of a tunnel
-  edge takes the visitor address from `CF-Connecting-IP`, trusted from
-  loopback only. The agent's connector report in the heartbeat (field
-  `tunnel`) becomes the stored state; `tunnel_down` and `tunnel_recovered`
-  are written to the activity log after the state held for a minute and are
-  notified by default. Deleting an agent deletes its tunnel at the provider
-  first; if the provider refuses, the agent is kept (502
-  `tunnel_delete_failed`) because its connector token would keep working.
-  Tunnel edges are skipped by the reachability check. In the sandbox the
-  whole flow runs against the dry tunnel provider. Limits: the ingress uses
-  ports 443/80 on the agent's host, a non-default Caddy port is not known to
-  the orchestrator; `dns_mode` can no longer be switched to or from `tunnel`
-  through `PUT /api/v1/agents/{id}` (409 `tunnel_mode_endpoint`).
-- Tunnel edges, agent side: an agent runs the tunnel connector the
-  orchestrator assigns over its stream (event `tunnel`). For Cloudflare that
-  is `cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:<port> run`; the
-  connector token reaches cloudflared only through `TUNNEL_TOKEN` in its
-  environment, never as an argument, and is masked in its log output. A
-  connector that fails or exits is started again after 5 s, doubling up to
-  2 minutes. Every 15 s the agent asks cloudflared's `/ready` how many
-  connections are up and reports `tunnel` (`state` starting, connected,
-  degraded, down or stopped, `connections`, `version`, `error`) in its
-  heartbeat. The assignment is kept encrypted in
-  `<data-dir>/state/tunnel.bin`, so the connector also comes back after a
-  restart without the orchestrator; it is deleted when the tunnel is
-  withdrawn or the agent is no longer adopted. The agent announces
-  `tunnel_cloudflared` only when it finds cloudflared (`-cloudflared-binary`,
-  `NP_CLOUDFLARED_BINARY`, `cloudflared_binary` in `agent.yaml`, or `PATH`).
-  The agent Docker image now ships cloudflared 2026.11.2; on other installs
-  it has to be installed separately. Dry-run simulates the connector,
-  `NP_DRY_RUN_TUNNEL_FAIL=<n>|down` makes its first n starts fail or keeps
-  it from ever connecting.
+- Cloudflare Tunnel edges: an agent can receive its traffic through a
+  Cloudflare Tunnel instead of a public address, so ports 80 and 443 do not
+  have to be reachable from outside. See the wiki page "Cloudflare Tunnel".
+  - Setup: add a tunnel access under Settings, then choose tunnel mode in the
+    agent dialog. The access has its own token, kept apart from the DNS
+    providers and stored encrypted, with the permissions Account · Cloudflare
+    Tunnel · Edit and Zone · Zone · Read; a missing one is named
+    (`tunnel_permission`). The agent page shows the connector state.
+  - Agent: it needs `cloudflared`, found through `PATH`,
+    `--cloudflared-binary`, `NP_CLOUDFLARED_BINARY` or `cloudflared_binary` in
+    `agent.yaml`. The agent Docker image ships cloudflared 2026.11.2; on other
+    installs it has to be installed separately. The agent starts cloudflared
+    itself, restarts it after a failure (after 5 s, doubling up to 2 minutes)
+    and also brings it back after a restart without the orchestrator. The
+    connector token is stored encrypted, passed to cloudflared only in its
+    environment and masked in its log output.
+  - DNS: the domains' CNAMEs point at the tunnel (`<id>.cfargotunnel.com`) and
+    are always proxied. The agent's own A/AAAA records are deleted after the
+    rename grace period, once no domain record points at them; switching back
+    takes them back if they are still there.
+  - Traffic: the tunnel forwards to the local proxy on
+    `https://localhost:443`, which serves the domain's own certificate, or on
+    `http://localhost:80` for a domain with TLS off. A non-default Caddy port
+    is not supported. The visitor address is taken from `CF-Connecting-IP`,
+    trusted from loopback only; the dashboard warns when the agent cannot use
+    the real visitor IP for a proxied domain.
+  - Limits: a domain the tunnel cannot route is refused with 409 and a reason
+    code, and the dashboard explains the fix: `tunnel_zone_not_in_account`
+    (Cloudflare only routes zones of the tunnel's own account),
+    `tunnel_zone_provider_unsupported`, `tunnel_proxied_required` (domain set
+    to DNS only), `tunnel_force_https_without_tls`,
+    `tunnel_wildcard_unsupported` and `tunnel_failover_unsupported` (no
+    failover between tunnel edges and other edges). The MCP domain tools apply
+    the same checks. A name more than one level below the zone is allowed with
+    the warning `tunnel_multilevel_subdomain` (Cloudflare's Universal SSL does
+    not cover it). Tunnel edges are skipped by the reachability check.
+  - Events: `tunnel_down` and `tunnel_recovered` are written to the activity
+    log after the state held for a minute and are notified by default.
+  - API: `/api/v1/tunnel-providers` (list, create, get, update, delete,
+    `/test`, `/types`) never returns the token. An access that still carries
+    agent tunnels cannot be deleted (409 `tunnel_provider_in_use`) or moved to
+    another account (409 `tunnel_provider_account_in_use`); a new token for
+    the same account is fine. `PUT /api/v1/agents/{id}/tunnel` with
+    `{"tunnel_provider_id": ...}` makes an adopted agent a tunnel edge, `GET`
+    shows the tunnel and its state, `DELETE` (`?dns_mode=static|ddns`)
+    switches back; `PUT /api/v1/agents/{id}` cannot switch `dns_mode` to or
+    from `tunnel` (409 `tunnel_mode_endpoint`). Deleting an agent deletes its
+    tunnel at Cloudflare first; if that is refused, the agent is kept (502
+    `tunnel_delete_failed`), because its connector token would keep working.
+  - Dry-run: `NP_TUNNEL_DRY_RUN` (on with `NP_DRY_RUN`) simulates every tunnel
+    call, and `/api/v1/health` reports `tunnel_dry_run`.
+    `NP_DRY_RUN_FAIL=tunnel_account` and `NP_DRY_RUN_TUNNEL_FAIL=<n>|down`
+    (agent) simulate failures. The development sandbox seeds a tunnel edge
+    (`TUNNEL=0` disables it).
 - Offline start: an agent keeps the last desired state it applied cleanly
   in `<data-dir>/state/last-applied.bin` and, after a restart, serves it
   before it reaches the orchestrator. Until now the built-in Caddy only
@@ -302,8 +294,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `offline_start` (start time, seconds served alone); the orchestrator
   audits `agent_served_offline` and the agent page shows the notice for
   seven days (memory only, no migration). Agents announce `offline_start`;
-  `NP_AGENT_FEATURES_DISABLE=offline_start` turns it off. The agent's
-  startup sequence moved into named steps in `cmd/nurproxy-agent/startup.go`.
+  `NP_AGENT_FEATURES_DISABLE=offline_start` turns it off.
 - Reachability check of each edge from outside: the orchestrator tries
   every agent's reported address on 80 and 443, IPv4 and IPv6 separately,
   after adoption, after an address change, on request and every 6 hours.
@@ -526,8 +517,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other proxy variables from the agent's environment: requests to backends and
   Caddy's own ACME requests always connect directly, and the agent logs which
   variables it removed. If Caddy on an edge needs the proxy for ACME, use
-  central TLS for those domains. Public address detection and calls from the
-  orchestrator to agents also ignore the variables.
+  central TLS for those domains (see Upgrade notes). Public address detection
+  and calls from the orchestrator to agents also ignore the variables.
 - `install.sh` installs stable releases without `api.github.com`; only
   github.com and its download hosts must be reachable (`--channel nightly`
   still asks the API). A failed download names the cause (DNS, proxy,
