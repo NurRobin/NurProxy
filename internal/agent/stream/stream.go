@@ -847,7 +847,7 @@ func (c *Client) applyManagedIntentsRev(ctx context.Context, envelope helperprot
 		c.recovery.ApplySucceeded()
 		c.syncRecoveryHealth()
 	}
-	c.sendManagedAck(ctx, envelope.IntentSet, "", receipt.Envelope.Payload.ManagedArtifacts, rev)
+	c.sendManagedAckResult(ctx, envelope.IntentSet, "", receipt.Envelope.Payload.ManagedArtifacts, receipt.Envelope.Payload.SanitizedResult, rev)
 }
 
 // maxManagedRefusalBytes bounds the helper's refusal reason in an artifact
@@ -864,12 +864,31 @@ func managedApplyFailureMessage(err error) string {
 	if !errors.As(err, &refusal) {
 		return message
 	}
-	reason := strings.Map(func(r rune) rune {
+	return withRefusalReason(message, refusal.RefusalReason())
+}
+
+// managedWithheldMessage is the artifact error of a raw config the root
+// helper held back while it applied the agent's other routes. known is false
+// when the receipt had no room for the route's details.
+func managedWithheldMessage(route helperprotocol.WithheldRoute, known bool) string {
+	switch {
+	case !known:
+		return "this config was not applied"
+	case route.NoFile:
+		return withRefusalReason("this config was not applied, and the host has no config file for this domain, so it does not serve it", route.Reason)
+	default:
+		return withRefusalReason("this config was not applied, the host keeps its previous one", route.Reason)
+	}
+}
+
+// withRefusalReason appends the helper's bounded refusal reason to message.
+func withRefusalReason(message, reason string) string {
+	reason = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
-	}, strings.ToValidUTF8(refusal.RefusalReason(), ""))
+	}, strings.ToValidUTF8(reason, ""))
 	if len(reason) > maxManagedRefusalBytes {
 		reason = strings.ToValidUTF8(reason[:maxManagedRefusalBytes], "")
 	}
@@ -880,10 +899,16 @@ func managedApplyFailureMessage(err error) string {
 }
 
 func (c *Client) sendManagedAck(ctx context.Context, set proxymodel.IntentSet, applyError string, attested []helperprotocol.ManagedArtifactReceipt, rev string) {
+	c.sendManagedAckResult(ctx, set, applyError, attested, "", rev)
+}
+
+// sendManagedAckResult is sendManagedAck with the receipt's result message,
+// which names the raw routes the helper held back.
+func (c *Client) sendManagedAckResult(ctx context.Context, set proxymodel.IntentSet, applyError string, attested []helperprotocol.ManagedArtifactReceipt, result, rev string) {
 	var reports []proxymodel.ArtifactReport
 	var managed map[string]managedArtifact
 	if applyError == "" {
-		reports, managed = c.managedAckReportsFromReceipt(set, attested)
+		reports, managed = c.managedAckReportsFromReceipt(set, attested, result)
 	} else {
 		reports, managed = c.managedAckReports(ctx, set, applyError)
 	}
@@ -903,11 +928,15 @@ func (c *Client) sendManagedAck(ctx context.Context, set proxymodel.IntentSet, a
 	c.sendAckRev(ctx, reports, rev)
 }
 
-func (c *Client) managedAckReportsFromReceipt(set proxymodel.IntentSet, attested []helperprotocol.ManagedArtifactReceipt) ([]proxymodel.ArtifactReport, map[string]managedArtifact) {
+// managedAckReportsFromReceipt builds one report per intent from the helper's
+// attested artifacts. A route the helper held back is reported with its
+// refusal; the others stand.
+func (c *Client) managedAckReportsFromReceipt(set proxymodel.IntentSet, attested []helperprotocol.ManagedArtifactReceipt, result string) ([]proxymodel.ArtifactReport, map[string]managedArtifact) {
 	reports := make([]proxymodel.ArtifactReport, 0, len(set.Intents))
 	managed := make(map[string]managedArtifact, len(set.Intents))
 	byID := make(map[string]helperprotocol.ManagedArtifactReceipt, len(attested))
-	invalidSet := len(attested) != len(set.Intents)
+	withheld, anyWithheld := helperprotocol.ParseManagedWithheldRoutes(result)
+	invalidSet := len(attested) > len(set.Intents) || (!anyWithheld && len(attested) != len(set.Intents))
 	for _, artifact := range attested {
 		if artifact.Validate() != nil {
 			invalidSet = true
@@ -921,9 +950,15 @@ func (c *Client) managedAckReportsFromReceipt(set proxymodel.IntentSet, attested
 	for _, intent := range set.Intents {
 		report := proxymodel.ArtifactReport{ArtifactID: intent.ArtifactID, Host: intent.Route.Host, Backend: intent.Backend}
 		artifact, found := byID[intent.ArtifactID]
+		if !invalidSet && !found && anyWithheld && intent.Route.IsRaw() {
+			route, known := withheld[intent.ArtifactID]
+			report.Error = managedWithheldMessage(route, known)
+			reports = append(reports, report)
+			continue
+		}
 		target, targetErr := managedFileTarget(info, intent)
 		if invalidSet || !found || targetErr != nil || artifact.Backend != intent.Backend || artifact.TargetKind != string(proxy.TargetKindFile) ||
-			artifact.TargetPath != target.Path || !artifact.Enabled {
+			(artifact.TargetPath != target.Path && artifact.TargetPath != keptRawPath(info, intent)) || !artifact.Enabled {
 			report.Error = "post-apply attested artifact verification failed"
 			reports = append(reports, report)
 			continue
@@ -1027,7 +1062,8 @@ func attributeManagedFailure(reports []proxymodel.ArtifactReport, set proxymodel
 		default:
 			return
 		}
-		if strings.Contains(result, "/"+name+":") {
+		kept := keptRawPath(proxy.Info{Kind: kind}, intent)
+		if strings.Contains(result, "/"+name+":") || (kept != "" && strings.Contains(result, "/"+filepath.Base(kept)+":")) {
 			blamed[i] = true
 			culprits = append(culprits, intent.Route.Host)
 		}
@@ -1042,6 +1078,20 @@ func attributeManagedFailure(reports []proxymodel.ArtifactReport, set proxymodel
 			reports[i].Error = base + ": the proxy rejected the config of " + strings.Join(culprits, ", ") + ", so no domain on this agent was applied"
 		}
 	}
+}
+
+// keptRawPath returns the path where the root helper may have kept the raw
+// config of intent under the name its file had before the Apache wildcard
+// rename, or "" when the host has no such name.
+func keptRawPath(info proxy.Info, intent proxymodel.RouteIntent) string {
+	if info.Kind != proxy.KindApache || !intent.Route.IsRaw() {
+		return ""
+	}
+	name := apacheproxy.LegacyManagedFileName(intent.Route.Host)
+	if name == "" {
+		return ""
+	}
+	return filepath.Join(info.ConfigDir, name)
 }
 
 func managedFileTarget(info proxy.Info, intent proxymodel.RouteIntent) (proxy.Target, error) {
@@ -1467,7 +1517,8 @@ func (c *Client) apply(ctx context.Context, set proxymodel.IntentSet, rev string
 	// Prune file-backed orphans before validating the desired batch. A deleted
 	// TLS vhost can otherwise keep referencing a certificate that deletion has
 	// already scrubbed; nginx -t then fails before the post-apply prune can remove
-	// that same vhost, leaving the agent permanently wedged.
+	// that same vhost, leaving the agent permanently wedged. A wanted host's file
+	// under a previous name is not an orphan; Apply replaces it in its batch.
 	fileKeep := make([]proxy.Target, 0, len(fileArts)+len(set.Keep))
 	for _, fa := range fileArts {
 		fileKeep = append(fileKeep, fa.art.Target)

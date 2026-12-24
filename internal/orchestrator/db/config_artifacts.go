@@ -676,12 +676,18 @@ func (d *DB) ResetConfigArtifactToDomainModel(id string) error {
 // to model" hands the artifact back to the domain. The semantic-equality gate
 // still applies: rolling back to content equal to the live state writes no
 // phantom version. The artifact is applying until the agent confirms.
-func (d *DB) RollbackConfigArtifact(id string, toVersion int, actor, note string) (*models.ConfigArtifactVersion, error) {
+//
+// restore, when not nil, turns the version's content into what goes live.
+func (d *DB) RollbackConfigArtifact(id string, toVersion int, restore func(content string) string, actor, note string) (*models.ConfigArtifactVersion, error) {
 	target, err := d.GetConfigArtifactVersion(id, toVersion)
 	if err != nil {
 		return nil, err
 	}
-	ver, _, err := d.StageConfigArtifactVersion(id, target.Content, models.ArtifactSourceManual, actor, note)
+	content := target.Content
+	if restore != nil {
+		content = restore(content)
+	}
+	ver, _, err := d.StageConfigArtifactVersion(id, content, models.ArtifactSourceManual, actor, note)
 	return ver, err
 }
 

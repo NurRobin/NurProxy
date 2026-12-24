@@ -80,6 +80,35 @@ type managedCompilation struct {
 	// LeftoverVhosts names NurProxy-named vhost files this apply neither
 	// writes nor deletes (see leftoverManagedVhosts).
 	LeftoverVhosts []string `json:"leftover_vhosts,omitempty"`
+	// Withheld are the raw routes the local policy refused. Their files stay
+	// as they are, so one refused raw config never stops the other routes.
+	Withheld []helperprotocol.WithheldRoute `json:"withheld,omitempty"`
+	// withheldFiles are the vhost paths of the Withheld routes, under every
+	// name the host's file can have.
+	withheldFiles map[string]struct{}
+}
+
+// withhold leaves routeIntent out of the compilation because of err, a local
+// policy refusal of its raw config, and reports whether it did.
+func (c *managedCompilation) withhold(routeIntent proxymodel.RouteIntent, paths []string, err error) bool {
+	reason := localPolicyRefusalReason(err)
+	if reason == "" || !routeIntent.Route.IsRaw() {
+		return false
+	}
+	noFile := true
+	for _, path := range paths {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			noFile = false
+		}
+	}
+	c.Withheld = append(c.Withheld, helperprotocol.WithheldRoute{ArtifactID: routeIntent.ArtifactID, Reason: reason, NoFile: noFile})
+	if c.withheldFiles == nil {
+		c.withheldFiles = make(map[string]struct{})
+	}
+	for _, path := range paths {
+		c.withheldFiles[path] = struct{}{}
+	}
+	return true
 }
 
 type managedFileSnapshot struct {
@@ -348,6 +377,9 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 	}
 	routeHosts := make(map[string]struct{}, len(intent.Routes))
 	usedPages := make(map[string]struct{}, len(intent.ErrorPages))
+	// otherNames are the paths a routed or deleted host's vhost may also
+	// occupy, from before the Apache wildcard rename.
+	var otherNames []string
 	for host, pair := range certificates {
 		base := certstore.SanitizeHost(host)
 		compilation.Files = append(compilation.Files,
@@ -391,15 +423,23 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 			}
 			maintenancePath, maintenanceHTML = filepath.Join(errorPageDir, proxymodel.ErrorPageFileName(m.PageDigest)), html
 		}
-		available := filepath.Join(a.layout.AvailableDir, managedFileName(a.target.Kind, route.Host))
+		vhostPaths := a.vhostPaths(route.Host)
+		available := vhostPaths[0]
 		var content string
 		preserve := false
 		if route.IsRaw() {
-			content, preserve, err = a.admitRawRoute(route, available, certPath, keyPath, authPath)
+			var keptAt string
+			content, keptAt, err = a.admitRawRoute(route, vhostPaths, certPath, keyPath, authPath)
+			if keptAt != "" {
+				available, preserve = keptAt, true
+			}
 		} else {
 			content, err = a.renderRoute(route, certPath, keyPath, authPath, pagePath, maintenancePath)
 		}
 		if err != nil {
+			if compilation.withhold(routeIntent, vhostPaths, err) {
+				continue
+			}
 			return managedCompilation{}, err
 		}
 		// The policy admits only the stock error log path for error_log; the
@@ -407,7 +447,11 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 		// master to open before it writes the directive.
 		if !preserve && a.target.Kind == "nginx" && nginxparse.HasErrorLog(content) {
 			if err := checkErrorLog(); err != nil {
-				return managedCompilation{}, refuseLocally("error log level for %s refused: %v; set the domain's error log level back to default", route.Host, err)
+				refusal := refuseLocally("error log level for %s refused: %v; set the domain's error log level back to default", route.Host, err)
+				if compilation.withhold(routeIntent, vhostPaths, refusal) {
+					continue
+				}
+				return managedCompilation{}, refusal
 			}
 		}
 		if !preserve {
@@ -438,6 +482,11 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 		file.ResourceID = routeIntent.ArtifactID
 		file.Preserve = preserve
 		compilation.Files = append(compilation.Files, file)
+		for _, path := range vhostPaths {
+			if path != available {
+				otherNames = append(otherNames, path)
+			}
+		}
 		// The auth/ file is only written when the vhost actually uses it, so a
 		// preserved legacy vhost with its own sidecar needs no worker group.
 		needsAuthFile := route.BasicAuth != nil && authPath != "" && bytes.Contains(compiledContent, []byte(authPath))
@@ -484,7 +533,9 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 		if deletion.Backend != a.target.Kind {
 			return managedCompilation{}, fmt.Errorf("managed deletion backend does not match root-owned proxy mapping")
 		}
-		available := filepath.Join(a.layout.AvailableDir, managedFileName(a.target.Kind, deletion.Host))
+		vhostPaths := a.vhostPaths(deletion.Host)
+		available := vhostPaths[0]
+		otherNames = append(otherNames, vhostPaths[1:]...)
 		unmarked, err := unmarkedRegularFile(available)
 		if err != nil {
 			return managedCompilation{}, err
@@ -494,14 +545,45 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 			// as a leftover in this and every later receipt instead.
 			continue
 		}
-		compilation.Files = append(compilation.Files, managedCompiledFile{Path: available, Class: "vhost", Delete: true})
+		a.deleteVhost(&compilation, available)
+		otherUnmarked := false
+		for _, path := range vhostPaths[1:] {
+			unmarked, err := unmarkedRegularFile(path)
+			if err != nil {
+				return managedCompilation{}, err
+			}
+			otherUnmarked = otherUnmarked || unmarked
+		}
+		if otherUnmarked {
+			// That vhost stays and may still use the host's auth file.
+			continue
+		}
 		compilation.Files = append(compilation.Files,
 			managedCompiledFile{Path: managedAuthFilePath(authDir, deletion.Host), Class: "auth", Delete: true},
 			managedCompiledFile{Path: legacyManagedAuthFilePath(a.layout.CertificateDir, deletion.Host), Class: "secret", Delete: true},
 		)
-		if a.layout.EnabledDir != "" {
-			compilation.Links = append(compilation.Links, managedCompiledLink{Path: filepath.Join(a.layout.EnabledDir, filepath.Base(available)), Target: available, Delete: true})
+	}
+	for _, path := range otherNames {
+		// The path can be the current name of another host in this apply.
+		if _, withheld := compilation.withheldFiles[path]; withheld || compilation.hasTarget(path) {
+			continue
 		}
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return managedCompilation{}, fmt.Errorf("inspect previous managed vhost name: %w", err)
+		}
+		unmarked, err := unmarkedRegularFile(path)
+		if err != nil {
+			return managedCompilation{}, err
+		}
+		if unmarked || !info.Mode().IsRegular() {
+			// Not provably ours: left in place and reported as a leftover.
+			continue
+		}
+		a.deleteVhost(&compilation, path)
 	}
 	if intent.PruneCertificates {
 		keep := make(map[string]struct{}, len(intent.CertificateKeep))
@@ -611,11 +693,32 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 	return compilation, nil
 }
 
+// vhostPaths returns the path host's vhost is written to, followed by the path
+// it had before the Apache wildcard rename, if that differs.
+func (a *managedApplyAction) vhostPaths(host string) []string {
+	paths := []string{filepath.Join(a.layout.AvailableDir, managedFileName(a.target.Kind, host))}
+	if a.target.Kind == "apache" {
+		if legacy := apache.LegacyManagedFileName(host); legacy != "" {
+			paths = append(paths, filepath.Join(a.layout.AvailableDir, legacy))
+		}
+	}
+	return paths
+}
+
+// deleteVhost schedules the deletion of a vhost file and its activation link.
+func (a *managedApplyAction) deleteVhost(compilation *managedCompilation, path string) {
+	compilation.Files = append(compilation.Files, managedCompiledFile{Path: path, Class: "vhost", Delete: true})
+	if a.layout.EnabledDir != "" {
+		compilation.Links = append(compilation.Links, managedCompiledLink{Path: filepath.Join(a.layout.EnabledDir, filepath.Base(path)), Target: path, Delete: true})
+	}
+}
+
 // admitRawRoute decides whether a raw route is written or kept as an exact
 // policy-foreign file. A raw config that passes the backend's managed policy
 // (nginxparse or apacheparse) is written. One that does not is only kept when
-// these exact bytes are already the protected live file at available;
-// otherwise it is refused with the policy's reason.
+// these exact bytes are already the protected live file at one of vhostPaths,
+// which is then returned as the path to keep; otherwise it is refused with the
+// policy's reason, and compile holds the route back.
 //
 // nginxparse never admits a raw config that carries auth_basic, so raw nginx
 // basic-auth routes are policy-foreign. Those saved from a pre-#147 artifact
@@ -624,8 +727,8 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 // with the old path, it is re-rendered with the auth/ path; any other raw
 // config still on the old path is refused with an error that names both
 // paths.
-func (a *managedApplyAction) admitRawRoute(route proxymodel.Route, available, certPath, keyPath, authPath string) (string, bool, error) {
-	content := route.Raw.Content
+func (a *managedApplyAction) admitRawRoute(route proxymodel.Route, vhostPaths []string, certPath, keyPath, authPath string) (content, keptAt string, err error) {
+	content = route.Raw.Content
 	var policyErr error
 	switch a.target.Kind {
 	case "nginx":
@@ -633,10 +736,10 @@ func (a *managedApplyAction) admitRawRoute(route proxymodel.Route, available, ce
 	case "apache":
 		policyErr = apacheparse.ValidateManaged(content, apacheparse.ManagedPolicy{Host: route.Host, CertPath: certPath, KeyPath: keyPath, AuthPath: authPath})
 	default:
-		return "", false, refuseLocally("raw config for %s: the helper has no policy for %s raw configs", route.Host, a.target.Kind)
+		return "", "", refuseLocally("raw config for %s: the helper has no policy for %s raw configs", route.Host, a.target.Kind)
 	}
 	if policyErr == nil {
-		return content, false, nil
+		return content, "", nil
 	}
 	if a.target.Kind == "nginx" {
 		legacy := legacyManagedAuthFilePath(a.layout.CertificateDir, route.Host)
@@ -649,20 +752,22 @@ func (a *managedApplyAction) admitRawRoute(route proxymodel.Route, available, ce
 				structured.Maintenance = nil
 				legacyRender, err := a.renderRoute(structured, certPath, keyPath, legacy, "", "")
 				if err != nil {
-					return "", false, err
+					return "", "", err
 				}
 				if proxy.StampManagedArtifact(content) == proxy.StampManagedArtifact(legacyRender) {
 					current, err := a.renderRoute(structured, certPath, keyPath, authPath, "", "")
-					return current, false, err
+					return current, "", err
 				}
 			}
-			return "", false, refuseLocally("raw nginx config for %s uses auth_basic_user_file %s, which the %s worker cannot read; change it to %s", route.Host, legacy, a.target.Kind, authPath)
+			return "", "", refuseLocally("raw nginx config for %s uses auth_basic_user_file %s, which the %s worker cannot read; change it to %s", route.Host, legacy, a.target.Kind, authPath)
 		}
 	}
-	if _, err := inspectPreservedManagedFile(compiledFile(available, []byte(content), 0o644, "vhost"), a.ownerUID); err == nil {
-		return content, true, nil
+	for _, path := range vhostPaths {
+		if _, err := inspectPreservedManagedFile(compiledFile(path, []byte(content), 0o644, "vhost"), a.ownerUID); err == nil {
+			return content, path, nil
+		}
 	}
-	return "", false, refuseLocally("raw %s config for %s refused by the helper policy: %v", a.target.Kind, route.Host, policyErr)
+	return "", "", refuseLocally("raw %s config for %s refused by the helper policy: %v", a.target.Kind, route.Host, policyErr)
 }
 
 func exactUnmarkedManagedFile(path string, desired []byte, ownerUID uint32) (bool, error) {

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/NurRobin/NurProxy/internal/shared/apachegen"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 )
 
@@ -90,8 +91,16 @@ type argRule func(args []word, policy ManagedPolicy) bool
 // vhostDirectives are the only directives allowed directly in a
 // <VirtualHost>.
 var vhostDirectives = map[string]argRule{
-	"servername": func(a []word, p ManagedPolicy) bool { return plainExact(a, p.Host) },
-	"sslengine":  func(a []word, _ ManagedPolicy) bool { return plainFold(a, "on") },
+	"servername": func(a []word, p ManagedPolicy) bool { return plainExact(a, apachegen.ServerName(p.Host)) },
+	// httpd takes a wildcard only here, never in ServerName.
+	"serveralias": func(a []word, p ManagedPolicy) bool {
+		return apachegen.IsWildcardHost(p.Host) && plainExact(a, p.Host)
+	},
+	// Only in a wildcard host's redirect vhost (validateVirtualHost).
+	"usecanonicalname": func(a []word, p ManagedPolicy) bool {
+		return apachegen.IsWildcardHost(p.Host) && plainFold(a, "off")
+	},
+	"sslengine": func(a []word, _ ManagedPolicy) bool { return plainFold(a, "on") },
 	"sslcertificatefile": func(a []word, p ManagedPolicy) bool {
 		return p.CertPath != "" && plainExact(a, p.CertPath)
 	},
@@ -115,7 +124,7 @@ var vhostDirectives = map[string]argRule{
 	// Needed for https:// upstreams; it only enables TLS to the backend.
 	"sslproxyengine": func(a []word, _ ManagedPolicy) bool { return plainFold(a, "on") },
 	"redirect": func(a []word, p ManagedPolicy) bool {
-		return len(a) == 3 && plainFold(a[:1], "permanent", "301") && plainExact(a[1:2], "/") && plainExact(a[2:], "https://"+p.Host+"/")
+		return !apachegen.IsWildcardHost(p.Host) && len(a) == 3 && plainFold(a[:1], "permanent", "301") && plainExact(a[1:2], "/") && plainExact(a[2:], "https://"+p.Host+"/")
 	},
 	"errordocument": func(a []word, p ManagedPolicy) bool {
 		if p.pagePath() == "" || len(a) != 2 || !plainExact(a[1:], proxymodel.ErrorPageURI) {
@@ -212,6 +221,20 @@ func validateVirtualHost(vhost section, policy ManagedPolicy) (bool, error) {
 	if count["servername"] != 1 {
 		return false, refuse(vhost.line, "<VirtualHost>", "needs exactly one ServerName")
 	}
+	wildcard := apachegen.IsWildcardHost(policy.Host)
+	if wildcard && count["serveralias"] != 1 {
+		return false, refuse(vhost.line, "<VirtualHost>", "needs exactly one ServerAlias %s", policy.Host)
+	}
+	if wildcard {
+		for _, d := range vhost.directives {
+			if isRewriteRule(d) && wildcardRedirectRule(d.args, policy) {
+				return true, validateWildcardRedirect(vhost, count)
+			}
+		}
+		if count["usecanonicalname"] != 0 {
+			return false, refuse(vhost.line, "<VirtualHost>", "UseCanonicalName is only allowed in the redirect vhost")
+		}
+	}
 	redirect := count["redirect"] > 0
 	if redirect {
 		if vhost.args[0].value != "*:80" || count["redirect"] != 1 || len(vhost.sections) != 0 {
@@ -271,13 +294,43 @@ func validateVirtualHost(vhost section, policy ManagedPolicy) (bool, error) {
 	return false, nil
 }
 
-// ipOrCIDR reports whether v is an IP address or a CIDR range httpd parses.
-func ipOrCIDR(v string) bool {
-	if _, err := netip.ParseAddr(v); err == nil {
-		return true
+// validateWildcardRedirect checks the port-80 redirect companion of a
+// wildcard host: the redirect rule with its two switches, once each, and the
+// route's logging overrides.
+func validateWildcardRedirect(vhost section, count map[string]int) error {
+	if vhost.args[0].value != "*:80" || len(vhost.sections) != 0 || count["rewriterule"] != 1 || count["rewriteengine"] != 1 || count["usecanonicalname"] != 1 {
+		return refuse(vhost.line, "<VirtualHost>", "a redirect vhost listens on *:80 and has exactly one UseCanonicalName, RewriteEngine and RewriteRule")
 	}
-	_, err := netip.ParsePrefix(v)
-	return err == nil
+	for _, d := range vhost.directives {
+		switch strings.ToLower(d.name) {
+		case "servername", "serveralias", "usecanonicalname", "rewriterule", "customlog", "loglevel":
+		case "rewriteengine":
+			if !plainFold(d.args, "on") {
+				return refuse(d.line, d.name, "must be on in a redirect vhost")
+			}
+		default:
+			return refuse(d.line, d.name, "not allowed in a redirect vhost")
+		}
+	}
+	return nil
+}
+
+// wildcardRedirectRule is the RewriteRule apachegen renders to redirect a
+// wildcard host to HTTPS.
+func wildcardRedirectRule(a []word, p ManagedPolicy) bool {
+	return apachegen.IsWildcardHost(p.Host) && len(a) == 3 && plainExact(a[:1], apachegen.WildcardRedirectPattern) &&
+		a[1].quote == 0 && a[1].source == apachegen.WildcardRedirectTarget && plainExact(a[2:], apachegen.WildcardRedirectFlags)
+}
+
+// ipOrCIDR reports whether v is an IP address or a CIDR range httpd parses.
+// It refuses a /0 range and an IPv4-mapped IPv6 address, on which httpd does
+// not start.
+func ipOrCIDR(v string) bool {
+	if addr, err := netip.ParseAddr(v); err == nil {
+		return !addr.Is4In6()
+	}
+	p, err := netip.ParsePrefix(v)
+	return err == nil && p.Bits() > 0 && !p.Addr().Is4In6()
 }
 
 // remoteIPDirectives are the only directives allowed in
@@ -509,10 +562,13 @@ var (
 	headerNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	digitsRe     = regexp.MustCompile(`^[0-9]+$`)
 	addressRe    = regexp.MustCompile(`^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$`)
-	secondsRe    = regexp.MustCompile(`^(connectiontimeout|timeout)=[0-9]+$`)
-	condTestRe   = regexp.MustCompile(`^%\{HTTP:(Upgrade|Connection)\}$`)
-	condPatRe    = regexp.MustCompile(`^=?[A-Za-z]+$`)
-	upstreamRe   = regexp.MustCompile(`^(https?|wss?)://([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}`)
+	// partialIPv4Re is one to three octets, the shorthand Require ip reads as
+	// a whole network.
+	partialIPv4Re = regexp.MustCompile(`^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){0,2}\.?$`)
+	secondsRe     = regexp.MustCompile(`^(connectiontimeout|timeout)=[0-9]+$`)
+	condTestRe    = regexp.MustCompile(`^%\{HTTP:(Upgrade|Connection)\}$`)
+	condPatRe     = regexp.MustCompile(`^=?[A-Za-z]+$`)
+	upstreamRe    = regexp.MustCompile(`^(https?|wss?)://([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}`)
 )
 
 // headerRule accepts `[always] set NAME VALUE` and `[always] unset NAME` for
@@ -584,6 +640,9 @@ func rewriteCondRule(a []word, p ManagedPolicy) bool {
 // only add L, NC, QSA or NE: H= and T= set a handler that can run programs,
 // E= sets environment variables.
 func rewriteRuleRule(a []word, p ManagedPolicy) bool {
+	if wildcardRedirectRule(a, p) {
+		return true
+	}
 	if p.pagePath() != "" && directPageRule(a) {
 		return true
 	}
@@ -640,11 +699,17 @@ func requireRule(a []word, _ ManagedPolicy) bool {
 		return false
 	}
 	for _, ip := range a[1:] {
-		if !plainMatch([]word{ip}, addressRe) {
+		if !plainMatch([]word{ip}, addressRe) || !requireNetwork(ip.value) {
 			return false
 		}
 	}
 	return true
+}
+
+// requireNetwork accepts what ipOrCIDR does, plus the partial addresses
+// (such as 10.1) Require ip also takes.
+func requireNetwork(v string) bool {
+	return ipOrCIDR(v) || partialIPv4Re.MatchString(v)
 }
 
 // upstreamURL accepts an http(s) URL (or ws(s) when ws is set) with a host

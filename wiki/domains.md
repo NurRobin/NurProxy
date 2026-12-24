@@ -207,6 +207,21 @@ its `location = /path` and `location /path/` blocks as path routes. Anything it
 cannot carry over, such as a regex location, a location that serves files or
 one with its own headers, is listed under **Not carried over into the form**
 and kept in the raw text. Nothing is dropped without a note.
+
+## Wildcard domain
+
+The subdomain `*` serves every name below the zone that has no domain of its
+own. nginx and the built-in Caddy always prefer the exact name. Apache takes the
+first matching virtual host in the order it loads the files, so NurProxy names
+a wildcard's file to load after its other domains. A virtual host of your own
+for a name below the wildcard must load earlier too: its file name has to sort
+before `nurproxy-~`, as `000-shop.conf` does.
+
+With the root helper, a manual Apache wildcard config from before 0.8.0 can
+keep its old file, `nurproxy-_wildcard.<zone>.conf`, and that one still loads
+before the other domains. Resetting the domain to its settings moves it to the
+new name.
+
 ## Zone wildcard certificate
 
 By default every domain gets its own certificate. **Use the zone wildcard
@@ -353,8 +368,16 @@ host; otherwise the domain goes to **Error** and its message names the line
 and directive, for example:
 
 ```
-privileged managed proxy reconciliation failed: local managed apply planning refused the desired state: raw nginx config for app.example.com: line 12: nginx directive "include" is not allowed in the server block; ...
+this config was not applied, the host keeps its previous one: raw nginx config for app.example.com refused by the helper policy: line 12: nginx directive "include" is not allowed in the server block
 ```
+
+If the host has no config file for the domain yet, the message says so and the
+domain is not served. That also happens when you rename a domain whose manual
+config still names the old host: the old name is removed, and the new one works
+once you change the host name in the config or reset it to the settings.
+
+The agent's other domains are applied as usual. An agent older than 0.8.0
+applies nothing until the refused config is changed or reset.
 
 ## Failover
 

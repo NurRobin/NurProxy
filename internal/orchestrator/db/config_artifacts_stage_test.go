@@ -18,7 +18,7 @@ func TestRollbackConfigArtifact_pinsAsManual(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ver, err := d.RollbackConfigArtifact("dom-1", 1, "admin", "rollback to version 1")
+	ver, err := d.RollbackConfigArtifact("dom-1", 1, nil, "admin", "rollback to version 1")
 	if err != nil {
 		t.Fatalf("RollbackConfigArtifact: %v", err)
 	}
@@ -127,7 +127,7 @@ func TestStageConfigArtifactVersion_equalContentResolvesOutOfSync(t *testing.T) 
 		}
 	}
 	rollback := func(d *DB) error {
-		_, err := d.RollbackConfigArtifact("dom-1", 1, "admin", "rollback to version 1")
+		_, err := d.RollbackConfigArtifact("dom-1", 1, nil, "admin", "rollback to version 1")
 		return err
 	}
 	tests := []struct {

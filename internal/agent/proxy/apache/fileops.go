@@ -66,6 +66,22 @@ func (s stagedFile) restoreSnapshot() {
 	}
 }
 
+// asideFile is a config Apply takes out of httpd's sight: renamed to tempPath,
+// which no include pattern loads, and without its activation link.
+type asideFile struct {
+	path, tempPath string
+	// link and linkTarget are the removed activation link, empty if none.
+	link, linkTarget string
+}
+
+// restore brings the file and its link back, best-effort like restoreSnapshot.
+func (a asideFile) restore() {
+	_ = os.Rename(a.tempPath, a.path)
+	if a.link != "" {
+		_ = os.Symlink(a.linkTarget, a.link)
+	}
+}
+
 // ensureSymlink makes link point at target, replacing any existing symlink. A
 // pre-existing regular file at link (an operator's own activation) is left in
 // place and reported as an error so we never clobber non-managed state.

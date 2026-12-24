@@ -89,6 +89,14 @@ It is saved as a new version (the history keeps everything) and the config
 turns manual, so the settings do not overwrite it on the next change. Reset to
 settings when you want them back.
 
+On nginx and Apache the [error page](error-pages) and maintenance parts of an
+older version are left out, because a manual config cannot carry them. The
+history keeps the version as it was. If the host's root helper refuses the
+restored text (a generated nginx config with basic auth or a rate limit, for
+example), only this domain goes to **Error** with the reason. The host keeps
+serving its previous config, and the agent's other domains are applied as
+usual.
+
 A version whose content is the same as the config in effect cannot be
 restored: there is nothing to change, and the config stays as it is.
 
@@ -134,7 +142,7 @@ and `nurproxy auth reset-password` for a lost password.
 | GET | `/api/v1/artifacts` | Every config. Filters: `agent_id`, `domain_id`, `source`, `apply_state`, `drifted=true`. |
 | GET | `/api/v1/artifacts/{id}` | One config with its live content and, while drifted, `drift_content`. |
 | GET | `/api/v1/artifacts/{id}/versions` | The history, newest first. |
-| POST | `/api/v1/artifacts/{id}/rollback` | `{"version": n}` restores a version as a new manual one. A version equal to the config in effect is refused with `409` and `reason: "already_current"`; nothing changes then. A config without a domain is refused with `409` and `reason: "no_domain"`; nothing changes then. |
+| POST | `/api/v1/artifacts/{id}/rollback` | `{"version": n}` restores a version as a new manual one, on nginx and Apache without its error page and maintenance parts. A version equal to the config in effect is refused with `409` and `reason: "already_current"`; nothing changes then. A config without a domain is refused with `409` and `reason: "no_domain"`; nothing changes then. |
 | POST | `/api/v1/artifacts/{id}/accept` | Keeps the host change (`409` while only a checksum arrived). |
 | POST | `/api/v1/artifacts/{id}/reject` | Overwrites the host change with the live version. A config without a domain is refused with `409` and `reason: "no_domain"`; nothing changes then. |
 | POST | `/api/v1/artifacts/bulk` | `{"action": "accept"\|"reject", "agent_id"?, "ids"?}` for several drifted configs. `reject` skips configs without a domain and counts them in `skipped` and `skipped_no_domain`. |

@@ -26,6 +26,7 @@ func (b *Backend) InspectRecovery(_ context.Context, desired proxy.RecoveryDesir
 		}
 	}
 	keep := canonicalRecoverySet(desired.KeepTargets, available)
+	keepHosts := managedHosts(keep)
 	active := canonicalRecoveryPaths(desired.ActiveOperationPaths, available)
 	entries, err := os.ReadDir(available)
 	if err != nil {
@@ -60,7 +61,11 @@ func (b *Backend) InspectRecovery(_ context.Context, desired proxy.RecoveryDesir
 		if _, wanted := keep[path]; wanted {
 			continue
 		}
-		host := recoveryHostFromFileBase(strings.TrimSuffix(strings.TrimPrefix(name, managedPrefix), confSuffix))
+		host := managedFileHost(name)
+		if keepHosts[host] && name == LegacyManagedFileName(host) {
+			// Still serving the host until an apply replaces it (see Prune).
+			continue
+		}
 		identities := []proxy.RecoveryPathIdentity{identity}
 		if enabled != "" {
 			linkPath := filepath.Join(enabled, name)
@@ -68,9 +73,8 @@ func (b *Backend) InspectRecovery(_ context.Context, desired proxy.RecoveryDesir
 				identities = append(identities, linkIdentity)
 			}
 		}
-		identities = appendExistingRecoveryPaths(identities, strings.TrimSuffix(path, confSuffix)+htpasswdSuffix)
-		if b.certs != nil {
-			identities = appendExistingRecoveryPaths(identities, b.certs.AllRecoveryPaths(host)...)
+		if !keepHosts[host] {
+			identities = appendExistingRecoveryPaths(identities, b.companionPaths(path, host)...)
 		}
 		candidates = append(candidates, proxy.NewRecoveryCandidate(recoverymodel.ActionPruneManagedOrphan, host, identities...))
 	}
@@ -211,7 +215,17 @@ func recoveryLinkTargets(identity proxy.RecoveryPathIdentity, parent, target str
 	return filepath.Clean(resolved) == target
 }
 
+// managedFileHost returns the host whose config a managed file name holds.
+func managedFileHost(name string) string {
+	return recoveryHostFromFileBase(strings.TrimSuffix(strings.TrimPrefix(name, managedPrefix), confSuffix))
+}
+
+// recoveryHostFromFileBase reverses ManagedFileName's host part. A wildcard
+// file without the "~" sort key was written before that existed.
 func recoveryHostFromFileBase(base string) string {
+	if len(base) > 4 && base[0] == '~' {
+		base = base[4:]
+	}
 	if strings.HasPrefix(base, "_wildcard.") {
 		return "*." + strings.TrimPrefix(base, "_wildcard.")
 	}
