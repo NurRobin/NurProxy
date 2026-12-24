@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -69,11 +70,12 @@ var errCodeNotFound = errors.New("code not found")
 // remediation, and acks the result (§19).
 func cmdApply(args []string) {
 	fs := flag.NewFlagSet("apply", flag.ExitOnError)
-	dataDir := fs.String("data-dir", "/var/lib/nurproxy-agent", "Data directory")
+	dataDir := fs.String("data-dir", "", "Data directory of the agent (default: NP_DATA_DIR, else found from the installed service)")
+	instanceName := fs.String("instance", "", "Name of the agent instance to apply the change to (default: the default agent)")
 	orchestrator := fs.String("orchestrator", "", "Orchestrator URL (overrides runtime.json/agent.yaml)")
 	apiPort := fs.Int("api-port", 0, "Agent API port (overrides runtime.json/agent.yaml)")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Usage: nurproxy-agent apply <CODE> [--data-dir DIR] [--orchestrator URL] [--api-port N]")
+		fmt.Fprintln(os.Stderr, "Usage: nurproxy-agent apply <CODE> [--instance NAME] [--data-dir DIR] [--orchestrator URL] [--api-port N]")
 		fs.PrintDefaults()
 	}
 	// Separate the positional <CODE> from the flags. Go's flag package stops
@@ -96,12 +98,26 @@ func cmdApply(args []string) {
 	}
 	code = normalizeCode(code)
 
-	if err := runApply(*dataDir, *orchestrator, *apiPort, code); err != nil {
+	asRoot := os.Geteuid() == 0
+	dir, err := applyDataDir(*dataDir, *instanceName, hostApplyDirs())
+	if err == nil {
+		// From here on nothing in the data directory is read or written as
+		// root when the agent is not root itself.
+		err = enterDataDirOwner(dir)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	if err := runApply(dir, *orchestrator, *apiPort, code); err != nil {
 		if errors.Is(err, errCodeNotFound) {
 			fmt.Fprintln(os.Stderr, "error: no matching pending change — wrong, expired, or already-used code")
 			os.Exit(1)
 		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		if !asRoot && errors.Is(err, os.ErrPermission) {
+			fmt.Fprintln(os.Stderr, "run this command as root: sudo nurproxy-agent apply <CODE>")
+		}
 		os.Exit(1)
 	}
 }
@@ -158,6 +174,13 @@ func runApply(dataDir, orchestratorFlag string, apiPortFlag int, code string) er
 	}
 	if agentID == "" {
 		return fmt.Errorf("could not resolve agent id (no %s and no runtime.json)", filepath.Join(dataDir, "agent-id"))
+	}
+
+	// Checked before the claim, because a claimed code cannot be used again.
+	if _, err := agentconfig.LoadRaw(dataDir); errors.Is(err, fs.ErrPermission) {
+		file := filepath.Join(dataDir, "agent.yaml")
+		return fmt.Errorf("%w; the agent cannot read it either (an older `sudo nurproxy-agent apply` left it to root). "+
+			"Fix it with `sudo chown -h %d:%d %s` and run this command again", err, os.Getuid(), os.Getgid(), file)
 	}
 
 	client := &http.Client{Timeout: 30 * time.Second}

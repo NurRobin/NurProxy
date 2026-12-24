@@ -17,7 +17,6 @@ import (
 
 	"github.com/NurRobin/NurProxy/internal/agent/caddy"
 	"github.com/NurRobin/NurProxy/internal/agent/instance"
-	"github.com/NurRobin/NurProxy/internal/agent/recoverycontrol"
 	"github.com/NurRobin/NurProxy/internal/shared/install"
 	"github.com/NurRobin/NurProxy/internal/shared/proxyenv"
 )
@@ -96,7 +95,7 @@ func cmdSetup(args []string) {
 			log.Fatalf("setup: %s does not read %s, so --proxy would have no effect; "+
 				"re-run `nurproxy-agent install --orchestrator <URL> --fqdn <FQDN> --proxy <URL>` to rewrite the unit", unit, target.envFile)
 		}
-		if err := install.WriteEnvFile(target.envFile, env, os.Stdout); err != nil {
+		if err := install.WriteEnvFile(target.envFile, env, defaultAgentGroup, os.Stdout); err != nil {
 			log.Fatalf("setup failed: %v", err)
 		}
 		if err := install.EnableService(target.service, os.Stdout); err != nil {
@@ -104,24 +103,30 @@ func cmdSetup(args []string) {
 		}
 	} else {
 		// No unit yet (manual binary install) — lay one down that reads the env file.
-		svc := install.Service{
-			Name:         target.service,
-			Description:  "NurProxy agent",
-			BinaryPath:   opts.bin,
-			Args:         []string{"--data-dir", opts.dataDir},
-			User:         opts.user,
-			DataDir:      opts.dataDir,
-			WritePaths:   []string{recoverycontrol.DefaultStagingRoot},
-			EnvFile:      target.envFile,
-			Env:          env,
-			Capabilities: install.AgentCapabilities,
-		}
-		if err := install.Install(svc, os.Stdout); err != nil {
+		if err := install.Install(setupService(opts, env), os.Stdout); err != nil {
 			log.Fatalf("setup failed: %v", err)
 		}
 	}
 
 	printApproveHint(os.Stdout)
+}
+
+// setupService is the service setup lays down on a host without a unit.
+func setupService(opts setupOptions, env map[string]string) install.Service {
+	return install.Service{
+		Name:         opts.target.service,
+		Description:  "NurProxy agent",
+		BinaryPath:   opts.bin,
+		Args:         []string{"--data-dir", opts.dataDir},
+		User:         opts.user,
+		DataDir:      opts.dataDir,
+		WritePaths:   agentWritePaths,
+		EnvFile:      opts.target.envFile,
+		Env:          env,
+		Capabilities: install.AgentCapabilities,
+		CreateUser:   opts.user == defaultAgentUser,
+		RootDir:      agentRootDir(opts.dataDir),
+	}
 }
 
 // setupOptions are the parsed flags of `nurproxy-agent setup`.
@@ -141,7 +146,7 @@ func parseSetupFlags(args []string, errOut io.Writer) (setupOptions, error) {
 	fs.StringVar(&o.orchestrator, "orchestrator", "", "Orchestrator URL (skips the prompt)")
 	fs.StringVar(&o.fqdn, "fqdn", "", "Agent anchor FQDN (skips the prompt)")
 	fs.StringVar(&o.dataDir, "data-dir", "/var/lib/nurproxy-agent/state", "Data directory")
-	fs.StringVar(&o.user, "user", "nurproxy", "System user to run the service as")
+	fs.StringVar(&o.user, "user", defaultAgentUser, "System user to run the service as; "+defaultAgentUser+" is created when missing")
 	fs.StringVar(&o.bin, "bin", selfPath(), "Path to the nurproxy-agent binary the service runs")
 	fs.StringVar(&o.proxy, "proxy", "", proxyFlagUsage)
 	fs.StringVar(&o.instance, "instance", "", "Set up a named agent instance (nurproxy-agent@NAME) next to others on this host; managing an existing nginx or Apache")

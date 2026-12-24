@@ -10,5 +10,7 @@ COPY --from=cloudflared /usr/local/bin/cloudflared /usr/local/bin/cloudflared
 COPY nurproxy-agent /usr/local/bin/nurproxy-agent
 EXPOSE 80 443 8780
 VOLUME /data
+# For commands run with docker exec (nurproxy-agent apply), which do not see CMD.
+ENV NP_DATA_DIR=/data
 ENTRYPOINT ["nurproxy-agent"]
 CMD ["--data-dir", "/data"]
