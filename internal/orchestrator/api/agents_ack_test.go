@@ -309,3 +309,100 @@ func TestAgentRoutesAckRefusesForeignDomainArtifacts(t *testing.T) {
 		t.Errorf("standby artifact %s of a backed-up domain was refused", standby)
 	}
 }
+
+// routeReport is f.reports[i] with its route under another @id.
+func (f *ackFixture) routeReport(i int, routeID string) proxymodel.ArtifactReport {
+	rep := f.reports[i]
+	rep.TargetPath = "caddy:route:" + routeID
+	rep.Content = fmt.Sprintf(`{"@id":%q,"match":[{"host":[%q]}]}`, routeID, rep.Host)
+	rep.Checksum = db.ChecksumContent(rep.Content)
+	return rep
+}
+
+func (f *ackFixture) wantTarget(t *testing.T, rep proxymodel.ArtifactReport, version int) {
+	t.Helper()
+	art, err := f.db.GetConfigArtifact(rep.ArtifactID)
+	if err != nil {
+		t.Errorf("artifact %s: %v", rep.ArtifactID, err)
+		return
+	}
+	if art.Target.Path != rep.TargetPath || art.Content != rep.Content || art.LiveVersion != version {
+		t.Errorf("artifact %s: target %q version %d content %s, want target %q version %d content %s",
+			rep.ArtifactID, art.Target.Path, art.LiveVersion, art.Content, rep.TargetPath, version, rep.Content)
+	}
+}
+
+// An upgraded agent gives a wildcard route a new @id, and the apex host takes
+// the old one. The stored wildcard follows, so the apex gets its artifact,
+// whichever the ACK lists first.
+func TestAgentRoutesAckFollowsChangedRouteID(t *testing.T) {
+	for _, apexFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("apexFirst=%v", apexFirst), func(t *testing.T) {
+			f := newAckFixture(t, 2)
+			apexFailed := f.routeReport(1, "domain-example-com")
+			apexFailed.Error = "duplicate ID"
+			f.ack(t, []proxymodel.ArtifactReport{f.routeReport(0, "domain-example-com"), apexFailed})
+
+			wildcard := f.routeReport(0, "domain-example-com--0123abcd")
+			apex := f.routeReport(1, "domain-example-com")
+			reports := []proxymodel.ArtifactReport{wildcard, apex}
+			if apexFirst {
+				reports = []proxymodel.ArtifactReport{apex, wildcard}
+			}
+			wildcardVersion := 0
+			for i := range 2 {
+				f.ack(t, reports)
+				art, err := f.db.GetConfigArtifact(wildcard.ArtifactID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if i == 0 {
+					wildcardVersion = art.LiveVersion
+				}
+				f.wantTarget(t, wildcard, wildcardVersion)
+				f.wantTarget(t, apex, 1)
+			}
+		})
+	}
+}
+
+// The target follows even when the content is unchanged, artifacts can swap
+// targets, and the new target may be held by a file adopted after a restart.
+func TestAgentRoutesAckMovesTargets(t *testing.T) {
+	f := newAckFixture(t, 3)
+	f.ack(t, f.reports)
+	moved := append([]proxymodel.ArtifactReport(nil), f.reports...)
+	moved[0].TargetPath, moved[1].TargetPath = moved[1].TargetPath, moved[0].TargetPath
+	moved[2].TargetPath = "caddy:route:adopted"
+	adopted := &models.ConfigArtifact{
+		ID: "adopt-agent-1-caddy-x", AgentID: "agent-1", Backend: "caddy", Source: models.ArtifactSourceGenerated,
+		Target: models.Target{Kind: moved[2].TargetKind, Path: moved[2].TargetPath}, Content: "{}", Enabled: true,
+	}
+	mustDo(t, f.db.CreateConfigArtifact(adopted, "test", ""))
+	f.ack(t, moved)
+	for _, rep := range moved {
+		f.wantTarget(t, rep, 1)
+	}
+	if _, err := f.db.GetConfigArtifact(adopted.ID); err == nil {
+		t.Error("the adopted duplicate is still stored")
+	}
+}
+
+// A target held by an artifact that stays is not taken: the artifacts that
+// wait for it keep theirs, and the rest of the ACK is stored.
+func TestAgentRoutesAckKeepsOccupiedTarget(t *testing.T) {
+	f := newAckFixture(t, 4)
+	f.ack(t, f.reports)
+	staying := f.reports[0]
+	staying.Error = "apply failed"
+	staying.TargetPath = "caddy:route:never-applied"
+	second, third, fourth := f.reports[1], f.reports[2], f.reports[3]
+	second.TargetPath = f.reports[0].TargetPath
+	third.TargetPath = f.reports[1].TargetPath
+	fourth.TargetPath = "caddy:route:free"
+	f.ack(t, []proxymodel.ArtifactReport{staying, second, third, fourth})
+	for i := range 3 {
+		f.wantTarget(t, f.reports[i], 1)
+	}
+	f.wantTarget(t, fourth, 1)
+}
