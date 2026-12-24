@@ -291,11 +291,12 @@ func TestApexStaticOperatorMovesAnchor(t *testing.T) {
 	})
 }
 
-// deleteAnchor is the operator deleting the agent's A record at the provider.
-func (s *staticApex) deleteAnchor(name string) {
+// deleteAnchor is the operator deleting the agent's record of one type at the
+// provider.
+func (s *staticApex) deleteAnchor(typ, name string) {
 	s.t.Helper()
 	ctx := context.Background()
-	recs, err := s.fake.ListRecords(ctx, apexFakeConfig, name, "A")
+	recs, err := s.fake.ListRecords(ctx, apexFakeConfig, name, typ)
 	if err != nil || len(recs) != 1 {
 		s.t.Fatalf("anchor of %s = %+v, %v", name, recs, err)
 	}
@@ -329,7 +330,7 @@ func (s *staticApex) refused(ip, msg string) {
 func TestApexStaticAnchorGone(t *testing.T) {
 	t.Run("as created", func(t *testing.T) {
 		s := newStaticApex(t)
-		s.deleteAnchor(s.aN)
+		s.deleteAnchor("A", s.aN)
 		s.report(s.a, otherIP4, apexIP6)
 		s.pass()
 		s.want("A", apexIP4)
@@ -342,7 +343,7 @@ func TestApexStaticAnchorGone(t *testing.T) {
 		s.editAnchor(s.aN, otherIP4)
 		s.pass()
 		s.want("A", otherIP4)
-		s.deleteAnchor(s.aN)
+		s.deleteAnchor("A", s.aN)
 		s.pass()
 		s.want("A", otherIP4)
 		s.down()
@@ -352,7 +353,7 @@ func TestApexStaticAnchorGone(t *testing.T) {
 	t.Run("address unknown", func(t *testing.T) {
 		s := newStaticApex(t)
 		s.forget(s.b)
-		s.deleteAnchor(s.bN)
+		s.deleteAnchor("A", s.bN)
 		s.report(s.b, backupIP2, "")
 		s.down()
 		s.refused(apexIP4, "is gone")
@@ -380,11 +381,124 @@ func TestApexStaticAnchorSeveral(t *testing.T) {
 	})
 	t.Run("none known", func(t *testing.T) {
 		s := newStaticApex(t)
-		s.deleteAnchor(s.aN)
+		s.deleteAnchor("A", s.aN)
 		s.create("A", s.aN, "198.51.100.5")
 		s.create("A", s.aN, "198.51.100.6")
 		s.refused(apexIP4, "several A records")
 	})
+}
+
+// TestApexStaticOneFamilyUnknown: when only the backup's IPv6 address is not
+// known, a failover still moves the A record. No AAAA with the reported address
+// is written and the domain names the problem. The AAAA of the agent that is
+// down goes, unless the backup's anchor merely could not be read.
+func TestApexStaticOneFamilyUnknown(t *testing.T) {
+	const backupIP6 = "2001:db8::20"
+	// setup gives the backup an IPv6 anchor whose address is not stored.
+	setup := func(t *testing.T) *staticApex {
+		s := newStaticApex(t)
+		s.report(s.b, backupIP, backupIP6)
+		s.anchors()
+		s.forget(s.b)
+		s.report(s.b, backupIP2, otherIP6)
+		return s
+	}
+	// gone leaves the backup's A anchor as the only readable one.
+	gone := func(t *testing.T) *staticApex {
+		s := setup(t)
+		s.deleteAnchor("AAAA", s.bN)
+		return s
+	}
+	failed := func(s *staticApex, msg string) {
+		s.t.Helper()
+		if got := domainDNSError(s.t, s.d, s.dom.ID); !strings.Contains(got, "AAAA record for "+apexZone) || !strings.Contains(got, msg) {
+			s.t.Fatalf("dns_error = %q, want the AAAA record and %q in it", got, msg)
+		}
+	}
+	t.Run("anchor gone", func(t *testing.T) {
+		s := gone(t)
+		s.down()
+		for range 2 {
+			s.want("A", backupIP)
+			s.want("AAAA")
+			failed(s, "is gone")
+			s.pass()
+		}
+		s.create("AAAA", s.bN, backupIP6)
+		s.pass()
+		s.want("AAAA", backupIP6)
+		if msg := domainDNSError(t, s.d, s.dom.ID); msg != "" {
+			t.Fatalf("dns_error = %q after the anchor is back", msg)
+		}
+	})
+	t.Run("several records", func(t *testing.T) {
+		s := newStaticApex(t)
+		s.create("AAAA", s.bN, "2001:db8::5")
+		s.create("AAAA", s.bN, "2001:db8::6")
+		s.report(s.b, backupIP, otherIP6)
+		s.anchors()
+		s.down()
+		s.want("A", backupIP)
+		s.want("AAAA")
+		failed(s, "several AAAA records")
+		s.up()
+		s.want("A", apexIP4)
+		s.want("AAAA", apexIP6)
+	})
+	t.Run("read fails", func(t *testing.T) {
+		s := setup(t)
+		// The A address is stored, so only the AAAA one needs the read.
+		if err := s.d.SetAgentAnchorSeen(s.b, s.bN, "A", s.anchor("A").id, s.anchor("A").content, backupIP); err != nil {
+			t.Fatal(err)
+		}
+		provider.Register(&failListDNS{Provider: s.fake, name: s.bN})
+		s.down()
+		s.want("A", backupIP)
+		s.want("AAAA", apexIP6)
+		if msg := domainDNSError(t, s.d, s.dom.ID); msg != "" {
+			t.Fatalf("dns_error = %q after a single failed read", msg)
+		}
+		for range dnsReadFailureLimit {
+			s.pass()
+		}
+		s.want("AAAA", apexIP6)
+		failed(s, "cannot read the AAAA record")
+		provider.Register(s.fake)
+		s.pass()
+		s.want("AAAA", backupIP6)
+	})
+	t.Run("takeover", func(t *testing.T) {
+		s := gone(t)
+		s.create("A", apexZone, "198.51.100.7")
+		s.create("AAAA", apexZone, "2001:db8::7")
+		setLastSeen(t, s.d, s.a, s.now.Add(-10*time.Minute))
+		plan, err := s.r.PreviewDomainDNSTakeover(context.Background(), s.dom.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan.Target != backupIP || slices.ContainsFunc(plan.Delete, func(rec models.DNSRecordInfo) bool { return rec.Type == "AAAA" }) {
+			t.Fatalf("takeover plan = %+v, want %s and no AAAA deleted", plan, backupIP)
+		}
+		if _, err := s.r.TakeoverDomainDNS(context.Background(), s.dom.ID, nil); err != nil {
+			t.Fatal(err)
+		}
+		s.want("A", backupIP)
+		s.want("AAAA", apexIP6, "2001:db8::7")
+		s.pass()
+		s.want("A", backupIP)
+		s.want("AAAA", "2001:db8::7") // the operator's record stays
+		failed(s, "is gone")
+	})
+}
+
+// anchor returns the backup's stored anchor of one type.
+func (s *staticApex) anchor(typ string) storedAnchor {
+	s.t.Helper()
+	a, err := s.d.GetAgent(s.b)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return anchorOf(a, typ)
 }
 
 // TestApexStaticMovedAnchorUnreadable: after the operator moved the anchor and

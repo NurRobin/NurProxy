@@ -80,8 +80,8 @@ type takeoverTarget struct {
 	addresses      []apexAddress
 	ttl            int
 	addressAgentID string
-	// keep are the ids of the domain's own address records the takeover
-	// leaves in place (apexTakeoverKeep).
+	// keep are the ids of the address records the takeover leaves in place
+	// although they are not wanted (apexTakeoverKeep).
 	keep []string
 }
 
@@ -169,9 +169,9 @@ func (r *Reconciler) resolveTakeover(ctx context.Context, domID int64, apply boo
 		}
 		// The same addresses as the DNS pass, so a takeover does not move a
 		// static agent's record to an address the agent merely reports.
-		want, wErr := r.apexAddresses(ctx, agent, stored)
-		if wErr != nil {
-			return nil, fmt.Errorf("resolving the addresses for %s: %w", fqdn, wErr)
+		want, unknown := r.apexAddresses(ctx, agent, stored)
+		if len(want) == 0 && unknown != nil {
+			return nil, fmt.Errorf("resolving the addresses for %s: %w", fqdn, unknown.err)
 		}
 		if len(want) == 0 {
 			return nil, fmt.Errorf("%w: %s", ErrDNSTakeoverRefused, noApexAddressMessage(fqdn, agent))
@@ -186,7 +186,7 @@ func (r *Reconciler) resolveTakeover(ctx context.Context, domID int64, apply boo
 			return nil, fmt.Errorf("%w: %s", ErrDNSTakeoverRefused, anchorClashMessage(fqdn, clash))
 		}
 		ttl := dnsProvider.Info().ClampTTL(apexTTL(agent, t.failover))
-		keep := apexTakeoverKeep(agent, want, stored)
+		keep := apexTakeoverKeep(agent, want, unknown, stored, existing)
 		return &takeoverTarget{dom: dom, agentID: srv.AgentID, provider: dnsProvider, config: provConfig, existing: existing,
 			plan: apexTakeoverPlan(dom.ID, fqdn, want, keep, existing), addresses: want, ttl: ttl, addressAgentID: agent.ID, keep: keep}, nil
 	}
