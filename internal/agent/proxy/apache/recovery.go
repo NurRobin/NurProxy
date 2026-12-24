@@ -26,6 +26,7 @@ func (b *Backend) InspectRecovery(_ context.Context, desired proxy.RecoveryDesir
 		}
 	}
 	keep := canonicalRecoverySet(desired.KeepTargets, available)
+	keepHosts := managedHosts(keep)
 	active := canonicalRecoveryPaths(desired.ActiveOperationPaths, available)
 	entries, err := os.ReadDir(available)
 	if err != nil {
@@ -68,9 +69,8 @@ func (b *Backend) InspectRecovery(_ context.Context, desired proxy.RecoveryDesir
 				identities = append(identities, linkIdentity)
 			}
 		}
-		identities = appendExistingRecoveryPaths(identities, strings.TrimSuffix(path, confSuffix)+htpasswdSuffix)
-		if b.certs != nil {
-			identities = appendExistingRecoveryPaths(identities, b.certs.AllRecoveryPaths(host)...)
+		if !keepHosts[host] {
+			identities = appendExistingRecoveryPaths(identities, b.companionPaths(path, host)...)
 		}
 		candidates = append(candidates, proxy.NewRecoveryCandidate(recoverymodel.ActionPruneManagedOrphan, host, identities...))
 	}

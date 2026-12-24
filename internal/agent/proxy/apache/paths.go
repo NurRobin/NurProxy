@@ -102,6 +102,17 @@ func ManagedFileName(host string) string {
 	return managedPrefix + helperprotocol.ManagedApacheVhostKey(host) + confSuffix
 }
 
+// LegacyManagedFileName returns the file name agents before the wildcard sort
+// key gave host's managed vhost, or "" when that is still its name. Such a file
+// loads before the host's current one and would win over it.
+func LegacyManagedFileName(host string) string {
+	name := managedPrefix + helperprotocol.ManagedVhostKey(host) + confSuffix
+	if name == ManagedFileName(host) {
+		return ""
+	}
+	return name
+}
+
 // AvailablePath is the absolute path of the managed vhost file for host in the
 // Available directory.
 func (l Layout) AvailablePath(host string) string {

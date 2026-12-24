@@ -455,7 +455,7 @@ func (b *Backend) Remove(ctx context.Context, target proxy.Target) error {
 	if err := os.Remove(target.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("removing config %q: %w", target.Path, err)
 	}
-	if auth := strings.TrimSuffix(target.Path, confSuffix) + htpasswdSuffix; auth != target.Path {
+	if auth := htpasswdPath(target.Path); auth != target.Path {
 		_ = os.Remove(auth)
 	}
 	// Scrub the host's centrally-issued cert/key artifacts (incl. any decrypted
@@ -503,6 +503,7 @@ func (b *Backend) Prune(ctx context.Context, keep []proxy.Target) (int, error) {
 			wanted[t.Path] = true
 		}
 	}
+	wantedHosts := managedHosts(wanted)
 	entries, err := os.ReadDir(b.layout.Available)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -541,9 +542,8 @@ func (b *Backend) Prune(ctx context.Context, keep []proxy.Target) (int, error) {
 				identities = append(identities, linkIdentity)
 			}
 		}
-		identities = appendExistingRecoveryPaths(identities, strings.TrimSuffix(path, confSuffix)+htpasswdSuffix)
-		if b.certs != nil {
-			identities = appendExistingRecoveryPaths(identities, b.certs.AllRecoveryPaths(host)...)
+		if !wantedHosts[host] {
+			identities = appendExistingRecoveryPaths(identities, b.companionPaths(path, host)...)
 		}
 		if err := proxy.RemoveRecoveryCandidatePaths(proxy.NewRecoveryCandidate(recoverymodel.ActionPruneManagedOrphan, host, identities...)); err != nil {
 			return removed, fmt.Errorf("removing orphan config %q: %w", path, err)
@@ -626,6 +626,38 @@ func (b *Backend) enabledLinkFor(availablePath string) string {
 // ReadManaged/Prune treat it as auxiliary).
 const htpasswdSuffix = ".htpasswd"
 
+// htpasswdPath is the basic-auth file beside the managed config at configPath.
+func htpasswdPath(configPath string) string {
+	return strings.TrimSuffix(configPath, confSuffix) + htpasswdSuffix
+}
+
+// managedHosts returns the hosts whose managed configs paths names.
+func managedHosts[V any](paths map[string]V) map[string]bool {
+	hosts := make(map[string]bool, len(paths))
+	for path := range paths {
+		if name := filepath.Base(path); IsManagedFile(name) {
+			hosts[recoveryHostFromFileBase(strings.TrimSuffix(strings.TrimPrefix(name, managedPrefix), confSuffix))] = true
+		}
+	}
+	return hosts
+}
+
+// companionPaths lists the files that go with the managed config of host at
+// path: its basic-auth files and its certificate files. They belong to the
+// host, not to the one config, so they stay while the host has another wanted
+// config: a wildcard's previous file name is an orphan next to its current one,
+// and a raw config may still name the basic-auth file beside the previous one.
+func (b *Backend) companionPaths(path, host string) []string {
+	paths := []string{htpasswdPath(path)}
+	if legacy := LegacyManagedFileName(host); legacy != "" {
+		paths = append(paths, htpasswdPath(filepath.Join(filepath.Dir(path), legacy)))
+	}
+	if b.certs != nil {
+		paths = append(paths, b.certs.AllRecoveryPaths(host)...)
+	}
+	return paths
+}
+
 // errorPageDir holds the custom error pages, one file per page digest, in a
 // subdirectory of the config dir: the workers can read it, no include
 // pattern loads it, and agents before the error page feature skip
@@ -649,7 +681,7 @@ func (b *Backend) SetErrorPages(pages []proxymodel.ErrorPage, _ []string) {
 
 // authFilePath is the htpasswd path for a host's managed vhost.
 func (b *Backend) authFilePath(host string) string {
-	return strings.TrimSuffix(b.layout.AvailablePath(host), confSuffix) + htpasswdSuffix
+	return htpasswdPath(b.layout.AvailablePath(host))
 }
 
 // writeHtpasswd writes "user:hash" to the host's htpasswd file and returns its path.

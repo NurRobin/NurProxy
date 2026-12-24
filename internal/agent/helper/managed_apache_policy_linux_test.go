@@ -33,7 +33,8 @@ type apacheApplyTest struct {
 
 func newApacheManagedApplyTest(t *testing.T) apacheApplyTest {
 	t.Helper()
-	action, intent, _ := newManagedApplyTest(t)
+	action, intent, host := newManagedApplyTest(t)
+	host.facts.Kind = "apache"
 	action.target.Kind = "apache"
 	intent.Routes[0].Backend = "apache"
 	return apacheApplyTest{t: t, action: action, intent: &intent}

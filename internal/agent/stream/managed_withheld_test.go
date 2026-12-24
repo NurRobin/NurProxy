@@ -42,3 +42,37 @@ func TestManagedAckReportsWithheldRouteAlone(t *testing.T) {
 		t.Fatalf("incomplete receipt without a note was accepted: %#v", reports)
 	}
 }
+
+// managedApacheBackend is an Apache agent whose files the root helper owns.
+type managedApacheBackend struct{ managedLiveFileBackend }
+
+func (b *managedApacheBackend) Info() proxy.Info {
+	return proxy.Info{Kind: proxy.KindApache, ConfigDir: b.dir}
+}
+
+// TestManagedAckAcceptsKeptWildcardFile: the helper keeps an unchanged raw
+// wildcard config under the file name from before the rename. Only a raw route
+// may be attested there.
+func TestManagedAckAcceptsKeptWildcardFile(t *testing.T) {
+	const content = "<VirtualHost *:80>\n</VirtualHost>\n"
+	backend := &managedApacheBackend{managedLiveFileBackend{dir: t.TempDir()}}
+	client := New("http://unused", "agent-1", "token", backend, health.New())
+	attested := []helperprotocol.ManagedArtifactReceipt{{
+		ArtifactID: "dom-1", Backend: "apache", TargetKind: "file", TargetPath: filepath.Join(backend.dir, "nurproxy-_wildcard.example.test.conf"),
+		Content: content, Checksum: checksum(content), Enabled: true,
+	}}
+	for _, raw := range []bool{true, false} {
+		route := proxymodel.Route{Host: "*.example.test"}
+		if raw {
+			route.Raw = proxymodel.RawConfig{Backend: "apache", Content: content}
+		}
+		set := proxymodel.IntentSet{Intents: []proxymodel.RouteIntent{{ArtifactID: "dom-1", Backend: "apache", Route: route}}}
+		reports, managed := client.managedAckReportsFromReceipt(set, attested, "applied")
+		if ok := reports[0].Error == ""; ok != raw {
+			t.Fatalf("raw=%v: report = %#v", raw, reports[0])
+		}
+		if raw && managed["dom-1"].targetPath != attested[0].TargetPath {
+			t.Fatalf("managed state = %#v", managed)
+		}
+	}
+}

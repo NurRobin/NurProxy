@@ -220,6 +220,13 @@
   wildcards after every other managed file and the number puts the deeper wildcard
   first. An operator's own vhost file that sorts after `nurproxy-~` still loses to
   the wildcard for its hosts.
+  A file from before the rename (`nurproxy-_wildcard.example.com.conf`, in practice a
+  raw config) stays live and attested under that name while its raw config is unchanged
+  and only allowed because it is already live. The next config the helper writes, or
+  deleting the domain, removes it with its link in the same apply; without the marker it
+  is left in place and reported as a leftover
+  (`go test ./internal/agent/helper/ -run WildcardRename -v`). Without the helper, Prune
+  removes it and keeps the host's certificate and basic-auth files.
   On RHEL conf.d the `.conf` suffix is load-bearing (only `*.conf`
   auto-include) — the in-flight temp suffix `.nurproxy-tmp` deliberately does NOT
   end in `.conf` so a stray temp is never auto-included mid-apply

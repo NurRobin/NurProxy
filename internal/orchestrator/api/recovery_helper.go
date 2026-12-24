@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -158,8 +159,22 @@ func (s *Server) withoutLiveDomainFiles(agentID, files string) (string, error) {
 			zoneNames[domain.ZoneID] = zoneName
 		}
 		fqdn := domain.FQDN(zoneName)
-		live["nurproxy-"+helperprotocol.ManagedVhostKey(fqdn)+".conf"] = struct{}{}
-		live["nurproxy-"+helperprotocol.ManagedApacheVhostKey(fqdn)+".conf"] = struct{}{}
+		current := "nurproxy-" + helperprotocol.ManagedVhostKey(fqdn) + ".conf"
+		apache := "nurproxy-" + helperprotocol.ManagedApacheVhostKey(fqdn) + ".conf"
+		live[apache] = struct{}{}
+		if apache == current {
+			continue
+		}
+		// An Apache wildcard has two names. Once its config is live under the
+		// sorted one, a file under the plain one is a leftover that still wins
+		// over it.
+		artifact, artErr := s.db.GetConfigArtifact(artifactIDForDomainID(domain.ID))
+		if artErr != nil && !errors.Is(artErr, db.ErrArtifactNotFound) {
+			return "", artErr
+		}
+		if artErr != nil || filepath.Base(artifact.Target.Path) != apache {
+			live[current] = struct{}{}
+		}
 	}
 	tail := ""
 	if index := strings.LastIndex(files, " and "); index >= 0 && strings.HasSuffix(files, " more") {

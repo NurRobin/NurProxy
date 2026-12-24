@@ -949,7 +949,7 @@ func (c *Client) managedAckReportsFromReceipt(set proxymodel.IntentSet, attested
 		}
 		target, targetErr := managedFileTarget(info, intent)
 		if invalidSet || !found || targetErr != nil || artifact.Backend != intent.Backend || artifact.TargetKind != string(proxy.TargetKindFile) ||
-			artifact.TargetPath != target.Path || !artifact.Enabled {
+			(artifact.TargetPath != target.Path && artifact.TargetPath != keptRawPath(info, intent)) || !artifact.Enabled {
 			report.Error = "post-apply attested artifact verification failed"
 			reports = append(reports, report)
 			continue
@@ -1053,7 +1053,8 @@ func attributeManagedFailure(reports []proxymodel.ArtifactReport, set proxymodel
 		default:
 			return
 		}
-		if strings.Contains(result, "/"+name+":") {
+		kept := keptRawPath(proxy.Info{Kind: kind}, intent)
+		if strings.Contains(result, "/"+name+":") || (kept != "" && strings.Contains(result, "/"+filepath.Base(kept)+":")) {
 			blamed[i] = true
 			culprits = append(culprits, intent.Route.Host)
 		}
@@ -1068,6 +1069,20 @@ func attributeManagedFailure(reports []proxymodel.ArtifactReport, set proxymodel
 			reports[i].Error = base + ": the proxy rejected the config of " + strings.Join(culprits, ", ") + ", so no domain on this agent was applied"
 		}
 	}
+}
+
+// keptRawPath returns the path where the root helper may have kept the raw
+// config of intent under the name its file had before the Apache wildcard
+// rename, or "" when the host has no such name.
+func keptRawPath(info proxy.Info, intent proxymodel.RouteIntent) string {
+	if info.Kind != proxy.KindApache || !intent.Route.IsRaw() {
+		return ""
+	}
+	name := apacheproxy.LegacyManagedFileName(intent.Route.Host)
+	if name == "" {
+		return ""
+	}
+	return filepath.Join(info.ConfigDir, name)
 }
 
 func managedFileTarget(info proxy.Info, intent proxymodel.RouteIntent) (proxy.Target, error) {

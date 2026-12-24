@@ -207,6 +207,7 @@ its `location = /path` and `location /path/` blocks as path routes. Anything it
 cannot carry over, such as a regex location, a location that serves files or
 one with its own headers, is listed under **Not carried over into the form**
 and kept in the raw text. Nothing is dropped without a note.
+
 ## Wildcard domain
 
 The subdomain `*` serves every name below the zone that has no domain of its
@@ -215,6 +216,11 @@ first matching virtual host in the order it loads the files, so NurProxy names
 a wildcard's file to load after its other domains. A virtual host of your own
 for a name below the wildcard must load earlier too: its file name has to sort
 before `nurproxy-~`, as `000-shop.conf` does.
+
+With the root helper, a manual Apache wildcard config from before 0.8.0 can
+keep its old file, `nurproxy-_wildcard.<zone>.conf`, and that one still loads
+before the other domains. Resetting the domain to its settings moves it to the
+new name.
 
 ## Zone wildcard certificate
 

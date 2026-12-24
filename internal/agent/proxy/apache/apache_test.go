@@ -3,6 +3,7 @@ package apache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1104,5 +1105,72 @@ func TestPrune_scrubsCertArtifacts(t *testing.T) {
 		if _, err := os.Stat(p); err != nil {
 			t.Errorf("kept host cert artifact %q was wrongly removed: %v", p, err)
 		}
+	}
+}
+
+// TestRenamedWildcardKeepsHostFiles: a wildcard's file under its previous name
+// is an orphan, but the certificate and basic-auth files belong to the host and
+// stay until the host itself is gone.
+func TestRenamedWildcardKeepsHostFiles(t *testing.T) {
+	const host = "*.example.com"
+	remove := map[string]func(*Backend, []proxy.Target) error{
+		"prune": func(b *Backend, keep []proxy.Target) error {
+			n, err := b.Prune(context.Background(), keep)
+			if err == nil && n != 1 {
+				err = fmt.Errorf("pruned %d configs, want 1", n)
+			}
+			return err
+		},
+		"recovery": func(b *Backend, keep []proxy.Target) error {
+			candidates, err := b.InspectRecovery(context.Background(), proxy.RecoveryDesired{KeepTargets: keep})
+			if err != nil {
+				return err
+			}
+			if len(candidates) != 1 {
+				return fmt.Errorf("candidates = %+v, want 1", candidates)
+			}
+			return b.ExecuteRecovery(context.Background(), candidates[0], nil)
+		},
+	}
+	for name, run := range remove {
+		t.Run(name, func(t *testing.T) {
+			b, layout := newDebianBackendWithCerts(t, &fakeRunner{})
+			for _, dir := range []string{layout.Available, layout.Enabled, b.certs.Dir()} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write := func(path, content string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old := filepath.Join(layout.Available, "nurproxy-_wildcard.example.com.conf")
+			write(old, proxy.StampManagedArtifact("<VirtualHost/>\n"))
+			auth := htpasswdPath(old)
+			write(auth, "admin:x\n")
+			certs := b.certs.RecoveryPaths(host)
+			hostFiles := []string{auth, certs.CertPath, certs.SourceKeyPath}
+			write(certs.CertPath, "cert")
+			write(certs.SourceKeyPath, "key")
+
+			current := layout.AvailablePath(host)
+			if err := run(b, []proxy.Target{{Kind: proxy.TargetKindFile, Path: current}}); err != nil {
+				t.Fatal(err)
+			}
+			assertGone(t, []string{old})
+			for _, path := range hostFiles {
+				if _, err := os.Stat(path); err != nil {
+					t.Errorf("file of a wanted host was removed: %v", err)
+				}
+			}
+
+			write(current, proxy.StampManagedArtifact("<VirtualHost/>\n"))
+			if err := run(b, nil); err != nil {
+				t.Fatal(err)
+			}
+			assertGone(t, append(hostFiles, current))
+		})
 	}
 }
