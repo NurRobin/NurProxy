@@ -17,9 +17,13 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+
+	"github.com/NurRobin/NurProxy/internal/orchestrator/dataperms"
 )
 
 func ParseEnvironmentDataDir(r io.Reader) (string, bool, error) {
@@ -162,6 +166,15 @@ type Service struct {
 	ConfigData      string   // contents of ConfigFile
 	Capabilities    []string // ambient capabilities, e.g. CAP_NET_BIND_SERVICE (systemd-only)
 	PrivateData     bool     // owner-only data dir (orchestrator); agent defaults retain service-user layout
+	// CreateUser creates User and a group of the same name as system accounts
+	// when they are missing. Without it a missing user fails the install.
+	CreateUser bool
+	// RootDir is a directory above DataDir that must belong to root and let
+	// User pass through; it is created or corrected before DataDir.
+	RootDir string
+	// DataEntries limits what a purge removes to these entries of DataDir,
+	// for a directory shared with other services; nil removes all of it.
+	DataEntries []string
 }
 
 // fprintf writes progress to the caller's writer; output errors are non-fatal.
@@ -423,14 +436,26 @@ func runTool(out io.Writer, bin string, args ...string) error {
 // systemctl runs a systemctl command, streaming output.
 func systemctl(out io.Writer, args ...string) error { return runTool(out, "systemctl", args...) }
 
-// WriteEnvFile writes env to path (mode 0640), creating the parent directory.
-// Used by the agent's `setup` command to fill an already-installed unit's
+// WriteEnvFile replaces path with env (mode 0640, whatever mode it had, since
+// it can hold a proxy password) and creates the parent directory. When root
+// writes it and group exists, that group can read it. Used by the agent's `setup` command to fill an already-installed unit's
 // EnvironmentFile without rewriting the unit itself.
-func WriteEnvFile(path string, env map[string]string, out io.Writer) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+func WriteEnvFile(path string, env map[string]string, group string, out io.Writer) error {
+	dir, _, err := dataperms.OpenServiceDir(filepath.Dir(path), true)
+	if err != nil {
 		return fmt.Errorf("creating config dir: %w", err)
 	}
-	if err := os.WriteFile(path, []byte(RenderEnv(env)), 0o640); err != nil {
+	defer dir.Close()
+	uid, gid := -1, -1
+	if os.Geteuid() == 0 {
+		uid = 0
+		if g, err := user.LookupGroup(group); err == nil {
+			if n, err := strconv.Atoi(g.Gid); err == nil {
+				gid = n
+			}
+		}
+	}
+	if err := dir.ReplaceFile(filepath.Base(path), []byte(RenderEnv(env)), 0o640, uid, gid); err != nil {
 		return fmt.Errorf("writing env file %s: %w", path, err)
 	}
 	fprintf(out, "• env file %s\n", path)

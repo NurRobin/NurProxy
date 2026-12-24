@@ -139,7 +139,7 @@
 
 ### Agent CLI `nurproxy-agent apply <CODE>`
 - **Must:** one command runs the whole host-side flow: resolve identity (flags > `runtime.json` > `agent.yaml`), **claim** the code, **persist** the payload to `agent.yaml`, **hot-apply** via the local agent API, **print** any remediation, and **ack** (`apply.go:69-237`). It normalizes the code (upper-case + trim, `apply.go:96, 110-112`). A 404 claim is a clean non-fatal user error: "no matching pending change — wrong, expired, or already-used code" with exit 1 (`apply.go:99-101`). If the local agent isn't reachable, it still persists and acks "will apply on next start" (`apply.go:205-211`).
-- **Access:** CLI: `nurproxy-agent apply <CODE> [--data-dir DIR] [--orchestrator URL] [--api-port N]` (`apply.go:69-95`). The local hot-apply hits `http://127.0.0.1:<apiPort>/admin/reconfigure` (default port 8780, `apply.go:142, 309`).
+- **Access:** CLI: `nurproxy-agent apply <CODE> [--instance NAME] [--data-dir DIR] [--orchestrator URL] [--api-port N]` (`apply.go`); the data dir is found as in `apply_datadir.go`. The local hot-apply hits `http://127.0.0.1:<apiPort>/admin/reconfigure` (default port 8780, `apply.go:142, 309`).
 - **Prerequisites:** run on the agent host (or a sandbox agent's data dir): the dir must contain `token` and `agent-id`, and orchestrator URL must be resolvable. For a dry sandbox, point `--data-dir` at the agent's per-FQDN temp data dir and `--api-port` at its API port.
 - **Steps (dry):**
   ```bash
