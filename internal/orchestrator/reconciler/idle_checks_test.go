@@ -3,9 +3,11 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -72,8 +74,14 @@ func (f *desecFixture) cycles(t *testing.T, n int) int {
 	t.Helper()
 	before, _ := f.fake.Requests()
 	for range n {
+		if err := f.r.reconcileDeletions(context.Background()); err != nil {
+			t.Fatal(err)
+		}
 		f.r.runDomainDNSPhases(context.Background())
 		if err := f.r.reconcileAgentDNS(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.r.reconcileAgentAnchorCleanups(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		f.now = f.now.Add(time.Minute)
@@ -337,5 +345,276 @@ func TestIdleChecks_backsOffRepeatedFailures(t *testing.T) {
 	}
 	if want := []int{46, 47, 48, 49}; !slices.Equal(ran, want) {
 		t.Fatalf("passes while paused at minutes %v, want %v", ran, want)
+	}
+}
+
+// brokenDesec is deSEC with calls that fail as long as fail, given the name of
+// the call and the record's id or name, returns an error. listed, when set, runs
+// after a listing was read and before its caller gets it.
+type brokenDesec struct {
+	*desec.Provider
+	fail   func(op, record string) error
+	listed func(name string)
+}
+
+func (p brokenDesec) CreateRecord(ctx context.Context, cfg json.RawMessage, rec provider.Record) (string, error) {
+	if err := p.fail("create", rec.Name); err != nil {
+		return "", err
+	}
+	return p.Provider.CreateRecord(ctx, cfg, rec)
+}
+
+func (p brokenDesec) PatchRecord(ctx context.Context, cfg json.RawMessage, id string, patch provider.RecordPatch) error {
+	if err := p.fail("patch", id); err != nil {
+		return err
+	}
+	return p.Provider.PatchRecord(ctx, cfg, id, patch)
+}
+
+func (p brokenDesec) DeleteRecord(ctx context.Context, cfg json.RawMessage, id string) error {
+	if err := p.fail("delete", id); err != nil {
+		return err
+	}
+	return p.Provider.DeleteRecord(ctx, cfg, id)
+}
+
+func (p brokenDesec) GetRecord(ctx context.Context, cfg json.RawMessage, id string) (*provider.Record, error) {
+	if err := p.fail("get", id); err != nil {
+		return nil, err
+	}
+	return p.Provider.GetRecord(ctx, cfg, id)
+}
+
+func (p brokenDesec) ListRecords(ctx context.Context, cfg json.RawMessage, name, typ string) ([]provider.Record, error) {
+	if err := p.fail("list", name); err != nil {
+		return nil, err
+	}
+	recs, err := p.Provider.ListRecords(ctx, cfg, name, typ)
+	if p.listed != nil {
+		p.listed(name)
+	}
+	return recs, err
+}
+
+// A change that waits while the provider is down or its write limit reached is
+// written by the first cycle after that, however long it took.
+func TestPendingChangeIsWrittenRightAfterOutage(t *testing.T) {
+	const minutes = 35
+	isWrite := func(op string) bool { return op != "get" && op != "list" }
+	tests := []struct {
+		name string
+		// fail is the answer to op while left remains of the outage.
+		fail        func(op string, left time.Duration) error
+		maxRequests int // at deSEC during the outage
+	}{
+		{"server error", func(string, time.Duration) error { return &desec.APIError{Status: 503} }, 0},
+		{"unreachable", func(string, time.Duration) error {
+			return fmt.Errorf("desec: %w", &provider.UnavailableError{Err: errors.New("EOF")})
+		}, 0},
+		{"server error on writes", func(op string, _ time.Duration) error {
+			if isWrite(op) {
+				return &desec.APIError{Status: 500}
+			}
+			return nil
+		}, 1000},
+		// The records are not read again and again while they cannot be written.
+		{"write limit", func(op string, left time.Duration) error {
+			if isWrite(op) {
+				return &desec.APIError{Status: 429, RetryAfter: left}
+			}
+			return nil
+		}, 20},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDesecFixture(t, 3)
+			var until time.Time
+			provider.Register(brokenDesec{Provider: &desec.Provider{}, fail: func(op, _ string) error {
+				if left := until.Sub(f.now); left > 0 {
+					return tc.fail(op, left)
+				}
+				return nil
+			}})
+			f.cycles(t, 3)
+			updateAgent(t, f.d, f.agent.ID, func(a *models.Agent) { a.PublicIP = "203.0.113.20" })
+			moveDomainsTo(t, f, "agent-moved", "moved."+desecZone)
+			until = f.now.Add(minutes * time.Minute)
+			if n := f.cycles(t, minutes); n > tc.maxRequests {
+				t.Errorf("%d requests during the outage, want at most %d", n, tc.maxRequests)
+			}
+			if got := f.records(t, "d0", "CNAME"); !slices.Equal(got, []string{"edge." + desecZone + "."}) {
+				t.Fatalf("d0 during the outage = %v", got)
+			}
+			f.cycles(t, 1)
+			for _, sub := range []string{"d0", "d1", "d2"} {
+				if got := f.records(t, sub, "CNAME"); !slices.Equal(got, []string{"moved." + desecZone + "."}) {
+					t.Errorf("%s in the first cycle after the outage = %v", sub, got)
+				}
+			}
+			if got := f.records(t, "edge", "A"); !slices.Equal(got, []string{"203.0.113.20"}) {
+				t.Errorf("anchor in the first cycle after the outage = %v", got)
+			}
+		})
+	}
+}
+
+// moveDomainsTo moves the fixture's domains to a server of a new agent.
+func moveDomainsTo(t *testing.T, f *desecFixture, agentID, fqdn string) {
+	t.Helper()
+	agent := &models.Agent{ID: agentID, Name: agentID, FQDN: fqdn, Status: models.AgentStatusAdopted, DNSMode: models.DNSModeStatic}
+	if err := f.d.CreateAgent(agent); err != nil {
+		t.Fatal(err)
+	}
+	srv := &models.Server{ID: "srv-" + agentID, AgentID: agentID, Name: agentID, Address: "127.0.0.1"}
+	if err := f.d.CreateServer(srv); err != nil {
+		t.Fatal(err)
+	}
+	for _, dom := range f.doms {
+		got, err := f.d.GetDomain(dom.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got.ServerID = srv.ID
+		if err := f.d.UpdateDomain(got); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Deletes that deSEC keeps rejecting, and a released anchor that has to stay
+// because a domain's record cannot be moved off it, stay within the daily limit
+// too. Once deSEC accepts the change it is made within the check interval, and
+// at once when the operator asks where that is possible.
+func TestRejectedDeletesStayWithinDailyLimit(t *testing.T) {
+	rename := func(sub string) func(*testing.T, *desecFixture) {
+		return func(t *testing.T, f *desecFixture) {
+			(&renameFixture{d: f.d, dom: f.doms[0]}).update(t, renameTo(sub))
+		}
+	}
+	tests := []struct {
+		name   string
+		op     string // the call deSEC rejects
+		change func(*testing.T, *desecFixture)
+		now    func(*desecFixture) // acts at once, nil: nothing does
+		sub    string
+		typ    string // the record that has to go
+	}{
+		{"renamed domain", "delete", rename("new"),
+			func(f *desecFixture) { f.r.ReconcileDomainDNSNow(f.doms[0].ID) }, "d0", "CNAME"},
+		{"deleted domain", "delete", func(t *testing.T, f *desecFixture) {
+			if err := f.d.UpdateDomainStatus(f.doms[0].ID, models.DomainStatusDeleting, ""); err != nil {
+				t.Fatal(err)
+			}
+		}, func(f *desecFixture) { f.r.TeardownDomainNow(f.doms[0].ID) }, "d0", "CNAME"},
+		{"released anchor", "delete", func(t *testing.T, f *desecFixture) {
+			updateAgent(t, f.d, f.agent.ID, func(a *models.Agent) { a.AnchorFamilies = models.AnchorFamiliesV6 })
+		}, nil, "edge", "A"},
+		{"renamed anchor in use", "patch", func(t *testing.T, f *desecFixture) {
+			updateAgent(t, f.d, f.agent.ID, func(a *models.Agent) { a.FQDN = "edge2." + desecZone })
+		}, nil, "edge", "A"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDesecFixture(t, 2)
+			f.r.anchorRenameGrace = 0
+			reject, rejected := true, 0
+			provider.Register(brokenDesec{Provider: &desec.Provider{}, fail: func(op, _ string) error {
+				if reject && op == tc.op {
+					rejected++
+					return &desec.APIError{Status: 403}
+				}
+				return nil
+			}})
+			f.cycles(t, 3)
+			tc.change(t, f)
+			f.cycles(t, 6)
+			if rejected < 3 {
+				t.Fatalf("%d attempts in the first 6 minutes, want the first ones repeated at once", rejected)
+			}
+			rejected = 0
+			// Four hours: 2000 a day are 333.
+			if n := f.cycles(t, 240) + rejected; n > 300 || rejected == 0 {
+				t.Fatalf("%d requests in 4 hours, %d of them rejected, want at most 300 and some", n, rejected)
+			}
+			if f.records(t, tc.sub, tc.typ) == nil {
+				t.Fatal("the record is gone although its delete was rejected")
+			}
+			reject = false
+			if tc.now != nil {
+				tc.now(f)
+			} else {
+				f.cycles(t, 25)
+			}
+			if got := f.records(t, tc.sub, tc.typ); got != nil {
+				t.Fatalf("record still there: %v", got)
+			}
+		})
+	}
+}
+
+// Retry while a pass is running that has read the records before: they are read
+// again although that pass settles afterwards.
+func TestRetryDuringRunningPassReadsAgain(t *testing.T) {
+	old := immediateDNSPassRetry
+	immediateDNSPassRetry = 5 * time.Millisecond
+	t.Cleanup(func() { immediateDNSPassRetry = old })
+	f := newDesecFixture(t, 1)
+	cfg := json.RawMessage(`{"api_token":"tok","zone_id":"` + desecZone + `"}`)
+	direct := &desec.Provider{}
+	id, err := direct.CreateRecord(context.Background(), cfg, provider.Record{Type: "CNAME", Name: "d0." + desecZone, Content: "elsewhere.example.org"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retried := make(chan struct{})
+	var once sync.Once
+	provider.Register(brokenDesec{Provider: direct, fail: func(string, string) error { return nil }, listed: func(name string) {
+		if name != "d0."+desecZone {
+			return
+		}
+		once.Do(func() {
+			if err := direct.DeleteRecord(context.Background(), cfg, id); err != nil {
+				t.Error(err)
+			}
+			go func() {
+				defer close(retried)
+				f.r.ReconcileDomainDNSNow(f.doms[0].ID)
+			}()
+			waitFor(t, "the retry to start", func() bool {
+				f.r.idle.mu.Lock()
+				defer f.r.idle.mu.Unlock()
+				return f.r.idle.entries[domainCheckKey(f.doms[0].ID)].forced
+			})
+		})
+	}})
+	f.r.runDomainDNSPhases(context.Background())
+	<-retried
+	if got := f.records(t, "d0", "CNAME"); !slices.Equal(got, []string{"edge." + desecZone + "."}) {
+		t.Fatalf("d0 after the retry = %v", got)
+	}
+}
+
+func TestIdleChecks_forgetDuringRunningPass(t *testing.T) {
+	loads := []readLoad{{account: "acc", perDay: 1000, reads: 1}}
+	now := time.Now()
+	for name, settle := range map[string]func(*idleChecks){
+		"settled":             func(c *idleChecks) { c.settled("agent:a", now) },
+		"settled by conflict": func(c *idleChecks) { c.settledByConflicts("agent:a", 0, now) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var c idleChecks
+			due := func() bool { return c.due("agent:a", "want", "", loads, now) }
+			if !due() {
+				t.Fatal("first pass not due")
+			}
+			c.forget("agent:a")
+			settle(&c)
+			if !due() {
+				t.Fatal("the running pass undid the retry")
+			}
+			settle(&c)
+			if due() {
+				t.Fatal("the retry counts more than once")
+			}
+		})
 	}
 }

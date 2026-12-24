@@ -469,8 +469,12 @@ func (r *Reconciler) removeLeftAgentTunnel(ctx context.Context, agentID string) 
 		return err
 	}
 	if row.ExternalID != "" && row.Target != "" {
-		if why := r.domainRecordsTargeting(ctx, agentID, row.Target); why != "" {
-			msg := "the tunnel stays until no domain points at it any more: " + why
+		domains, err := r.anchorDomains(agentID, row.Target)
+		if err != nil {
+			return fmt.Errorf("listing the domains that may point at the tunnel: %w", err)
+		}
+		if use := r.domainRecordsTargeting(ctx, domains, row.Target); use.why != "" {
+			msg := "the tunnel stays until no domain points at it any more: " + use.why
 			r.setTunnelError(agent, row, msg)
 			return errors.New(msg)
 		}

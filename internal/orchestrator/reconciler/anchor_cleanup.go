@@ -111,6 +111,11 @@ func (r *Reconciler) reconcileAgentAnchorCleanups(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listing anchor cleanups: %w", err)
 	}
+	known := make(map[string]bool, len(cleanups))
+	for i := range cleanups {
+		known[anchorCleanupCheckKey(cleanups[i].ID)] = true
+	}
+	r.idle.retain(anchorCleanupCheckPrefix, known)
 	if len(cleanups) == 0 {
 		return nil
 	}
@@ -122,9 +127,9 @@ func (r *Reconciler) reconcileAgentAnchorCleanups(ctx context.Context) error {
 	for i := range agents {
 		agentsByID[agents[i].ID] = &agents[i]
 	}
-	// Per agent + old name: why the old name is still in use ("" = it isn't).
-	// Checked at most once per cycle, since A and AAAA share the answer.
-	stillTargeted := map[string]string{}
+	// Per agent + old name: whether the old name is still in use. Checked at
+	// most once per cycle, since A and AAAA share the answer.
+	stillTargeted := map[string]anchorUse{}
 
 	now := time.Now().UTC()
 	var failing []db.AgentAnchorCleanup
@@ -150,11 +155,22 @@ func (r *Reconciler) reconcileAgentAnchorCleanups(ctx context.Context) error {
 				continue
 			}
 		}
+		keep := func(why string) {
+			log.Printf("reconciler: keeping old %s record %s at %s for agent %s: %s", c.RecordType, c.RecordID, c.FQDN, c.AgentID, why)
+		}
+		var domains []models.Domain // whose records may still point at the old name
 		switch c.Reason {
 		case "delete", db.AnchorReleaseFamily, db.AnchorReleaseAddressGone, db.AnchorReleaseReplaced:
 		default:
-			if wait := r.renamedAnchorStillNeeded(ctx, c, agentsByID[c.AgentID], now, stillTargeted); wait != "" {
-				log.Printf("reconciler: keeping old %s record %s at %s for agent %s: %s", c.RecordType, c.RecordID, c.FQDN, c.AgentID, wait)
+			wait, checkDomains := r.renamedAnchorStillNeeded(c, agentsByID[c.AgentID], now)
+			if wait == "" && checkDomains {
+				var lErr error
+				if domains, lErr = r.anchorDomains(c.AgentID, c.FQDN); lErr != nil {
+					wait = fmt.Sprintf("cannot list domains: %v", lErr)
+				}
+			}
+			if wait != "" {
+				keep(wait)
 				continue
 			}
 		}
@@ -175,6 +191,29 @@ func (r *Reconciler) reconcileAgentAnchorCleanups(ctx context.Context) error {
 		}
 
 		dnsProvider, provConfig, rErr := r.resolveAnchorCleanupProvider(c)
+		rowCtx, due := r.anchorCleanupDue(ctx, c, domains, dnsProvider, provConfig)
+		if !due {
+			if c.LastError != "" {
+				failing = append(failing, *c)
+			}
+			continue
+		}
+		if len(domains) > 0 {
+			name := c.AgentID + "|" + c.FQDN
+			use, checked := stillTargeted[name]
+			if !checked {
+				use = r.domainRecordsTargeting(rowCtx, domains, c.FQDN)
+				stillTargeted[name] = use
+			}
+			if use.why != "" {
+				keep(use.why)
+				if use.pointing {
+					// Nothing to do until the domain's record changes.
+					r.idle.settled(anchorCleanupCheckKey(c.ID), r.clock())
+				}
+				continue
+			}
+		}
 		if rErr != nil {
 			r.failAnchorCleanup(c, rErr.Error())
 			failing = append(failing, *c)
@@ -182,7 +221,7 @@ func (r *Reconciler) reconcileAgentAnchorCleanups(ctx context.Context) error {
 		}
 		// The queue may know the record only by a stale id, and the same value
 		// at the same name may belong to someone else by now.
-		usedID, dErr := deleteOwnRecord(ctx, dnsProvider, provConfig, ownRef{c.RecordID, c.FQDN, c.RecordType, c.Content}, func(id string) (string, error) {
+		usedID, dErr := deleteOwnRecord(rowCtx, dnsProvider, provConfig, ownRef{c.RecordID, c.FQDN, c.RecordType, c.Content}, func(id string) (string, error) {
 			return r.db.RecordHolder(id, c.FQDN, c.Content, c.ZoneID, c.ZoneExternalID)
 		})
 		c.RecordID = usedID
@@ -212,14 +251,15 @@ func (r *Reconciler) reconcileAgentAnchorCleanups(ctx context.Context) error {
 
 // renamedAnchorStillNeeded returns why an owned anchor released by a rename
 // or a move to another zone must stay for now, or "" when it may be deleted.
-// agent is nil when the agent row is gone; its domains went with it, so only
-// the grace period applies.
-func (r *Reconciler) renamedAnchorStillNeeded(ctx context.Context, c *db.AgentAnchorCleanup, agent *models.Agent, now time.Time, stillTargeted map[string]string) string {
+// checkDomains: it may only once no domain's record points at the old name any
+// more (domainRecordsTargeting). agent is nil when the agent row is gone; its
+// domains went with it, so only the grace period applies.
+func (r *Reconciler) renamedAnchorStillNeeded(c *db.AgentAnchorCleanup, agent *models.Agent, now time.Time) (wait string, checkDomains bool) {
 	if now.Before(c.CreatedAt.Add(r.anchorRenameGrace)) {
-		return "grace period after rename"
+		return "grace period after rename", false
 	}
 	if agent == nil {
-		return ""
+		return "", false
 	}
 
 	// The agent must have its own anchor of this family at its current name
@@ -235,7 +275,7 @@ func (r *Reconciler) renamedAnchorStillNeeded(ctx context.Context, c *db.AgentAn
 	inOtherZone := db.IsRecordSetID(current.id) && current.zoneID != "" && current.zoneID != c.ZoneID
 	missing := current.id == "" || (current.id == c.RecordID && !inOtherZone)
 	if agent.DNSMode != models.DNSModeTunnel && ip != "" && agent.AnchorFamilies.Publishes(c.RecordType) && missing {
-		return "agent has no " + c.RecordType + " record at " + agent.FQDN + " yet"
+		return "agent has no " + c.RecordType + " record at " + agent.FQDN + " yet", false
 	}
 
 	if sameRecordContent(agent.FQDN, c.FQDN) {
@@ -246,58 +286,97 @@ func (r *Reconciler) renamedAnchorStillNeeded(ctx context.Context, c *db.AgentAn
 		answered := agent.DNSMode != models.DNSModeTunnel &&
 			(current.id != "" || !agent.AnchorFamilies.Publishes(c.RecordType))
 		if c.Reason == db.AnchorReleaseZone || db.IsRecordSetID(c.RecordID) && answered {
-			return ""
+			return "", false
 		}
 	}
 
-	key := c.AgentID + "|" + c.FQDN
-	reason, checked := stillTargeted[key]
-	if !checked {
-		reason = r.domainRecordsTargeting(ctx, c.AgentID, c.FQDN)
-		stillTargeted[key] = reason
-	}
-	return reason
+	return "", true
 }
 
-// domainRecordsTargeting checks live domain records at the provider and returns
-// why oldFQDN is (or may still be) in use: a record whose content is still
-// oldFQDN, or one that could not be read. "" means none. It looks at the
-// agent's domains and at those that moved to another agent while NurProxy last
-// wrote oldFQDN to their record.
-func (r *Reconciler) domainRecordsTargeting(ctx context.Context, agentID, oldFQDN string) string {
+// anchorDomains returns the domains whose live record may still point at
+// oldFQDN, a name or tunnel target the agent left: the agent's own, and those
+// that moved to another agent while NurProxy last wrote oldFQDN to their record.
+func (r *Reconciler) anchorDomains(agentID, oldFQDN string) ([]models.Domain, error) {
 	domains, err := r.db.ListDomains(db.DomainFilter{AgentID: agentID})
 	if err != nil {
-		return fmt.Sprintf("cannot list domains: %v", err)
+		return nil, err
 	}
 	all, err := r.db.ListDomains(db.DomainFilter{})
 	if err != nil {
-		return fmt.Sprintf("cannot list domains: %v", err)
+		return nil, err
 	}
 	for _, dom := range all {
 		if sameRecordContent(dom.DNSRecordContent, oldFQDN) && !slices.ContainsFunc(domains, func(d models.Domain) bool { return d.ID == dom.ID }) {
 			domains = append(domains, dom)
 		}
 	}
+	return slices.DeleteFunc(domains, func(d models.Domain) bool {
+		return d.Status == models.DomainStatusDeleting || d.DNSRecordID == ""
+	}), nil
+}
+
+// anchorCleanupDue is idleChecks.due for the check whether domains still need
+// the released anchor c and for its delete. c changes at the provider p. It
+// returns the context for both.
+func (r *Reconciler) anchorCleanupDue(ctx context.Context, c *db.AgentAnchorCleanup, domains []models.Domain, p provider.Provider, cfg json.RawMessage) (context.Context, bool) {
+	var loads []readLoad
+	add := func(p provider.Provider, cfg json.RawMessage) {
+		l := newReadLoad(p, cfg, 1)
+		if !slices.ContainsFunc(loads, func(o readLoad) bool { return o.account == l.account }) {
+			loads = append(loads, l)
+		}
+	}
+	if p != nil {
+		add(p, cfg)
+	}
+	wanted := []any{c.RecordID, c.FQDN, c.Content, c.ZoneID}
+	zones := map[string]bool{}
 	for i := range domains {
 		dom := &domains[i]
-		if dom.Status == models.DomainStatusDeleting || dom.DNSRecordID == "" {
+		wanted = append(wanted, dom.ID, dom.ZoneID, dom.DNSRecordID, dom.DNSRecordContent)
+		if zones[dom.ZoneID] {
 			continue
 		}
+		zones[dom.ZoneID] = true
+		if _, prov, dp, ok := r.resolveDNS(dom.ZoneID); ok {
+			add(dp, json.RawMessage(prov.Config))
+		}
+	}
+	key := anchorCleanupCheckKey(c.ID)
+	if !r.idle.due(key, fmt.Sprintf("%#v", wanted), "", loads, r.clock()) {
+		return ctx, false
+	}
+	return countRequests(ctx, key), true
+}
+
+// anchorUse says why an old anchor name is still in use, "" when it is not.
+// pointing: a record was read that points at it, as opposed to one that could
+// not be read.
+type anchorUse struct {
+	why      string
+	pointing bool
+}
+
+// domainRecordsTargeting checks the live records of domains (anchorDomains) at
+// the provider and returns whether oldFQDN is, or may still be, in use.
+func (r *Reconciler) domainRecordsTargeting(ctx context.Context, domains []models.Domain, oldFQDN string) anchorUse {
+	for i := range domains {
+		dom := &domains[i]
 		zone, prov, dnsProvider, ok := r.resolveDNS(dom.ZoneID)
 		if !ok {
-			return fmt.Sprintf("cannot resolve DNS provider for domain %d", dom.ID)
+			return anchorUse{why: fmt.Sprintf("cannot resolve DNS provider for domain %d", dom.ID)}
 		}
 		cfg := mergeZoneIDIntoConfig(prov.Config, zone.ExternalID)
 		rec, gErr := dnsProvider.GetRecord(ctx, cfg, dom.DNSRecordID)
 		if gErr != nil {
 			if !errors.Is(gErr, provider.ErrRecordNotFound) {
-				return fmt.Sprintf("cannot read DNS record of domain %d: %v", dom.ID, gErr)
+				return anchorUse{why: fmt.Sprintf("cannot read DNS record of domain %d: %v", dom.ID, gErr)}
 			}
 			// The stored id may be stale after an update: look
 			// for a CNAME at the domain's name that still has the old one.
 			recs, lErr := lookupRecordsByName(ctx, dnsProvider, cfg, dom.FQDN(zone.Name))
 			if lErr != nil {
-				return fmt.Sprintf("cannot read DNS records of domain %d: %v", dom.ID, lErr)
+				return anchorUse{why: fmt.Sprintf("cannot read DNS records of domain %d: %v", dom.ID, lErr)}
 			}
 			if matchingRecord(recs, "CNAME", oldFQDN) == nil {
 				continue
@@ -305,10 +384,10 @@ func (r *Reconciler) domainRecordsTargeting(ctx context.Context, agentID, oldFQD
 			rec = &provider.Record{Content: oldFQDN}
 		}
 		if sameRecordContent(rec.Content, oldFQDN) {
-			return fmt.Sprintf("domain %d (%s) still points at %s", dom.ID, dom.FQDN(zone.Name), oldFQDN)
+			return anchorUse{why: fmt.Sprintf("domain %d (%s) still points at %s", dom.ID, dom.FQDN(zone.Name), oldFQDN), pointing: true}
 		}
 	}
-	return ""
+	return anchorUse{}
 }
 
 // warnFailingAnchorCleanups logs a summary of anchor deletions that keep

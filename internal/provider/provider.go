@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 )
@@ -99,6 +100,34 @@ func RetryIn(err error) (time.Duration, bool) {
 		return rl.RetryIn()
 	}
 	return 0, false
+}
+
+// UnavailableError wraps the failure to get a usable answer from a provider:
+// it could not be reached, or what came back was not an answer of its API.
+type UnavailableError struct{ Err error }
+
+func (e *UnavailableError) Error() string { return e.Err.Error() }
+func (e *UnavailableError) Unwrap() error { return e.Err }
+
+// Unavailable is always true. An error type that covers more than outages
+// implements the method as well and tells them apart (IsUnavailable).
+func (e *UnavailableError) Unavailable() bool { return true }
+
+// IsUnavailable reports whether err comes from an outage or a reached request
+// limit, as opposed to the provider refusing this very request: the same
+// request can work as soon as the provider does again. Errors of a kind it does
+// not know count as a refusal, so a provider with an IdleReadsPerDay has to
+// mark its server errors (UnavailableError or an Unavailable method).
+func IsUnavailable(err error) bool {
+	if _, limited := RetryIn(err); limited {
+		return true
+	}
+	var u interface{ Unavailable() bool }
+	if errors.As(err, &u) && u.Unavailable() {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 }
 
 // ConfigField is one setting of a provider's config object.

@@ -63,6 +63,15 @@ var (
 // It blocks while it waits; the API runs it in a goroutine.
 func (r *Reconciler) ReconcileDomainDNSNow(domainID int64) {
 	r.idle.forget(domainCheckKey(domainID))
+	if cleanups, err := r.db.ListDomainDNSCleanups(); err != nil {
+		log.Printf("reconciler: cannot list domain DNS cleanups: %v", err)
+	} else {
+		for i := range cleanups {
+			if cleanups[i].DomainID == domainID {
+				r.idle.forget(domainCleanupCheckKey(cleanups[i].ID))
+			}
+		}
+	}
 	for range immediateDNSPassRetries {
 		if r.reconcileDomainDNSNow(domainID) {
 			return
@@ -368,6 +377,13 @@ func (r *Reconciler) cleanupDomainDNS(ctx context.Context, domainID int64) error
 	if err != nil {
 		return fmt.Errorf("listing domain DNS cleanups: %w", err)
 	}
+	if domainID == 0 {
+		known := make(map[string]bool, len(cleanups))
+		for i := range cleanups {
+			known[domainCleanupCheckKey(cleanups[i].ID)] = true
+		}
+		r.idle.retain(domainCleanupCheckPrefix, known)
+	}
 	if len(cleanups) == 0 {
 		return nil
 	}
@@ -405,7 +421,8 @@ func (r *Reconciler) cleanupDomainDNS(ctx context.Context, domainID int64) error
 // cleanupDomainRecord carries out the cleanup of the queue row id, a record at
 // fqdn, under the lock of that name and from a fresh read: a domain may have
 // taken the name or the record meanwhile, or another pass finished the row. ok
-// is false when the record could not be deleted.
+// is false when the record could not be deleted; a delete the provider rejected
+// before and that is not due again yet (idleChecks) is left for a later cycle.
 func (r *Reconciler) cleanupDomainRecord(ctx context.Context, id int64, fqdn string) (ok bool, err error) {
 	name := r.dnsNameLock(fqdn)
 	name.Lock()
@@ -445,6 +462,10 @@ func (r *Reconciler) cleanupDomainRecord(ctx context.Context, id int64, fqdn str
 	if rErr != nil {
 		r.failDomainDNSCleanup(c, rErr.Error())
 		return false, nil
+	}
+	ctx, due := r.deleteDue(ctx, domainCleanupCheckKey(c.ID), dnsProvider, provConfig, c.RecordID, c.FQDN, c.Content, c.ZoneID)
+	if !due {
+		return true, nil
 	}
 	dErr := r.deleteReleasedRecord(ctx, c, dnsProvider, provConfig)
 	var changed *recordChangedError

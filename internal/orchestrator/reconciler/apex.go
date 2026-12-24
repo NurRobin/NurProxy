@@ -650,6 +650,10 @@ func (r *Reconciler) deleteApexRecords(ctx context.Context, dom *models.Domain) 
 				}
 				p, cfg = dnsProvider, mergeZoneIDIntoConfig(prov.Config, zone.ExternalID)
 				fqdn = dom.FQDN(zone.Name)
+				var due bool
+				if ctx, due = r.deleteDue(ctx, domainCheckKey(dom.ID), p, cfg, fqdn, recs); !due {
+					return false // the provider keeps rejecting the delete
+				}
 			}
 			id, dErr := deleteOwnRecord(ctx, p, cfg, ownRef{rec.RecordID, fqdn, rec.Type, rec.Content}, nil)
 			rec.RecordID = id

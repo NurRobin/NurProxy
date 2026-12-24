@@ -47,6 +47,7 @@ type providerPause struct {
 type providerPausedError struct {
 	msg   string
 	cause error
+	until time.Time
 }
 
 func (e *providerPausedError) Error() string { return e.msg }
@@ -147,12 +148,17 @@ func (g guardedProvider) call(ctx context.Context, cfg json.RawMessage, write bo
 	now := g.r.clock()
 	follow := ctx.Value(followUpKey{}) != nil
 	if err := g.r.pauses.check(account, now, follow); err != nil {
+		g.r.idle.unavailable(ctx, time.Time{})
 		return err
 	}
 	if write {
 		sum := sha256.Sum256(cfg)
 		zoneWrites = account + "|" + hex.EncodeToString(sum[:])
 		if err := g.r.pauses.check(zoneWrites, now, follow); err != nil {
+			var paused *providerPausedError
+			if errors.As(err, &paused) {
+				g.r.idle.unavailable(ctx, paused.until)
+			}
 			return err
 		}
 	}
@@ -168,12 +174,19 @@ func (g guardedProvider) call(ctx context.Context, cfg json.RawMessage, write bo
 		key := account
 		if write {
 			key = zoneWrites
+			g.r.idle.unavailable(ctx, until)
+		} else {
+			g.r.idle.unavailable(ctx, time.Time{})
 		}
 		g.r.pauses.pause(key, until, false, &providerPausedError{
 			msg:   fmt.Sprintf("request limit of the DNS provider %s reached, not asking it again before %s", g.Info().Name, until.UTC().Format("2006-01-02 15:04:05 UTC")),
 			cause: err,
+			until: until,
 		})
 		return err
+	}
+	if provider.IsUnavailable(err) {
+		g.r.idle.unavailable(ctx, time.Time{})
 	}
 	if isTimeout(err) && (ctx.Err() == nil || time.Since(started) >= providerSlowCall) {
 		g.r.pauses.pause(account, now.Add(g.r.providerPause()), true, &providerPausedError{

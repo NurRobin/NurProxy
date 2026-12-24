@@ -724,6 +724,12 @@ func (e *APIError) RetryIn() (time.Duration, bool) {
 	return min(max(time.Until(e.RetryAt), 0), maxRetryIn), true
 }
 
+// Unavailable tells a server error, a reached limit or a set another change
+// still locks (409) from a refused request (provider.IsUnavailable).
+func (e *APIError) Unavailable() bool {
+	return e.Status == http.StatusTooManyRequests || e.Status >= 500 || retryable(e.Status)
+}
+
 func retryable(status int) bool {
 	switch status {
 	case http.StatusConflict, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
@@ -789,7 +795,7 @@ func (p *Provider) once(ctx context.Context, cfg config, method, path string, pa
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return nil, fmt.Errorf("%s %s: read answer: %w", method, path, err)
+		return nil, fmt.Errorf("%s %s: read answer: %w", method, path, &provider.UnavailableError{Err: err})
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return data, nil
@@ -827,7 +833,7 @@ func (p *Provider) getJSON(ctx context.Context, cfg config, path string, out any
 		return err
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return fmt.Errorf("GET %s: unexpected answer: %w", path, err)
+		return fmt.Errorf("GET %s: unexpected answer: %w", path, &provider.UnavailableError{Err: err})
 	}
 	return nil
 }
@@ -851,7 +857,7 @@ func (p *Provider) action(ctx context.Context, cfg config, path string, body any
 		Action apiAction `json:"action"`
 	}
 	if err := json.Unmarshal(data, &resp); err != nil {
-		return fmt.Errorf("POST %s: unexpected answer: %w", path, err)
+		return fmt.Errorf("POST %s: unexpected answer: %w", path, &provider.UnavailableError{Err: err})
 	}
 	return p.waitAction(ctx, cfg, resp.Action)
 }

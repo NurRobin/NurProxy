@@ -20,8 +20,11 @@ import (
 // the account, so together they stay within its limit. Any change of the
 // wanted state is a different state and is acted on at once.
 //
-// A pass that keeps failing with the same wanted state, such as a create the
-// provider rejects, is repeated after a growing wait, up to the check interval.
+// A pass that keeps failing with the same wanted state because the provider
+// rejects it, such as a create or a delete its token may not make, is repeated
+// after a growing wait, up to the check interval. One that failed because the
+// provider was out of order or its request limit reached is not held back: its
+// change is written by the first cycle after that is over.
 //
 // It lives in memory: after a restart every record is read once.
 type idleChecks struct {
@@ -42,12 +45,20 @@ type idleCheck struct {
 	// conflicts counts the conflicts the running pass reported.
 	conflicts int
 	// tried is what the last pass wanted and triedAt when it started; open
-	// says that it has not settled. failures counts the passes in a row that
-	// asked a provider for the same thing and did not settle.
+	// says that it has not settled. failures counts the passes that asked a
+	// provider for the same thing and did not settle.
 	tried    string
 	triedAt  time.Time
 	open     bool
 	failures int
+	// down: the last pass met an outage or a reached limit, so it says nothing
+	// about whether the provider accepts the change. heldUntil is when the pause
+	// of the zone's writes it met ends; reading the records before is no use.
+	down      bool
+	heldUntil time.Time
+	// forced: the next pass goes to the provider whatever the last one found
+	// (forget).
+	forced bool
 }
 
 const (
@@ -106,24 +117,52 @@ func (c *idleChecks) due(key, wanted, dnsError string, loads []readLoad, now tim
 	}
 	state := wanted + "|" + dnsError
 	e.loads, e.next = loads, state
+	if e.forced {
+		e.forced, e.state, e.tried, e.open, e.failures = false, "", "", false, 0
+	}
 	if e.state == state && !now.Before(e.at) && now.Sub(e.at) < c.interval(loads) {
 		return false
 	}
-	unasked := e.open && len(e.counted) == 0 // the account was paused
 	if e.tried != wanted {
 		e.failures = 0
-	} else if e.open && !unasked {
-		e.failures++
-	}
-	e.open = false
-	if e.failures > 0 && !unasked && !now.Before(e.triedAt) && now.Sub(e.triedAt) < retryWait(e.failures, c.interval(loads)) {
-		return false
+	} else if !now.Before(e.triedAt) {
+		if now.Before(e.heldUntil) {
+			return false
+		}
+		if !e.open || !e.down && len(e.counted) > 0 {
+			if e.open { // count the failure once
+				e.failures++
+				e.open = false
+			}
+			if e.failures > 0 && now.Sub(e.triedAt) < retryWait(e.failures, c.interval(loads)) {
+				return false
+			}
+		}
 	}
 	// Until this pass settles nothing is known to be in place: it may write
 	// half of what it wants, and the state before it must not count then.
 	e.state, e.tried, e.triedAt, e.open = "", wanted, now, true
 	e.counted, e.conflicts = map[string]int{}, 0
+	e.down, e.heldUntil = false, time.Time{}
 	return true
+}
+
+// unavailable notes that the pass ctx belongs to met an outage or a reached
+// request limit. until is when the zone takes writes again, zero when that is
+// not what stopped the pass.
+func (c *idleChecks) unavailable(ctx context.Context, until time.Time) {
+	key, ok := ctx.Value(idleCheckKey{}).(string)
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.entries[key]; e != nil {
+		e.down = true
+		if until.After(e.heldUntil) {
+			e.heldUntil = until
+		}
+	}
 }
 
 // idleCheckKey is the context key of the pass a provider call belongs to.
@@ -204,12 +243,14 @@ func (e *idleCheck) settle(now time.Time) {
 	e.state, e.at, e.open, e.failures = e.next, now, false, 0
 }
 
-// forget makes the next pass of key go to the provider.
+// forget makes the next pass of key go to the provider. A pass that is running
+// now cannot undo that by settling: it may have read before whatever the caller
+// knows about happened.
 func (c *idleChecks) forget(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e := c.entries[key]; e != nil {
-		e.state, e.tried, e.open, e.failures = "", "", false, 0
+		e.forced = true
 	}
 }
 
@@ -226,12 +267,27 @@ func (c *idleChecks) retain(prefix string, known map[string]bool) {
 }
 
 const (
-	domainCheckPrefix = "domain:"
+	domainCheckPrefix = "domain:" // also a domain's teardown
 	agentCheckPrefix  = "agent:"
+	// A queued delete has no settled state: it is done or tried again.
+	domainCleanupCheckPrefix = "domain-cleanup:"
+	anchorCleanupCheckPrefix = "anchor-cleanup:"
 )
 
 func domainCheckKey(id int64) string { return fmt.Sprintf("%s%d", domainCheckPrefix, id) }
 func agentCheckKey(id string) string { return agentCheckPrefix + id }
+
+func domainCleanupCheckKey(id int64) string { return fmt.Sprintf("%s%d", domainCleanupCheckPrefix, id) }
+func anchorCleanupCheckKey(id int64) string { return fmt.Sprintf("%s%d", anchorCleanupCheckPrefix, id) }
+
+// deleteDue is idleChecks.due for deleting records, described by what, through
+// p. It returns the context to delete them with.
+func (r *Reconciler) deleteDue(ctx context.Context, key string, p provider.Provider, cfg json.RawMessage, what ...any) (context.Context, bool) {
+	if !r.idle.due(key, "delete "+fmt.Sprintf("%#v", what), "", []readLoad{newReadLoad(p, cfg, 1)}, r.clock()) {
+		return ctx, false
+	}
+	return countRequests(ctx, key), true
+}
 
 // domainSettled is idleChecks.settled for a domain's pass.
 func (r *Reconciler) domainSettled(dom *models.Domain) {

@@ -2062,6 +2062,7 @@ func (r *Reconciler) reconcileDeletions(ctx context.Context) error {
 // and do nothing. A step that fails leaves the domain in "deleting" for the
 // cycle, which stays the backstop.
 func (r *Reconciler) TeardownDomainNow(domainID int64) {
+	r.idle.forget(domainCheckKey(domainID))
 	ctx, cancel := context.WithTimeout(context.Background(), immediateDNSPassTimeout)
 	defer cancel()
 	affectedAgents := make(map[string]bool)
@@ -2126,6 +2127,10 @@ func (r *Reconciler) teardownDomain(ctx context.Context, dom *models.Domain, aff
 		}
 		provConfig := mergeZoneIDIntoConfig(prov.Config, zone.ExternalID)
 		fqdn := dom.FQDN(zone.Name)
+		ctx, due := r.deleteDue(ctx, domainCheckKey(dom.ID), dnsProvider, provConfig, dom.DNSRecordID, fqdn, dom.DNSRecordContent)
+		if !due {
+			return // the provider keeps rejecting the delete
+		}
 		usedID, dErr := deleteOwnRecord(ctx, dnsProvider, provConfig, ownRef{dom.DNSRecordID, fqdn, "CNAME", dom.DNSRecordContent}, nil)
 		dom.DNSRecordID = usedID
 		switch {
