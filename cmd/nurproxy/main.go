@@ -178,7 +178,7 @@ func main() {
 
 	// The helper grant authority is distinct from both database encryption and
 	// session signing. Only its public key is provisioned onto agent hosts.
-	recoveryAuthorityFile, _, err := dataRoot.OpenOrCreateRegularWith("recovery-authority.key", recoveryauth.GenerateSeed)
+	recoveryAuthorityFile, authorityCreated, err := dataRoot.OpenOrCreateRegularWith(recoveryAuthorityName, recoveryauth.GenerateSeed)
 	if err != nil {
 		log.Fatalf("failed to securely open recovery authority key: %v", err)
 	}
@@ -187,7 +187,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to load recovery authority: %v", err)
 	}
-	if same, err := dataRoot.SameFile("recovery-authority.key", recoveryAuthorityFile); err != nil || !same {
+	if same, err := dataRoot.SameFile(recoveryAuthorityName, recoveryAuthorityFile); err != nil || !same {
 		log.Fatalf("recovery authority key name changed during startup")
 	}
 
@@ -212,6 +212,9 @@ func main() {
 	}
 	if _, err := dataRoot.Harden(); err != nil {
 		log.Fatalf("failed to harden runtime data files: %v", err)
+	}
+	if warning := newAuthorityWarning(authorityCreated, database.CountRecoveryHelpers); warning != "" {
+		log.Printf("WARNING: %s", warning)
 	}
 	// After a large prune (the audit cleanup of migration 48) most of the file
 	// is free pages; give them back once. A failure (disk space) is not fatal.

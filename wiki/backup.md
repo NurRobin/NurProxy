@@ -21,10 +21,14 @@ orchestrator actually runs with (from `GET /api/v1/system`, field `data_dir`).
   orchestrator keeps running (`VACUUM INTO`, no downtime);
 - `encryption.key`: decrypts the DNS provider tokens and TLS private keys in the
   database. A database without this key is useless;
-- `acme-account.key`: the Let's Encrypt account, so certificates keep renewing.
+- `acme-account.key`: the Let's Encrypt account, so certificates keep renewing;
+- `recovery-authority.key`: signs the changes that the
+  [root helpers](security#root-helper) on your agents carry out. Each helper
+  trusts only the key it was set up with. Backups made before 0.8.0 lack it.
 
-The archive holds the plaintext `encryption.key`. Treat the file like a
-password: anyone who has it can read every provider token and private key.
+The archive holds the plaintext `encryption.key` and `recovery-authority.key`.
+Treat the file like a password: anyone who has it can read every provider token
+and private key, and can sign changes the root helpers accept.
 
 ## Back up
 
@@ -77,6 +81,43 @@ A backup from an older NurProxy is migrated on the next start.
 `nurproxy db version --data-dir DIR` shows the schema version of a data
 directory and whether the binary is newer or older than it.
 
+## Backup without the recovery key
+
+`nurproxy backup` before 0.8.0 left `recovery-authority.key` out. If agents in
+such a backup use a root helper, `restore` prints a warning. Without the old key
+the orchestrator creates a new one at its next start and logs a warning. The
+helpers then refuse every change: new domains, deletions and renewed certificates
+no longer reach those hosts. What they already serve keeps running.
+
+**The old data directory still exists:** stop the orchestrator, copy
+`recovery-authority.key` from there into the restored data directory with the same
+owner as the other files and mode `0600`, and start it again. Do this also when
+a new key was already created; replace that one.
+
+**The key is lost:** point every root helper at the new key. Running
+`helper-bootstrap` again does not do it, because a helper never changes whom it
+trusts on its own. On each agent host:
+
+1. Ask the orchestrator for its key (replace the URL):
+
+   ```bash
+   sudo sh -c 'cd /var/lib/nurproxy-agent/state && printf "Authorization: Bearer %s" "$(cat token)" |
+     curl -fsS -H @- "https://np.example.com/api/v1/agents/$(cat agent-id)/recovery/authority"'
+   ```
+
+2. Run `sudoedit /etc/nurproxy-agent/root-helper.json` and set
+   `orchestrator_key_id` to the `key_id` from the answer and
+   `orchestrator_public_key` to its `public_key`.
+3. Run `sudo systemctl stop nurproxy-agent-helper.service`. The next change
+   starts it again with the new key.
+
+For a [named instance](agent-instances) the data is in
+`/var/lib/nurproxy-agent/instances/NAME/state`, the file is
+`/etc/nurproxy-agent/instances/NAME/root-helper.json` and the unit is
+`nurproxy-agent-helper@NAME.service`.
+
+Then take a new backup.
+
 ## Database size
 
 The activity log is the largest part of the database. It keeps 90 days by
@@ -99,7 +140,9 @@ Backups do not need it: `VACUUM INTO` only writes the used part anyway.
 
 ## Moving to a new host
 
-1. `nurproxy backup` on the old host, copy the file over.
+1. `nurproxy backup` on the old host, copy the file over. If the old host runs
+   a version before 0.8.0, copy `recovery-authority.key` from its data directory
+   too ([why](#backup-without-the-recovery-key)).
 2. Install NurProxy on the new host, stop the service, `nurproxy restore`.
 3. Start it and point your agents at the new address. Agents keep their
    identity; if the orchestrator's URL changed, update `NP_ORCHESTRATOR` on each

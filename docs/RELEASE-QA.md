@@ -174,7 +174,7 @@ Legend: **D** = coverable in dry, **R** = needs a real run.
   dashboards (fixed pre-rc.2); regression-guard a plain-HTTP login still works.
 
 ### 2.9 Backup & restore — R (against a real DB) / D (dry DB)
-- **Must:** `nurproxy backup` snapshots db + `encryption.key` + `acme-account.key` (with
+- **Must:** `nurproxy backup` snapshots db + `encryption.key` + `acme-account.key` + `recovery-authority.key` (with
   a plaintext-key warning); `nurproxy restore` reconstitutes them losslessly; a fresh
   orchestrator boots on the restored dir with all entities and decrypting providers.
 - **Steps:** `nurproxy backup -o f.tgz` → restore into a temp dir → **key checksums

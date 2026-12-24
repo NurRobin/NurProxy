@@ -107,6 +107,37 @@ func (d *DB) GetRecoveryHelper(agentID string) (*RecoveryHelperInstance, error) 
 	return &instance, nil
 }
 
+const recoveryHelperCount = `SELECT COUNT(*) FROM recovery_helper_instances`
+
+// CountRecoveryHelpers returns how many agents have an enrolled root helper.
+func (d *DB) CountRecoveryHelpers() (int, error) {
+	var count int
+	if err := d.read.QueryRow(recoveryHelperCount).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count recovery helpers: %w", err)
+	}
+	return count, nil
+}
+
+// CountRecoveryHelpersInFile is CountRecoveryHelpers for a database file no
+// process has open, such as one just restored. It needs no encryption key and
+// leaves no -wal or -shm file behind. A database from before root helpers
+// existed has none.
+func CountRecoveryHelpersInFile(path string) (int, error) {
+	conn, err := sql.Open("sqlite", "file:"+path+"?mode=ro&immutable=1")
+	if err != nil {
+		return 0, fmt.Errorf("opening database read-only: %w", err)
+	}
+	defer conn.Close()
+	var count int
+	if err := conn.QueryRow(recoveryHelperCount).Scan(&count); err != nil {
+		if strings.Contains(err.Error(), "no such table") {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("count recovery helpers: %w", err)
+	}
+	return count, nil
+}
+
 const recoveryHelperSelect = `SELECT agent_id, helper_instance_id, helper_build_id,
 	attestation_key_id, attestation_public_key, hello_digest, enrolled_at
 	FROM recovery_helper_instances`
