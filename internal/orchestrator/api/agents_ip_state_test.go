@@ -8,35 +8,62 @@ import (
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
-// TestIPGoneCounter: an address is forgotten after ipGoneBeats "none" reports
-// in a row. "ok", "error" and a missing state reset the count; an agent that
-// sends no ip_state (older agent) never forgets anything.
+// TestIPGoneCounter: an address is forgotten after ipGoneBeats checked "none"
+// reports in a row that span ipGoneAfter. "ok", "error", a missing state and a
+// long silence start over; an agent that sends no ip_state never forgets
+// anything. An agent that does not say its "none" was checked repeats an IPv6
+// one for 30 minutes, so that takes three such periods; its IPv4 is looked up
+// on every beat.
 func TestIPGoneCounter(t *testing.T) {
-	none := &models.PublicIPState{V4: "ok", V6: "none"}
+	beat := func(at time.Duration, v4, v6 string) ipBeat {
+		return ipBeat{at, &models.PublicIPState{V4: v4, V6: v6, Checked: true}}
+	}
+	// An older agent: one failed lookup, repeated every 30 s.
+	old := func(d time.Duration, v4, v6 string) (out []ipBeat) {
+		for at := time.Duration(0); at <= d; at += 30 * time.Second {
+			out = append(out, ipBeat{at, &models.PublicIPState{V4: v4, V6: v6}})
+		}
+		return out
+	}
+	const s = time.Second
 	tests := []struct {
-		name  string
-		beats []*models.PublicIPState
-		want6 bool
+		name         string
+		beats        []ipBeat
+		want4, want6 bool
 	}{
-		{"three none", []*models.PublicIPState{none, none, none}, true},
-		{"two none", []*models.PublicIPState{none, none}, false},
-		{"error in between", []*models.PublicIPState{none, none, {V4: "ok", V6: "error"}, none}, false},
-		{"ok resets", []*models.PublicIPState{none, none, {V4: "ok", V6: "ok"}, none, none}, false},
-		{"older agent", []*models.PublicIPState{nil, nil, nil, nil}, false},
-		{"stays cleared", []*models.PublicIPState{none, none, none, none}, true},
+		{"three none", []ipBeat{beat(0, "ok", "none"), beat(30*s, "ok", "none"), beat(60*s, "ok", "none")}, false, true},
+		{"three none within seconds", []ipBeat{beat(0, "ok", "none"), beat(s, "ok", "none"), beat(2*s, "ok", "none")}, false, false},
+		{"two none", []ipBeat{beat(0, "ok", "none"), beat(60*s, "ok", "none")}, false, false},
+		{"error in between", []ipBeat{beat(0, "ok", "none"), beat(30*s, "ok", "none"), beat(60*s, "ok", "error"), beat(90*s, "ok", "none")}, false, false},
+		{"ok resets", []ipBeat{beat(0, "ok", "none"), beat(30*s, "ok", "none"), beat(60*s, "ok", "ok"), beat(90*s, "ok", "none"), beat(120*s, "ok", "none")}, false, false},
+		{"silence resets", []ipBeat{beat(0, "ok", "none"), beat(30*s, "ok", "none"), beat(time.Hour, "ok", "none")}, false, false},
+		{"no state", []ipBeat{{0, nil}, {30 * s, nil}, {60 * s, nil}, {90 * s, nil}}, false, false},
+		{"stays cleared", []ipBeat{beat(0, "ok", "none"), beat(30*s, "ok", "none"), beat(60*s, "ok", "none"), beat(90*s, "ok", "none")}, false, true},
+		{"older agent, one check", old(29*time.Minute, "ok", "none"), false, false},
+		{"older agent, three checks", old(66*time.Minute, "ok", "none"), false, true},
+		{"older agent without IPv4", old(60*s, "none", "ok"), true, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var c ipGoneCounter
+			start := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+			var now time.Time
+			c := ipGoneCounter{now: func() time.Time { return now }}
 			var clear4, clear6 bool
-			for _, st := range tc.beats {
-				clear4, clear6 = c.observe("a", st)
+			for _, b := range tc.beats {
+				now = start.Add(b.at)
+				clear4, clear6 = c.observe("a", b.state)
 			}
-			if clear4 || clear6 != tc.want6 {
-				t.Fatalf("clear = %t/%t, want false/%t", clear4, clear6, tc.want6)
+			if clear4 != tc.want4 || clear6 != tc.want6 {
+				t.Fatalf("clear = %t/%t, want %t/%t", clear4, clear6, tc.want4, tc.want6)
 			}
 		})
 	}
+}
+
+// ipBeat is one heartbeat's ip_state, at a time after the first.
+type ipBeat struct {
+	at    time.Duration
+	state *models.PublicIPState
 }
 
 // TestHeartbeatForgetsGoneAddress: three beats that report IPv6 as gone clear
@@ -49,13 +76,15 @@ func TestHeartbeatForgetsGoneAddress(t *testing.T) {
 			srv.SetDNSTakeover(fake)
 			h := srv.Handler()
 			seedLiveTopology(t, srv)
+			now := time.Now()
+			srv.ipGone.now = func() time.Time { now = now.Add(30 * time.Second); return now }
 			beatFrom(t, h, "10.0.0.9:1", map[string]any{"public_ip": "203.0.113.10", "public_ip6": "2001:db8::1"})
 			<-fake.agents
 
 			for range ipGoneBeats {
 				beatFrom(t, h, "10.0.0.9:1", map[string]any{
 					"public_ip": "203.0.113.10",
-					"ip_state":  map[string]string{"v4": "ok", "v6": state},
+					"ip_state":  map[string]any{"v4": "ok", "v6": state, "checked": true},
 				})
 			}
 			a, err := database.GetAgent("agent-1")
