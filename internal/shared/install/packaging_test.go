@@ -59,10 +59,10 @@ func TestPackagedAgentUnitMatchesRenderUnit(t *testing.T) {
 	svc := Service{
 		Name: "nurproxy-agent", Description: "NurProxy agent",
 		BinaryPath: "/usr/bin/nurproxy-agent", Args: []string{"--data-dir", "/var/lib/nurproxy-agent/state"},
-		User: "nurproxy", Group: "nurproxy", DataDir: "/var/lib/nurproxy-agent/state", EnvFile: "/etc/nurproxy-agent/agent.env",
+		User: "nurproxy", Group: "nurproxy", SupplementaryGroups: []string{AgentLockGroup}, DataDir: "/var/lib/nurproxy-agent/state", EnvFile: "/etc/nurproxy-agent/agent.env",
 		AfterUnits:   []string{"nurproxy-agent-helper.socket"},
 		WantsUnits:   []string{"nurproxy-agent-helper.socket"},
-		WritePaths:   []string{"/var/lib/nurproxy-agent/helper-staging"},
+		WritePaths:   []string{"/var/lib/nurproxy-agent/helper-staging", "-" + AgentLockDir},
 		Capabilities: AgentCapabilities,
 	}
 	assertPackagedUnit(t, "nurproxy-agent.service", svc)
@@ -139,5 +139,112 @@ func assertPackagedUnit(t *testing.T, file string, svc Service) {
 	}
 	if want := RenderUnit(svc); string(got) != want {
 		t.Errorf("packaged %s drifted from RenderUnit — regenerate it.\n--- packaged ---\n%s\n--- RenderUnit ---\n%s", file, got, want)
+	}
+}
+
+// The agents lock the config dir they manage in AgentLockDir; every package
+// must create it (root:nurproxy-locks, setgid + sticky) and the postinstall
+// must create it right away, after the group exists.
+func TestAgentLockDirShipsInEveryPackage(t *testing.T) {
+	root := filepath.Join("..", "..", "..")
+	tmpfiles, err := os.ReadFile(filepath.Join(root, "deploy", "packaging", "nurproxy-agent.tmpfiles"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(tmpfiles), "\nd "+AgentLockDir+" 3770 root "+AgentLockGroup+" -\n") {
+		t.Errorf("tmpfiles entry does not create %s as root:%s 3770:\n%s", AgentLockDir, AgentLockGroup, tmpfiles)
+	}
+	goreleaser, err := os.ReadFile(filepath.Join(root, ".goreleaser.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"      - src: deploy/packaging/nurproxy-agent.tmpfiles\n        strip_parent: true\n",
+		"      - src: deploy/packaging/nurproxy-agent.tmpfiles\n        dst: /usr/lib/tmpfiles.d/nurproxy-agent.conf\n",
+		`install -Dm644 "./nurproxy-agent.tmpfiles" "${pkgdir}/usr/lib/tmpfiles.d/nurproxy-agent.conf"`,
+	} {
+		if !strings.Contains(string(goreleaser), want) {
+			t.Errorf(".goreleaser.yml does not ship the tmpfiles entry: %q", want)
+		}
+	}
+	// The units do not start without the group, and only the deb/rpm
+	// postinstall runs groupadd: sysusers.d creates it everywhere else.
+	sysusers, err := os.ReadFile(filepath.Join(root, "deploy", "packaging", "nurproxy-agent.sysusers"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(sysusers), "\ng "+AgentLockGroup+" - -\n") {
+		t.Errorf("sysusers entry does not create the group %s:\n%s", AgentLockGroup, sysusers)
+	}
+	for _, want := range []string{
+		"      - src: deploy/packaging/nurproxy-agent.sysusers\n        strip_parent: true\n",
+		"      - src: deploy/packaging/nurproxy-agent.sysusers\n        dst: /usr/lib/sysusers.d/nurproxy-agent.conf\n",
+		`install -Dm644 "./nurproxy-agent.sysusers" "${pkgdir}/usr/lib/sysusers.d/nurproxy-agent.conf"`,
+	} {
+		if !strings.Contains(string(goreleaser), want) {
+			t.Errorf(".goreleaser.yml does not ship the sysusers entry: %q", want)
+		}
+	}
+	post, err := os.ReadFile(filepath.Join(root, "deploy", "packaging", "postinstall-agent.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(post)
+	group := strings.Index(script, "groupadd --system "+AgentLockGroup+"\n")
+	create := strings.Index(script, "systemd-tmpfiles --create /usr/lib/tmpfiles.d/nurproxy-agent.conf ||")
+	restart := strings.Index(script, "\n  refresh_and_start_units\nfi\n")
+	if group < 0 || create < group || restart < create {
+		t.Error("postinstall must create the group " + AgentLockGroup + ", then the lock dir, before any agent unit starts, and must not abort when tmpfiles fails")
+	}
+	for _, unit := range []string{"nurproxy-agent.service", "nurproxy-agent@.service"} {
+		payload, err := os.ReadFile(filepath.Join(root, "deploy", "packaging", unit))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(payload), " -"+AgentLockDir+"\n") {
+			t.Errorf("%s does not make %s writable", unit, AgentLockDir)
+		}
+	}
+}
+
+// The group nurproxy opens the default agent's root helper socket, agent.env
+// and helper-staging. No named instance unit, packaged or rendered, may hand
+// it to an instance, neither as Group= nor as a supplementary group; the
+// agent units get the lock dir through AgentLockGroup instead.
+func TestNoInstanceUnitGetsTheDefaultAgentGroup(t *testing.T) {
+	root := filepath.Join("..", "..", "..", "deploy", "packaging")
+	units := map[string]string{}
+	for name, render := range instanceTemplateUnits {
+		units["rendered "+name] = render()
+		payload, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		units["packaged "+name] = string(payload)
+	}
+	for label, unit := range units {
+		for _, line := range strings.Split(unit, "\n") {
+			key, value, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			switch key {
+			case "Group", "SupplementaryGroups", "SocketGroup":
+				for _, group := range strings.Fields(value) {
+					if group == "nurproxy" {
+						t.Errorf("%s gives the instance the group nurproxy: %q", label, line)
+					}
+				}
+			}
+		}
+	}
+	for _, name := range []string{"nurproxy-agent.service", "nurproxy-agent@.service"} {
+		payload, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(payload), "\nSupplementaryGroups="+AgentLockGroup+"\n") {
+			t.Errorf("%s lacks SupplementaryGroups=%s", name, AgentLockGroup)
+		}
 	}
 }

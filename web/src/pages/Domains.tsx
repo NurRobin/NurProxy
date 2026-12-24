@@ -15,7 +15,7 @@ import DomainAccessPanel from '../components/DomainAccessPanel';
 import type { Domain, Agent, Server, Zone, Provider, ProxyCapabilities, DNSTakeoverPlan, CertificateInfo, ConfigArtifact } from '../lib/types';
 import { formatRelativeTime, domainFqdn } from '../lib/utils';
 import { cn } from '../lib/cn';
-import { backendApplies, domainBackend, domainServing, effectiveDomainStatus } from '../lib/status';
+import { backendApplies, domainBackend, domainDnsRecord, domainServing, effectiveDomainStatus } from '../lib/status';
 import { describeReason, type ReasonKind } from '../lib/reasons';
 import { clockTime, refreshAttention } from '../lib/attention';
 import { activityLink } from '../lib/activity';
@@ -465,7 +465,8 @@ export default function Domains() {
     return !!zone && !!providers.find((p) => p.id === zone.provider_id)?.supports_proxied;
   };
 
-  // A domain on the zone apex needs CNAME flattening (only Cloudflare has it).
+  // A CNAME on the zone apex needs CNAME flattening (only Cloudflare has it);
+  // elsewhere an apex domain gets A/AAAA records with its agent's addresses.
   const zoneAllowsApex = (zoneId: string) => {
     const zone = zones.find((z) => z.id === zoneId);
     return !zone || providers.find((p) => p.id === zone.provider_id)?.apex_cname !== false;
@@ -734,8 +735,10 @@ export default function Domains() {
     ? domains.find((d) => d.zone_id === createZone && d.subdomain.toLowerCase() === createSub.trim().toLowerCase())
     : undefined;
   // A served domain on the apex of a zone whose provider cannot put a CNAME
-  // there; the server refuses it, the form says so first.
-  const createApexRefused = !!createZone && !createCertOnly && createSub.trim() === '@' && !zoneAllowsApex(createZone);
+  // there gets the agent's addresses, except on a tunnel edge, whose domains
+  // are CNAMEs to the tunnel: the server refuses that, the form says so first.
+  const createApexAddress = !!createZone && !createCertOnly && createSub.trim() === '@' && !zoneAllowsApex(createZone);
+  const createApexRefused = createApexAddress && createOnTunnel;
   // "+ Add server" carries what the server form can hand back; the rest of
   // the form is lost on the way, so only then does it ask first.
   const addServerHref = (() => {
@@ -1126,8 +1129,9 @@ export default function Domains() {
   }
 
   function dnsOwner(d: Domain) {
-    if (!d.dns_record_id) return t('domains.dnsNone');
-    return d.dns_managed ? t('domains.dnsManaged') : t('domains.dnsAdopted');
+    const rec = domainDnsRecord(d);
+    if (rec === 'none') return t('domains.dnsNone');
+    return rec === 'managed' ? t('domains.dnsManaged') : t('domains.dnsAdopted');
   }
 
   // One Save for the whole dialog: the form tabs and Access go out in one
@@ -1303,8 +1307,9 @@ export default function Domains() {
     if (d.cert_only) msg = t('domains.deleteMsgCertOnly', { fqdn: fqdnOf(d) });
     else if (d.proxy_config?.tls_wildcard) msg = t('domains.deleteMsgWildcard', { fqdn: fqdnOf(d), zone: getZoneName(d.zone_id) });
     else msg = t('domains.deleteMsg', { fqdn: fqdnOf(d) });
-    if (!d.cert_only && d.dns_record_id) {
-      msg += ' ' + (d.dns_managed ? t('domains.deleteMsgDnsManaged') : t('domains.deleteMsgDnsKept'));
+    const rec = domainDnsRecord(d);
+    if (!d.cert_only && rec !== 'none') {
+      msg += ' ' + (rec === 'managed' ? t('domains.deleteMsgDnsManaged') : t('domains.deleteMsgDnsKept'));
     }
     // The versions go with the domain; one generated version is nothing to miss.
     const versions = artifactByDomain.get(d.id)?.live_version ?? 0;
@@ -1358,8 +1363,8 @@ export default function Domains() {
     const lines = [t('domains.bulkMsg', { count: names.length }), ''];
     lines.push(...names.slice(0, BULK_NAMES_SHOWN).map((n) => `• ${n}`));
     if (names.length > BULK_NAMES_SHOWN) lines.push(t('domains.bulkMore', { count: names.length - BULK_NAMES_SHOWN }));
-    const withRecord = selectedRows.filter((d) => !d.cert_only && d.dns_record_id);
-    const managed = withRecord.filter((d) => d.dns_managed).length;
+    const withRecord = selectedRows.filter((d) => !d.cert_only && domainDnsRecord(d) !== 'none');
+    const managed = withRecord.filter((d) => domainDnsRecord(d) === 'managed').length;
     const kept = withRecord.length - managed;
     const dns = [
       managed > 0 ? t('domains.bulkDnsManaged', { count: managed }) : '',
@@ -1813,6 +1818,8 @@ export default function Domains() {
               ? <span className="text-danger-fg">{t('providerForm.apexRefused', { zone: getZoneName(createZone) })}</span>
               : createStripped
               ? <span className="text-info-fg">{t('domains.zoneStripped', { zone: createStripped })}</span>
+              : createApexAddress
+              ? t('domains.apexAddressHint', { zone: getZoneName(createZone) })
               : createSub && createZone ? t('domains.fqdnPreview', { fqdn: domainFqdn(createSub, getZoneName(createZone)) }) : t('domains.subdomainApexHint')}>
             <Input id="create-subdomain" value={createSub} aria-invalid={!!createDuplicate || createApexRefused} onChange={(e) => applySubdomain(e.target.value, createZone)} placeholder={t('domains.subdomainPh')} />
           </Field>
@@ -1987,11 +1994,12 @@ export default function Domains() {
           // A refused DNS token already links to the provider settings; Learn
           // more goes to the docs on what the token needs instead.
           const helpHref = cause === 'dns_auth' && info.status !== 'not_served' ? DNS_AUTH_HELP : described.helpHref;
-          const ownsRecord = !!d.dns_record_id && !!d.dns_managed;
+          const dnsRecord = domainDnsRecord(d);
+          const ownsRecord = dnsRecord === 'managed';
           const canTakeover = !d.cert_only && !ownsRecord;
           const configLink = `/config?artifact=dom-${d.id}`;
           const actionLink = 'inline-flex items-center gap-1 font-medium underline underline-offset-2 hover:no-underline';
-          const dnsBadge = !d.dns_record_id ? t('domains.dnsBadgeNone') : d.dns_managed ? t('domains.dnsBadgeManaged') : t('domains.dnsBadgeAdopted');
+          const dnsBadge = dnsRecord === 'none' ? t('domains.dnsBadgeNone') : dnsRecord === 'managed' ? t('domains.dnsBadgeManaged') : t('domains.dnsBadgeAdopted');
           const tabs = tabsOf(d);
           const eligible = wildcardEligible(d.subdomain, d.ssl_mode, d.proxy_config?.tls_policy);
           // Not served: servers on other online agents that serve this zone
@@ -2136,9 +2144,11 @@ export default function Domains() {
                       </ul>
                     </Callout>
                   ) : (
-                    <Callout tone="info">{takeoverPlan.action === 'adopt' ? t('domains.takeoverAdopt', { fqdn: takeoverPlan.fqdn, target: takeoverPlan.target }) : t('domains.takeoverCreate', { fqdn: takeoverPlan.fqdn, target: takeoverPlan.target })}</Callout>
+                    <Callout tone="info">{takeoverPlan.action === 'adopt'
+                      ? t(takeoverPlan.address ? 'domains.takeoverAdoptAddress' : 'domains.takeoverAdopt', { fqdn: takeoverPlan.fqdn, target: takeoverPlan.target })
+                      : t(takeoverPlan.address ? 'domains.takeoverCreateAddress' : 'domains.takeoverCreate', { fqdn: takeoverPlan.fqdn, target: takeoverPlan.target })}</Callout>
                   )}
-                  <p className="text-xs text-fg-muted">{t('domains.takeoverOwnership', { target: takeoverPlan.target })}</p>
+                  <p className="text-xs text-fg-muted">{t(takeoverPlan.address ? 'domains.takeoverOwnershipAddress' : 'domains.takeoverOwnership', { target: takeoverPlan.target })}</p>
                   <div className="flex flex-wrap justify-end gap-2">
                     <Button variant="secondary" size="sm" onClick={() => setTakeoverPlan(null)}>{t('common.cancel')}</Button>
                     <Button variant={takeoverPlan.delete.length > 0 ? 'danger' : 'primary'} size="sm" onClick={confirmTakeover} loading={takeoverLoading}>

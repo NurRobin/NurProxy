@@ -766,7 +766,7 @@ func cmdDomain(args []string) {
 			{"cert_only", strconv.FormatBool(d.CertOnly)},
 			{"proxied", proxiedCell(d.Proxied)},
 			{"dns", dnsCell(d)},
-			{"dns_record_id", dash(d.DNSRecordID)},
+			{"dns_record_id", dnsRecordIDCell(d)},
 			{"status", string(d.Status)},
 			{"reason", dash(d.ErrorMsg)},
 			{"dns_error", dash(d.DNSError)},

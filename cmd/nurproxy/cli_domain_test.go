@@ -18,11 +18,35 @@ func TestDNSCell(t *testing.T) {
 		{"created or taken over", models.Domain{DNSRecordID: "r1", DNSManaged: true}, "managed"},
 		{"adopted", models.Domain{DNSRecordID: "r1"}, "adopted"},
 		{"cert-only", models.Domain{CertOnly: true}, "operator"},
+		{"apex records created", models.Domain{ApexRecords: []models.DomainApexRecord{
+			{Type: "A", RecordID: "a1", Managed: true}, {Type: "AAAA", RecordID: "a2", Managed: true}}}, "managed"},
+		{"apex record adopted", models.Domain{ApexRecords: []models.DomainApexRecord{
+			{Type: "A", RecordID: "a1"}, {Type: "AAAA", RecordID: "a2", Managed: true}}}, "adopted"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := dnsCell(tc.dom); got != tc.want {
 				t.Errorf("dnsCell = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDNSRecordIDCell(t *testing.T) {
+	tests := []struct {
+		name string
+		dom  models.Domain
+		want string
+	}{
+		{"none", models.Domain{}, "-"},
+		{"cname", models.Domain{DNSRecordID: "r1"}, "r1"},
+		{"apex", models.Domain{ApexRecords: []models.DomainApexRecord{
+			{Type: "A", RecordID: "a1"}, {Type: "AAAA", RecordID: "a2"}}}, "A a1, AAAA a2"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := dnsRecordIDCell(tc.dom); got != tc.want {
+				t.Errorf("dnsRecordIDCell = %q, want %q", got, tc.want)
 			}
 		})
 	}

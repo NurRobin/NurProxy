@@ -51,10 +51,11 @@ Apache is the same idea on `/etc/apache2/sites-available` +
 These examples are for the default agent. A named agent instance uses its own
 group `nurproxy-<name>` on its own include directory; never put an instance
 user into the group `nurproxy`, which also opens the default agent's root
-helper socket and `agent.env`. An instance set up with `setup --instance`
-needs neither group write nor a sudoers rule: its include directory stays
-owned by root, and its own root helper writes, tests and reloads for it (see
-[Agent instances](agent-instances)).
+helper socket and `agent.env`.
+
+An instance set up with `setup --instance` needs neither group write nor a
+sudoers rule: its include directory stays owned by root, and its own root
+helper writes, tests and reloads for it (see [Agent instances](agent-instances)).
 
 ## 2. Reload access — a narrowly-scoped sudoers entry
 

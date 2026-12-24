@@ -264,3 +264,34 @@ func TestCreateDomain_triggersDNSPass(t *testing.T) {
 		})
 	}
 }
+
+// TestTakeoverPlanSummary_address: an address takeover at the apex says it
+// leaves A/AAAA records, never a CNAME, in the preview and afterwards.
+func TestTakeoverPlanSummary_address(t *testing.T) {
+	base := models.DNSTakeoverPlan{FQDN: "example.com", Target: "203.0.113.41, 2001:db8::1", Address: true}
+	tests := []struct {
+		action  models.DNSTakeoverAction
+		preview bool
+		want    string
+	}{
+		{models.DNSTakeoverAdopt, true, "would take ownership of the existing A/AAAA records example.com -> 203.0.113.41, 2001:db8::1; nothing is deleted"},
+		{models.DNSTakeoverAdopt, false, "took ownership of the existing A/AAAA records example.com -> 203.0.113.41, 2001:db8::1"},
+		{models.DNSTakeoverCreate, true, "example.com is free; would create A/AAAA records -> 203.0.113.41, 2001:db8::1; nothing is deleted"},
+		{models.DNSTakeoverCreate, false, "created A/AAAA records example.com -> 203.0.113.41, 2001:db8::1"},
+		{models.DNSTakeoverReplace, false, "deleted 1 record(s) at example.com (A 198.51.100.7) and create A/AAAA records -> 203.0.113.41, 2001:db8::1"},
+	}
+	for _, tc := range tests {
+		plan := base
+		plan.Action = tc.action
+		if tc.action == models.DNSTakeoverReplace {
+			plan.Delete = []models.DNSRecordInfo{{Type: "A", Content: "198.51.100.7"}}
+		}
+		if got := takeoverPlanSummary(&plan, tc.preview); got != tc.want {
+			t.Errorf("%s preview=%v:\n got %q\nwant %q", tc.action, tc.preview, got, tc.want)
+		}
+	}
+	cname := models.DNSTakeoverPlan{FQDN: "app.example.com", Target: "edge.example.com", Action: models.DNSTakeoverCreate}
+	if got := takeoverPlanSummary(&cname, false); got != "created CNAME app.example.com -> edge.example.com" {
+		t.Errorf("cname summary = %q", got)
+	}
+}

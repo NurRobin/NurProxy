@@ -92,12 +92,14 @@ sudo chmod g+ws /etc/nginx/sites-available /etc/nginx/sites-enabled
 ```
 
 This is the default agent's group. A named agent instance gets its own group
-`nurproxy-<name>` on its own include directory instead. An instance set up
-with `setup --instance` needs neither: its include directory stays owned by
-root, and its own root helper writes, tests and reloads for it (see [Agent
-instances](agent-instances)). Never add an instance user to `nurproxy`, which
-also opens the default agent's root helper socket and `agent.env`.
-`nurproxy-agent apply` prints the right group for the instance it runs as.
+`nurproxy-<name>` on its own include directory instead; never add an instance
+user to `nurproxy`, which also opens the default agent's root helper socket
+and `agent.env`. `nurproxy-agent apply` prints the right group for the
+instance it runs as.
+
+An instance set up with `setup --instance` needs neither this step nor the
+next: its include directory stays owned by root, and its own root helper
+writes, tests and reloads for it (see [Agent instances](agent-instances)).
 
 The agent only ever writes its own `nurproxy-*.conf` files (plus the matching
 `sites-enabled` symlink on Debian). It never rewrites your hand-written vhosts

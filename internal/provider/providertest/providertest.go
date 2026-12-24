@@ -25,7 +25,7 @@ type Options struct {
 	// has another record (real DNS servers and Cloudflare do; the dry-run
 	// store does not check).
 	CNAMEConflict bool
-	// NoApexCheck skips the apex CNAME case for wrappers that keep another
+	// NoApexCheck skips the apex cases for wrappers that keep another
 	// provider's metadata but not its zone names (the dry-run store). The
 	// orchestrator refuses such domains before any record is written.
 	NoApexCheck bool
@@ -129,6 +129,42 @@ func Run(t *testing.T, p provider.Provider, opt Options) {
 			t.Cleanup(func() { _ = p.DeleteRecord(ctx, opt.Config, id) })
 			if _, err := p.CreateRecord(ctx, opt.Config, provider.Record{Type: "CNAME", Name: fqdn, Content: "edge." + opt.Zone}); err == nil {
 				t.Fatal("CreateRecord CNAME next to an A record succeeded")
+			}
+		}},
+		{"A and AAAA at the apex without flattening", func(t *testing.T) {
+			// An apex domain on such a provider gets a copy of its agent's
+			// addresses instead of a CNAME (REQ-778), next to the SOA and NS.
+			if p.Info().ApexCNAME || opt.NoApexCheck {
+				t.Skip("provider flattens CNAMEs at the apex, or the check is off")
+			}
+			a, err := p.CreateRecord(ctx, opt.Config, provider.Record{Type: "A", Name: opt.Zone, Content: "192.0.2.30", TTL: 300})
+			if err != nil {
+				t.Fatalf("CreateRecord A at the apex: %v", err)
+			}
+			aaaa, err := p.CreateRecord(ctx, opt.Config, provider.Record{Type: "AAAA", Name: opt.Zone, Content: "2001:db8::30", TTL: 300})
+			if err != nil {
+				t.Fatalf("CreateRecord AAAA at the apex: %v", err)
+			}
+			if got := mustFind(t, p, opt.Config, opt.Zone, "A", "192.0.2.30"); got.ID != a {
+				t.Errorf("ListRecords A ID = %q, CreateRecord gave %q", got.ID, a)
+			}
+			mustFind(t, p, opt.Config, opt.Zone, "AAAA", "2001:db8::30")
+			if err := p.UpdateRecord(ctx, opt.Config, a, provider.Record{Type: "A", Name: opt.Zone, Content: "192.0.2.31", TTL: 300}); err != nil {
+				t.Fatalf("UpdateRecord A at the apex: %v", err)
+			}
+			moved := mustFind(t, p, opt.Config, opt.Zone, "A", "192.0.2.31")
+			if n := count(t, p, opt.Config, opt.Zone, "A"); n != 1 {
+				t.Errorf("after UpdateRecord %d A records at the apex, want 1", n)
+			}
+			for _, id := range []string{moved.ID, aaaa} {
+				if err := p.DeleteRecord(ctx, opt.Config, id); err != nil {
+					t.Fatalf("DeleteRecord %s: %v", id, err)
+				}
+			}
+			for _, typ := range []string{"A", "AAAA"} {
+				if n := count(t, p, opt.Config, opt.Zone, typ); n != 0 {
+					t.Errorf("after DeleteRecord %d %s records remain at the apex", n, typ)
+				}
 			}
 		}},
 		{"CNAME at the apex is refused without flattening", func(t *testing.T) {

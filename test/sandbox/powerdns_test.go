@@ -23,7 +23,7 @@ import (
 // provider's api_url points at the fake on loopback. A provider and zone are
 // connected, a DDNS agent's anchor and a domain's CNAME land in the fake as
 // absolute names, the DNS-01 TXT value is written quoted and removed again,
-// and the zone apex is refused.
+// and an apex domain gets an A record next to the SOA and NS.
 func TestSandboxPowerDNS(t *testing.T) {
 	t.Parallel()
 	const key = "pdns-sandbox-key-0123456789"
@@ -199,14 +199,30 @@ func TestSandboxPowerDNS(t *testing.T) {
 		t.Error("challenge TXT still there after issuance")
 	}
 
-	// The zone apex is refused: PowerDNS cannot hold a CNAME there.
+	// PowerDNS cannot hold a CNAME next to the apex SOA and NS, so an apex
+	// domain gets the agent's address as an A record (REQ-778).
 	status, body := desecPost(t, c, "/api/v1/domains", map[string]any{
 		"subdomain": "@", "zone_id": zone.ID, "server_id": server.ID,
-		"port": 8080, "ssl_mode": "central",
+		"port": 8080, "ssl_mode": "off",
 	})
-	if status != http.StatusBadRequest || !strings.Contains(body, "apex") {
-		t.Errorf("apex domain: status %d, body %s", status, body)
+	if status != http.StatusCreated {
+		t.Fatalf("apex domain: status %d, body %s", status, body)
 	}
+	var apex struct {
+		ID int `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(body), &apex); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 75*time.Second, func() bool {
+		a := fake.RRset("pdns.test", "pdns.test", "A")
+		return a != nil && len(a.Records) == 1 && a.Records[0].Content == "203.0.113.31"
+	})
+	if fake.RRset("pdns.test", "pdns.test", "SOA") == nil {
+		t.Error("the apex SOA is gone")
+	}
+	c.del(fmt.Sprintf("/api/v1/domains/%d", apex.ID))
+	waitFor(t, 75*time.Second, func() bool { return fake.RRset("pdns.test", "pdns.test", "A") == nil })
 
 	// Deleting the domain removes its CNAME.
 	c.del(fmt.Sprintf("/api/v1/domains/%d", domain.ID))

@@ -7,6 +7,7 @@ Wants=network-online.target nurproxy-agent-helper@%i.socket
 Type=simple
 User=nurproxy-%i
 Group=nurproxy-%i
+SupplementaryGroups=nurproxy-locks
 EnvironmentFile=/etc/nurproxy-agent/instances/%i/agent.env
 Environment=NP_INSTANCE=%i
 ExecStart=/usr/bin/nurproxy-agent --instance %i --data-dir /var/lib/nurproxy-agent/instances/%i/state
@@ -20,7 +21,7 @@ PrivateTmp=true
 ProtectControlGroups=true
 ProtectKernelTunables=true
 ReadWritePaths=/var/lib/nurproxy-agent/instances/%i/state
-ReadWritePaths=-/var/lib/nurproxy-agent/instances/%i/helper-staging
+ReadWritePaths=-/var/lib/nurproxy-agent/instances/%i/helper-staging -/run/nurproxy-agent-locks
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 

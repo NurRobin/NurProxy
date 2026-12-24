@@ -321,7 +321,7 @@ func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.db.ValidateDomainApex(req.ZoneID, req.Subdomain, req.CertOnly); err != nil {
+	if err := s.db.ValidateDomainApex(req.ZoneID, req.Subdomain, req.ServerID, req.CertOnly); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -641,8 +641,9 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	// A rename onto "@" or a move into a zone without CNAME flattening.
-	if err := s.db.ValidateDomainApex(dom.ZoneID, dom.Subdomain, dom.CertOnly); err != nil {
+	// A rename onto "@", a move into a zone without CNAME flattening or onto
+	// a tunnel edge.
+	if err := s.db.ValidateDomainApex(dom.ZoneID, dom.Subdomain, dom.ServerID, dom.CertOnly); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -1517,19 +1518,25 @@ func (s *Server) handleDomainDNSTakeover(w http.ResponseWriter, r *http.Request)
 // takeoverPlanSummary is a one-line description of a takeover plan, as it
 // would happen (preview) or as it happened.
 func takeoverPlanSummary(plan *models.DNSTakeoverPlan, preview bool) string {
+	// At the apex of a provider without CNAME flattening the takeover leaves
+	// A/AAAA records with the agent's addresses, never a CNAME.
+	kind := "CNAME"
+	if plan.Address {
+		kind = "A/AAAA records"
+	}
 	var b strings.Builder
 	switch plan.Action {
 	case models.DNSTakeoverAdopt:
 		if preview {
-			fmt.Fprintf(&b, "would take ownership of the existing CNAME %s -> %s; nothing is deleted", plan.FQDN, plan.Target)
+			fmt.Fprintf(&b, "would take ownership of the existing %s %s -> %s; nothing is deleted", kind, plan.FQDN, plan.Target)
 		} else {
-			fmt.Fprintf(&b, "took ownership of the existing CNAME %s -> %s", plan.FQDN, plan.Target)
+			fmt.Fprintf(&b, "took ownership of the existing %s %s -> %s", kind, plan.FQDN, plan.Target)
 		}
 	case models.DNSTakeoverCreate:
 		if preview {
-			fmt.Fprintf(&b, "%s is free; would create CNAME -> %s; nothing is deleted", plan.FQDN, plan.Target)
+			fmt.Fprintf(&b, "%s is free; would create %s -> %s; nothing is deleted", plan.FQDN, kind, plan.Target)
 		} else {
-			fmt.Fprintf(&b, "created CNAME %s -> %s", plan.FQDN, plan.Target)
+			fmt.Fprintf(&b, "created %s %s -> %s", kind, plan.FQDN, plan.Target)
 		}
 	default:
 		recs := make([]string, len(plan.Delete))
@@ -1540,7 +1547,7 @@ func takeoverPlanSummary(plan *models.DNSTakeoverPlan, preview bool) string {
 		if preview {
 			verb = "would delete"
 		}
-		fmt.Fprintf(&b, "%s %d record(s) at %s (%s) and create CNAME -> %s", verb, len(plan.Delete), plan.FQDN, strings.Join(recs, ", "), plan.Target)
+		fmt.Fprintf(&b, "%s %d record(s) at %s (%s) and create %s -> %s", verb, len(plan.Delete), plan.FQDN, strings.Join(recs, ", "), kind, plan.Target)
 	}
 	return b.String()
 }
