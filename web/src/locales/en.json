@@ -899,6 +899,7 @@
     "permsUnsafeDir": "No permission block for this config directory: NurProxy only grants group write below /etc. Set up the permissions on the host yourself.",
     "prepareFailed": "Couldn’t prepare the change.",
     "cmdBinary": "Binary / systemd",
+    "binaryHint": "If the agent service runs with its own --data-dir, add the same option to this command.",
     "cmdDocker": "Docker",
     "dockerHint": "Adjust the container name if yours differs.",
     "permsTitle": "Let the agent write + reload the proxy",

@@ -13,7 +13,7 @@ import { api } from '../lib/api';
 import { errMessage } from '../components/toast-context';
 import { agentOrchestratorUrl, agentReportedInstance, existingPermBlock, existingPermFix, existingPermRefusal, existingPermTarget, instanceConfigDir, instanceGrantRoute, permConfigDirAllowed, proxyBinary } from '../lib/install';
 import type { ExistingPermFix, InstanceGrantRoute } from '../lib/install';
-import { helperBootstrapCommand } from '../lib/recovery-ui';
+import { applyCommands, helperBootstrapCommand } from '../lib/recovery-ui';
 import { useAgentUrl } from '../lib/useAgentUrl';
 import { usePolling } from '../lib/usePolling';
 import type { Agent, ProxyDetection, PreparedAdminOp } from '../lib/types';
@@ -212,10 +212,7 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
   const testNeedsPath = commandNeedsPath(testCmd);
   const reloadNeedsPath = commandNeedsPath(reloadCmd);
 
-  const binaryCmd = prepared ? `nurproxy-agent apply ${prepared.code}` : '';
-  const dockerCmd = prepared
-    ? `docker exec ${DOCKER_CONTAINER} nurproxy-agent apply ${prepared.code}`
-    : '';
+  const applyCmds = prepared ? applyCommands(prepared.code, DOCKER_CONTAINER, agent.instance) : null;
 
   // Whether each field came pre-filled from real detection (vs. an OS default) —
   // drives the "confirmed from detection" affordance so the flow reads as
@@ -388,8 +385,8 @@ export default function ExistingSetup({ agent, open, onClose }: Props) {
             <ResultPanel
               code={prepared.code}
               expiresAt={prepared.expires_at}
-              binaryCmd={binaryCmd}
-              dockerCmd={dockerCmd}
+              binaryCmd={applyCmds?.binary ?? ''}
+              dockerCmd={applyCmds?.docker ?? ''}
               permBlock={agentIsRoot ? '' : permBlock}
               permUnsafe={!agentIsRoot && !permBlock}
               permGroup={permTarget?.group ?? ''}
@@ -502,6 +499,7 @@ function ResultPanel({
         <p className="mb-1 text-sm font-medium text-fg">{t('existing.runTitle')}</p>
         <p className="mb-2 text-xs text-fg-faint">{t('existing.runHint')}</p>
         <CommandBlock text={binaryCmd} label={t('existing.cmdBinary')} />
+        <p className="mt-1 text-xs text-fg-faint">{t('existing.binaryHint')}</p>
         <div className="mt-3">
           <CommandBlock text={dockerCmd} label={t('existing.cmdDocker')} />
           <p className="mt-1 text-xs text-fg-faint">{t('existing.dockerHint')}</p>
