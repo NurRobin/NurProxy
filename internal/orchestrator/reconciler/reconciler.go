@@ -85,7 +85,7 @@ type Reconciler struct {
 	// put the domain in error (dnsReadFailureLimit).
 	dnsReadFailures sync.Map
 	// apexHeld holds, per apex record (apexKey), the new address an agent
-	// outside DDNS mode reported while its record keeps the stored one, so
+	// outside DDNS mode reported while its record keeps its anchor's, so
 	// the hold is audited once per reported address, not on every pass.
 	apexHeld sync.Map
 	// parentDeletionMu serializes finalizePendingParentDeletions, which the
@@ -1520,8 +1520,9 @@ func describeRecords(records []provider.Record) string {
 
 // reconcileAgentDNS ensures every adopted agent has an A record for its FQDN
 // pointing at its current public IP. In DDNS mode the record is updated whenever
-// the IP changes; in static mode it is created once and left untouched (an admin
-// can force an update through the API).
+// the IP changes; in static mode it is created once and left untouched. The
+// operator moves it by changing the record at the DNS provider, or by switching
+// the agent to DDNS mode and back.
 func (r *Reconciler) reconcileAgentDNS(ctx context.Context) error {
 	agents, err := r.db.ListAgentsBrief()
 	if err != nil {

@@ -1183,6 +1183,25 @@ var migrations = []string{
 	ALTER TABLE domains ADD COLUMN dns_record_content TEXT NOT NULL DEFAULT '';
 	ALTER TABLE agent_anchor_cleanups ADD COLUMN content TEXT NOT NULL DEFAULT '';
 	`,
+
+	// Migration 57: the address an agent outside DDNS mode had at its name when
+	// it was last read at the provider, one row per family, when it is not the
+	// one NurProxy wrote (agents.dns_record_content, which proves ownership and
+	// so must not take over a value the operator put there). An apex domain
+	// keeps it while the name cannot be read. record_id and written are the
+	// agent's anchor id and content at that time and fqdn its name: the row
+	// counts only while they are unchanged.
+	`
+	CREATE TABLE IF NOT EXISTS agent_anchor_seen (
+		agent_id  TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+		type      TEXT NOT NULL CHECK (type IN ('A', 'AAAA')),
+		fqdn      TEXT NOT NULL,
+		record_id TEXT NOT NULL,
+		written   TEXT NOT NULL,
+		content   TEXT NOT NULL,
+		PRIMARY KEY (agent_id, type)
+	);
+	`,
 }
 
 // migrationRestrictParentFKs is the placeholder text of the migration that
