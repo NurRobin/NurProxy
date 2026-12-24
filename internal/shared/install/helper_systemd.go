@@ -62,6 +62,17 @@ func RenderRootHelperTemplateSocket() string {
 	return renderRootHelperSocket(templateRootHelperUnitNames)
 }
 
+// AgentLockDir is the tmpfiles.d lock dir (deploy/packaging/nurproxy-agent.tmpfiles)
+// where agents lock the proxy config dir they manage. The packaged agent units
+// make it writable under ProtectSystem=strict; "-" skips it when absent.
+const AgentLockDir = "/run/nurproxy-agent-locks"
+
+// AgentLockGroup owns AgentLockDir and nothing else. The packaged agent units,
+// default and named, get it as a supplementary group. It is deliberately not
+// the group nurproxy, which opens the default agent's root helper socket,
+// agent.env and helper-staging: no instance user may ever get that group.
+const AgentLockGroup = "nurproxy-locks"
+
 // AgentTemplateService is the agent of a named instance as the template unit
 // nurproxy-agent@.service: the same hardening as the default agent, with
 // every path, the user and the helper socket taken from the instance name.
@@ -73,17 +84,18 @@ func AgentTemplateService(binaryPath string) Service {
 		BinaryPath:  binaryPath,
 		// The flag outranks an NP_INSTANCE line in the EnvironmentFile, which
 		// would otherwise override Environment= below.
-		Args:            []string{"--instance", "%i", "--data-dir", root + "/state"},
-		User:            "nurproxy-%i",
-		Group:           "nurproxy-%i",
-		DataDir:         root + "/state",
-		EnvFile:         "/etc/nurproxy-agent/instances/%i/agent.env",
-		UnitEnvironment: []string{"NP_INSTANCE=%i"},
-		AfterUnits:      []string{templateRootHelperUnitNames.socketUnit},
-		WantsUnits:      []string{templateRootHelperUnitNames.socketUnit},
+		Args:                []string{"--instance", "%i", "--data-dir", root + "/state"},
+		User:                "nurproxy-%i",
+		Group:               "nurproxy-%i",
+		SupplementaryGroups: []string{AgentLockGroup},
+		DataDir:             root + "/state",
+		EnvFile:             "/etc/nurproxy-agent/instances/%i/agent.env",
+		UnitEnvironment:     []string{"NP_INSTANCE=%i"},
+		AfterUnits:          []string{templateRootHelperUnitNames.socketUnit},
+		WantsUnits:          []string{templateRootHelperUnitNames.socketUnit},
 		// helper-bootstrap creates the staging directory; an instance that
 		// runs without a root helper does not have it.
-		WritePaths:   []string{"-" + root + "/helper-staging"},
+		WritePaths:   []string{"-" + root + "/helper-staging", "-" + AgentLockDir},
 		Capabilities: AgentCapabilities,
 	}
 }

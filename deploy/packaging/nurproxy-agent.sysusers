@@ -1,0 +1,6 @@
+# NurProxy agent: the group of the config dir lock dir (see
+# nurproxy-agent.tmpfiles). Every packaged agent unit adds it with
+# SupplementaryGroups=, and systemd refuses to start a unit whose group is
+# missing, so systemd-sysusers creates it on install and on every boot, also
+# where no install script runs (AUR, an archive install).
+g nurproxy-locks - -

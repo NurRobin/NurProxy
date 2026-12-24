@@ -35,7 +35,7 @@ const (
 // instanceLocksGroup is the one supplementary group every instance user gets:
 // it owns only the shared config-dir lock directory (root:nurproxy-locks
 // 1770), which the default agent and every instance use together.
-const instanceLocksGroup = "nurproxy-locks"
+const instanceLocksGroup = install.AgentLockGroup
 
 // defaultAgentGroup is the default agent's group. It opens the default
 // agent's agent.env, its helper-staging directory and its root helper's
