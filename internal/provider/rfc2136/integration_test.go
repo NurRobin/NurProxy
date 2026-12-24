@@ -45,15 +45,16 @@ func needDocker(t *testing.T) {
 // loopback address its port 5300 is published on.
 func runContainer(t *testing.T, args ...string) (string, string) {
 	t.Helper()
-	out, err := exec.Command("docker", append([]string{"run", "-d", "--rm", "-p", "127.0.0.1::5300/tcp"}, args...)...).CombinedOutput()
+	out, err := exec.Command("docker", append([]string{"run", "-d", "-p", "127.0.0.1::5300/tcp"}, args...)...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("docker run: %v\n%s", err, out)
 	}
 	id := strings.TrimSpace(string(out))
-	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", id).Run() })
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", "-v", id).Run() })
 	portOut, err := exec.Command("docker", "port", id, "5300/tcp").Output()
-	if err != nil {
-		t.Fatalf("docker port: %v", err)
+	if err != nil { // the container is gone, its log says why
+		logs, _ := exec.Command("docker", "logs", id).CombinedOutput()
+		t.Fatalf("docker port: %v\n%s", err, logs)
 	}
 	addr := strings.TrimSpace(strings.Split(string(portOut), "\n")[0])
 	if _, _, err := net.SplitHostPort(addr); err != nil {
