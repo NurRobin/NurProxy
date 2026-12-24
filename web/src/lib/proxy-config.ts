@@ -8,8 +8,9 @@ export type ProxyConfigUpdate = { [K in keyof ProxyConfig]?: ProxyConfig[K] | nu
 
 /** The proxy settings the domain detail form (General and Headers tabs) edits. */
 export interface ProxyConfigFormEdits {
-  websocket: boolean;
-  force_https: boolean;
+  /** Undefined when the switch was not touched (see switchChanges). */
+  websocket?: boolean;
+  force_https?: boolean;
   max_body_size: string;
   /** "" keeps the host-wide access log, "off" turns it off. */
   access_log: string;
@@ -20,6 +21,23 @@ export interface ProxyConfigFormEdits {
   custom_request_headers: { key: string; value: string }[];
   /** Path routes as edited; undefined when the form does not show them. */
   routes?: PathRouteEdit[];
+}
+
+/** The switches a domain stores next to its proxy_config. */
+export interface DomainSwitches {
+  websocket: boolean;
+  force_https: boolean;
+}
+
+/**
+ * The switches the user changed since the form was filled. The others are left
+ * out of the save, so a change made elsewhere in the meantime is kept.
+ */
+export function switchChanges(filled: DomainSwitches, edited: DomainSwitches): Partial<DomainSwitches> {
+  return {
+    ...(edited.websocket !== filled.websocket ? { websocket: edited.websocket } : {}),
+    ...(edited.force_https !== filled.force_https ? { force_https: edited.force_https } : {}),
+  };
 }
 
 /** A path route row in the form; the port is the input's text. */
@@ -75,8 +93,8 @@ function sameHeaders(a: Record<string, string>, b: Record<string, string>): bool
  */
 export function proxyConfigChanges(stored: ProxyConfig | undefined, edits: ProxyConfigFormEdits): ProxyConfigUpdate | undefined {
   const changes: ProxyConfigUpdate = {};
-  if (edits.websocket !== (stored?.websocket ?? false)) changes.websocket = edits.websocket;
-  if (edits.force_https !== (stored?.force_https ?? false)) changes.force_https = edits.force_https;
+  if (edits.websocket !== undefined && edits.websocket !== (stored?.websocket ?? false)) changes.websocket = edits.websocket;
+  if (edits.force_https !== undefined && edits.force_https !== (stored?.force_https ?? false)) changes.force_https = edits.force_https;
   if (edits.max_body_size !== (stored?.max_body_size ?? '')) changes.max_body_size = edits.max_body_size || null;
   if (edits.access_log !== (stored?.access_log ?? '')) changes.access_log = edits.access_log || null;
   if (edits.error_log_level !== (stored?.error_log_level ?? '')) changes.error_log_level = edits.error_log_level || null;

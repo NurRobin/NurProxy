@@ -9,6 +9,7 @@ import { formatRelativeTime, domainFqdn } from '../lib/utils';
 import { usePolling } from '../lib/usePolling';
 import { statusMeta, agentHealth, healthMeta, domainBackend, domainServing, effectiveDomainStatus } from '../lib/status';
 import { cn } from '../lib/cn';
+import { dnsModeKey } from '../lib/tunnel';
 import { Input } from '../components/Field';
 import { HealthSummary } from './Overview';
 import StatusBadge, { AgentHealthBadge } from '../components/StatusBadge';
@@ -390,7 +391,7 @@ function renderInspector(sel: Selection, ctx: InspectorCtx) {
       <div className="space-y-3">
         <AgentHealthBadge agent={a} />
         <Rows rows={[
-          [t('topology.rowFqdn'), a.fqdn], [t('agents.dnsMode'), a.dns_mode === 'ddns' ? t('setup.ddns') : t('setup.static')], [t('agents.ip'), a.public_ip || '—'],
+          [t('topology.rowFqdn'), a.fqdn], [t('agents.dnsMode'), t(dnsModeKey(a.dns_mode))], [t('agents.ip'), a.public_ip || '—'],
           [t('agents.version'), a.version || '—'], [t('agents.lastSeen'), seen(t, a.last_seen)], [t('nav.servers'), String(servers.length)],
         ]} />
       </div>

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { pathRouteEdit, proxyConfigChanges, splitTypedName, wildcardEligible, type ProxyConfigFormEdits } from '../src/lib/proxy-config.ts';
+import { pathRouteEdit, proxyConfigChanges, splitTypedName, switchChanges, wildcardEligible, type ProxyConfigFormEdits } from '../src/lib/proxy-config.ts';
 import type { ProxyConfig } from '../src/lib/types.ts';
 
 const stored = {
@@ -103,4 +103,14 @@ test('a typed full name picks its zone, longest match first', () => {
   assert.equal(splitTypedName('app', zones), null);
   assert.equal(splitTypedName('app.example.co', zones), null);
   assert.equal(splitTypedName('xexample.com', zones), null);
+});
+
+test('only switches the user changed are saved, a stale one is not sent back', () => {
+  const filled = { websocket: false, force_https: true };
+  assert.deepEqual(switchChanges(filled, filled), {});
+  assert.deepEqual(switchChanges(filled, { websocket: true, force_https: true }), { websocket: true });
+  assert.deepEqual(switchChanges(filled, { websocket: false, force_https: false }), { force_https: false });
+  // force_https is on at the domain itself, not in proxy_config: an untouched
+  // switch must not write it there either.
+  assert.equal(proxyConfigChanges(stored, { ...unchanged, websocket: undefined, force_https: undefined, ...switchChanges(filled, filled) }), undefined);
 });

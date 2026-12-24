@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createElement, type ComponentType } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -57,4 +58,36 @@ test('Markdown links a section of the open help page to that page', async () => 
   } finally {
     await vite.close();
   }
+});
+
+test('the wiki names settings sections as the dashboard does', async () => {
+  const { default: en } = await import('../src/locales/en.json', { with: { type: 'json' } });
+  const s = en.settings;
+  const names = [
+    s.appearance, s.dnsProviders, en.tunnelAccess.title, en.discovery.sectionTitle, s.agentUrl.title, s.tls, s.notifTitle,
+    s.passwordTitle, s.sessions, s.adminApiKey, s.errorPage.title, s.reconciler, s.auditRetention.title, s.safeAutoRepair,
+    s.system, s.groupSystem,
+  ];
+  const dir = fileURLToPath(new URL('../../wiki/', import.meta.url));
+  let seen = 0;
+  for (const file of readdirSync(dir).filter((f) => f.endsWith('.md'))) {
+    const text = readFileSync(dir + file, 'utf8').replace(/\s+/g, ' ');
+    for (const [, path] of text.matchAll(/\*\*Settings → ([^*]+)\*\*/g)) {
+      const section = path.split(' → ')[0];
+      if (file === 'rfc2136.md' && section === 'TSIG') continue; // Technitium's own settings
+      seen++;
+      assert.ok(names.includes(section), `${file}: "Settings → ${section}" is no section`);
+    }
+  }
+  assert.ok(seen > 10);
+});
+
+test('both READMEs link the same pages', () => {
+  const links = (name: string) => {
+    const text = readFileSync(fileURLToPath(new URL(`../../${name}`, import.meta.url)), 'utf8');
+    return [...new Set([...text.matchAll(/\]\(((?:wiki|docs|deploy)\/[^)]+)\)/g)].map((m) => m[1]))].sort();
+  };
+  assert.deepEqual(links('README.de.md'), links('README.md'));
+  assert.ok(links('README.md').includes('wiki/cloudflare-tunnel.md'));
+  for (const link of links('README.md')) assert.ok(existsSync(fileURLToPath(new URL(`../../${link.split('#')[0]}`, import.meta.url))), link);
 });

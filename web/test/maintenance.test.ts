@@ -4,6 +4,7 @@ import {
   fromLocalInput, maintenanceActive, maintenanceForm, maintenanceProblem, maintenanceUpdate, parseAllow, toLocalInput,
   type MaintenanceView,
 } from '../src/lib/maintenance.ts';
+import { unsavedTabs } from '../src/lib/domain-tabs.ts';
 
 const now = Date.parse('2026-12-23T10:00:00Z');
 
@@ -66,4 +67,11 @@ test('an unchanged stored end time does not block other changes', () => {
   // Switching on checks the end time it would run until.
   const off = { ...view, enabled: false, until: undefined, active: false };
   assert.equal(maintenanceProblem(off, { ...maintenanceForm(off), enabled: true, until: toLocalInput('2026-12-23T09:00:00Z') }, now), 'untilPast');
+});
+
+test('an unsaved maintenance draft marks the General tab of the domain dialog', () => {
+  const none = { maintenance: false, backups: false, errorPage: false, access: false, headers: false };
+  assert.deepEqual(unsavedTabs([], none), []);
+  assert.deepEqual(unsavedTabs([], { ...none, maintenance: true }), ['general']);
+  assert.deepEqual(unsavedTabs(['general', 'routes'], { ...none, maintenance: true, errorPage: true }), ['general', 'routes', 'advanced']);
 });

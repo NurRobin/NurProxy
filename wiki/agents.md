@@ -248,8 +248,14 @@ expanded row.
 
 **Edit → Delete agent** opens one dialog that names everything that goes with
 it: the number of servers and the list of domains (their DNS records and
-certificates are removed too). Type the agent's name to confirm. Afterwards
-remove the service from the host:
+certificates are removed too). Type the agent's name to confirm. The dialog also
+shows what to do on the host afterwards: the uninstall command for the default
+agent, the commands that stop a named instance, or, when the agent has not
+reported which of the two it is, how to list the agent services on the host. An
+agent has not reported it when it runs an older version or has not connected
+since the orchestrator started.
+
+Remove the service from the host:
 
 - **Named instance** (`nurproxy-agent@<name>`): follow [Removing an
   instance](agent-instances#removing-an-instance). Do not run `uninstall`. It

@@ -460,6 +460,12 @@
       "domains_one": "{{count}} Domain",
       "domains_other": "{{count}} Domains",
       "thenOnHost": "Danach den Dienst auf dem Host entfernen",
+      "namedInstance": "Dieser Agent ist die Instanz {{name}} auf seinem Host. Führe dort nicht nurproxy-agent uninstall aus: Das entfernt den Standard-Agent des Hosts, nicht diesen.",
+      "thenStopInstance": "Danach die Instanz auf dem Host stoppen",
+      "namedGuide": "Dateien, Include-Zeile und Benutzer entfernen →",
+      "unknownInstance": "Dieser Agent hat nicht gemeldet, ob er der Standard-Agent seines Hosts oder eine benannte Instanz ist. nurproxy-agent uninstall entfernt den Standard-Agent, und das kann ein anderer sein. Prüfe zuerst, welcher Dienst zu diesem Agent gehört.",
+      "listServices": "Agent-Dienste auf dem Host auflisten",
+      "unknownGuide": "So entfernst du beide Arten →",
       "typeName": "Zum Bestätigen {{name}} eingeben"
     },
     "affectedDomains": "Betroffene Domains",
