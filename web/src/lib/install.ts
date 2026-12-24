@@ -336,13 +336,17 @@ export function permInstanceUnreported(opts: { kind: string; configDir: string; 
 // reported no instance and nothing else names one (unreported), the agent has
 // to be updated or the grants set by hand. When the agent's user and its
 // reported instance agree on a named instance, only the config dir is wrong,
-// so the instance's own dirs are named (configDirs). Otherwise the agent
+// so the instance's own dirs are named (configDirs). The same goes for a
+// target whose dir is not one the block may cover, such as another dir below
+// nurproxy-NAME. Otherwise the agent
 // itself is not set up as one instance and `setup --instance` is the fix, for
 // the instance named by the report, the dir or the user.
 export type ExistingPermFix = { configDirs: string[]; instance?: string; unreported?: true };
 
 export function existingPermFix(opts: { kind: string; configDir: string; user?: string; instance?: string }): ExistingPermFix {
   if (permInstanceUnreported(opts)) return { configDirs: [], unreported: true };
+  const target = existingPermTarget(opts);
+  if (target?.instance) return { configDirs: instanceConfigDirs(opts.kind, target.instance), instance: target.instance };
   const user = opts.user?.trim() ?? '';
   const agent = [
     user ? instanceOfUser(user) : 'unknown',
@@ -360,6 +364,49 @@ export function existingPermFix(opts: { kind: string; configDir: string; user?: 
   ];
   for (const h of hints) if (typeof h === 'object') return { configDirs: [], instance: h.named };
   return { configDirs: [] };
+}
+
+// How an agent gets the rights to manage the host's proxy:
+// - 'grants': group and sudoers grants on its user (existingPermBlock).
+// - 'helper': only through its root helper. That is how `setup --instance`
+//   builds an instance: its unit has NoNewPrivileges and a read-only /etc, so
+//   the grants do nothing, and a group-writable include dir makes the next
+//   setup run stop.
+// - 'either': a named instance whose reports fit both.
+export type InstanceGrantRoute = 'grants' | 'helper' | 'either';
+
+// instanceGrantRoute tells an instance made by `setup --instance` from one
+// built by hand. The instance name and the user cannot: NP_INSTANCE and a user
+// nurproxy-NAME work without setup too. The unit can, but an unprivileged Linux
+// agent does not report it in existing mode, so the reported cert dir has to
+// do: it is the helper's while the agent applies through its helper, and else
+// lies in the data dir, which the template unit fixes. The template's data dir
+// is also the default of NP_INSTANCE alone, so there both remain possible.
+export function instanceGrantRoute(
+  agent: { cert_dir?: string; proxy_permissions?: { runtime_env?: { unit?: string; managed: boolean } } },
+  instance: string,
+): InstanceGrantRoute {
+  const name = instanceFromName(instance.trim());
+  if (typeof name !== 'object') return 'grants';
+  const root = `/var/lib/nurproxy-agent/instances/${name.named}`;
+  const env = agent.proxy_permissions?.runtime_env;
+  const certDir = agent.cert_dir?.replace(/\/+$/, '');
+  if (env?.unit === `nurproxy-agent@${name.named}.service` || certDir === `${root}/certs`) return 'helper';
+  if (env && (env.unit || !env.managed)) return 'grants';
+  return certDir && certDir !== `${root}/state/certs` ? 'grants' : 'either';
+}
+
+// existingPermRefusal is what to say when existingPermBlock is empty: the fix
+// for the instance or its config dir, or null when the dir lies outside the
+// proxy roots and the operator sets the permissions by hand. An instance that
+// may come from `setup --instance` never gets that last advice: permissions
+// set by hand do nothing under its unit.
+export function existingPermRefusal(
+  opts: { kind: string; configDir: string; user?: string; instance?: string },
+  route: InstanceGrantRoute,
+): ExistingPermFix | null {
+  if (route === 'grants' && opts.configDir.trim() && !permConfigDirAllowed(opts.kind, opts.configDir)) return null;
+  return existingPermFix(opts);
 }
 
 // existingPermBlock builds the shell commands that let an unprivileged agent

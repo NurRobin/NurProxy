@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 import type { Agent, HardRecoveryAction, HardRecoveryPlan, RecoveryDiagnostic, RecoveryOperation } from './types';
 import type { RecoveryBreaker } from './types';
+import { instanceGrantRoute } from './install.ts';
 
 export interface RepairAvailability {
   enabled: boolean;
@@ -205,6 +206,29 @@ export function helperBootstrapCommand(orchestratorUrl: string, proxyKind?: stri
   const name = namedInstance(instance);
   const instanceFlag = name ? ` --instance ${shellWord(name)}` : '';
   return `sudo nurproxy-agent helper-bootstrap --orchestrator ${orchestratorUrl.trim()} --proxy-kind ${kind}${instanceFlag}`;
+}
+
+/**
+ * The breaker file and units of an agent's root helper, mirroring instance.For
+ * in internal/agent/instance: the default agent's, or a named instance's own.
+ */
+export function helperHostNames(instance?: string): { breakerFile: string; helperUnit: string; agentUnit: string } {
+  const name = namedInstance(instance);
+  const suffix = name ? `@${name}` : '';
+  return {
+    breakerFile: `/var/lib/nurproxy-agent/${name ? `instances/${name}/` : ''}helper/breaker.json`,
+    helperUnit: `nurproxy-agent-helper${suffix}`,
+    agentUnit: `nurproxy-agent${suffix}`,
+  };
+}
+
+/**
+ * The note shown while no root helper is enrolled. A named instance needs the
+ * helper for every change, unless it is known to work with grants set by hand.
+ */
+export function helperMissingNoteKey(agent: Pick<Agent, 'instance' | 'cert_dir' | 'proxy_permissions'>): string {
+  const name = namedInstance(agent.instance);
+  return name && instanceGrantRoute(agent, name) !== 'grants' ? 'recovery.helperNeededInstance' : 'recovery.helperOptional';
 }
 
 /**

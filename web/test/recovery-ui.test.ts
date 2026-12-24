@@ -25,6 +25,8 @@ import {
   proxyDown,
   diagnosticHostPath,
   helperEnrollmentNeeded,
+  helperHostNames,
+  helperMissingNoteKey,
   hardActionForDiagnostic,
   hardRepairHostWide,
   namedInstance,
@@ -358,4 +360,30 @@ test('open diagnostics come out of the combined list', () => {
   ];
   assert.deepEqual(openDiagnostics(all).map((d) => d.id), ['a', 'b']);
   assert.deepEqual(openDiagnostics([]), []);
+});
+
+test('helperHostNames names the files and units of the agent\'s own instance', () => {
+  const standard = { breakerFile: '/var/lib/nurproxy-agent/helper/breaker.json', helperUnit: 'nurproxy-agent-helper', agentUnit: 'nurproxy-agent' };
+  for (const name of [undefined, '', 'default', '../etc']) assert.deepEqual(helperHostNames(name), standard, String(name));
+  assert.deepEqual(helperHostNames('work'), {
+    breakerFile: '/var/lib/nurproxy-agent/instances/work/helper/breaker.json',
+    helperUnit: 'nurproxy-agent-helper@work',
+    agentUnit: 'nurproxy-agent@work',
+  });
+});
+
+test('the breaker instructions for an instance name nothing of the default agent', async () => {
+  for (const lang of ['en', 'de']) {
+    const { default: texts } = await import(`../src/locales/${lang}.json`, { with: { type: 'json' } });
+    const text: string = texts.recovery.helperBreakerClearInstance;
+    for (const name of ['breakerFile', 'helperUnit', 'agentUnit']) assert.ok(text.includes(`{{${name}}}`), `${lang} ${name}`);
+    assert.doesNotMatch(text, /nurproxy-agent/, lang);
+  }
+});
+
+test('helperMissingNoteKey calls the helper optional only where it is', () => {
+  assert.equal(helperMissingNoteKey({}), 'recovery.helperOptional');
+  assert.equal(helperMissingNoteKey({ instance: 'work' }), 'recovery.helperNeededInstance');
+  assert.equal(helperMissingNoteKey({ instance: 'work', cert_dir: '/var/lib/nurproxy-agent/instances/work/state/certs' }), 'recovery.helperNeededInstance');
+  assert.equal(helperMissingNoteKey({ instance: 'work', cert_dir: '/srv/nurproxy-work/certs' }), 'recovery.helperOptional');
 });

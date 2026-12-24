@@ -5,7 +5,7 @@ import { ArrowUpRight, Check, Copy } from 'lucide-react';
 import Callout from './Callout';
 import { copyText } from '../lib/clipboard';
 import { cn } from '../lib/cn';
-import { HEADING, isFence, makeSlugger, stripInline } from '../lib/wiki';
+import { HEADING, helpLinkTo, isFence, makeSlugger, stripInline } from '../lib/wiki';
 
 /**
  * A small, dependency-free Markdown renderer for the offline wiki.
@@ -13,14 +13,15 @@ import { HEADING, isFence, makeSlugger, stripInline } from '../lib/wiki';
  * inline code, bold, italics, links, GFM pipe tables, blockquotes (including
  * GitHub-style `> [!NOTE]` / `[!TIP]` / `[!WARNING]` callouts) and horizontal
  * rules — the subset the wiki actually uses. Internal links (no scheme) route
- * to /help/<slug>.
+ * to /help/<slug>, "#section" to that heading of the open page; with onLink they
+ * are handed to it as written.
  */
 
 const INLINE = /(`[^`]+`)|(\*\*[^*]+\*\*)|(\*[^*\n]+\*)|(\[[^\]]+\]\([^)]+\))/g;
 
 const linkCls = 'font-medium text-accent underline decoration-accent/40 underline-offset-2 transition-colors hover:decoration-accent';
 
-function renderInline(text: string, keyBase: string, onLink?: (slug: string) => void): ReactNode[] {
+function renderInline(text: string, keyBase: string, onLink?: (href: string) => void): ReactNode[] {
   const out: ReactNode[] = [];
   let last = 0;
   let m: RegExpExecArray | null;
@@ -53,8 +54,7 @@ function renderInline(text: string, keyBase: string, onLink?: (slug: string) => 
         // In-panel: switch topic without leaving the current page/form.
         out.push(<button key={key} type="button" onClick={() => onLink(href)} className={linkCls}>{label}</button>);
       } else {
-        // Same-origin: bare slug -> /help/<slug>; an absolute path is used as-is.
-        out.push(<Link key={key} to={href.startsWith('/') ? href : `/help/${href}`} className={linkCls}>{label}</Link>);
+        out.push(<Link key={key} to={helpLinkTo(href)} className={linkCls}>{label}</Link>);
       }
     }
     last = m.index + token.length;
@@ -66,7 +66,7 @@ function renderInline(text: string, keyBase: string, onLink?: (slug: string) => 
 const leading = (s: string) => (s.match(/^ */)?.[0].length ?? 0);
 const isListItem = (s: string) => /^\s*([-*]|\d+\.)\s+/.test(s);
 
-function parseList(lines: string[], start: number, key: string, onLink?: (slug: string) => void): { node: ReactNode; next: number } {
+function parseList(lines: string[], start: number, key: string, onLink?: (href: string) => void): { node: ReactNode; next: number } {
   const baseIndent = leading(lines[start]);
   const ordered = /^\s*\d+\.\s/.test(lines[start]);
   const items: ReactNode[] = [];
@@ -169,7 +169,7 @@ function Fades({ cue, from }: { cue: { left: boolean; right: boolean }; from: st
   );
 }
 
-function Table({ head, rows, align, keyBase, onLink }: { head: string[]; rows: string[][]; align: Align[]; keyBase: string; onLink?: (slug: string) => void }) {
+function Table({ head, rows, align, keyBase, onLink }: { head: string[]; rows: string[][]; align: Align[]; keyBase: string; onLink?: (href: string) => void }) {
   const { ref, cue } = useOverflowCue<HTMLDivElement>();
   return (
     <>
@@ -292,7 +292,7 @@ function HeadingAnchor({ id, text }: { id: string; text: string }) {
 
 export default function Markdown({ source, onLink, anchors = false }: {
   source: string;
-  onLink?: (slug: string) => void;
+  onLink?: (href: string) => void;
   /** Show a "#" link next to h2/h3 headings (only useful where the URL can carry the hash). */
   anchors?: boolean;
 }) {

@@ -4,7 +4,7 @@ import { ChevronRight, CircleCheck, TriangleAlert } from 'lucide-react';
 import type { Agent, HardRecoveryPlan, RecoveryDiagnostic, RecoveryHelperStatus, RecoveryOperation } from '../lib/types';
 import { api } from '../lib/api';
 import { formatDateTime, formatRelativeTime } from '../lib/utils';
-import { diagnosticBreaker, diagnosticHostPath, diagnosticLocation, diagnosticResolutionLabelKey, diagnosticStateLabelKey, hardPlanAvailability, hardRepairHostWide, helperBootstrapCommand, helperEnrollmentNeeded, newestHardPlan, openDiagnostics, parseHelperHello, recoveryErrorCode, recoveryHistory, RecoveryHistoryCardSummary, recoveryOperationTerminal, recoveryPollMs, repairAvailability, type RecoveryErrorKind } from '../lib/recovery-ui';
+import { diagnosticBreaker, diagnosticHostPath, diagnosticLocation, diagnosticResolutionLabelKey, diagnosticStateLabelKey, hardPlanAvailability, hardRepairHostWide, helperBootstrapCommand, helperEnrollmentNeeded, helperHostNames, helperMissingNoteKey, namedInstance, newestHardPlan, openDiagnostics, parseHelperHello, recoveryErrorCode, recoveryHistory, RecoveryHistoryCardSummary, recoveryOperationTerminal, recoveryPollMs, repairAvailability, type RecoveryErrorKind } from '../lib/recovery-ui';
 import { usePolling } from '../lib/usePolling';
 import { agentOrchestratorUrl } from '../lib/install';
 import { useAgentUrl } from '../lib/useAgentUrl';
@@ -512,7 +512,7 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
             {t('recovery.helperBreakerOperation')}: <code className="font-mono">{managedBreaker.operation_id}</code>
             {managedBreaker.opened_at && <> · {formatRelativeTime(managedBreaker.opened_at)}</>}
           </p>
-          <p className="mt-2 text-xs">{t('recovery.helperBreakerClear')}</p>
+          <p className="mt-2 text-xs">{t(namedInstance(agent.instance) ? 'recovery.helperBreakerClearInstance' : 'recovery.helperBreakerClear', helperHostNames(agent.instance))}</p>
         </Callout></div>
       )}
       {managedLeftovers && (
@@ -551,7 +551,7 @@ export default function RecoveryPanel({ agent, onAgentChanged }: RecoveryPanelPr
           )}
           {helperStatus && !helperStatus.enrolled && !helperNeeded && !enrollOpen && helperKind && (
             <p className="mt-3 text-xs text-fg-muted">
-              {t('recovery.helperOptional')}{' '}
+              {t(helperMissingNoteKey(agent), { instance: agent.instance })}{' '}
               <button type="button" onClick={() => setEnrollOpen(true)} className="font-medium text-accent hover:underline">
                 {t('recovery.helperEnrollOpen')}
               </button>
