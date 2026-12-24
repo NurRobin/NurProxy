@@ -96,8 +96,9 @@ const anchorCleanupWarnEvery = time.Hour
 // removed only once the delete succeeded or the record is already gone, so any
 // other failure is retried next cycle (same rule as domain teardown).
 //
-// Records released because the agent stopped publishing their family keep
-// the agent's name and are deleted at once.
+// Records released because the agent stopped publishing their family, or
+// because another record took their place, keep the agent's name and are
+// deleted at once.
 //
 // A record released by a rename (or created for a name the agent already left)
 // is only deleted once nothing NurProxy can see still depends on it: the grace
@@ -134,7 +135,9 @@ func (r *Reconciler) reconcileAgentAnchorCleanups(ctx context.Context) error {
 			r.removeAnchorCleanup(c)
 			continue
 		}
-		if c.Reason != "delete" && c.Reason != db.AnchorReleaseFamily && c.Reason != db.AnchorReleaseAddressGone {
+		switch c.Reason {
+		case "delete", db.AnchorReleaseFamily, db.AnchorReleaseAddressGone, db.AnchorReleaseReplaced:
+		default:
 			if wait := r.renamedAnchorStillNeeded(ctx, c, agentsByID[c.AgentID], now, stillTargeted); wait != "" {
 				log.Printf("reconciler: keeping old %s record %s at %s for agent %s: %s", c.RecordType, c.RecordID, c.FQDN, c.AgentID, wait)
 				continue
@@ -193,8 +196,9 @@ func (r *Reconciler) reconcileAgentAnchorCleanups(ctx context.Context) error {
 }
 
 // renamedAnchorStillNeeded returns why an owned anchor released by a rename
-// must stay for now, or "" when it may be deleted. agent is nil when the agent
-// row is gone; its domains went with it, so only the grace period applies.
+// or a move to another zone must stay for now, or "" when it may be deleted.
+// agent is nil when the agent row is gone; its domains went with it, so only
+// the grace period applies.
 func (r *Reconciler) renamedAnchorStillNeeded(ctx context.Context, c *db.AgentAnchorCleanup, agent *models.Agent, now time.Time, stillTargeted map[string]string) string {
 	if now.Before(c.CreatedAt.Add(r.anchorRenameGrace)) {
 		return "grace period after rename"
@@ -207,12 +211,22 @@ func (r *Reconciler) renamedAnchorStillNeeded(ctx context.Context, c *db.AgentAn
 	// first, or names that CNAME to it would stop resolving. A family the agent
 	// no longer reports an address for will never get one; don't wait for it.
 	// A tunnel edge never gets an anchor again.
-	ip, current := agent.PublicIP, agent.DNSRecordID
+	ip, current := agent.PublicIP, anchorOf(agent, c.RecordType)
 	if c.RecordType == "AAAA" {
-		ip, current = agent.PublicIP6, agent.DNSRecordID6
+		ip = agent.PublicIP6
 	}
-	if agent.DNSMode != models.DNSModeTunnel && ip != "" && agent.AnchorFamilies.Publishes(c.RecordType) && (current == "" || current == c.RecordID) {
+	// Record set ids do not name the zone: the same id in another zone is
+	// another record.
+	inOtherZone := db.IsRecordSetID(current.id) && current.zoneID != "" && current.zoneID != c.ZoneID
+	missing := current.id == "" || (current.id == c.RecordID && !inOtherZone)
+	if agent.DNSMode != models.DNSModeTunnel && ip != "" && agent.AnchorFamilies.Publishes(c.RecordType) && missing {
 		return "agent has no " + c.RecordType + " record at " + agent.FQDN + " yet"
+	}
+
+	if c.Reason == db.AnchorReleaseZone {
+		// The name stayed, so domains keep pointing at it; the record in the
+		// new zone answers for it.
+		return ""
 	}
 
 	key := c.AgentID + "|" + c.FQDN
@@ -346,17 +360,64 @@ func (r *Reconciler) releaseAnchorFamily(a *models.Agent, recordType string) {
 		}
 		reason, why = db.AnchorReleaseAddressGone, "the agent reports no "+familyWord(recordType)+" address any more"
 	}
+	r.releaseAnchor(a, recordType, reason, why)
+}
+
+// releaseAnchor queues the agent's stored record of recordType for cleanup and
+// clears it on the agent. why says so in the audit log. It reports false when
+// the record could not be released or the agent no longer has it.
+func (r *Reconciler) releaseAnchor(a *models.Agent, recordType, reason, why string) bool {
+	recordID := anchorOf(a, recordType).id
 	ok, err := r.db.ReleaseAgentAnchorRecord(a.ID, a.FQDN, recordType, recordID, reason)
 	if err != nil {
 		log.Printf("reconciler: releasing %s record %s of agent %s: %v", recordType, recordID, a.ID, err)
-		return
+		return false
 	}
 	if !ok {
-		return
+		return false
 	}
 	putAnchor(a, recordType, storedAnchor{})
 	r.auditDNS("agent", a.ID, anchorAction(recordType, "released"),
 		fmt.Sprintf("%s record %s at %s released: %s", recordType, recordID, a.FQDN, why))
+	return true
+}
+
+// anchorZoneMoved reports whether the zone storedID, which holds the agent's
+// record, is another provider zone than zoneID. Two zone rows for the same
+// external zone are one zone when they use the same provider: the same row, or
+// one with the same type and configuration (name servers of different
+// providers may both serve a zone of that name). A zone row that is gone
+// proves nothing and counts as another zone.
+func (r *Reconciler) anchorZoneMoved(storedID, zoneID string) (bool, error) {
+	if storedID == "" || storedID == zoneID {
+		return false, nil
+	}
+	stored, err := r.db.GetZone(storedID)
+	if errors.Is(err, db.ErrZoneNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	zone, err := r.db.GetZone(zoneID)
+	if err != nil {
+		return false, err
+	}
+	if stored.ExternalID != zone.ExternalID {
+		return true, nil
+	}
+	if stored.ProviderID == zone.ProviderID {
+		return false, nil
+	}
+	sp, err := r.db.GetProvider(stored.ProviderID)
+	if err != nil {
+		return false, err
+	}
+	zp, err := r.db.GetProvider(zone.ProviderID)
+	if err != nil {
+		return false, err
+	}
+	return sp.Type != zp.Type || sp.Config != zp.Config, nil
 }
 
 // familyWord names the address family of an anchor record type.

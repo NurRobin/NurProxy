@@ -2,6 +2,7 @@ package reconciler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -715,5 +716,366 @@ func TestRereadRecordIDSkipsStableIDs(t *testing.T) {
 	id, err := rereadRecordID(context.Background(), nil, nil, "rec-1", setApp, "CNAME", setAnchor)
 	if err != nil || id != "rec-1" {
 		t.Fatalf("id = %q (%v), want rec-1", id, err)
+	}
+}
+
+const subZoneConfig = `{"server":"ns1.apex.test:53","key_name":"nurproxy.","secret":"s","zone_id":"` + setAnchor + `"}`
+
+func (f *recordSetFixture) contents(t *testing.T, cfg, name, typ string) string {
+	t.Helper()
+	recs, err := f.dns.Provider.ListRecords(context.Background(), []byte(cfg), name, typ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, rec := range recs {
+		out = append(out, rec.Content)
+	}
+	slices.Sort(out)
+	return strings.Join(out, ",")
+}
+
+// runAnchors runs the agent's DNS pass and the anchor cleanup.
+func (f *recordSetFixture) runAnchors(t *testing.T) {
+	t.Helper()
+	f.anchorPass()
+	if err := f.r.reconcileAgentAnchorCleanups(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// assignZone creates a zone row and assigns it to the agent.
+func (f *recordSetFixture) assignZone(t *testing.T, z models.Zone) {
+	t.Helper()
+	if err := f.d.CreateZone(&z); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.AddAgentZone(f.agent, z.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRecordSetAnchorZoneMoved: when the agent's name moves to a delegated
+// zone, the operator's copy of the record there, which has the same id, is
+// adopted at most and never deleted. The agent's own record in the old zone is
+// deleted once the new zone has one.
+func TestRecordSetAnchorZoneMoved(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		copy  string // the operator's record in the new zone
+		stale bool
+	}{
+		{name: "copied record", copy: apexIP4},
+		{name: "copied record, stale id", copy: "203.0.113.11", stale: true},
+		{name: "no record"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRecordSetFixture(t)
+			f.setAddress(t, apexIP4, "")
+			f.domainPass() // app points at the agent's name, which stays
+			f.anchorPass()
+			address := apexIP4
+			if tc.stale {
+				address = "203.0.113.11"
+				f.staleAnchor(t, address)
+			}
+			f.assignZone(t, models.Zone{ID: "zone-sub", ProviderID: "prov-fake", ExternalID: setAnchor, Name: setAnchor})
+			if tc.copy != "" {
+				if _, err := f.dns.CreateRecord(context.Background(), []byte(subZoneConfig), provider.Record{Type: "A", Name: setAnchor, Content: tc.copy}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.r.anchorRenameGrace = time.Hour
+			f.runAnchors(t)
+			if got := f.contents(t, string(apexFakeConfig), setAnchor, "A"); got != address {
+				t.Fatalf("old zone within the grace period = %q, want %s", got, address)
+			}
+			f.r.anchorRenameGrace = 0
+			f.runAnchors(t)
+			if got := f.contents(t, string(apexFakeConfig), setAnchor, "A"); got != "" {
+				t.Fatalf("own record left in the old zone: %s", got)
+			}
+
+			f.setAddress(t, "203.0.113.20", "")
+			f.runAnchors(t)
+			a := f.getAgent(t)
+			if got := f.contents(t, subZoneConfig, setAnchor, "A"); got != "203.0.113.20" || a.DNSRecordZoneID != "zone-sub" {
+				t.Fatalf("new zone = %q, stored zone %q", got, a.DNSRecordZoneID)
+			}
+			if owned := tc.copy == ""; a.DNSRecordOwned != owned {
+				t.Fatalf("owned = %v, want %v", a.DNSRecordOwned, owned)
+			}
+			updateAgent(t, f.d, f.agent, func(a *models.Agent) { a.FQDN = "edge2." + apexZone })
+			updateAgent(t, f.d, f.agent, func(a *models.Agent) { a.PublicIP = "203.0.113.21" })
+			f.runAnchors(t)
+			if got := f.contents(t, subZoneConfig, setAnchor, "A"); tc.copy != "" && got == "" {
+				t.Fatal("the operator's record was deleted")
+			}
+		})
+	}
+}
+
+// TestRecordSetAnchorZoneMovedConflict: a different address in the new zone is
+// a conflict; the old record stays, and a name that returns to the old zone
+// gets it back as NurProxy's own.
+func TestRecordSetAnchorZoneMovedConflict(t *testing.T) {
+	f := newRecordSetFixture(t)
+	f.setAddress(t, apexIP4, "")
+	f.anchorPass()
+	f.assignZone(t, models.Zone{ID: "zone-sub", ProviderID: "prov-fake", ExternalID: setAnchor, Name: setAnchor})
+	if _, err := f.dns.CreateRecord(context.Background(), []byte(subZoneConfig), provider.Record{Type: "A", Name: setAnchor, Content: "198.51.100.7"}); err != nil {
+		t.Fatal(err)
+	}
+	f.runAnchors(t)
+	if a := f.getAgent(t); !strings.Contains(a.DNSError, "already exists") {
+		t.Fatalf("dns_error = %q, want a conflict", a.DNSError)
+	}
+	if err := f.d.RemoveAgentZone(f.agent, "zone-sub"); err != nil {
+		t.Fatal(err)
+	}
+	f.runAnchors(t)
+	a := f.getAgent(t)
+	f.wantRecord(t, setAnchor, "A", apexIP4, a.DNSRecordID)
+	if !a.DNSRecordOwned || a.DNSError != "" || f.contents(t, subZoneConfig, setAnchor, "A") != "198.51.100.7" {
+		t.Fatalf("owned = %v, dns_error = %q", a.DNSRecordOwned, a.DNSError)
+	}
+}
+
+// TestRecordSetAnchorSameExternalZone: another zone row for the same external
+// zone at the same provider is the same zone, also with a second provider row
+// of the same configuration. Another server with a zone of that name is not.
+func TestRecordSetAnchorSameExternalZone(t *testing.T) {
+	f := newRecordSetFixture(t)
+	for id, server := range map[string]string{"prov-same": "ns1", "prov-other": "ns2"} {
+		if err := f.d.CreateProvider(&models.Provider{ID: id, Type: f.dns.Info().ID, Name: id,
+			Config: `{"server":"` + server + `.apex.test:53","key_name":"nurproxy.","secret":"s"}`}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		id, provider, external string
+		moved                  bool
+	}{
+		{"same-provider", "prov-fake", apexZone, false},
+		{"same-config", "prov-same", apexZone, false},
+		{"other-server", "prov-other", apexZone, true},
+		{"other-external", "prov-fake", setAnchor, true},
+	} {
+		if err := f.d.CreateZone(&models.Zone{ID: tc.id, ProviderID: tc.provider, ExternalID: tc.external, Name: apexZone}); err != nil {
+			t.Fatal(err)
+		}
+		if moved, err := f.r.anchorZoneMoved("zone-apex", tc.id); err != nil || moved != tc.moved {
+			t.Errorf("%s: moved = %v (%v), want %v", tc.id, moved, err, tc.moved)
+		}
+	}
+	if moved, err := f.r.anchorZoneMoved("gone", "zone-apex"); err != nil || !moved {
+		t.Errorf("deleted zone row: moved = %v (%v)", moved, err)
+	}
+
+	f.setAddress(t, apexIP4, "")
+	f.anchorPass()
+	if err := f.d.RemoveAgentZone(f.agent, "zone-apex"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.AddAgentZone(f.agent, "same-provider"); err != nil {
+		t.Fatal(err)
+	}
+	f.setAddress(t, "203.0.113.11", "")
+	f.runAnchors(t)
+	a := f.getAgent(t)
+	f.wantRecord(t, setAnchor, "A", "203.0.113.11", a.DNSRecordID)
+	if !a.DNSRecordOwned || a.DNSRecordZoneID != "same-provider" {
+		t.Fatalf("owned = %v, zone %q", a.DNSRecordOwned, a.DNSRecordZoneID)
+	}
+}
+
+// TestRecordSetAnchorTargetAlreadyThere: when the operator already put the
+// agent's new address next to the agent's record, that value is adopted, the
+// agent's own old one is deleted, and the operator's outlives a rename.
+func TestRecordSetAnchorTargetAlreadyThere(t *testing.T) {
+	const prepared = "203.0.113.77"
+	f := newRecordSetFixture(t)
+	f.setAddress(t, apexIP4, "")
+	f.anchorPass()
+	f.create(t, "A", setAnchor, prepared)
+	f.setAddress(t, prepared, "")
+	f.runAnchors(t)
+	a := f.getAgent(t)
+	f.wantRecord(t, setAnchor, "A", prepared, a.DNSRecordID)
+	if a.DNSRecordOwned || a.DNSError != "" {
+		t.Fatalf("owned = %v, dns_error = %q", a.DNSRecordOwned, a.DNSError)
+	}
+	updateAgent(t, f.d, f.agent, func(a *models.Agent) { a.FQDN = "edge2." + apexZone })
+	f.cleanupAnchors(t)
+	if got := f.contents(t, string(apexFakeConfig), setAnchor, "A"); got != prepared {
+		t.Fatalf("A after the rename = %q, want the operator's %s", got, prepared)
+	}
+}
+
+// TestRecordSetUpdateDoneDespiteError: an update the provider carried out but
+// answered with an error keeps the record NurProxy's own, and it follows the
+// next change.
+func TestRecordSetUpdateDoneDespiteError(t *testing.T) {
+	timeout := errors.New("timeout waiting for the answer")
+	t.Run("anchor", func(t *testing.T) {
+		f := newRecordSetFixture(t)
+		f.setAddress(t, apexIP4, "")
+		f.anchorPass()
+		f.dns.updateErr = timeout
+		for _, ip := range []string{"203.0.113.11", "203.0.113.12"} {
+			f.setAddress(t, ip, "")
+			f.anchorPass()
+			a := f.getAgent(t)
+			f.wantRecord(t, setAnchor, "A", ip, a.DNSRecordID)
+			if !a.DNSRecordOwned || a.DNSError != "" {
+				t.Fatalf("owned = %v, dns_error = %q", a.DNSRecordOwned, a.DNSError)
+			}
+		}
+	})
+	t.Run("cname", func(t *testing.T) {
+		f := newRecordSetFixture(t)
+		f.domainPass()
+		f.dns.updateErr = timeout
+		for _, target := range []string{"edge2." + apexZone, "edge3." + apexZone} {
+			updateAgent(t, f.d, f.agent, func(a *models.Agent) { a.FQDN = target })
+			f.domainPass()
+			dom := f.getDomain(t)
+			f.wantRecord(t, setApp, "CNAME", target, dom.DNSRecordID)
+			if !dom.DNSManaged || dom.DNSError != "" {
+				t.Fatalf("managed = %v, dns_error = %q", dom.DNSManaged, dom.DNSError)
+			}
+		}
+	})
+	t.Run("apex", func(t *testing.T) {
+		d := testDB(t)
+		fake, dom, agent, r := setupApexReadbackFail(t, d)
+		fake.updateErr = timeout
+		updateAgent(t, d, agent.ID, func(a *models.Agent) { a.PublicIP = "203.0.113.12" })
+		r.reconcileDomainDNSByID(context.Background(), dom.ID)
+		st := storedApex(t, d, dom.ID)["A"]
+		if got := apexContents(t, fake.Provider, "A"); !slices.Equal(got, []string{"203.0.113.12"}) || st.Content != "203.0.113.12" || !st.Managed {
+			t.Fatalf("records = %v, stored %+v", got, st)
+		}
+	})
+	t.Run("not read back", func(t *testing.T) {
+		f := newRecordSetFixture(t)
+		f.setAddress(t, apexIP4, "")
+		f.anchorPass()
+		before := f.getAgent(t).DNSRecordID
+		f.dns.updateErr = timeout
+		f.dns.failReadback(true)
+		f.setAddress(t, "203.0.113.11", "")
+		f.anchorPass()
+		if a := f.getAgent(t); a.DNSRecordID != before || auditCount(t, f.d, "a_record_update_failed") != 1 {
+			t.Fatalf("stored id %q, want %q and a failed update in the audit log", a.DNSRecordID, before)
+		}
+	})
+}
+
+// failingUpdateDNS fails updates, after doing what replace does.
+type failingUpdateDNS struct {
+	*readbackFailDNS
+	err     error
+	replace func()
+}
+
+func (p failingUpdateDNS) UpdateRecord(context.Context, json.RawMessage, string, provider.Record) error {
+	if p.replace != nil {
+		p.replace()
+	}
+	return p.err
+}
+
+// TestUpdateRecordReportsRealFailures: an update that was not made stays an
+// error, also when the record was gone and someone else wrote the new value.
+func TestUpdateRecordReportsRealFailures(t *testing.T) {
+	const next = "203.0.113.11"
+	for _, notFound := range []bool{false, true} {
+		f := newRecordSetFixture(t)
+		f.setAddress(t, apexIP4, "")
+		f.anchorPass()
+		id := f.getAgent(t).DNSRecordID
+		p := failingUpdateDNS{readbackFailDNS: f.dns, err: errors.New("refused")}
+		if notFound {
+			p.err = fmt.Errorf("update: %w", provider.ErrRecordNotFound)
+			p.replace = func() {
+				if err := f.dns.DeleteRecord(context.Background(), apexFakeConfig, id); err != nil {
+					t.Error(err)
+				}
+				f.create(t, "A", setAnchor, next)
+			}
+		}
+		content := next
+		err := updateRecord(context.Background(), p, apexFakeConfig, id, provider.RecordPatch{Content: &content},
+			provider.Record{Type: "A", Name: setAnchor, Content: next})
+		if !errors.Is(err, p.err) {
+			t.Fatalf("not found %v: err = %v, want %v", notFound, err, p.err)
+		}
+	}
+}
+
+// TestAnchorRenameBackWithNewAddress: an agent that returns to a name where its
+// own record still waits for cleanup takes it back although its address
+// changed meanwhile, and corrects it, in either DNS mode. A foreign record
+// there stays a conflict.
+func TestAnchorRenameBackWithNewAddress(t *testing.T) {
+	const next = "203.0.113.11"
+	for _, mode := range []models.DNSMode{models.DNSModeDDNS, models.DNSModeStatic} {
+		for _, foreign := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s foreign=%v", mode, foreign), func(t *testing.T) {
+				f := newRecordSetFixture(t)
+				updateAgent(t, f.d, f.agent, func(a *models.Agent) { a.DNSMode = mode })
+				f.setAddress(t, apexIP4, "")
+				f.r.anchorRenameGrace = time.Hour
+				f.runAnchors(t)
+				updateAgent(t, f.d, f.agent, func(a *models.Agent) { a.FQDN = "edge2." + apexZone })
+				f.runAnchors(t)
+				if foreign {
+					if err := f.dns.DeleteRecord(context.Background(), apexFakeConfig, f.records(t, setAnchor, "A")[0].ID); err != nil {
+						t.Fatal(err)
+					}
+					f.create(t, "A", setAnchor, "198.51.100.7")
+				}
+				updateAgent(t, f.d, f.agent, func(a *models.Agent) { a.FQDN, a.PublicIP = setAnchor, next })
+				f.runAnchors(t)
+				a := f.getAgent(t)
+				if foreign {
+					if !strings.Contains(a.DNSError, "already exists") || f.contents(t, string(apexFakeConfig), setAnchor, "A") != "198.51.100.7" {
+						t.Fatalf("dns_error = %q, want a conflict", a.DNSError)
+					}
+					return
+				}
+				f.wantRecord(t, setAnchor, "A", next, a.DNSRecordID)
+				if !a.DNSRecordOwned || a.DNSError != "" {
+					t.Fatalf("owned = %v, dns_error = %q", a.DNSRecordOwned, a.DNSError)
+				}
+			})
+		}
+	}
+}
+
+// TestStableIDAnchorRenameBack is the same with ids that do not depend on the
+// content.
+func TestStableIDAnchorRenameBack(t *testing.T) {
+	d := testDB(t)
+	mp := registerMockProvider(t)
+	agent := setupAnchorAgent(t, d, models.DNSModeDDNS, "203.0.113.10")
+	r := New(d, newMockAgentClient(), time.Minute)
+	r.reconcileAgentDNSByID(context.Background(), agent.ID)
+	first, err := d.GetAgent(agent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updateAgent(t, d, agent.ID, func(a *models.Agent) { a.FQDN = "other-" + first.FQDN })
+	r.reconcileAgentDNSByID(context.Background(), agent.ID)
+	updateAgent(t, d, agent.ID, func(a *models.Agent) { a.FQDN, a.PublicIP = first.FQDN, "203.0.113.11" })
+	r.reconcileAgentDNSByID(context.Background(), agent.ID)
+	a, err := d.GetAgent(agent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, ok := mp.getRecord(first.DNSRecordID)
+	if a.DNSRecordID != first.DNSRecordID || !a.DNSRecordOwned || a.DNSError != "" || !ok || rec.Content != "203.0.113.11" {
+		t.Fatalf("stored (%q, owned %v, error %q), record %+v", a.DNSRecordID, a.DNSRecordOwned, a.DNSError, rec)
 	}
 }

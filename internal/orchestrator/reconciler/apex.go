@@ -345,7 +345,8 @@ func (r *Reconciler) updateApexAddress(ctx context.Context, dom *models.Domain, 
 		patch.Content = &target
 	}
 	if !patch.Empty() {
-		if err := provider.PatchOrUpdate(ctx, p, cfg, rec.ID, patch, full); err != nil {
+		// The caller checked that rec is the only record of its type here.
+		if err := updateRecord(ctx, p, cfg, rec.ID, patch, full); err != nil {
 			r.failDomainDNS(dom, fmt.Sprintf("DNS update failed for %s %s: %v", w.recordType, fqdn, err), "dns_update_failed")
 			return false
 		}

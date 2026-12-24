@@ -29,8 +29,8 @@ type AgentAnchorCleanup struct {
 	ZoneID         string
 	ProviderID     string
 	ZoneExternalID string
-	// Reason is "rename", "delete", "stale", or, for a family the agent no
-	// longer publishes, AnchorReleaseFamily or AnchorReleaseAddressGone.
+	// Reason is "rename", "delete", "stale", AnchorReleaseTunnel or one of the
+	// reasons for releasing a single family below.
 	Reason    string
 	Attempts  int
 	LastError string
@@ -47,14 +47,20 @@ type AnchorRecord struct {
 }
 
 // Reasons for releasing a single anchor family (ReleaseAgentAnchorRecord).
-// Records released for them are deleted at once: the agent keeps its name,
-// so nothing has to move first.
+// The agent keeps its name, so nothing has to move first and all but
+// AnchorReleaseZone are deleted at once.
 const (
 	// AnchorReleaseFamily: the operator deselected the family.
 	AnchorReleaseFamily = "family"
 	// AnchorReleaseAddressGone: the agent reported that it has no address of
 	// the family any more.
 	AnchorReleaseAddressGone = "address_gone"
+	// AnchorReleaseReplaced: a record someone else created already holds the
+	// agent's new address and took the place of its own record.
+	AnchorReleaseReplaced = "replaced"
+	// AnchorReleaseZone: the agent's name is now in another provider zone. The
+	// old record goes once the agent has one in the new zone.
+	AnchorReleaseZone = "zone"
 )
 
 // anchorColumns maps an address record type to its agent columns.

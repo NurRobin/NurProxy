@@ -1198,7 +1198,8 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 		if proxiedDrift {
 			patch.Proxied = &wantProxied
 		}
-		if uErr := provider.PatchOrUpdate(ctx, dnsProvider, provConfig, dom.DNSRecordID, patch, provider.Record{
+		// A name has one CNAME, so the new target was not there before.
+		if uErr := updateRecord(ctx, dnsProvider, provConfig, dom.DNSRecordID, patch, provider.Record{
 			Type:    "CNAME",
 			Name:    fqdn,
 			Content: expectedTarget,
@@ -1627,7 +1628,6 @@ func (r *Reconciler) reconcileOneAgentDNS(ctx context.Context, a *models.Agent) 
 // audited and never abort the surrounding reconcile loop.
 func (r *Reconciler) ensureAgentAddressRecord(ctx context.Context, a *models.Agent, dnsProvider provider.Provider, provConfig json.RawMessage, recordType, ip, zoneID string) {
 	mine := anchorOf(a, recordType)
-	action := strings.ToLower(recordType) + "_record" // "a_record" | "aaaa_record"
 	ttl := dnsProvider.Info().ClampTTL(anchorTTL(a))
 	rec := provider.Record{Type: recordType, Name: a.FQDN, Content: ip, TTL: ttl}
 	recordID := mine.id
@@ -1642,13 +1642,30 @@ func (r *Reconciler) ensureAgentAddressRecord(ctx context.Context, a *models.Age
 		return
 	}
 
-	// DDNS mode: update only when the IP or the TTL is off.
+	// A record set id names no zone. In another zone it, or the stored content,
+	// would find a record someone else put there, so the stored record is
+	// released with its own zone and the name resolved in the new one.
+	if db.IsRecordSetID(recordID) {
+		moved, zErr := r.anchorZoneMoved(mine.zoneID, zoneID)
+		if zErr != nil {
+			log.Printf("reconciler: cannot check the zone of the %s record of agent %s, skipping this cycle: %v", recordType, a.ID, zErr)
+			return
+		}
+		if moved {
+			if r.releaseAnchor(a, recordType, db.AnchorReleaseZone, "the agent's name is now in another DNS zone") {
+				r.resolveAgentAddressRecord(ctx, a, dnsProvider, provConfig, rec, zoneID)
+			}
+			return
+		}
+	}
+
 	existing, gErr := readOwnRecord(ctx, dnsProvider, provConfig, ownRef{recordID, a.FQDN, recordType, mine.content})
 	if gErr != nil {
 		// Only a genuine not-found may be resolved by name: after a transient
 		// error that would adopt the agent's own record as a foreign one. A
 		// record stored for another zone is not looked for here either.
-		if !errors.Is(gErr, provider.ErrRecordNotFound) || (mine.zoneID != "" && mine.zoneID != zoneID) {
+		otherZone := mine.zoneID != "" && mine.zoneID != zoneID && !db.IsRecordSetID(recordID)
+		if !errors.Is(gErr, provider.ErrRecordNotFound) || otherZone {
 			log.Printf("reconciler: cannot read %s record %s for agent %s, skipping this cycle: %v", recordType, recordID, a.ID, gErr)
 			return
 		}
@@ -1661,11 +1678,20 @@ func (r *Reconciler) ensureAgentAddressRecord(ctx context.Context, a *models.Age
 		if !r.updateAgentAnchor(a, recordType, existing.ID, zoneID, existing.Content) {
 			return
 		}
-		recordID = existing.ID
+	}
+	r.moveAgentAnchor(ctx, a, dnsProvider, provConfig, existing, rec, zoneID)
+}
+
+// moveAgentAnchor brings existing, the agent's stored anchor record as the
+// provider has it, to the address and TTL of rec when they are off.
+func (r *Reconciler) moveAgentAnchor(ctx context.Context, a *models.Agent, dnsProvider provider.Provider, provConfig json.RawMessage, existing *provider.Record, rec provider.Record, zoneID string) {
+	recordType, ip, recordID := rec.Type, rec.Content, existing.ID
+	if !db.IsRecordSetID(recordID) {
+		recordID = anchorOf(a, recordType).id
 	}
 	var patch provider.RecordPatch
 	if !existing.Proxied {
-		patch = recordTTLPatch(existing, ttl)
+		patch = recordTTLPatch(existing, rec.TTL)
 	}
 	if !sameRecordContent(existing.Content, ip) {
 		patch.Content = &ip
@@ -1673,17 +1699,30 @@ func (r *Reconciler) ensureAgentAddressRecord(ctx context.Context, a *models.Age
 	if patch.Empty() {
 		return // already up to date — avoid an unnecessary API call
 	}
+	if patch.Content != nil && db.IsRecordSetID(recordID) && anchorOf(a, recordType).owned {
+		// The update would merge the agent's own record with one that already
+		// holds the new address, and that one would then count as its own.
+		recs, lErr := lookupRecordsByName(ctx, dnsProvider, provConfig, a.FQDN)
+		if lErr != nil {
+			log.Printf("reconciler: %s lookup for agent %s failed, retrying next cycle: %v", recordType, a.ID, lErr)
+			return
+		}
+		if other := matchingRecord(recs, recordType, ip); other != nil {
+			r.replaceAgentAnchor(a, recordType, ip, zoneID, other, recs)
+			return
+		}
+	}
 	rec.Proxied = existing.Proxied
-	if uErr := provider.PatchOrUpdate(ctx, dnsProvider, provConfig, recordID, patch, rec); uErr != nil {
+	if uErr := updateRecord(ctx, dnsProvider, provConfig, recordID, patch, rec); uErr != nil {
 		log.Printf("reconciler: failed to update %s record for agent %s: %v", recordType, a.ID, uErr)
-		r.auditDNS("agent", a.ID, action+"_update_failed", uErr.Error())
+		r.auditDNS("agent", a.ID, anchorAction(recordType, "update_failed"), uErr.Error())
 		return
 	}
 	if patch.Content != nil {
 		r.auditDNS("agent", a.ID, "ddns_updated", fmt.Sprintf("updated %s %s: %s -> %s", recordType, a.FQDN, existing.Content, ip))
 	}
 	if patch.TTL != nil {
-		r.auditDNS("agent", a.ID, "dns_ttl_updated", fmt.Sprintf("%s %s: TTL %s -> %d s", recordType, a.FQDN, ttlWord(existing.TTL), ttl))
+		r.auditDNS("agent", a.ID, "dns_ttl_updated", fmt.Sprintf("%s %s: TTL %s -> %d s", recordType, a.FQDN, ttlWord(existing.TTL), rec.TTL))
 	}
 	if patch.Content == nil {
 		return
@@ -1704,12 +1743,40 @@ func (r *Reconciler) ensureAgentAddressRecord(ctx context.Context, a *models.Age
 	}
 }
 
+// replaceAgentAnchor makes other, a record at the agent's name that already
+// holds its new address ip, the agent's anchor and releases the record it had.
+// recs are the records at the name.
+func (r *Reconciler) replaceAgentAnchor(a *models.Agent, recordType, ip, zoneID string, other *provider.Record, recs []provider.Record) {
+	if _, err := r.queuedOwnAnchor(a, zoneID, recordType, recs); err != nil {
+		log.Printf("reconciler: cannot check the anchor cleanup queue for agent %s, retrying next cycle: %v", a.ID, err)
+		return
+	}
+	if r.releaseAnchor(a, recordType, db.AnchorReleaseReplaced, "another record there already holds the agent's address "+ip) {
+		r.adoptAgentAnchor(a, recordType, zoneID, other)
+	}
+}
+
+// adoptAgentAnchor stores rec, found at the agent's name, as its anchor record.
+// It stays someone else's unless it waits in the cleanup queue as created by
+// NurProxy; then the agent takes it back. It reports whether it was stored.
+func (r *Reconciler) adoptAgentAnchor(a *models.Agent, recordType, zoneID string, rec *provider.Record) bool {
+	if !r.persistAgentAnchor(a, recordType, rec.ID, zoneID, false, rec.Content) {
+		return false
+	}
+	if anchorOf(a, recordType).owned {
+		r.auditDNS("agent", a.ID, anchorAction(recordType, "reclaimed"), fmt.Sprintf("took back queued %s %s -> %s (created by NurProxy)", recordType, a.FQDN, rec.Content))
+	} else {
+		r.auditDNS("agent", a.ID, anchorAction(recordType, "adopted"), fmt.Sprintf("adopted existing %s %s -> %s", recordType, a.FQDN, rec.Content))
+	}
+	return true
+}
+
 // resolveAgentAddressRecord puts the agent's anchor record rec in place by
-// name, when none is stored or the stored one is gone: it adopts a record that
-// already holds the agent's address, reports one with another address or a
-// CNAME as a conflict, and otherwise creates the record. A record it finds may
-// be the agent's own, waiting for cleanup after a rename; persistAgentAnchor then takes it
-// back with its ownership.
+// name, when none is stored or the stored one is gone. The agent's own record,
+// waiting for cleanup after a rename, is taken back whatever its address and
+// then corrected. Otherwise a record that already holds the agent's address is
+// adopted, one with another address or a CNAME is a conflict, and without any
+// the record is created.
 func (r *Reconciler) resolveAgentAddressRecord(ctx context.Context, a *models.Agent, dnsProvider provider.Provider, provConfig json.RawMessage, rec provider.Record, zoneID string) {
 	recordType, ip := rec.Type, rec.Content
 	action := strings.ToLower(recordType) + "_record"
@@ -1721,6 +1788,17 @@ func (r *Reconciler) resolveAgentAddressRecord(ctx context.Context, a *models.Ag
 		return
 	}
 	if adopt := firstRecordOfType(existing, recordType); adopt != nil {
+		own, qErr := r.queuedOwnAnchor(a, zoneID, recordType, existing)
+		if qErr != nil {
+			log.Printf("reconciler: cannot check the anchor cleanup queue for agent %s, retrying next cycle: %v", a.ID, qErr)
+			return
+		}
+		if own != nil {
+			if r.adoptAgentAnchor(a, recordType, zoneID, own) && anchorOf(a, recordType).owned {
+				r.moveAgentAnchor(ctx, a, dnsProvider, provConfig, own, rec, zoneID)
+			}
+			return
+		}
 		// Only adopt a record whose content ALREADY matches the agent IP — "it's the
 		// record we'd set anyway". A record of the same type but a different IP is one
 		// NurProxy did not create (an operator's own A/AAAA at this name); never
@@ -1735,18 +1813,7 @@ func (r *Reconciler) resolveAgentAddressRecord(ctx context.Context, a *models.Ag
 			return
 		}
 		// Content matches what we'd set: adopt it (record its ID).
-		if qErr := r.refreshQueuedAnchors(a, zoneID, recordType, existing); qErr != nil {
-			log.Printf("reconciler: cannot check the anchor cleanup queue for agent %s, retrying next cycle: %v", a.ID, qErr)
-			return
-		}
-		if !r.persistAgentAnchor(a, recordType, adopt.ID, zoneID, false, ip) {
-			return
-		}
-		if anchorOf(a, recordType).owned {
-			r.auditDNS("agent", a.ID, action+"_reclaimed", fmt.Sprintf("took back queued %s %s -> %s (created by NurProxy)", recordType, a.FQDN, ip))
-			return
-		}
-		r.auditDNS("agent", a.ID, action+"_adopted", fmt.Sprintf("adopted existing %s %s -> %s", recordType, a.FQDN, ip))
+		r.adoptAgentAnchor(a, recordType, zoneID, adopt)
 		return
 	}
 	if cname := firstRecordOfType(existing, "CNAME"); cname != nil {

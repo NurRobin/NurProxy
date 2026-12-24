@@ -401,6 +401,8 @@ type readbackFailDNS struct {
 	// silentDelete: deleting a value that is not there succeeds, as with
 	// RFC 2136.
 	silentDelete bool
+	// updateErr is returned by updates that were carried out all the same.
+	updateErr error
 }
 
 func (p *readbackFailDNS) DeleteRecord(ctx context.Context, raw json.RawMessage, id string) error {
@@ -418,7 +420,7 @@ func (p *readbackFailDNS) UpdateRecord(ctx context.Context, raw json.RawMessage,
 	p.mu.Lock()
 	p.armed = p.on
 	p.mu.Unlock()
-	return nil
+	return p.updateErr
 }
 
 func (p *readbackFailDNS) ListRecords(ctx context.Context, raw json.RawMessage, name, typ string) ([]provider.Record, error) {

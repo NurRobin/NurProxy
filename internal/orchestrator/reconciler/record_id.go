@@ -104,6 +104,31 @@ func rereadRecordID(ctx context.Context, p provider.Provider, cfg json.RawMessag
 	return "", nil
 }
 
+// updateRecord changes the record recordID through provider.PatchOrUpdate. A
+// provider may carry out a change and still report an error, such as a
+// timeout while waiting for the answer. With an rrset id the name tells: when
+// the old value is gone and the new one is there, the change was made and the
+// error is only logged. Callers must know that the new value was not at the
+// name before, or that the record is not NurProxy's own; otherwise somebody
+// else's value would count as the changed record.
+func updateRecord(ctx context.Context, p provider.Provider, cfg json.RawMessage, recordID string, patch provider.RecordPatch, full provider.Record) error {
+	err := provider.PatchOrUpdate(ctx, p, cfg, recordID, patch, full)
+	// Not found means that nothing was changed.
+	if err == nil || patch.Content == nil || errors.Is(err, provider.ErrRecordNotFound) {
+		return err
+	}
+	old, pErr := rrset.Parse(recordID)
+	if pErr != nil {
+		return err
+	}
+	recs, lErr := lookupRecordsByName(ctx, p, cfg, full.Name)
+	if lErr != nil || matchingRecord(recs, full.Type, old.Content) != nil || matchingRecord(recs, full.Type, *patch.Content) == nil {
+		return err
+	}
+	log.Printf("reconciler: the update of the %s record at %s to %s was made although the provider reported: %v", full.Type, full.Name, *patch.Content, err)
+	return nil
+}
+
 // deleteOwnRecord deletes the record ref, which NurProxy created, and returns
 // the id it used. A record set value is only deleted when its content is
 // stored (errContentUnknown otherwise) and present at the name; it is read
@@ -142,31 +167,40 @@ func leftUnknownDetail(recordType, id, fqdn string) string {
 	return fmt.Sprintf("kept %s record %s at %s: NurProxy has not stored what it wrote there, so it cannot tell whether the record is still its own; delete it at the provider if it is no longer needed", recordType, id, fqdn)
 }
 
-// refreshQueuedAnchors brings the ids of a's own anchor records waiting for
-// cleanup at its current name up to date, given the records there, so an agent
-// that is back at an old name takes its record back although the queued id went
-// stale before the rename.
-func (r *Reconciler) refreshQueuedAnchors(a *models.Agent, zoneID, recordType string, recs []provider.Record) error {
+// queuedOwnAnchor returns the record among recs, the records at a's current
+// name, that NurProxy created for a and that waits for cleanup, or nil. Its
+// queued id is brought up to date, so an agent that is back at an old name
+// takes its record back although the id went stale before the rename.
+func (r *Reconciler) queuedOwnAnchor(a *models.Agent, zoneID, recordType string, recs []provider.Record) (*provider.Record, error) {
 	cleanups, err := r.db.ListAgentAnchorCleanups()
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var own *provider.Record
 	for i := range cleanups {
 		c := &cleanups[i]
 		if !c.Owned || c.AgentID != a.ID || c.ZoneID != zoneID || c.RecordType != recordType || !sameRecordContent(c.FQDN, a.FQDN) {
 			continue
 		}
-		if rec := ownRecord(recs, ownRef{c.RecordID, c.FQDN, c.RecordType, c.Content}); rec != nil && rec.ID != c.RecordID {
+		if db.IsRecordSetID(c.RecordID) && c.Content == "" {
+			continue // nothing proves that the value is NurProxy's
+		}
+		rec := ownRecord(recs, ownRef{c.RecordID, c.FQDN, c.RecordType, c.Content})
+		if rec == nil {
+			continue
+		}
+		if rec.ID != c.RecordID {
 			if err := r.db.SetAgentAnchorCleanupRecordID(c.ID, rec.ID); err != nil {
-				return err
+				return nil, err
 			}
 		}
+		own = rec
 	}
-	return nil
+	return own, nil
 }
 
-// refreshQueuedDomainRecords is refreshQueuedAnchors for the records dom
-// released by a rename or zone move. Rows of another provider zone, where the
+// refreshQueuedDomainRecords brings the queued ids of the records dom released
+// by a rename or zone move up to date (queuedOwnAnchor does so for anchors). Rows of another provider zone, where the
 // same name is another record, are left alone.
 func (r *Reconciler) refreshQueuedDomainRecords(dom *models.Domain, fqdn, recordType string, recs []provider.Record) error {
 	cleanups, err := r.db.ListDomainDNSCleanups()
