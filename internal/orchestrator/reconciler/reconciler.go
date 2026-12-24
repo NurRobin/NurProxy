@@ -1297,7 +1297,7 @@ func (r *Reconciler) storeDomainCNAME(dom *models.Domain, fqdn, target, id strin
 //
 // It owns the domain's status + record ID + audit writes for this step.
 func (r *Reconciler) ensureDomainCNAME(ctx context.Context, dom *models.Domain, fqdn, target string, ttl int, dnsProvider provider.Provider, provConfig json.RawMessage) {
-	existing, lErr := lookupRecordsByName(ctx, dnsProvider, provConfig, fqdn)
+	existing, lErr := lookupAllRecordsByName(ctx, dnsProvider, provConfig, fqdn)
 	if lErr != nil {
 		// Lookup failed (transient API/auth). Don't create blind — retry next cycle.
 		r.failDomainDNS(dom, fmt.Sprintf("DNS lookup for %s failed, retrying next cycle: %v", fqdn, lErr), "")
@@ -1473,11 +1473,24 @@ func proxiedChangeDetail(fqdn string, from, to bool) string {
 }
 
 // lookupRecordsByName returns the provider's records whose name equals fqdn
-// (normalized), so the reconciler can adopt or diff before creating. An empty
-// result means the name is free.
+// (normalized), so the reconciler can adopt or diff before creating. Records
+// the server does not return (provider.ErrUnreadableRecords) are left out
+// without an error: they may stand next to an address record. Whoever puts a
+// CNAME at the name uses lookupAllRecordsByName.
 func lookupRecordsByName(ctx context.Context, p provider.Provider, config json.RawMessage, fqdn string) ([]provider.Record, error) {
+	recs, err := lookupAllRecordsByName(ctx, p, config, fqdn)
+	if errors.Is(err, provider.ErrUnreadableRecords) {
+		return recs, nil
+	}
+	return recs, err
+}
+
+// lookupAllRecordsByName is lookupRecordsByName for a caller that needs the
+// name to itself: an empty result without an error means the name is free, and
+// records that cannot be read are an error.
+func lookupAllRecordsByName(ctx context.Context, p provider.Provider, config json.RawMessage, fqdn string) ([]provider.Record, error) {
 	recs, err := p.ListRecords(ctx, config, fqdn, "")
-	if err != nil {
+	if err != nil && !errors.Is(err, provider.ErrUnreadableRecords) {
 		return nil, err
 	}
 	out := make([]provider.Record, 0, len(recs))
@@ -1486,7 +1499,7 @@ func lookupRecordsByName(ctx context.Context, p provider.Provider, config json.R
 			out = append(out, rec)
 		}
 	}
-	return out, nil
+	return out, err
 }
 
 // matchingRecord returns the first record of the given type whose content equals

@@ -155,7 +155,7 @@ func (r *Reconciler) resolveTakeover(ctx context.Context, domID int64, apply boo
 		}
 	}
 
-	existing, err := lookupRecordsByName(ctx, dnsProvider, provConfig, fqdn)
+	existing, err := lookupAllRecordsByName(ctx, dnsProvider, provConfig, fqdn)
 	if err != nil {
 		return nil, fmt.Errorf("looking up existing DNS records for %s: %w", fqdn, err)
 	}
@@ -204,10 +204,8 @@ func (r *Reconciler) resolveTakeover(ctx context.Context, domID int64, apply boo
 		// The new CNAME inherits the proxy state of what it replaces (any
 		// proxied record at the name means the name was behind Cloudflare),
 		// unless the operator set one explicitly.
-		// Address records are deleted last: when the credentials may not
-		// delete one of the others (an MX, say), the name keeps its address.
 		slices.SortStableFunc(existing, func(a, b provider.Record) int {
-			return addressRank(a) - addressRank(b)
+			return takeoverDeleteRank(a) - takeoverDeleteRank(b)
 		})
 		wasProxied := false
 		for _, rec := range existing {
@@ -219,9 +217,15 @@ func (r *Reconciler) resolveTakeover(ctx context.Context, domID int64, apply boo
 	return &takeoverTarget{dom: dom, agentID: srv.AgentID, provider: dnsProvider, config: provConfig, existing: existing, plan: plan}, nil
 }
 
-// addressRank sorts the records that say where a name points behind the rest.
-func addressRank(rec provider.Record) int {
-	if isAddressType(rec.Type) || strings.EqualFold(rec.Type, "CNAME") {
+// takeoverDeleteRank orders the deletes of a takeover. Types NurProxy never
+// writes (MX, CAA, ...) go first: credentials limited to the types it needs
+// fail on them before anything is gone. The records that say where the name
+// points go last.
+func takeoverDeleteRank(rec provider.Record) int {
+	switch {
+	case isAddressType(rec.Type) || strings.EqualFold(rec.Type, "CNAME"):
+		return 2
+	case strings.EqualFold(rec.Type, "TXT"):
 		return 1
 	}
 	return 0

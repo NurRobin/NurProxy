@@ -3,6 +3,7 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -162,19 +163,95 @@ func TestRFC2136_takeoverSeesEveryRecord(t *testing.T) {
 	}
 }
 
-// TestRFC2136_takeoverUnreadableRecord: a record that blocks the CNAME but is
-// not returned to queries stops the takeover before it changes anything.
-func TestRFC2136_takeoverUnreadableRecord(t *testing.T) {
+// TestRFC2136_takeoverRefusedChangesNothing: a key limited to the types
+// NurProxy writes may not delete an MX. The takeover must find that out before
+// it deleted the TXT or the address it could have deleted.
+func TestRFC2136_takeoverRefusedChangesNothing(t *testing.T) {
 	d, r, dns := setupRFC2136(t)
 	mail := "mail." + rfcZone + ". 300 IN "
-	seedRFC2136(t, dns, mail+"A 203.0.113.99", mail+"MX 10 mx."+rfcZone+".")
-	dns.HideType("MX")
+	seedRFC2136(t, dns, mail+"A 203.0.113.99", mail+`TXT "v=spf1 -all"`, mail+"MX 10 mx."+rfcZone+".")
+	dns.LimitKey("nurproxy", "A", "AAAA", "CNAME", "TXT")
+	before := len(dns.History())
 	dom := addRFC2136Domain(t, d, "mail", "s1")
 	_, err := r.TakeoverDomainDNS(context.Background(), dom.ID, nil)
-	if err == nil || !strings.Contains(err.Error(), "does not return to queries") {
-		t.Errorf("err = %v, want the hidden record named as the reason", err)
+	if err == nil || !strings.Contains(err.Error(), "nothing was changed") {
+		t.Errorf("err = %v, want the MX refused before anything changed", err)
 	}
-	if got := dns.Lookup("mail."+rfcZone, "A"); len(got) != 1 {
-		t.Errorf("A = %v, want it untouched", got)
+	if h := dns.History()[before:]; len(h) != 0 {
+		t.Errorf("server changes %v, want none", h)
+	}
+}
+
+// TestRFC2136_takeoverUnreadableRecord: a record that blocks the CNAME but is
+// not returned to queries stops the takeover before it changes anything. The
+// hidden address is what a delegated name with glue at the same name has.
+func TestRFC2136_takeoverUnreadableRecord(t *testing.T) {
+	for _, tc := range []struct{ hidden, other string }{
+		{"MX", "A 203.0.113.99"},
+		{"A", "NS ns1.example.net."},
+		{"A", "TXT visible"},
+		{"AAAA", "NS ns1.example.net."},
+		{"TXT", "NS ns1.example.net."},
+	} {
+		t.Run(tc.hidden, func(t *testing.T) {
+			d, r, dns := setupRFC2136(t)
+			data := map[string]string{"MX": "10 mx.example.net.", "A": "203.0.113.9", "AAAA": "2001:db8::9", "TXT": "x"}[tc.hidden]
+			mail := "mail." + rfcZone + ". 300 IN "
+			seedRFC2136(t, dns, mail+tc.other, mail+tc.hidden+" "+data)
+			dns.HideType(tc.hidden)
+			before := len(dns.History())
+			dom := addRFC2136Domain(t, d, "mail", "s1")
+			_, err := r.TakeoverDomainDNS(context.Background(), dom.ID, nil)
+			if !errors.Is(err, provider.ErrUnreadableRecords) {
+				t.Errorf("err = %v, want ErrUnreadableRecords", err)
+			}
+			if h := dns.History()[before:]; len(h) != 0 {
+				t.Errorf("server changes %v, want none", h)
+			}
+		})
+	}
+}
+
+// TestRFC2136_domainBesideUnreadableRecord: the CNAME is not tried where a
+// record that cannot be read takes the name, and the domain says so.
+func TestRFC2136_domainBesideUnreadableRecord(t *testing.T) {
+	d, r, dns := setupRFC2136(t)
+	seedRFC2136(t, dns, "app."+rfcZone+". 300 IN TYPE65402 \\# 3 016100")
+	dns.HideType("TYPE65402")
+	dom := addRFC2136Domain(t, d, "app", "s1")
+	if err := r.reconcileDNS(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.GetDomain(dom.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got.DNSError, "does not return to queries") {
+		t.Errorf("dns_error = %q, want the unreadable record named", got.DNSError)
+	}
+}
+
+// TestRFC2136_anchorBesideUnreadableRecord: an address may stand next to other
+// types, so a record NurProxy cannot read neither keeps the anchor from being
+// written nor from following a new address.
+func TestRFC2136_anchorBesideUnreadableRecord(t *testing.T) {
+	d, r, dns := setupRFC2136(t)
+	ctx := context.Background()
+	a, err := d.GetAgent("a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.DNSMode = models.DNSModeDDNS
+	seedRFC2136(t, dns, a.FQDN+". 300 IN TYPE65402 \\# 3 016100")
+	dns.HideType("TYPE65402")
+	for _, ip := range []string{"203.0.113.1", "203.0.113.2"} {
+		a.PublicIP = ip
+		r.reconcileOneAgentDNS(ctx, a)
+		if got := dns.Lookup(a.FQDN, "A"); !slices.Equal(got, []string{ip}) {
+			t.Errorf("anchor = %v, want %s", got, ip)
+		}
+	}
+	if !anchorOf(a, "A").owned || a.DNSError != "" {
+		t.Errorf("owned = %v, dns_error = %q, want owned without an error", anchorOf(a, "A").owned, a.DNSError)
 	}
 }

@@ -17,6 +17,12 @@ import (
 // this is HTTP 404 with API error code 81044.
 var ErrRecordNotFound = errors.New("provider: dns record not found")
 
+// ErrUnreadableRecords signals that a name holds records the server does not
+// return to queries. ListRecords returns the readable ones along with it, so a
+// caller that only needs those can go on. One that needs the name to itself,
+// for a CNAME, must stop.
+var ErrUnreadableRecords = errors.New("the name has records of a type that the server does not return to queries")
+
 type Provider interface {
 	Info() ProviderInfo
 	ConfigSchema() json.RawMessage
@@ -32,6 +38,7 @@ type Provider interface {
 	// record left over from a prior run (or created by the operator) is adopted or
 	// reported as a conflict instead of triggering the provider's "already exists"
 	// error. Returned records carry their provider ID so the caller can adopt them.
+	// With ErrUnreadableRecords the returned records are valid but incomplete.
 	ListRecords(ctx context.Context, config json.RawMessage, name, recordType string) ([]Record, error)
 }
 

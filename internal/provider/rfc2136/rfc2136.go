@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -400,8 +401,8 @@ var otherTypes = []uint16{
 
 // ListRecords returns the records at name. Without a type it covers every
 // type that keeps a CNAME off the name, because a takeover deletes what is
-// listed here before it creates one; a record it can detect but not read is
-// an error. At the zone apex, where no CNAME can go, only the types NurProxy
+// listed here before it creates one. When the name also has records it can
+// detect but not read, the rest comes with provider.ErrUnreadableRecords. At the zone apex, where no CNAME can go, only the types NurProxy
 // writes are listed.
 func (p *Provider) ListRecords(ctx context.Context, raw json.RawMessage, name, recordType string) ([]provider.Record, error) {
 	c, err := withZone(raw)
@@ -431,6 +432,7 @@ func (p *Provider) ListRecords(ctx context.Context, raw json.RawMessage, name, r
 		return nil, err
 	}
 	var rrs []dns.RR
+	var unread []uint16
 	for _, t := range queryTypes {
 		found, err := p.query(ctx, c, fqdn, t)
 		if err != nil {
@@ -439,16 +441,19 @@ func (p *Provider) ListRecords(ctx context.Context, raw json.RawMessage, name, r
 		if t == dns.TypeCNAME && len(found) > 0 {
 			return toRecords(found), nil
 		}
+		if len(found) == 0 {
+			unread = append(unread, t)
+		}
 		rrs = append(rrs, found...)
 	}
-	if fqdn != c.zone {
-		others, err := p.queryOthers(ctx, c, fqdn)
-		if err != nil {
-			return nil, err
-		}
-		rrs = append(rrs, others...)
+	if fqdn == c.zone {
+		return toRecords(rrs), nil
 	}
-	return toRecords(rrs), nil
+	others, err := p.queryOthers(ctx, c, fqdn, unread)
+	if err != nil && !errors.Is(err, provider.ErrUnreadableRecords) {
+		return nil, err
+	}
+	return toRecords(append(rrs, others...)), err
 }
 
 // query returns the records of type t the server answers with for fqdn,
@@ -477,15 +482,17 @@ func (p *Provider) query(ctx context.Context, c *config, fqdn string, t uint16) 
 	return out, nil
 }
 
-// queryOthers returns the records of otherTypes at fqdn. One message asks
-// whether there are any, so the usual name without them costs one request.
-func (p *Provider) queryOthers(ctx context.Context, c *config, fqdn string) ([]dns.RR, error) {
-	used, err := p.anyTypeExists(ctx, c, fqdn, otherTypes)
+// queryOthers returns the records of otherTypes at fqdn. unread are the types
+// already asked for without an answer; the server may still hold them, such as
+// the glue address of a delegated name. One message asks whether there are any
+// of either, so the usual name without them costs one request. Records that
+// stay unread are reported as provider.ErrUnreadableRecords, with the others.
+func (p *Provider) queryOthers(ctx context.Context, c *config, fqdn string, unread []uint16) ([]dns.RR, error) {
+	used, err := p.anyTypeExists(ctx, c, fqdn, slices.Concat(unread, otherTypes))
 	if err != nil || !used {
 		return nil, err
 	}
 	var out []dns.RR
-	var unread []uint16
 	for _, t := range otherTypes {
 		// Some servers refuse queries for types of their own, so an error
 		// only matters when the check below finds records left unread.
@@ -500,7 +507,7 @@ func (p *Provider) queryOthers(ctx context.Context, c *config, fqdn string) ([]d
 		return nil, err
 	}
 	if used {
-		return nil, fmt.Errorf("rfc2136: %s has records of a type that %s does not return to queries: check the name on the server", strings.TrimSuffix(fqdn, "."), c.server)
+		return out, fmt.Errorf("rfc2136: %s: %w (%s): check the name on the server", strings.TrimSuffix(fqdn, "."), provider.ErrUnreadableRecords, c.server)
 	}
 	return out, nil
 }
