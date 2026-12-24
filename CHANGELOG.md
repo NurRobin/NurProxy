@@ -663,6 +663,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Agent package upgrades (`.deb`, `.rpm`) start the agent again after a
+  failure and leave other data alone. When the upgrade script stopped early,
+  what it had already stopped stayed down, and the next run skipped it. The
+  default agent now stays stopped only while the move of its data to
+  `/var/lib/nurproxy-agent/state` is unfinished; fix the reported error and
+  run the upgrade again. The script also moves only the default agent's own
+  files into `state/`. Before, it moved everything it found directly in
+  `/var/lib/nurproxy-agent`, including the data directory of a second agent
+  set up by hand. Such a directory now stays where it is and the upgrade
+  names it. One that an older package already moved is not brought back; the
+  wiki page "Moving a hand-built agent" describes how to do that.
+- Links to a section in the dashboard help open that section, on the same
+  page, on another one and when the help page is opened with an anchor.
 - Restarting the built-in Caddy, by hand or automatically after a crash, waits
   until the old process has exited. Before, the new one could fail to bind its
   ports, or run while the agent reported it as stopped.
