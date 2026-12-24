@@ -150,10 +150,26 @@ again](agent-instances#setting-it-up) as a new agent.
 5. Start its root helper's socket:
    `systemctl enable --now nurproxy-agent-helper@NAME.socket`.
 
-If an older package ends with `NurProxy agent state migration collision:
-instances` and leaves the agent stopped, the same leftovers are the cause. Move
-`/var/lib/nurproxy-agent/state/instances` and `state/errorpages` to a directory
-only root can open, then run `sudo dpkg --configure -a`.
+**The older package stops with `NurProxy agent state migration collision:
+instances`** (or `errorpages`) and leaves the agent stopped. The cause is
+leftovers in `state/` from an earlier downgrade.
+
+1. If the host has named instances, protect their current data first. The script
+   stopped before it moved `/var/lib/nurproxy-agent/instances`, but its next run
+   would move it and give it to `nurproxy`. Do steps 1 to 3 at the top of this
+   section, without the `apt install` command. If `systemctl disable` says that
+   a unit does not exist, run `sudo systemctl stop` with the same two units.
+2. Move the leftovers to a different directory, so they do not mix with the
+   current data:
+
+   ```bash
+   sudo install -d -m 0700 /root/nurproxy-agent-leftovers
+   for d in instances errorpages; do
+     sudo test ! -e "/var/lib/nurproxy-agent/state/$d" || sudo mv "/var/lib/nurproxy-agent/state/$d" /root/nurproxy-agent-leftovers/
+   done
+   ```
+
+3. Finish the installation: `sudo dpkg --configure -a`.
 
 ## Binary installs: `install.sh --channel nightly`
 
