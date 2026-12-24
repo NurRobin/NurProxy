@@ -18,6 +18,10 @@ An error the backend sends itself, including its own 502, 503 or 504, is a
 normal answer and passes through unchanged. The page is sent with
 `Cache-Control: no-store`, so a browser asks again once the backend is back.
 
+Answers that are not about the backend keep their own status and never show the
+page: a missing password (`401`), a request over the body limit (`413`) or a
+blocked address (`403`).
+
 It is not shown:
 
 - for domains with a hand-written (manual or raw) config, see

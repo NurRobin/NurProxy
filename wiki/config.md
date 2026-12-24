@@ -18,7 +18,9 @@ Advanced tab) renders it from the domain's settings again and makes it
 generated. The dialog shows the difference before you confirm.
 
 A manual config also gets no [error page](error-pages): the global page and
-the domain's own page only go into generated configs.
+the domain's own page only go into generated configs. On the built-in Caddy it
+keeps the domain's certificate, see
+[Domains](domains#advanced-manual-caddy-config).
 
 ## Changed on the host (drift)
 

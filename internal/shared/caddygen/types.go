@@ -17,8 +17,9 @@ type Match struct {
 type Handler struct {
 	Handler string  `json:"handler"`
 	Routes  []Route `json:"routes,omitempty"`
-	// For request_body handler
-	MaxSize string `json:"max_size,omitempty"`
+	// MaxSize is the request_body handler's limit in bytes. Caddy refuses a
+	// route with any other JSON type here.
+	MaxSize int64 `json:"max_size,omitempty"`
 	// Errors handles errors returned by Routes (subroute handler only).
 	Errors *ErrorRoutes `json:"errors,omitempty"`
 }

@@ -219,8 +219,12 @@ func TestGenerateRoute_MaxBodySize(t *testing.T) {
 	if body.Handler != "request_body" {
 		t.Errorf("first handler = %q, want %q", body.Handler, "request_body")
 	}
-	if body.MaxSize != "100m" {
-		t.Errorf("MaxSize = %q, want %q", body.MaxSize, "100m")
+	if body.MaxSize != 100<<20 {
+		t.Errorf("MaxSize = %d, want %d", body.MaxSize, 100<<20)
+	}
+	// Caddy decodes max_size as a number and refuses the whole route otherwise.
+	if !strings.Contains(string(raw), `"max_size":104857600`) {
+		t.Errorf("max_size is not a JSON number:\n%s", raw)
 	}
 }
 

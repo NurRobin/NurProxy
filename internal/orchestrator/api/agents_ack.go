@@ -18,7 +18,7 @@ import (
 // transaction holds it.
 type ackInputs struct {
 	artifacts map[string]models.ConfigArtifact // the reported artifacts that exist
-	occupants map[string]ackOccupant           // by artifact id, for reported artifacts that do not
+	occupants map[string]ackOccupant           // by artifact id, for reported artifacts that are new or changed their target
 	domains   []models.Domain                  // the agent's primary domains
 	standby   map[int64]models.Domain          // domains of reported standby routes
 	zones     map[string]string
@@ -79,7 +79,7 @@ func (s *Server) loadAckInputs(agentID string, reports []proxymodel.ArtifactRepo
 		if rep.ArtifactID == "" || rep.Error != "" {
 			continue
 		}
-		if _, ok := in.artifacts[rep.ArtifactID]; ok {
+		if existing, ok := in.artifacts[rep.ArtifactID]; ok && !targetMoved(&existing, agentID, rep) {
 			continue
 		}
 		occ, oErr := s.db.GetConfigArtifactByTarget(agentID, rep.TargetKind, rep.TargetPath)
@@ -123,6 +123,70 @@ func (s *Server) loadAckInputs(agentID string, reports []proxymodel.ArtifactRepo
 		return nil, err
 	}
 	return in, nil
+}
+
+// targetMoved reports whether the agent applied its artifact to another
+// target than the stored one: a Caddy route with a new @id, or the file of a
+// renamed host.
+func targetMoved(existing *models.ConfigArtifact, agentID string, rep *proxymodel.ArtifactReport) bool {
+	return existing.AgentID == agentID && rep.Error == "" && rep.TargetPath != "" &&
+		(existing.Target.Kind != rep.TargetKind || existing.Target.Path != rep.TargetPath)
+}
+
+// replaceableAdoption reports whether art is a generated file the agent
+// adopted after a restart, before its domain's artifact claimed the target.
+func replaceableAdoption(art *models.ConfigArtifact, agentID string) bool {
+	return art.Source == models.ArtifactSourceGenerated && strings.HasPrefix(art.ID, "adopt-"+agentID+"-")
+}
+
+// targetMoves returns the stored artifacts whose target the ACK changes. A
+// target may be held by another artifact that moves away in the same ACK. An
+// artifact whose new target stays occupied keeps its old one, and so does
+// every artifact waiting for that one.
+func (in *ackInputs) targetMoves(agentID string, reports []proxymodel.ArtifactReport) []db.ArtifactMove {
+	var moves []db.ArtifactMove
+	moving := map[string]bool{}
+	claimed := map[models.Target]bool{}
+	for i := range reports {
+		rep := &reports[i]
+		existing, ok := in.artifacts[rep.ArtifactID]
+		if !ok || moving[rep.ArtifactID] || !targetMoved(&existing, agentID, rep) {
+			continue
+		}
+		target := models.Target{Kind: rep.TargetKind, Path: rep.TargetPath}
+		if claimed[target] {
+			log.Printf("ack: artifact %s reports target %s, which another artifact reports too; keeping %s", rep.ArtifactID, target.Path, existing.Target.Path)
+			continue
+		}
+		claimed[target] = true
+		moving[rep.ArtifactID] = true
+		moves = append(moves, db.ArtifactMove{ID: rep.ArtifactID, Target: target})
+	}
+	for blocked := true; blocked; {
+		blocked = false
+		kept := moves[:0]
+		for _, m := range moves {
+			occ := in.occupants[m.ID]
+			m.Replaces = ""
+			switch {
+			case occ.err != nil:
+				log.Printf("ack: failed to look up target %s of artifact %s: %v", m.Target.Path, m.ID, occ.err)
+			case occ.art == nil || moving[occ.art.ID]:
+				kept = append(kept, m)
+				continue
+			case replaceableAdoption(occ.art, agentID) && domainIDFromArtifactID(m.ID) != nil:
+				m.Replaces = occ.art.ID
+				kept = append(kept, m)
+				continue
+			default:
+				log.Printf("ack: target %s of artifact %s is still held by artifact %s", m.Target.Path, m.ID, occ.art.ID)
+			}
+			delete(moving, m.ID)
+			blocked = true
+		}
+		moves = kept
+	}
+	return moves
 }
 
 // standbyDomainID is the domain of a failover standby artifact of agentID,
@@ -181,6 +245,11 @@ func (s *Server) applyRoutesAck(r *http.Request, agentID string, reports []proxy
 		// An ack is also a sign of life.
 		if err := tx.TouchAgent(agentID); err != nil {
 			log.Printf("ack: failed to refresh last_seen for agent %s: %v", agentID, err)
+		}
+		// Before any artifact is created: a new one may take a target that a
+		// stored one leaves.
+		if err := tx.MoveArtifactTargets(in.targetMoves(agentID, reports)); err != nil {
+			log.Printf("ack: failed to update artifact targets of agent %s: %v", agentID, err)
 		}
 		var audits []ackAudit
 		for i := range reports {
@@ -255,13 +324,11 @@ func storeArtifactReport(tx *db.AckTx, in *ackInputs, agentID string, rep *proxy
 			Enabled:  rep.Enabled,
 		}
 		occ := in.occupants[rep.ArtifactID]
-		adoptedPrefix := "adopt-" + agentID + "-"
 		var err error
 		switch {
 		case occ.err != nil:
 			err = occ.err
-		case occ.art != nil && strings.HasPrefix(occ.art.ID, adoptedPrefix) &&
-			occ.art.Source == models.ArtifactSourceGenerated && domainID != nil:
+		case occ.art != nil && replaceableAdoption(occ.art, agentID) && domainID != nil:
 			err = tx.ReplaceArtifactTarget(occ.art.ID, art, "agent:"+agentID, "canonical apply after restart adoption")
 		default:
 			err = tx.CreateArtifact(art, "agent:"+agentID, "initial apply")
