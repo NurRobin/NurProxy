@@ -52,11 +52,19 @@ written to logs.
 
 deSEC throttles strictly: per domain at most 2 record changes per second,
 15 per minute, 100 per hour and 300 per day; reads up to 10 per second and
-50 per minute for the whole account. NurProxy spaces its writes on one domain
+50 per minute for the whole account, and at most **2000 requests per day** for
+the whole account, whatever they do. NurProxy spaces its writes on one domain
 and waits when deSEC answers `429 Too Many Requests` with a short
 `Retry-After`. A longer wait shows up as an error on the domain ("rate limit
-reached, deSEC accepts the next request in …"), and NurProxy tries again on the
-next cycle.
+reached …"), and NurProxy leaves the account alone until that time.
+
+To stay within the daily limit, NurProxy does not read unchanged records on
+every sync. It spends about 1000 requests a day on looking for records that were
+changed at deSEC, shared by all records of the account: with 4 records each is
+checked about every 6 minutes, with 40 about every hour. Everything NurProxy
+changes itself (a new domain, a new address, a failover) is written at once, and
+**Retry** on a domain always reads its record. Two DNS providers in NurProxy with
+different tokens of the same deSEC account count as two accounts, so use one.
 
 Every certificate costs two writes (the challenge TXT record and its removal),
 every new domain one more. Creating many domains at once on one deSEC domain can

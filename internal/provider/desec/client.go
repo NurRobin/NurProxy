@@ -44,6 +44,11 @@ func (e *APIError) Error() string {
 	}
 }
 
+// RetryIn implements provider.RateLimitError.
+func (e *APIError) RetryIn() (time.Duration, bool) {
+	return e.RetryAfter, e.Status == http.StatusTooManyRequests
+}
+
 func (e *APIError) detailSuffix() string {
 	if e.Detail == "" {
 		return ""

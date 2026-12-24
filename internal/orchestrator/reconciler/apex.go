@@ -256,9 +256,22 @@ func (r *Reconciler) reconcileApexAddresses(ctx context.Context, dom *models.Dom
 	if !r.apexClear(dom, fqdn, apexRecordIDs(stored, nil)) {
 		return
 	}
+	ttl := p.Info().ClampTTL(apexTTL(agent, target.failover))
+	check := domainCheckKey(dom.ID)
+	loads := []readLoad{newReadLoad(p, cfg, 1)}
+	if l, ok := r.anchorReadLoad(agent); ok {
+		loads = append(loads, l)
+	}
+	if !r.idle.due(check, apexState(dom, fqdn, agent, ttl, stored), loads, r.clock()) {
+		return
+	}
+	ctx = countReads(ctx, check)
 	want, unknown := r.apexAddresses(ctx, agent, stored)
 	if len(want) == 0 && unknown != nil {
 		r.apexReadFailed(dom, fmt.Sprintf("DNS records for %s not checked, retrying next cycle: %v", fqdn, unknown.err))
+		if unknown.lasting() {
+			r.domainSettled(dom)
+		}
 		return
 	}
 	if len(want) == 0 {
@@ -277,6 +290,7 @@ func (r *Reconciler) reconcileApexAddresses(ctx context.Context, dom *models.Dom
 			}
 		}
 		r.failDomainDNS(dom, noApexAddressMessage(fqdn, agent), "")
+		r.domainSettled(dom)
 		return
 	}
 	existing, err := lookupRecordsByName(ctx, p, cfg, fqdn)
@@ -289,10 +303,11 @@ func (r *Reconciler) reconcileApexAddresses(ctx context.Context, dom *models.Dom
 		r.dnsReadFailures.Delete(dom.ID)
 	}
 	if !r.apexClear(dom, fqdn, apexRecordIDs(nil, existing)) {
+		r.domainSettled(dom)
 		return
 	}
 
-	ok := true
+	failures := 0
 	wanted := map[string]bool{}
 	for _, w := range want {
 		wanted[w.recordType] = true
@@ -303,10 +318,9 @@ func (r *Reconciler) reconcileApexAddresses(ctx context.Context, dom *models.Dom
 		}
 		why, release := apexReleaseReason(agent, &stored[i])
 		if release && !r.releaseApexRecord(ctx, dom, fqdn, stored[i], why, p, cfg) {
-			ok = false
+			failures++
 		}
 	}
-	ttl := p.Info().ClampTTL(apexTTL(agent, target.failover))
 	for _, w := range want {
 		var mine *models.DomainApexRecord
 		for i := range stored {
@@ -315,11 +329,14 @@ func (r *Reconciler) reconcileApexAddresses(ctx context.Context, dom *models.Dom
 			}
 		}
 		if !r.ensureApexAddress(ctx, dom, fqdn, agent, w, ttl, mine, existing, p, cfg) {
-			ok = false
+			failures++
 		}
 	}
-	if !ok {
-		return // already reported
+	if failures > 0 { // already reported
+		if !retry {
+			r.idle.settledByConflicts(check, failures, r.clock())
+		}
+		return
 	}
 	if unknown == nil {
 		r.dnsConverged(dom)
@@ -330,6 +347,7 @@ func (r *Reconciler) reconcileApexAddresses(ctx context.Context, dom *models.Dom
 		r.apexReadFailed(dom, msg)
 	} else {
 		r.failDomainDNS(dom, msg, "")
+		r.domainSettled(dom)
 	}
 }
 
@@ -583,6 +601,7 @@ type apexKey struct {
 func (r *Reconciler) apexConflict(dom *models.Domain, fqdn string, w apexAddress, recs []provider.Record) {
 	msg := fmt.Sprintf("a DNS record at %s stands in the way of the %s record → %s. Current: %s. Take the DNS over from the domain's page, or change it at your DNS provider; NurProxy won't overwrite a record it didn't create.", fqdn, w.recordType, w.ip, describeRecords(recs))
 	r.failDomainDNS(dom, msg, "dns_conflict")
+	r.idle.conflict(domainCheckKey(dom.ID))
 }
 
 // deleteApexRecords deletes the domain's apex address records at teardown:
@@ -664,11 +683,9 @@ func (r *Reconciler) reconcileAgentApexDomains(ctx context.Context, agentID stri
 		log.Printf("reconciler: listing domains for agent %s: %v", agentID, err)
 		return
 	}
+	var apex []models.Domain
 	for i := range domains {
 		dom := &domains[i]
-		if ctx.Err() != nil {
-			return
-		}
 		if !dom.IsApex() || dom.CertOnly || dom.Status == models.DomainStatusDeleting {
 			continue
 		}
@@ -679,11 +696,12 @@ func (r *Reconciler) reconcileAgentApexDomains(ctx context.Context, agentID stri
 		}
 		for j := range cands {
 			if cands[j].Agent.ID == agentID {
-				r.reconcileDomainDNSByID(ctx, dom.ID)
+				apex = append(apex, *dom)
 				break
 			}
 		}
 	}
+	r.reconcileDomainsDNS(ctx, apex)
 }
 
 // apexTakeoverPlan works out a takeover of the apex for address records:

@@ -74,6 +74,31 @@ type ProviderInfo struct {
 	// that must move fast (DDNS anchors, failover CNAMEs) and raises it to
 	// this floor first (ClampTTL).
 	MinTTL int `json:"min_ttl,omitempty"`
+	// IdleReadsPerDay is how many requests per day and account NurProxy may
+	// spend on looking for drift, that is on reading records whose wanted
+	// state did not change. The records of an account share it, so each is
+	// checked less often the more there are. Set it well below the provider's
+	// own limit: changes, failover and DNS-01 use the same one. 0 means no
+	// limit worth caring about; every reconcile cycle then reads every record.
+	IdleReadsPerDay int `json:"-"`
+}
+
+// RateLimitError is implemented by the errors of providers that know how long
+// the caller has to wait after a request was refused because of a limit
+// (HTTP 429). ok is false for an error of another kind.
+type RateLimitError interface {
+	error
+	RetryIn() (wait time.Duration, ok bool)
+}
+
+// RetryIn returns how long to leave the account alone when err says that a
+// request limit is reached.
+func RetryIn(err error) (time.Duration, bool) {
+	var rl RateLimitError
+	if errors.As(err, &rl) {
+		return rl.RetryIn()
+	}
+	return 0, false
 }
 
 // ConfigField is one setting of a provider's config object.

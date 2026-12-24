@@ -160,6 +160,18 @@ func TestDecide(t *testing.T) {
 			wantEvents: []Event{EventFailover},
 		},
 		{
+			name:  "a late pass of an orchestrator that kept running is not stale",
+			cands: cands(seen(time.Hour), seen(time.Second), nil),
+			state: models.DomainFailoverState{ActiveServerID: "p", EvaluatedAt: at(-10 * time.Minute)},
+			policy: func() Policy {
+				p := withStale(3 * time.Minute)
+				p.AwakeSince = t0.Add(-11 * time.Minute)
+				return p
+			}(),
+			wantActive: "b",
+			wantEvents: []Event{EventFailover},
+		},
+		{
 			name:       "a stale pass (orchestrator away) starts a settle period",
 			cands:      cands(seen(time.Hour), seen(time.Second), nil),
 			state:      models.DomainFailoverState{ActiveServerID: "p", EvaluatedAt: at(-10 * time.Minute)},

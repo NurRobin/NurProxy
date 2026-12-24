@@ -540,3 +540,15 @@ func TestUnknownDomain(t *testing.T) {
 		t.Errorf("err = %v, want a clear unknown-domain error", err)
 	}
 }
+
+// Only a 429 tells the caller to leave the account alone, for as long as
+// deSEC says.
+func TestRetryIn(t *testing.T) {
+	limited := fmt.Errorf("desec: reading: %w", &APIError{Status: http.StatusTooManyRequests, RetryAfter: time.Hour})
+	if wait, ok := provider.RetryIn(limited); !ok || wait != time.Hour {
+		t.Fatalf("429: %s, %t", wait, ok)
+	}
+	if _, ok := provider.RetryIn(&APIError{Status: http.StatusBadGateway}); ok {
+		t.Fatal("502 counted as a limit")
+	}
+}

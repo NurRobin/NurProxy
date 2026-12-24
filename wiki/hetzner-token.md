@@ -48,9 +48,11 @@ never written to a log.
   records with its agent's addresses instead, which follow address changes
   and failover. A domain on a tunnel edge is refused on the apex.
 - **Rate limit.** Hetzner allows 3600 API requests per hour and project,
-  shared with everything else that uses tokens of that project. When the
-  limit is hit, NurProxy's error says when the next request is possible, and
-  the reconciler tries again on its next cycle.
+  shared with everything else that uses tokens of that project. NurProxy uses at
+  most half of it to look for records changed at Hetzner; from about 30 records
+  on, each is checked less often than on every sync. Its own changes are written
+  at once. When the limit is hit, NurProxy's error says when the full allowance
+  is back; it pauses for up to a minute and tries again.
 
 ## Troubleshooting
 

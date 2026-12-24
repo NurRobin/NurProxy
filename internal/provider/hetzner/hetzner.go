@@ -39,6 +39,12 @@ const (
 	BaseURLEnv = "NP_DNS_API_BASE_HETZNER"
 	// minTTL is the shortest RRSet TTL the API accepts.
 	minTTL = 60
+	// idleReadsPerDay is half of the 3600 requests per hour Hetzner allows one
+	// project; the rest is for changes, DNS-01 and the project's other tools.
+	idleReadsPerDay = 24 * 3600 / 2
+	// maxRetryIn is the longest wait after a 429. RateLimit-Reset names the
+	// time the whole allowance is back, but it refills by one request a second.
+	maxRetryIn = time.Minute
 	// perPage is the largest page the API serves.
 	perPage = 50
 	// maxPages bounds a listing, so a misbehaving server cannot loop us.
@@ -111,6 +117,7 @@ func (p *Provider) Info() provider.ProviderInfo {
 		// minute; leave room for slow secondaries.
 		PropagationTimeout: 3 * time.Minute,
 		MinTTL:             minTTL,
+		IdleReadsPerDay:    idleReadsPerDay,
 	}
 }
 
@@ -704,6 +711,17 @@ func (e *APIError) Error() string {
 		return fmt.Sprintf("HTTP %d %s: %s%s", e.Status, e.Code, msg, hint)
 	}
 	return fmt.Sprintf("HTTP %d: %s%s", e.Status, msg, hint)
+}
+
+// RetryIn implements provider.RateLimitError.
+func (e *APIError) RetryIn() (time.Duration, bool) {
+	if e.Status != http.StatusTooManyRequests {
+		return 0, false
+	}
+	if e.RetryAt.IsZero() {
+		return maxRetryIn, true
+	}
+	return min(max(time.Until(e.RetryAt), 0), maxRetryIn), true
 }
 
 func retryable(status int) bool {

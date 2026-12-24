@@ -42,6 +42,10 @@ const (
 	maxTTL        = 86400
 	minTTLCache   = time.Hour
 
+	// idleReadsPerDay is half of the 2000 requests per day deSEC allows one
+	// account (rate limit "user"); the rest is for changes and DNS-01.
+	idleReadsPerDay = 1000
+
 	// writeGap keeps RRset writes on one domain below deSEC's 2/s limit.
 	writeGap = 550 * time.Millisecond
 	// maxRetryWait is the longest Retry-After the provider waits out itself;
@@ -123,6 +127,7 @@ func (p *Provider) Info() provider.ProviderInfo {
 		// checks every authoritative server; lego's 60 s is not always enough.
 		PropagationTimeout: 5 * time.Minute,
 		MinTTL:             DefaultMinTTL,
+		IdleReadsPerDay:    idleReadsPerDay,
 	}
 }
 

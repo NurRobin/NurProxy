@@ -3,6 +3,8 @@ package reconciler
 import (
 	"fmt"
 	"log"
+	"sync"
+	"time"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/failover"
@@ -17,7 +19,44 @@ func (r *Reconciler) failoverPolicy() failover.Policy {
 	p := failover.LoadPolicy(r.db)
 	p.StartedAt = r.startedAt
 	p.StaleAfter = max(p.DownAfter, 3*r.currentInterval())
+	p.AwakeSince = r.alive.since(r.clock())
 	return p
+}
+
+// livenessGap is the longest pause between two ticks of the failover timer
+// (failoverTimerPoll) that still counts as running without a break.
+const livenessGap = 30 * time.Second
+
+// liveness knows since when this process has been running without a break, from
+// the failover timer's ticks. A long cycle does not stop the ticks; a stopped
+// process or a suspended machine does.
+type liveness struct {
+	mu           sync.Mutex
+	from, latest time.Time
+}
+
+// tick notes that the process runs at now. Wall clock times are compared: the
+// monotonic clock stands still while the machine is suspended.
+func (l *liveness) tick(now time.Time) {
+	now = now.Round(0)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.from.IsZero() || now.Sub(l.latest) > livenessGap {
+		l.from = now
+	}
+	l.latest = now
+}
+
+// since returns the start of the unbroken run that lasts until now, zero when
+// there is none.
+func (l *liveness) since(now time.Time) time.Time {
+	now = now.Round(0)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.from.IsZero() || now.Sub(l.latest) > livenessGap {
+		return time.Time{}
+	}
+	return l.from
 }
 
 // dnsTarget is the outcome of a failover evaluation for one domain.

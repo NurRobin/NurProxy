@@ -1,0 +1,248 @@
+package reconciler
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/NurRobin/NurProxy/internal/provider"
+	"github.com/NurRobin/NurProxy/internal/shared/models"
+)
+
+// idleChecks spreads the reads that only look for drift over the day, for
+// providers whose account has a small request limit
+// (provider.ProviderInfo.IdleReadsPerDay). A pass whose wanted and stored state
+// is the same as at the last settled pass leaves the provider alone until the
+// check interval has passed. The interval grows with the number of records on
+// the account, so together they stay within its limit. Any change of the
+// wanted state is a different state and is acted on at once.
+//
+// It lives in memory: after a restart every record is read once.
+type idleChecks struct {
+	mu      sync.Mutex
+	entries map[string]*idleCheck
+}
+
+// idleCheck is one domain's or agent's DNS pass.
+type idleCheck struct {
+	loads []readLoad
+	// counted are the reads the last pass made, per account: one that found a
+	// conflict reads more than loads says.
+	counted map[string]int
+	// state is what the last settled pass worked with ("" for none) and at when
+	// it ran; next is the state of the pass running now.
+	state, next string
+	at          time.Time
+	// conflicts counts the conflicts the running pass reported.
+	conflicts int
+}
+
+// readLoad is what one pass normally reads from one DNS account.
+type readLoad struct {
+	account string
+	perDay  int // provider.ProviderInfo.IdleReadsPerDay
+	reads   int
+}
+
+func newReadLoad(p provider.Provider, cfg json.RawMessage, reads int) readLoad {
+	info := p.Info()
+	return readLoad{account: providerAccount(info.ID, cfg), perDay: info.IdleReadsPerDay, reads: reads}
+}
+
+// due reports whether the pass key should go to the provider now. Without a
+// limited account among loads it always should.
+func (c *idleChecks) due(key, state string, loads []readLoad, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	limited := false
+	for _, l := range loads {
+		limited = limited || l.perDay > 0 && l.reads > 0
+	}
+	if !limited {
+		delete(c.entries, key)
+		return true
+	}
+	e := c.entries[key]
+	if e == nil {
+		if c.entries == nil {
+			c.entries = map[string]*idleCheck{}
+		}
+		e = &idleCheck{}
+		c.entries[key] = e
+	}
+	for _, l := range loads {
+		state += "|" + l.account
+	}
+	e.loads, e.next = loads, state
+	if e.state == state && !now.Before(e.at) && now.Sub(e.at) < c.interval(loads) {
+		return false
+	}
+	e.counted, e.conflicts = map[string]int{}, 0
+	return true
+}
+
+// idleCheckKey is the context key of the pass a provider call belongs to.
+type idleCheckKey struct{}
+
+// countReads returns a context whose reads count for the pass key.
+func countReads(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, idleCheckKey{}, key)
+}
+
+// read counts one read at account for the pass ctx belongs to.
+func (c *idleChecks) read(ctx context.Context, account string) {
+	key, ok := ctx.Value(idleCheckKey{}).(string)
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.entries[key]; e != nil {
+		e.counted[account]++
+	}
+}
+
+// interval is how often each record of the accounts in loads may be read.
+// Callers hold c.mu.
+func (c *idleChecks) interval(loads []readLoad) time.Duration {
+	var longest time.Duration
+	for _, l := range loads {
+		if l.perDay <= 0 {
+			continue
+		}
+		reads := 0
+		for _, e := range c.entries {
+			usual := 0
+			for _, o := range e.loads {
+				if o.account == l.account {
+					usual += o.reads
+				}
+			}
+			reads += max(usual, e.counted[l.account])
+		}
+		longest = max(longest, 24*time.Hour*time.Duration(reads)/time.Duration(l.perDay))
+	}
+	return longest
+}
+
+// settled records that the running pass of key left nothing to do for the next
+// one: the records are in place, or something stands in the way that only the
+// operator can remove.
+func (c *idleChecks) settled(key string, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.entries[key]; e != nil {
+		e.state, e.at = e.next, now
+	}
+}
+
+// conflict notes that the running pass of key met a record in the way.
+func (c *idleChecks) conflict(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.entries[key]; e != nil {
+		e.conflicts++
+	}
+}
+
+// settledByConflicts is settled when all failures of the running pass were
+// conflicts.
+func (c *idleChecks) settledByConflicts(key string, failures int, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.entries[key]; e != nil && e.conflicts >= failures {
+		e.state, e.at = e.next, now
+	}
+}
+
+// forget makes the next pass of key go to the provider.
+func (c *idleChecks) forget(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.entries[key]; e != nil {
+		e.state = ""
+	}
+}
+
+// retain drops the entries whose key starts with prefix and is not in known,
+// so deleted domains and agents no longer count.
+func (c *idleChecks) retain(prefix string, known map[string]bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key := range c.entries {
+		if strings.HasPrefix(key, prefix) && !known[key] {
+			delete(c.entries, key)
+		}
+	}
+}
+
+const (
+	domainCheckPrefix = "domain:"
+	agentCheckPrefix  = "agent:"
+)
+
+func domainCheckKey(id int64) string { return fmt.Sprintf("%s%d", domainCheckPrefix, id) }
+func agentCheckKey(id string) string { return agentCheckPrefix + id }
+
+// domainSettled is idleChecks.settled for a domain's pass.
+func (r *Reconciler) domainSettled(dom *models.Domain) {
+	r.idle.settled(domainCheckKey(dom.ID), r.clock())
+}
+
+// anchorState is everything about an agent its anchor records and the apex
+// records copied from them depend on.
+func anchorState(a *models.Agent) string {
+	return fmt.Sprintf("%#v", []any{a.ID, a.FQDN, a.DNSMode, a.AnchorFamilies, a.PublicIP, a.PublicIP6, anchorOf(a, "A"), anchorOf(a, "AAAA")})
+}
+
+// cnameState is everything a domain's CNAME depends on, wanted and stored.
+func cnameState(dom *models.Domain, fqdn, target string, ttl int) string {
+	proxied := "unset"
+	if dom.Proxied != nil {
+		proxied = fmt.Sprint(*dom.Proxied)
+	}
+	return fmt.Sprintf("%#v", []any{fqdn, target, ttl, proxied, dom.DNSRecordID, dom.DNSRecordContent, dom.DNSManaged, dom.DNSError})
+}
+
+// apexState is cnameState for an apex domain's address records.
+func apexState(dom *models.Domain, fqdn string, a *models.Agent, ttl int, stored []models.DomainApexRecord) string {
+	return fmt.Sprintf("%#v", []any{fqdn, ttl, dom.DNSError, anchorState(a), stored})
+}
+
+// anchorReadLoad is what staticApexAddress reads at the agent's name: one
+// listing per published family. It reports false for an agent in DDNS mode,
+// whose addresses are not read, and when the name lies in no zone.
+func (r *Reconciler) anchorReadLoad(a *models.Agent) (readLoad, bool) {
+	if a.DNSMode == models.DNSModeDDNS {
+		return readLoad{}, false
+	}
+	zoneID := a.DNSRecordZoneID
+	if zoneID == "" {
+		zoneID = a.DNSRecordZoneID6
+	}
+	if zoneID == "" {
+		zones, err := r.db.ListAgentZones(a.ID)
+		if err != nil {
+			return readLoad{}, false
+		}
+		zone := matchZoneForFQDN(a.FQDN, zones)
+		if zone == nil {
+			return readLoad{}, false
+		}
+		zoneID = zone.ID
+	}
+	_, prov, p, ok := r.resolveDNS(zoneID)
+	if !ok {
+		return readLoad{}, false
+	}
+	reads := 0
+	for _, recordType := range []string{"A", "AAAA"} {
+		if a.AnchorFamilies.Publishes(recordType) {
+			reads++
+		}
+	}
+	return newReadLoad(p, json.RawMessage(prov.Config), reads), true
+}
