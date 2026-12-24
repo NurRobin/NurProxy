@@ -41,6 +41,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `dns_record_content6`, `content`).
   - 57: new table `agent_anchor_seen` (a static agent's address as last read
     at the DNS provider).
+- **Back up the recovery key too.** `nurproxy backup` before 0.8.0 leaves out
+  `recovery-authority.key`, so the backup you take before upgrading does not
+  contain it, and neither does any older archive. If an agent uses the root
+  helper, copy that file from the orchestrator's data directory to a safe
+  place as well, and take a new backup after the upgrade. Without the key the
+  root helpers refuse every change from a restored orchestrator. If it is
+  already lost, see "Backup without the recovery key" on the wiki page
+  "Backup & restore".
 - **Linked subdirectories of `/var/lib/nurproxy-agent` stop the deb and rpm
   upgrade.** If `state`, `helper`, `helper-staging`, `certs`, `auth`,
   `errorpages` or `instances` in there is a symlink or not a directory, the
@@ -97,9 +105,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/etc/nurproxy-agent/root-helper.json` keeps the old behaviour. Remove the
   field again before an agent goes back to 0.6.0, by hand or by a self-update
   rollback: the 0.6.0 helper rejects the file and does not start.
+- **Going back to an agent package before 0.8.0** (deb, rpm) needs
+  preparation. The older package moves `instances/` and `errorpages/` from
+  `/var/lib/nurproxy-agent` into the default agent's `state/` directory, or
+  stops with a "state migration collision" and leaves the agent stopped when
+  they are already there from an earlier downgrade. With named instances, turn
+  off their nginx or Apache includes first, or the proxy's config test fails
+  for the whole host. Follow "Going back to an older agent package" on the wiki
+  page "Nightly builds". The next upgrade to 0.8.0 or newer removes empty
+  leftovers from `state/` and moves the rest to
+  `/var/backups/nurproxy-agent/downgrade.XXXXXX`.
+- **Some configs get one new version** when their agent is upgraded, without
+  any action. On the built-in Caddy these are the domains with an HTTPS
+  backend, a body size limit or a rate limit, and hosts with a wildcard, dash
+  or underscore in their name. On nginx these are hosts of that kind with a
+  rate limit. Domains set to *Proxied* get one on every proxy that can use the
+  real visitor address (see Fixed). In a manual Caddy config only a route `@id`
+  that an older version generated for a host with a wildcard, dash or
+  underscore is replaced; an `@id` you chose yourself stays.
+- **HTTPS backends behind the built-in Caddy get the visitor's `Host`** once
+  the agent is upgraded. With Caddy 2.11 or newer they got the backend's own
+  address until now. If a backend relies on that, set a `Host` request header
+  on the domain; it wins.
+- **Apache wildcard domains use a new file name**, for example
+  `nurproxy-~997_wildcard.example.com.conf`, so that they load after the
+  agent's other domains. If you have a virtual host of your own for a name
+  below the wildcard, its file name must sort before `nurproxy-~`. With the
+  root helper, a manual wildcard config from an older version can keep its old
+  file, which still loads before the other domains; reset the domain to its
+  settings to move it. An agent on which a wildcard domain or a `/0` range
+  blocked every change applies the waiting changes after the upgrade.
+- **Agents that are not approved yet** can only ask for their status, report
+  address and version, and use what recovery and `nurproxy-agent apply` need.
+  Any other agent request gets 403 until you approve the agent. Agents from
+  0.6.0 on register and are approved as before.
 - Webhooks with the default event selection now also get "proxy stopped /
-  running again" and "backend not reachable / reachable again". A selection
-  you chose yourself is not changed.
+  running again", "backend not reachable / reachable again" and
+  "configuration too large to send / sent again". A selection you chose
+  yourself is not changed.
 - Building from source needs Go 1.26.
 - **Agent settings in the environment now take effect.** `NP_API_PORT`,
   `NP_DATA_DIR`, `NP_API_BIND` and the matching `agent.yaml` keys used to be
@@ -156,6 +199,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     when the agent's user, instance and directory do not match, or when it
     cannot tell the instance, for example an older agent that runs as a user
     other than `nurproxy`.
+  - `nurproxy-agent apply <CODE> --instance NAME` applies a change to the
+    instance. `nurproxy-agent uninstall --purge` never removes an instance's
+    data. When you delete an agent, the dashboard shows the commands for that
+    instance, or only how to list the agent services on the host when the
+    agent has not reported whether it is an instance.
   - The wiki pages "Agent instances" and "Moving a hand-built agent" describe
     the setup and the move of a second agent set up by hand.
 - Protection against two agents on the same nginx or Apache config directory:
@@ -174,7 +222,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   optional end time switches it off again and is sent as `Retry-After`;
   addresses or ranges in the allow list (up to 512) still reach the backend.
   The page is NurProxy's standard one or the domain's own HTML up to 64 KiB,
-  which counts toward the 1 MiB of pages per agent. The IP block and allow
+  which counts toward the limits for pages per agent. The IP block and allow
   lists and Force HTTPS still come first. It works on built-in Caddy, nginx
   and Apache (`mod_rewrite`) with agents from this release; older agents and
   raw configs keep forwarding visitors, and the dialog names those agents.
@@ -253,6 +301,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     are always proxied. The agent's own A/AAAA records are deleted after the
     rename grace period, once no domain record points at them; switching back
     takes them back if they are still there.
+  - Leaving tunnel mode: the tunnel and its connector stay until no domain
+    record points at the tunnel any more, for example while the DNS provider
+    refuses the change, so the domains keep working. The reason is in the
+    activity log (`tunnel_error`).
   - Traffic: the tunnel forwards to the local proxy on
     `https://localhost:443`, which serves the domain's own certificate, or on
     `http://localhost:80` for a domain with TLS off. A non-default Caddy port
@@ -270,18 +322,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the warning `tunnel_multilevel_subdomain` (Cloudflare's Universal SSL does
     not cover it). Tunnel edges are skipped by the reachability check.
   - Events: `tunnel_down` and `tunnel_recovered` are written to the activity
-    log after the state held for a minute and are notified by default.
+    log after the state held for a minute and are notified by default. While a
+    tunnel is down, the overview, the badge at Agents, the browser tab and the
+    wallboard show it, and the agent's domains are marked "Not served".
   - API: `/api/v1/tunnel-providers` (list, create, get, update, delete,
     `/test`, `/types`) never returns the token. An access that still carries
     agent tunnels cannot be deleted (409 `tunnel_provider_in_use`) or moved to
     another account (409 `tunnel_provider_account_in_use`); a new token for
     the same account is fine. `PUT /api/v1/agents/{id}/tunnel` with
     `{"tunnel_provider_id": ...}` makes an adopted agent a tunnel edge, `GET`
-    shows the tunnel and its state, `DELETE` (`?dns_mode=static|ddns`)
-    switches back; `PUT /api/v1/agents/{id}` cannot switch `dns_mode` to or
-    from `tunnel` (409 `tunnel_mode_endpoint`). Deleting an agent deletes its
-    tunnel at Cloudflare first; if that is refused, the agent is kept (502
-    `tunnel_delete_failed`), because its connector token would keep working.
+    shows the tunnel and its state (also in `GET /api/v1/agents`), `DELETE`
+    (`?dns_mode=static|ddns`) switches back; `PUT /api/v1/agents/{id}` cannot
+    switch `dns_mode` to or from `tunnel` (409 `tunnel_mode_endpoint`).
+    Deleting an agent deletes its tunnel at Cloudflare first; if that is
+    refused, the agent is kept (502 `tunnel_delete_failed`), because its
+    connector token would keep working.
   - Dry-run: `NP_TUNNEL_DRY_RUN` (on with `NP_DRY_RUN`) simulates every tunnel
     call, and `/api/v1/health` reports `tunnel_dry_run`.
     `NP_DRY_RUN_FAIL=tunnel_account` and `NP_DRY_RUN_TUNNEL_FAIL=<n>|down`
@@ -371,19 +426,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`anchor_families`) and CLI (`--anchor-families`); `v6` keeps the A record
   off a DS-Lite gateway address. The dashboard warns on the agent and on each
   of its domains that visitors without IPv6 cannot reach them. A deselected
-  family's own record is deleted; in DDNS mode an address the agent reports as
-  gone three heartbeats in a row (`ip_state`) is forgotten and its record
-  removed. Older agents send no `ip_state` and keep the previous behavior.
+  family's own record is deleted; in DDNS mode an address the agent finds gone
+  in three checks in a row, over about a minute (`ip_state`), is forgotten and
+  its record removed. Older agents send no `ip_state` and keep the previous
+  behavior.
 - Custom error page instead of the proxy's bare 502, 503 or 504 when a
   domain's backend is down or too slow (Settings → Error page): NurProxy's
   own page (static, light and dark, no scripts or external resources) or
   your own HTML up to 64 KiB. It applies to every domain on built-in Caddy,
   nginx and Apache; a 5xx the backend sends itself passes through unchanged,
-  and raw configs stay as they are. Agents store the page as a file and the
-  proxy config only names its path, so placeholders in the HTML are never
-  expanded. Each page is stored once (`errorpage-<sha256>.html`) and shared
-  by all domains: the built-in Caddy keeps it in `errorpages-caddy/` in the
-  agent's data dir, the root helper in a root-owned `errorpages/` directory
+  and raw configs stay as they are. Restoring an older nginx or Apache config
+  version leaves out its error page and maintenance parts, which a manual
+  config cannot carry; the history keeps them. Agents store the page as a file
+  and the proxy config only names its path, so placeholders in the HTML are
+  never expanded. Each page is stored once (`errorpage-<sha256>.html`) and
+  shared by all domains: the built-in Caddy keeps it in `errorpages-caddy/` in
+  the agent's data dir, the root helper in a root-owned `errorpages/` directory
   beside `auth/`, and nginx or Apache without the helper in a
   `nurproxy-errorpages/` subdirectory of the config dir, which agents before
   this release ignore, so downgrading an agent does not read the page as a
@@ -395,12 +453,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Own error page per domain (domain dialog → Advanced): it replaces the
   global page for that domain, also when the global page is off. Same
   limits (static HTML, 64 KiB, UTF-8); domains with the same page share one
-  file. One agent holds at most 1 MiB of distinct pages: a page that would
-  cross it is refused (409), and a domain whose page no longer fits (e.g.
-  after a move) shows the global page. Domain responses carry only size and
-  digest (`error_page`), the audit too. New endpoints
-  `GET`/`PUT`/`DELETE /api/v1/domains/{id}/error-page` (`{"html": null}`
-  removes the page).
+  file. One agent holds at most 1 MiB of distinct pages, and at most 3.5 MiB
+  as sent (1.75 MiB for nginx and Apache with the root helper), which only
+  pages made almost entirely of tags reach first, because each `<`, `>` and
+  `&` takes six bytes there. A page that would cross a limit is refused (409),
+  and a domain whose page no longer fits (e.g. after a move) shows the global
+  page. Domain responses carry only size and digest (`error_page`), the audit
+  too. New endpoints `GET`/`PUT`/`DELETE /api/v1/domains/{id}/error-page`
+  (`{"html": null}` removes the page).
 - **DNS provider framework.** Each provider describes its settings, the
   permissions its credentials need and what it can do (`GET
   /api/v1/providers/types`). The dashboard builds the provider form, the
@@ -408,20 +468,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cannot list its zones gets a field to type zone names in. A domain on the
   zone apex gets address records on providers without CNAME flattening (only
   Cloudflare has it, see above). Zones entered by name are checked with a test
-  write before they are saved. Editing a provider keeps
-  secret fields that are left empty. Where a record's ID changes with its
-  content (RFC 2136, Hetzner, deSEC, PowerDNS), NurProxy looks the new ID up
-  after an update, so DDNS anchors and failover CNAMEs stay managed. There it
-  only deletes a record that still holds what it wrote itself; when it cannot
-  tell, the record stays and the activity log names it.
-  Cloudflare works as before. In DNS
+  write before they are saved. A zone of the same name at another account,
+  server or provider is added as its own zone; when a zone stays with a
+  provider that already has it, the dashboard and the CLI say which one. The
+  wiki page "Command-line interface" describes how to move a zone to another
+  provider. Editing a provider keeps secret fields that are left empty. Where a
+  record's ID changes with its content (RFC 2136, Hetzner, deSEC, PowerDNS),
+  NurProxy looks the new ID up after an update, so DDNS anchors and failover
+  CNAMEs stay managed. There it only deletes a record that still holds what it
+  wrote itself; when it cannot tell, the record stays and the activity log
+  names it. Cloudflare works as before. In DNS
   dry-run a "Fake DNS (sandbox)" provider with these limits is available.
 - **RFC 2136 DNS provider** for BIND, PowerDNS, Knot, Technitium and other
   servers that take TSIG-signed dynamic updates: A, AAAA, CNAME and TXT
   records, DNS-01 for certificates, zones entered by name. Reads with plain
-  queries, no zone transfer needed. The TSIG secret is stored encrypted and
-  never returned or logged. Setup for BIND and PowerDNS in the wiki page
-  "RFC 2136 DNS servers".
+  queries, no zone transfer needed. A domain or agent beside a wildcard record
+  gets a record of its own. A DNS takeover lists and deletes every record type
+  at the name, MX, CAA and SRV included. It changes nothing when the key may
+  not delete one of them or when the server holds a record there that it does
+  not return to queries, such as PowerDNS `ALIAS`. The TSIG secret is stored
+  encrypted and never returned or logged. Setup for BIND and PowerDNS in the
+  wiki page "RFC 2136 DNS servers".
 - **PowerDNS as DNS provider** through the HTTP API of the Authoritative
   Server, with API URL, API key and an optional server ID. Zones are listed;
   A, AAAA, CNAME and TXT are written, and certificates are issued over DNS-01.
@@ -433,13 +500,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deSEC's record sets. Records get at least the domain's minimum TTL (usually
   3600 s), also DDNS anchors and failover records, which the provider form
   explains. deSEC's rate limits are respected: writes on one domain are spaced,
-  a short `429 Retry-After` is waited out, a longer one is shown as an error.
+  a short `429 Retry-After` is waited out, a longer one is shown as an error
+  and the account is left alone until then. To stay within the 2000 requests
+  per day, unchanged records are read less often: with 4 records each is
+  checked about every 6 minutes, with 40 about every hour, so a change made at
+  deSEC itself is noticed later. NurProxy's own changes and Retry on a domain
+  take effect at once. While deSEC is down it is asked about once a minute;
+  when only writes fail, waiting changes are tried again after at most 10
+  minutes.
   Guide: wiki page "deSEC API token".
 - **Hetzner DNS provider.** Zones in the Hetzner Console are managed through
   the Hetzner Cloud API (`api.hetzner.cloud`) with a Read & Write project
   token: zones are listed, A, AAAA, CNAME and TXT are written, and
   certificates are issued over DNS-01. The old `dns.hetzner.com` API was shut
   down by Hetzner and is not supported. TTLs below 60 s are raised to 60 s.
+  Unchanged records use at most half of Hetzner's hourly request limit; from
+  about 30 records on, each is checked less often than on every sync.
   Wiki page "Hetzner DNS API token".
 - Connection state per agent: `GET /api/v1/agents` reports
   `connection{stream_connected, since, last_ack_at, reconnects_24h, family,
@@ -448,6 +524,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   arrive but its stream has been down for a minute. Reconnects are counted
   in memory, so after an orchestrator restart they count from the start.
   "Via proxy" is display only; rate limits still key on the peer address.
+- An agent whose configuration is too large to send (over 4 MiB with routes,
+  certificates and error pages) is reported. It keeps what it runs but gets no
+  changes and no renewed certificates until the configuration is smaller. The
+  dashboard shows "Changes not applied" with the sizes, `GET /api/v1/agents`
+  returns `config_too_large`, and `config_push_failed` and
+  `config_push_recovered` are written to the activity log and notified by
+  default.
+- `nurproxy provider zones <id> --available` lists the zones the provider's
+  credentials can manage, with their IDs.
 - Nightly builds from `dev`: when `dev` has new commits and green CI, a
   nightly workflow tags `vX.Y.0-nightly.<date>.<run>` (next minor) and the
   release workflow publishes it as a signed GitHub pre-release without
@@ -577,7 +662,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not know; a server address with a port is refused with 400; a server
   name must be unique per agent (409); a domain port of 0 or above 65535 is
   refused with 400; restoring a config version that is already
-  live answers 409 `already_current`.
+  live answers 409 `already_current`; adding a zone that the DNS provider does
+  not list is refused with 400; a text such as `"10MB"` as `max_size` in a
+  manual Caddy config, which Caddy does not accept, is refused.
+- `nurproxy-agent uninstall --purge` deletes only what the default agent
+  and its root helper store in the data directory, and lists what stays.
+  Before, it deleted the whole directory.
+- `sudo nurproxy-agent apply` finds the data directory of the installed service
+  and continues as the user that owns it, not as root. `--data-dir` is only
+  needed for a directory of your own choice. In a container that runs as root
+  it stays root.
 - `POST /api/v1/auth/logout` ends only the current session;
   `POST /api/v1/auth/logout-all` ends every session.
 - MCP and `/metrics` accept any named API key, not only the single key.
@@ -658,6 +752,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   drops implausible binary and config paths from an agent's detection.
 - An agent can no longer create the config artifact of a domain it does not
   serve by naming it in an apply ACK.
+- An agent that is not approved yet can no longer use the agent API beyond what
+  it needs until then (see Upgrade notes), and what agents report is limited in
+  size: error texts to 4096 characters, a registration to 1 MiB.
+- The limits for sign-in attempts, agent registration and MCP keys count all
+  IPv6 addresses of a /64 as one client. Before, changing the address within
+  the network got around them.
+- Root no longer follows links in the agent's data directory, which the agent's
+  user can create. `nurproxy-agent install` replaces files there instead of
+  writing through them, `apply` gives up root before it reads or writes there,
+  and `apply` and `helper-bootstrap` drop root's groups completely. `install`
+  and `setup` refuse to hand a directory that holds the root helper's files to
+  the agent's user.
+- `nurproxy-agent install` and `setup` always write `agent.env`, which can hold
+  a proxy password, with mode 0640; so does the AUR package.
 - Security events are exempt from activity log retention.
 - The dashboard sends `Content-Security-Policy: frame-ancestors 'none'` and
   `X-Frame-Options: DENY`.
@@ -689,6 +797,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   set up by hand. Such a directory now stays where it is and the upgrade
   names it. One that an older package already moved is not brought back; the
   wiki page "Moving a hand-built agent" describes how to do that.
+- `nurproxy backup` and `restore` include `recovery-authority.key`, the key the
+  root helpers on the agent hosts trust. After a restore without it, the
+  orchestrator silently created a new one and every root helper refused its
+  changes. `restore` now warns about an archive without the key when agents
+  use a root helper, and the orchestrator logs a warning when it has to create
+  a new one.
+- `install.sh` followed by `nurproxy-agent install`, and `nurproxy-agent setup`
+  without a package, work on an empty Linux host. They create the system user
+  `nurproxy` when it is missing, and the service no longer needs a directory
+  that only the packages create. The AUR package creates user and directories
+  too. If the service does not start on a host set up with an older version,
+  update the binary and run the same `setup` or `install` command again; it
+  repairs both.
+- `nurproxy-agent apply` works with an agent from a package or in Docker. It
+  looked in the wrong directory there, and could leave an `agent.yaml` that the
+  agent cannot read; the error message now contains the command that fixes such
+  a file.
+- Built-in Caddy:
+  - A body size limit no longer takes the domain offline. Caddy refused the
+    route because the limit was written as text. `10m` is 10 × 1024 × 1024
+    bytes, as on nginx.
+  - HTTPS backends get the visitor's `Host` with Caddy 2.11 and newer too (see
+    Upgrade notes).
+  - A manual config keeps the domain's certificate and TLS setting.
+  - A catch-all domain (`*`) no longer takes requests for domains that have a
+    route of their own.
+  - Every domain has its own rate limit counters, and a limit below one request
+    per second no longer blocks every request.
+- Hosts whose names differ only by a wildcard, dash or underscore, such as
+  `*.example.com` and `example.com`, no longer get the same route ID on the
+  built-in Caddy or the same rate limit zone on nginx, where one of them could
+  not be applied.
+- Wildcard domains work on Apache. Their config failed Apache's config test and
+  so blocked every change on the agent. They load after the agent's other
+  domains, because Apache serves the first match (see Upgrade notes).
+- `/0` ranges and IPv4-mapped IPv6 addresses in IP lists no longer fail
+  Apache's config test.
+- A manual nginx or Apache config that the root helper refuses only holds back
+  its own domain. Before, the agent applied nothing at all until the config was
+  changed. The domain shows the reason and says when the host has no config
+  file for it, in which case it is not served. Needs an agent from this
+  release.
+- The root helper's repair of the agent's service sandbox now succeeds. It
+  undid its own change every time and then opened the helper's breaker, which
+  refuses every further change. A breaker that such a repair opened before the
+  upgrade stays open: move `/var/lib/nurproxy-agent/helper/breaker.json` away,
+  then restart `nurproxy-agent-helper.service` and `nurproxy-agent.service`.
+- A DNS provider that does not answer no longer holds up failover and new
+  domains at other providers. Its account is left alone for up to a minute
+  after a timeout.
+- Adding a zone without its ID through the CLI or API looks the ID up at the
+  provider by name. Before, the zone was stored without one and could not get
+  any DNS record; add such a zone again to repair it.
+- When two DNS providers have a zone of the same name, the DNS-01 challenge
+  goes to the provider of the domain's own zone instead of the older one, and a
+  zone wildcard certificate used only in the newer zone is no longer deleted.
+- A domain that is being deleted can no longer be edited (409). An edit during
+  the deletion brought it back.
+- Saving a domain in the dashboard sends WebSocket and Force HTTPS only when
+  you changed them, so a change made elsewhere since the dialog opened is kept.
 - Links to a section in the dashboard help open that section, on the same
   page, on another one and when the help page is opened with an anchor.
 - Restarting the built-in Caddy, by hand or automatically after a crash, waits
