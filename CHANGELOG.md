@@ -10,11 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrade notes
 
 - **Take a backup before upgrading** (`nurproxy backup`). The orchestrator
-  runs migrations 42 to 52 on its first start. They cannot be undone: going
-  back to 0.6.0 needs the backup from before the upgrade. A 0.6.0 started on
-  the migrated database finds no API key any more (they moved to a new
-  table), and this release refuses to start on a database migrated by a newer
-  one.
+  runs migrations 42 to 55 on its first start (49 to 55 when it comes from
+  0.7.0-rc.2). They cannot be undone: going back to an older release needs
+  the backup from before the upgrade. An orchestrator 0.7.0-rc.2 refuses to
+  start on the migrated database. A 0.6.0 does not have that check and
+  starts, but finds no API key any more (they moved to a new table); do not
+  run it on the migrated database.
   - 42: certificates get `cert_status`, the outcome of the last issuance or
     renewal.
   - 43: a machine found by server discovery can be imported once per agent
@@ -31,6 +32,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 51: new table `agent_reachability` (results of the reachability check).
   - 52: new tables `tunnel_providers` (tunnel accesses) and `agent_tunnels`
     (the tunnel of a tunnel edge).
+  - 53: agents get `cert_dir` and `instance`, as reported in the heartbeat.
+  - 54: domains get their maintenance state; new table
+    `domain_maintenance_pages`.
+  - 55: new table `domain_apex_records` (address records of apex domains).
+- **Linked subdirectories of `/var/lib/nurproxy-agent` stop the deb and rpm
+  upgrade.** If `state`, `helper`, `helper-staging`, `certs`, `auth`,
+  `errorpages` or `instances` in there is a symlink or not a directory, the
+  package's postinstall script fails with `NurProxy refuses <path>` before it
+  stops the running agent. Replace a link with a real directory or a bind
+  mount before upgrading. `/var/lib/nurproxy-agent` itself is not checked.
+- **Apex domains on a static agent do not follow a new address.** This
+  concerns domains on the bare zone name at DNS providers without CNAME
+  flattening (RFC 2136, Hetzner, deSEC, PowerDNS), which now get A/AAAA
+  records (see Added). When an agent in static mode reports another address,
+  the records keep the old one and the activity log says so once
+  (`dns_address_held`). Switch the agent to DDNS if its address can change.
 - **First-run setup always needs the setup token**, in the dashboard, for
   `POST /api/v1/auth/setup` and for `nurproxy auth setup`, also on
   `localhost`. The orchestrator prints the token in its log and writes it to
@@ -89,16 +106,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (a VPN interface coming up later) is retried for `NP_LISTEN_WAIT` (default
   2 minutes), then the start fails with an error naming it. There is no
   fallback to all addresses. See the wiki page "Security notes".
-- Several agents on one host (first step, REQ-879): `NP_INSTANCE` (or
-  `--instance`, `instance` in `agent.yaml`) names an agent among others that
-  share the host's nginx or Apache, for example a second operator's agent.
-  A named instance looks for upstreams and certificates only in its own
-  config dir: it no longer reads `/etc/nginx/conf.d`, the main config file,
-  certbot or acme.sh, where the other operator's names are. In existing
-  mode it needs its own `NP_PROXY_CONFIG_DIR` and refuses a switch to
-  another directory. Without a name
-  nothing changes. Give every agent its own `NP_PROXY_CONFIG_DIR`: two
-  agents on the same dir take each other's vhosts for their own.
+- Several agents on one host: a named agent instance runs next to the default
+  agent and shares the host's nginx or Apache, for example for a second
+  operator with an orchestrator of their own. On a host with the deb or rpm
+  package, `sudo nurproxy-agent setup --instance NAME` sets one up: system
+  user and group `nurproxy-NAME`, directories, the include line in the main
+  nginx or Apache config (with a backup, undone when the config test fails),
+  a free API port from 8781 (`--api-port`) and the service
+  `nurproxy-agent@NAME`. A second run with the same input changes nothing.
+  - Names: `NP_INSTANCE`, `--instance` or `instance` in `agent.yaml`;
+    `helper` and `locks` are reserved. Without a name nothing changes.
+  - Data: `/var/lib/nurproxy-agent/instances/NAME/state`. A named instance
+    refuses to start with the default agent's data dir.
+  - Config dir: its own one, `/etc/nginx/nurproxy-NAME/conf.d`,
+    `/etc/apache2/nurproxy-NAME` or `/etc/httpd/nurproxy-NAME/conf.d`. It
+    looks for upstreams and certificates only there, not in `conf.d`, the
+    main config file, certbot or acme.sh, and refuses a switch to another
+    directory.
+  - Root helper: `nurproxy-agent helper-bootstrap --instance NAME` sets up a
+    separate one, bound to the instance's paths. It can apply configs,
+    reload the proxy and repair the instance's own service sandbox and
+    staging access. Package installation, firewall and proxy start or restart
+    stay with the default agent's helper.
+  - Packages ship the units `nurproxy-agent@.service`,
+    `nurproxy-agent-helper@.socket` and `nurproxy-agent-helper@.service`. An
+    upgrade restarts the instances that were running; if one fails, the
+    others still start and the package script reports the error at the end.
+    Removing the package stops and disables all of them.
+  - The permission commands in the dashboard and from `nurproxy-agent apply`
+    use the instance's group, directory and
+    `/etc/sudoers.d/nurproxy-agent-NAME`. The dashboard shows no commands
+    when it cannot tell which instance an agent is, for example an older
+    agent.
+- Two agents can no longer manage the same nginx or Apache config directory:
+  an agent locks its directory in `/run/nurproxy-agent-locks`, and a second
+  one is refused with a message in its health status. The default directories
+  always belong to the default agent and `nurproxy-NAME` directories to that
+  instance. The packages create the lock directory and the group
+  `nurproxy-locks` for it; an agent installed with `install.sh` has neither
+  and only logs a warning.
+- Maintenance mode per domain (domain dialog → General): visitors get 503 with
+  a maintenance page instead of the backend, for every path and method. An
+  optional end time switches it off again and is sent as `Retry-After`;
+  addresses or ranges in the allow list (up to 512) still reach the backend.
+  The page is NurProxy's standard one or the domain's own HTML up to 64 KiB,
+  which counts toward the 1 MiB of pages per agent. The IP block and allow
+  lists and Force HTTPS still come first. It works on built-in Caddy, nginx
+  and Apache (`mod_rewrite`) with agents from this release; older agents and
+  raw configs keep forwarding visitors, and the dialog names those agents.
+  Also `nurproxy domain maintenance <id>` (`--on`, `--off`, `--for`,
+  `--until`, `--allow`, `--page-file`),
+  `GET`/`PUT /api/v1/domains/{id}/maintenance` and the MCP tool
+  `set_domain_maintenance`, whose changes reach the agents with the next
+  reconcile cycle. See the wiki page "Maintenance mode".
+- Apex domains (the bare zone name) on DNS providers without CNAME flattening:
+  on RFC 2136, Hetzner, deSEC and PowerDNS they get A and AAAA records with
+  the agent's addresses instead of a CNAME. The records follow a failover and
+  the address of an agent in DDNS mode, not that of a static agent (see
+  Upgrade notes). Records NurProxy did not write are never replaced without a
+  DNS takeover. An apex domain on a tunnel edge is still refused, and an apex
+  domain cannot have the same name as an agent (409). Domain responses and
+  `nurproxy domain get` show the records (`apex_records`).
+- Certificate export as a ZIP with `cert.pem`, `chain.pem` and
+  `fullchain.pem`, and `privkey.pem` on request: buttons in the dashboard,
+  `nurproxy cert export <host> --zip [--private-key] [--out FILE]` and
+  `POST /api/v1/domains/{id}/certificate/export`. Each export is written to
+  the activity log.
+- Outbound proxy: `install.sh`, `nurproxy install`, `nurproxy-agent install`
+  and `nurproxy-agent setup` take `--proxy <URL>` and write `HTTPS_PROXY`,
+  `HTTP_PROXY` and `NO_PROXY=localhost,127.0.0.1,::1` to the service's
+  environment, so the orchestrator connection, updates, DNS provider and ACME
+  calls use the proxy. Add hosts on your own network that should be reached
+  directly to `NO_PROXY` by hand. `--proxy -` reads the URL from stdin, and
+  `install.sh` also takes it from `NP_PROXY`; both keep a password out of the
+  process list. A URL with a user name or password is accepted with systemd
+  only.
+- Address for agents (Settings, `agent_url`): the address agents use to reach
+  the orchestrator. The install and helper setup commands in the dashboard
+  contain it instead of the address in the browser, which agents often cannot
+  reach behind a reverse proxy or VPN.
 - Dashboard live: `GET /api/v1/events` is a Server-Sent Events stream of
   change hints (`{"topic":"domain","id":"12"}`, topics `domain`, `agent`,
   `server`, `artifact`, `cert`, `recovery`, `attention`, `audit`). The
@@ -118,7 +204,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The stream sends `X-Accel-Buffering: no` and keepalive comments, so nginx
   and other reverse proxies pass it through unbuffered; a proxy read timeout
   must be longer than 20 s. No migration.
-- Tunnel accesses (groundwork for tunnel edges, REQ-766): a new tunnel
+- Tunnel accesses (groundwork for tunnel edges): a new tunnel
   provider registry (`internal/tunnel`) with Cloudflare Tunnel as the first
   type and an interface that does not assume the tunnel and the zone's DNS
   are at the same company. A tunnel access is kept apart from the DNS
@@ -127,7 +213,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Read; a missing one is named in the answer as `code: tunnel_permission`).
   REST: `/api/v1/tunnel-providers` (list, create, get, update, delete,
   `/test`, `/types`); no answer carries the token, and an access that still
-  carries agent tunnels cannot be deleted (409 `tunnel_provider_in_use`).
+  carries agent tunnels cannot be deleted (409 `tunnel_provider_in_use`) or
+  moved to another account (409 `tunnel_provider_account_in_use`); a new token
+  for the same account is fine.
   `NP_TUNNEL_DRY_RUN` (on with `NP_DRY_RUN`) simulates every tunnel call,
   `NP_DRY_RUN_FAIL=tunnel_account` makes every zone look like it belongs to
   another account; `/api/v1/health` reports `tunnel_dry_run`.
@@ -138,7 +226,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for a proxied domain. See the wiki page "Cloudflare Tunnel" for setup.
   The dry development sandbox seeds a tunnel edge by default (`TUNNEL=0`
   disables it).
-- Tunnel edges in the orchestrator (REQ-766): `PUT /api/v1/agents/{id}/tunnel`
+- Tunnel edges in the orchestrator: `PUT /api/v1/agents/{id}/tunnel`
   with `{"tunnel_provider_id": ...}` makes an adopted agent a tunnel edge
   (`dns_mode` `tunnel`), `GET` shows the tunnel and its state, `DELETE`
   (`?dns_mode=static|ddns`) makes it an anchored edge again. The reconciler
@@ -161,7 +249,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tunnel_wildcard_unsupported`, `tunnel_failover_unsupported` (no failover
   between tunnel edges and other edges). A name more than one level below
   the zone is allowed with the warning `tunnel_multilevel_subdomain`
-  (Cloudflare's Universal SSL does not cover it). Every route of a tunnel
+  (Cloudflare's Universal SSL does not cover it). The MCP domain tools apply
+  the same checks. Every route of a tunnel
   edge takes the visitor address from `CF-Connecting-IP`, trusted from
   loopback only. The agent's connector report in the heartbeat (field
   `tunnel`) becomes the stored state; `tunnel_down` and `tunnel_recovered`
@@ -174,7 +263,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ports 443/80 on the agent's host, a non-default Caddy port is not known to
   the orchestrator; `dns_mode` can no longer be switched to or from `tunnel`
   through `PUT /api/v1/agents/{id}` (409 `tunnel_mode_endpoint`).
-- Tunnel edges, agent side (REQ-766): an agent runs the tunnel connector the
+- Tunnel edges, agent side: an agent runs the tunnel connector the
   orchestrator assigns over its stream (event `tunnel`). For Cloudflare that
   is `cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:<port> run`; the
   connector token reaches cloudflared only through `TUNNEL_TOKEN` in its
@@ -313,9 +402,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   /api/v1/providers/types`). The dashboard builds the provider form, the
   permission hint and the zone step from that description; a provider that
   cannot list its zones gets a field to type zone names in. A domain on the
-  zone apex is refused on providers without CNAME flattening (only Cloudflare
-  has it); cert-only domains are still allowed there. Editing a provider keeps
-  secret fields that are left empty. Cloudflare works as before. In DNS
+  zone apex gets address records on providers without CNAME flattening (only
+  Cloudflare has it, see above). Zones entered by name are checked with a test
+  write before they are saved. Editing a provider keeps
+  secret fields that are left empty. Where a record's ID changes with its
+  content (RFC 2136, Hetzner, deSEC, PowerDNS), NurProxy looks the new ID up
+  after an update, so DDNS anchors and failover CNAMEs stay managed.
+  Cloudflare works as before. In DNS
   dry-run a "Fake DNS (sandbox)" provider with these limits is available.
 - **RFC 2136 DNS provider** for BIND, PowerDNS, Knot, Technitium and other
   servers that take TSIG-signed dynamic updates: A, AAAA, CNAME and TXT
@@ -323,20 +416,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   queries, no zone transfer needed. The TSIG secret is stored encrypted and
   never returned or logged. Setup for BIND and PowerDNS in the wiki page
   "RFC 2136 DNS servers".
+- **PowerDNS as DNS provider** through the HTTP API of the Authoritative
+  Server, with API URL, API key and an optional server ID. Zones are listed;
+  A, AAAA, CNAME and TXT are written, and certificates are issued over DNS-01.
+  NurProxy changes only its own values in a record set. The API key covers
+  every zone of the server. A redirect from the API address is an error, so
+  the key is not sent elsewhere. Wiki page "PowerDNS (HTTP API)".
 - **deSEC as DNS provider.** Connects with one API token, lists the account's
   domains and writes A, AAAA, CNAME and TXT records (including DNS-01) into
   deSEC's record sets. Records get at least the domain's minimum TTL (usually
   3600 s), also DDNS anchors and failover records, which the provider form
   explains. deSEC's rate limits are respected: writes on one domain are spaced,
   a short `429 Retry-After` is waited out, a longer one is shown as an error.
-  Apex domains are refused. Guide: wiki page "deSEC API token".
+  Guide: wiki page "deSEC API token".
 - **Hetzner DNS provider.** Zones in the Hetzner Console are managed through
   the Hetzner Cloud API (`api.hetzner.cloud`) with a Read & Write project
   token: zones are listed, A, AAAA, CNAME and TXT are written, and
   certificates are issued over DNS-01. The old `dns.hetzner.com` API was shut
-  down by Hetzner and is not supported. Apex domains are refused (Hetzner has
-  no CNAME flattening), TTLs below 60 s are raised to 60 s. Wiki page
-  "Hetzner DNS API token".
+  down by Hetzner and is not supported. TTLs below 60 s are raised to 60 s.
+  Wiki page "Hetzner DNS API token".
 - Connection state per agent: `GET /api/v1/agents` reports
   `connection{stream_connected, since, last_ack_at, reconnects_24h, family,
   via_proxy}` (additive). The agent detail shows it in one line with the
@@ -420,6 +518,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Failover switches when it is due (the active agent's heartbeat has run out,
+  a failback delay or a settle period has ended) instead of at the next
+  reconcile cycle, which could add up to 60 s. A domain whose agents were all
+  down recovers within seconds of the first heartbeat.
+- The built-in Caddy no longer inherits `HTTP_PROXY`, `HTTPS_PROXY` and the
+  other proxy variables from the agent's environment: requests to backends and
+  Caddy's own ACME requests always connect directly, and the agent logs which
+  variables it removed. If Caddy on an edge needs the proxy for ACME, use
+  central TLS for those domains. Public address detection and calls from the
+  orchestrator to agents also ignore the variables.
+- `install.sh` installs stable releases without `api.github.com`; only
+  github.com and its download hosts must be reachable (`--channel nightly`
+  still asks the API). A failed download names the cause (DNS, proxy,
+  timeout, TLS, HTTP status), and `--version` accepts `0.8.0` as well as
+  `v0.8.0`.
+- The container images are based on Alpine 3.23 instead of 3.20, which is out
+  of support. The Caddy in the agent image moves from 2.7.6 to 2.11.4.
+- `nurproxy agent list` and `agent status` show the proxy mode and its state,
+  for example `built-in (running)` or `nginx (ok)`. Agents that manage an
+  existing proxy were always listed with `no`. Scripts that read the PROXY
+  column need to be adapted.
 - A new agent reaches "adopted" right after the operator approves it: it
   waits for the decision with a status long-poll (`GET
   /api/v1/agents/{id}/status?wait=25`, woken on adopt, reject and delete)
@@ -539,15 +658,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nurproxy auth reset-password --password` warns that the password ends up
   in the process list and shell history.
 - Dependency updates for known vulnerabilities: `go-jose/v4` 4.1.9,
-  `golang.org/x/crypto` 0.59.0, `golang.org/x/net` 0.62.0, `golang.org/x/text`
-  0.44.0, `golang.org/x/mod` 0.42.0; dashboard lockfile refreshed (vite,
-  brace-expansion, minimatch, zod, i18next and others).
+  `golang.org/x/crypto` 0.62.0, `golang.org/x/net` 0.65.0 (GO-2026-7051,
+  reachable when a certificate is issued), `golang.org/x/text` 0.45.0,
+  `golang.org/x/mod` 0.43.0; dashboard lockfile refreshed (vite,
+  cross-spawn, brace-expansion, minimatch, zod, i18next and others).
+- The orchestrator checks the public address an agent reports before it is
+  used for DNS. Loopback, link-local, multicast and reserved addresses and
+  values of the wrong family are ignored, and the stored address stays.
+  Private and CGNAT addresses are still allowed.
 - Key files (`encryption.key`, `acme-account.key`, `recovery-authority.key`,
   the agent's `cert.key`) are written completely before they appear under
   their name, so a crash can no longer leave an empty key file.
 
 ### Fixed
 
+- Restarting the built-in Caddy, by hand or automatically after a crash, waits
+  until the old process has exited. Before, the new one could fail to bind its
+  ports, or run while the agent reported it as stopped.
+- An agent sends a heartbeat as soon as its built-in Caddy has stopped, before
+  it restarts it, at most once a minute. Before, a quick restart usually hid
+  the outage from the dashboard and the notifications.
+- Route changes on the built-in Caddy no longer fail now and then with `EOF`
+  right after Caddy reloaded its config.
+- Recovery findings from a failed apply are closed after the next successful
+  one, also with the root helper and after an agent restart. Before, they
+  could stay open for good.
+- After switching an agent to another proxy, the dashboard shows the new mode
+  and permission check right away instead of the old result for up to 5
+  minutes.
+- Config files that belong to no domain can no longer be edited, overwritten
+  or rolled back (409 `no_domain`); they used to hang in "applying" after
+  that. Accepting the host's version still works. Bulk overwrite skips them and
+  counts them in `skipped_no_domain`.
+- Certificate paths of cert-only domains and the config preview show the
+  directory the agent's proxy loads certificates from, instead of always
+  `/var/lib/nurproxy-agent/certs`. Needs an agent from this release.
+- Adding a DNS provider in the settings no longer leaves a provider without
+  zones behind, or a second one after a retry, when saving its zones fails.
 - Built-in agents say what is wrong with their Caddy. The packages and the
   install script never contained Caddy, although the documentation said it
   was bundled; the documentation now says to install Caddy 2.7 or newer.
