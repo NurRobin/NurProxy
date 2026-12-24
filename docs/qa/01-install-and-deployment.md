@@ -167,14 +167,15 @@
 - **Must:**
   - `install` writes `agent.yaml` into the data dir, lays down a hardened unit with proxy `ReadWritePaths` + capabilities, starts it (`cmd/nurproxy-agent/install.go:41-69`).
   - `setup` is the guided one-shot for the two required values; writes an EnvironmentFile (`NP_ORCHESTRATOR`/`NP_FQDN`) and starts the service (`cmd/nurproxy-agent/setup.go`).
-  - `uninstall` stops/removes the unit, `--purge` removes data (`install.go:72-87`).
+  - `install` and `setup` without a package create the system user `nurproxy` when it is missing; `test/freshinstall/run.sh` checks both on empty Debian and Alpine images.
+  - `uninstall` stops/removes the unit of the default agent, `--purge` removes that agent's own data. Data of named instances and unknown entries in the data dir stay and are listed (`install.go`, `agentDataEntries`).
   - `apply <CODE>` claims a pending admin change, persists it to `agent.yaml`, hot-applies it via the local API, prints remediation, acks (`cmd/nurproxy-agent/apply.go:69-237`).
   - `-version` prints and exits (`main.go:89-92`).
 - **Access:** CLI subcommands dispatched in `cmd/nurproxy-agent/main.go:70-85`.
   - `nurproxy-agent install --orchestrator URL --fqdn FQDN [--data-dir DIR] [--api-port N] [--caddy-admin-port N] [--user U] [--bin PATH]` (`install.go:42-50`). `--orchestrator` and `--fqdn` required (`install.go:52`).
   - `nurproxy-agent setup [--orchestrator URL] [--fqdn FQDN] [--data-dir DIR] [--user U] [--bin PATH]` (`setup.go:25-31`). Prompts interactively for any unset of orchestrator/FQDN; must run as root (`setup.go:33`).
   - `nurproxy-agent uninstall [--data-dir DIR] [--purge] [--yes]` (`install.go:73-77`).
-  - `nurproxy-agent apply <CODE> [--data-dir DIR] [--orchestrator URL] [--api-port N]` (`apply.go:70-77`). Code is upper-cased/trimmed (`apply.go:96,110`).
+  - `nurproxy-agent apply <CODE> [--instance NAME] [--data-dir DIR] [--orchestrator URL] [--api-port N]` (`apply.go`). Without `--data-dir`: `NP_DATA_DIR`, then the installed unit's `--data-dir`, then `/var/lib/nurproxy-agent/state`, then `/var/lib/nurproxy-agent`, whichever holds an `agent-id` (`apply_datadir.go`). Started as root it switches to the owner of the data dir. Code is upper-cased/trimmed (`apply.go:96,110`).
   - `nurproxy-agent -version` (`main.go:47`).
 - **Prerequisites:** root + systemctl for `install`/`setup`. For `apply`: the host must have been adopted (a `token` + `agent-id` exist) and have started the agent at least once so `runtime.json` resolves orchestrator/api-port zero-arg (`apply.go:117-160`).
 - **Steps (real):**
@@ -183,7 +184,7 @@
   systemctl cat nurproxy-agent
   sudo ./nurproxy-agent setup --orchestrator http://orch:8080 --fqdn edge1.example.com
   # after the dashboard shows a pending proxy-mode change:
-  ./nurproxy-agent apply ABCD-EFGH
+  sudo ./nurproxy-agent apply ABCD-EFGH
   ```
 - **Pass:** `install` writes `<data-dir>/agent.yaml` (mode 0640) + unit `/etc/systemd/system/nurproxy-agent.service`; `setup` reaches the orchestrator (`✓ reached … (HTTP …)`) and starts the service; `apply` prints `saved to <data-dir>/agent.yaml` and the hot-apply result, then acks.
 - **Coverage:** R (`apply` flag-parsing logic is unit-tested → partial D; `apply_test.go`).
@@ -337,6 +338,8 @@
 - [ ] `sudo nurproxy install` writes `/etc/systemd/system/nurproxy.service` + `/etc/nurproxy/nurproxy.env` and starts; `uninstall --purge --yes` removes it.
 - [ ] `sudo nurproxy-agent install --orchestrator … --fqdn …` writes `agent.yaml` (0640) + a unit with the proxy `ReadWritePaths` + `CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_CHOWN`; service starts and registers.
 - [ ] `sudo nurproxy-agent setup` reaches the orchestrator from the host and starts the service (configures an existing packaged unit if present).
-- [ ] `nurproxy-agent apply <CODE>` (after a pending `set_proxy_mode`) persists to `agent.yaml`, hot-applies, and acks; bad code → exit 1.
+- [ ] `sudo nurproxy-agent apply <CODE>` (after a pending `set_proxy_mode`) persists to `agent.yaml` (owned by the agent's user), hot-applies, and acks; the agent still starts after a restart; bad code → exit 1.
+- [ ] `test/freshinstall/run.sh` passes (README command and `setup` on empty Debian and Alpine).
+- [ ] `sudo nurproxy-agent uninstall --purge` on a host with a named instance names it before asking and leaves its data in place.
 - [ ] Backup/restore round-trip against the **real** production DB, verified by booting **dry** on the restored copy (never a second live orchestrator on the tailnet).
 - [ ] Built-in Caddy serving needs a real `caddy` in PATH (package install ships it; dev build does not) — see the built-in-Caddy QA section.

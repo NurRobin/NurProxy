@@ -260,6 +260,10 @@ remove the service from the host:
 sudo nurproxy-agent uninstall --purge
 ```
 
+`--purge` deletes the default agent's own data in `/var/lib/nurproxy-agent`.
+The data of named instances, and anything else in that directory, stays. The
+command lists what it keeps.
+
 ## Troubleshooting
 
 - Agent never appears → [Agent can't connect](agent-reachability).
