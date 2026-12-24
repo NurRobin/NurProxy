@@ -58,4 +58,8 @@ const (
 type PublicIPState struct {
 	V4 string `json:"v4,omitempty"`
 	V6 string `json:"v6,omitempty"`
+	// Checked: every "none" comes from a check made for this heartbeat. An
+	// agent that predates it repeats an IPv6 "none" for 30 minutes without
+	// looking again.
+	Checked bool `json:"checked,omitempty"`
 }

@@ -54,7 +54,9 @@ curl -fsSL https://raw.githubusercontent.com/NurRobin/NurProxy/main/scripts/inst
 
 This single command downloads the agent, installs it, and registers it as a
 hardened service (systemd on most Linux, OpenRC on Alpine, launchd on macOS,
-rc.d on FreeBSD — auto-detected). The agent then registers itself with the
+rc.d on FreeBSD — auto-detected). The service runs as the system user
+`nurproxy`, which the installer creates when it is missing. On macOS it cannot
+do that: create the user first, or name an existing one with `--user`. The agent then registers itself with the
 orchestrator and shows up for **approval** (we also call this "adoption").
 
 By default the agent serves through its own Caddy process, which is not part
@@ -91,7 +93,7 @@ the new domain with that server picked.
 The installer starts the service and enables it on boot. Follow logs with
 `journalctl -u nurproxy-agent -f` (or `-u nurproxy` on the orchestrator host).
 Remove a component with `sudo nurproxy-agent uninstall` (add `--purge` to also
-delete its data).
+delete its data; the data of [named instances](agent-instances) stays).
 
 To install the **orchestrator** the same way, on the dashboard host:
 

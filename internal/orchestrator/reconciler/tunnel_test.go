@@ -481,20 +481,28 @@ func TestApplyAgentClientIP(t *testing.T) {
 		agent *models.Agent
 		route proxymodel.Route
 		want  proxymodel.ClientIPSource // "" = no ClientIP
+		// target is the agent's tunnel, record what the domain points at.
+		target, record string
 	}{
-		{"tunnel edge, unset proxy setting", &models.Agent{DNSMode: models.DNSModeTunnel, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net"}, proxymodel.ClientIPSourceTunnel},
-		{"tunnel edge, proxied domain", &models.Agent{DNSMode: models.DNSModeTunnel, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net", ClientIP: cloudflare}, proxymodel.ClientIPSourceTunnel},
-		{"tunnel edge without capability", &models.Agent{DNSMode: models.DNSModeTunnel}, proxymodel.Route{Host: "a.example.net"}, ""},
-		{"tunnel edge, raw route", &models.Agent{DNSMode: models.DNSModeTunnel, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net", Raw: proxymodel.RawConfig{Backend: "caddy", Content: "{}"}}, proxymodel.ClientIPSourceTunnel},
-		{"tunnel edge, raw nginx route", &models.Agent{DNSMode: models.DNSModeTunnel, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net", Raw: proxymodel.RawConfig{Backend: "nginx", Content: "server {}"}}, ""},
-		{"anchored, proxied", &models.Agent{DNSMode: models.DNSModeStatic, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net", ClientIP: cloudflare}, proxymodel.ClientIPSourceCloudflare},
-		{"anchored, not proxied", &models.Agent{DNSMode: models.DNSModeStatic, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net"}, ""},
-		{"anchored without capability", &models.Agent{DNSMode: models.DNSModeStatic}, proxymodel.Route{Host: "a.example.net", ClientIP: cloudflare}, ""},
+		{"left tunnel mode, record on the tunnel", &models.Agent{DNSMode: models.DNSModeStatic, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net"}, proxymodel.ClientIPSourceTunnel, "t.example.org", "t.example.org"},
+		{"left tunnel mode, record on the tunnel, proxied", &models.Agent{DNSMode: models.DNSModeDDNS, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net", ClientIP: cloudflare}, proxymodel.ClientIPSourceTunnel, "t.example.org", "T.example.org."},
+		{"left tunnel mode, record moved back, proxied", &models.Agent{DNSMode: models.DNSModeStatic, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net", ClientIP: cloudflare}, proxymodel.ClientIPSourceCloudflare, "t.example.org", "edge.example.net"},
+		{"left tunnel mode, record unknown, proxied", &models.Agent{DNSMode: models.DNSModeStatic, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net", ClientIP: cloudflare}, proxymodel.ClientIPSourceTunnel, "t.example.org", ""},
+		{"left tunnel mode without capability", &models.Agent{DNSMode: models.DNSModeStatic}, proxymodel.Route{Host: "a.example.net"}, "", "t.example.org", "t.example.org"},
+		{"tunnel edge, unset proxy setting", &models.Agent{DNSMode: models.DNSModeTunnel, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net"}, proxymodel.ClientIPSourceTunnel, "", ""},
+		{"tunnel edge, proxied domain", &models.Agent{DNSMode: models.DNSModeTunnel, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net", ClientIP: cloudflare}, proxymodel.ClientIPSourceTunnel, "", ""},
+		{"tunnel edge without capability", &models.Agent{DNSMode: models.DNSModeTunnel}, proxymodel.Route{Host: "a.example.net"}, "", "", ""},
+		{"tunnel edge, raw route", &models.Agent{DNSMode: models.DNSModeTunnel, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net", Raw: proxymodel.RawConfig{Backend: "caddy", Content: "{}"}}, proxymodel.ClientIPSourceTunnel, "", ""},
+		{"tunnel edge, raw nginx route", &models.Agent{DNSMode: models.DNSModeTunnel, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net", Raw: proxymodel.RawConfig{Backend: "nginx", Content: "server {}"}}, "", "", ""},
+		{"left tunnel mode, raw route, record on the tunnel", &models.Agent{DNSMode: models.DNSModeStatic, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net", Raw: proxymodel.RawConfig{Backend: "caddy", Content: "{}"}}, proxymodel.ClientIPSourceTunnel, "t.example.org", "t.example.org"},
+		{"anchored, proxied", &models.Agent{DNSMode: models.DNSModeStatic, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net", ClientIP: cloudflare}, proxymodel.ClientIPSourceCloudflare, "", ""},
+		{"anchored, not proxied", &models.Agent{DNSMode: models.DNSModeStatic, ProxyCapabilities: capable}, proxymodel.Route{Host: "a.example.net"}, "", "", ""},
+		{"anchored without capability", &models.Agent{DNSMode: models.DNSModeStatic}, proxymodel.Route{Host: "a.example.net", ClientIP: cloudflare}, "", "", ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			route := tc.route
-			ApplyAgentClientIP(tc.agent, &route)
+			ApplyAgentClientIP(tc.agent, tc.target, &models.Domain{DNSRecordContent: tc.record}, &route)
 			var got proxymodel.ClientIPSource
 			if route.ClientIP != nil {
 				got = route.ClientIP.Source

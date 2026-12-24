@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/NurRobin/NurProxy/internal/provider"
 )
 
 // maxPages bounds a paginated listing (500 items each).
@@ -42,6 +44,17 @@ func (e *APIError) Error() string {
 	default:
 		return fmt.Sprintf("desec: request refused (%d)%s", e.Status, e.detailSuffix())
 	}
+}
+
+// RetryIn implements provider.RateLimitError.
+func (e *APIError) RetryIn() (time.Duration, bool) {
+	return e.RetryAfter, e.Status == http.StatusTooManyRequests
+}
+
+// Unavailable tells a server error or a reached limit from a refused request
+// (provider.IsUnavailable).
+func (e *APIError) Unavailable() bool {
+	return e.Status == http.StatusTooManyRequests || e.Status >= 500
 }
 
 func (e *APIError) detailSuffix() string {
@@ -75,7 +88,7 @@ type response struct {
 }
 
 // do sends req with the token, waits and retries when deSEC throttles (429)
-// or, for reads, fails with a 5xx, and returns the response of a 2xx. Every
+// or, for reads, fails with a 5xx (once with provider.SingleAttempt), and returns the response of a 2xx. Every
 // other status becomes an *APIError.
 func (p *Provider) do(ctx context.Context, token string, req request) (*response, error) {
 	var payload []byte
@@ -111,7 +124,7 @@ func (p *Provider) do(ctx context.Context, token string, req request) (*response
 		case resp.status == http.StatusTooManyRequests:
 			apiErr.RetryAfter = retryAfter(resp.header, apiErr.Detail)
 			wait = apiErr.RetryAfter
-		case resp.status >= 500 && req.method == http.MethodGet:
+		case resp.status >= 500 && req.method == http.MethodGet && !provider.SingleAttempt(ctx):
 			wait = time.Duration(attempt) * time.Second
 		default:
 			return nil, apiErr
@@ -142,12 +155,12 @@ func (p *Provider) send(ctx context.Context, token, method, target string, paylo
 	resp, err := p.httpClient().Do(httpReq)
 	if err != nil {
 		// *url.Error names the URL, never the header, so the token stays out.
-		return nil, fmt.Errorf("desec: %s %s: %w", method, httpReq.URL.Path, unwrapURLError(err))
+		return nil, fmt.Errorf("desec: %s %s: %w", method, httpReq.URL.Path, &provider.UnavailableError{Err: unwrapURLError(err)})
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return nil, fmt.Errorf("desec: reading response: %w", err)
+		return nil, fmt.Errorf("desec: reading response: %w", &provider.UnavailableError{Err: err})
 	}
 	return &response{status: resp.StatusCode, body: data, header: resp.Header}, nil
 }
@@ -258,7 +271,7 @@ func (p *Provider) getJSON(ctx context.Context, token, path string, query url.Va
 		return err
 	}
 	if err := json.Unmarshal(resp.body, out); err != nil {
-		return fmt.Errorf("desec: decoding response: %w", err)
+		return fmt.Errorf("desec: decoding response: %w", &provider.UnavailableError{Err: err})
 	}
 	return nil
 }
@@ -288,7 +301,7 @@ func (p *Provider) getAll(ctx context.Context, token, path string, query url.Val
 		}
 		var items []json.RawMessage
 		if err := json.Unmarshal(resp.body, &items); err != nil {
-			return nil, fmt.Errorf("desec: decoding list: %w", err)
+			return nil, fmt.Errorf("desec: decoding list: %w", &provider.UnavailableError{Err: err})
 		}
 		all = append(all, items...)
 		next, err := p.sameOriginLink(resp.header, "next")

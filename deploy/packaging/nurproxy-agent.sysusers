@@ -4,3 +4,6 @@
 # missing, so systemd-sysusers creates it on install and on every boot, also
 # where no install script runs (AUR, an archive install).
 g nurproxy-locks - -
+
+# The default agent's user and group. deb and rpm create them in postinstall.
+u nurproxy - "NurProxy agent" /var/lib/nurproxy-agent/state

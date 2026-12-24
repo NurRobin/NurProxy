@@ -16,6 +16,7 @@ import {
   hardPlanAvailability,
   newestHardPlan,
   parseHelperHello,
+  applyCommands,
   helperBootstrapCommand,
   agentLogPaths,
   agentErrorInfo,
@@ -386,4 +387,13 @@ test('helperMissingNoteKey calls the helper optional only where it is', () => {
   assert.equal(helperMissingNoteKey({ instance: 'work' }), 'recovery.helperNeededInstance');
   assert.equal(helperMissingNoteKey({ instance: 'work', cert_dir: '/var/lib/nurproxy-agent/instances/work/state/certs' }), 'recovery.helperNeededInstance');
   assert.equal(helperMissingNoteKey({ instance: 'work', cert_dir: '/srv/nurproxy-work/certs' }), 'recovery.helperOptional');
+});
+
+test('apply commands reach the data directory of a package, a container and a named instance', () => {
+  assert.deepEqual(applyCommands('ABCD-EFGH', 'np'), {
+    binary: 'sudo nurproxy-agent apply ABCD-EFGH',
+    docker: 'docker exec np nurproxy-agent apply ABCD-EFGH --data-dir /data',
+  });
+  assert.equal(applyCommands('ABCD-EFGH', 'np', 'work').binary, 'sudo nurproxy-agent apply ABCD-EFGH --instance work');
+  assert.equal(applyCommands('ABCD-EFGH', 'np', 'default').binary, 'sudo nurproxy-agent apply ABCD-EFGH');
 });

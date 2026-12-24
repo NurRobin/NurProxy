@@ -1231,3 +1231,35 @@ func TestSetupTargetDefaultUnchanged(t *testing.T) {
 		t.Error("--instance default accepted --api-port")
 	}
 }
+
+// Running setup again has to repair what an earlier release left behind,
+// without touching anything else in the unit.
+func TestRepairUnit(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "nurproxy-agent")
+	paths := instance.Paths{Root: root, DataDir: root + "/state", HelperStagingDir: root + "/helper-staging"}
+	if err := os.Mkdir(root, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	unit := filepath.Join(t.TempDir(), "unit")
+	before := "[Service]\nUser=someone\nExecStart=/opt/nurproxy-agent --data-dir " + paths.DataDir +
+		"\nReadWritePaths=" + paths.DataDir + "\nReadWritePaths=" + paths.HelperStagingDir + "\nNice=5\n"
+	if err := os.WriteFile(unit, []byte(before), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Replace(before, "="+paths.HelperStagingDir, "=-"+paths.HelperStagingDir, 1)
+	for _, wantOut := range []bool{true, false} {
+		var out strings.Builder
+		if err := repairUnit(unit, paths, &out); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(unit); string(got) != want {
+			t.Errorf("unit:\n%s\nwant\n%s", got, want)
+		}
+		if fi, err := os.Stat(root); err != nil || fi.Mode().Perm() != 0o755 {
+			t.Errorf("%s: %v %v, want 0755", root, fi, err)
+		}
+		if (out.Len() > 0) != wantOut {
+			t.Errorf("output %q, want some: %v", out.String(), wantOut)
+		}
+	}
+}

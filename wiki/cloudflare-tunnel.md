@@ -126,3 +126,10 @@ Set the anchor mode to **Static** or **DDNS**. NurProxy writes the anchor
 records again, points the domains back at the anchor and then deletes the
 tunnel at Cloudflare, so its connector token stops working. From then on the
 agent needs open ports 80 and 443 again.
+
+As long as a domain's record still points at the tunnel, for example because the
+DNS token was rejected, the tunnel and its connector stay, so the domain keeps
+working. The reason is in the activity log (`tunnel_error`), and NurProxy tries
+again on every sync. IP allow and block lists and rate limits keep seeing the
+visitors' real addresses during that time, whether they come through the tunnel
+or directly.

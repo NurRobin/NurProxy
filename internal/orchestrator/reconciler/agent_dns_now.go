@@ -65,8 +65,13 @@ func (r *Reconciler) agentDNSLock(agentID string) *sync.Mutex {
 // of its addresses (REQ-778). Best-effort: the cycle runs the same passes as
 // a backstop.
 func (r *Reconciler) ReconcileAgentDNSNow(agentID string) {
+	r.idle.forget(agentCheckKey(agentID))
 	ctx, cancel := context.WithTimeout(context.Background(), agentDNSTimeout)
-	defer cancel()
 	r.reconcileAgentDNSByID(ctx, agentID)
+	cancel()
+	// Their own time: the anchor's provider may have used up all of it, and
+	// the apex domains can be at another one.
+	ctx, cancel = context.WithTimeout(context.Background(), agentDNSTimeout)
+	defer cancel()
 	r.reconcileAgentApexDomains(ctx, agentID)
 }
