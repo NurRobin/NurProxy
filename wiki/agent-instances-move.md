@@ -12,7 +12,7 @@ migration script.
 - **Traffic.** nginx keeps serving the existing vhosts while no agent runs. Only
   changes from the dashboard wait.
 - **Failover.** If the agent's domains use [failover](failover), they move to
-  their backup about two minutes after the agent stops (step 2 or 4) and come
+  their backup about two minutes after the agent stops (step 4) and come
   back when it runs again (step 9). If that will take longer, raise **Agent
   offline after** under **Settings → Sync** first (see [Failover
   settings](failover#settings)).
@@ -60,29 +60,45 @@ uses `work`.
 Check the [requirements](agent-instances#requirements). If they tell you to stop
 because the default agent came from `install.sh`, stop here too.
 
-If the package already ships the template unit, go on with step 3. Otherwise
-upgrade it. The right way depends on where the old data dir is:
+If the package does not ship the template unit yet, upgrade it now. The old agent
+can keep running. The upgrade does not move its data dir, wherever it is. If the
+data dir is directly in `/var/lib/nurproxy-agent`, for example
+`/var/lib/nurproxy-agent/work`, the upgrade names it:
 
-- **Below `/var/lib/nurproxy-agent/instances/`, or outside
-  `/var/lib/nurproxy-agent`:** upgrade now. The upgrade does not move it.
-- **Directly in `/var/lib/nurproxy-agent`**, for example
-  `/var/lib/nurproxy-agent/work`: a `.deb` or `.rpm` upgrade moves it into the
-  default agent's `state/`. The old vhosts still name certificates at the
-  old path, so `nginx -t` would fail for every agent on the host. Do this
-  instead:
+```
+NurProxy leaves /var/lib/nurproxy-agent/work alone: it looks like another agent's data directory.
+```
 
-  1. Do [step 4](#4-stop-the-old-agent-and-back-it-up) now.
-  2. Upgrade the package.
-  3. Right after the upgrade, put the directory back and test:
+That is expected. Leave the directory there until step 11.
+
+### If an older package moved the data dir
+
+The `.deb` and `.rpm` packages up to 0.7.0-rc.2 moved such a directory into the
+default agent's `state/` and gave it to the user `nurproxy`. Upgrading to a newer
+package does not bring it back. Check:
 
 ```bash
-sudo rm -rf /var/lib/nurproxy-agent/state/work
-sudo cp -a /root/nurproxy-work-old/data /var/lib/nurproxy-agent/work
+sudo ls -ld /var/lib/nurproxy-agent/state/work /var/lib/nurproxy-agent/work
+```
+
+- **Only `/var/lib/nurproxy-agent/work` exists, or neither:** go on with step 3.
+- **Only `state/work` exists:** put it back, because the old vhosts name
+  certificates at the old path. Use the old agent's user and group from step 1:
+
+```bash
+sudo systemctl stop nurproxy-agent-work.service
+sudo mv -T /var/lib/nurproxy-agent/state/work /var/lib/nurproxy-agent/work
+sudo chown -R nurproxy-work:nurproxy-work /var/lib/nurproxy-agent/work
+sudo systemctl start nurproxy-agent-work.service
 sudo nginx -t
 ```
 
-Leave it there until step 11, and do not upgrade the package again before then.
-Every upgrade moves it again.
+- **Both exist:** the old agent has started again with an empty data dir and
+  registered as a new agent. If you approved that one, keep
+  `/var/lib/nurproxy-agent/work` and go on with step 3. If not, stop the agent,
+  move the new directory away with
+  `sudo mv -T /var/lib/nurproxy-agent/work /root/nurproxy-work-unused`, run the
+  commands above and reject the new pending agent in the dashboard.
 
 ## 3. Create the user
 
@@ -109,7 +125,7 @@ sudo useradd --system --gid nurproxy-work --groups nurproxy-locks \
 
 ## 4. Stop the old agent and back it up
 
-Skip this if you did it in step 2. The failover clock starts now.
+The failover clock starts now.
 
 ```bash
 sudo systemctl disable --now nurproxy-agent-work.service
