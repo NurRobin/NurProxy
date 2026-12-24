@@ -264,6 +264,18 @@ func (d *DB) GetAgentTunnel(agentID string) (*models.AgentTunnel, error) {
 	return t, nil
 }
 
+// AgentTunnelTarget returns the DNS name domains of agentID's tunnel point at,
+// "" when the agent has no tunnel. An agent that left tunnel mode keeps its
+// tunnel until no domain record points at it any more.
+func (d *DB) AgentTunnelTarget(agentID string) (string, error) {
+	var target string
+	err := d.read.QueryRow(`SELECT target FROM agent_tunnels WHERE agent_id = ?`, agentID).Scan(&target)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("querying agent tunnel target: %w", err)
+	}
+	return target, nil
+}
+
 // ListAgentTunnels returns every agent tunnel with tokens decrypted.
 func (d *DB) ListAgentTunnels() ([]models.AgentTunnel, error) {
 	rows, err := d.read.Query(`SELECT ` + agentTunnelColumns + ` FROM agent_tunnels ORDER BY agent_id`)

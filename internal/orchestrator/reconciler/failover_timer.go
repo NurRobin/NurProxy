@@ -71,6 +71,7 @@ func (r *Reconciler) runFailoverTimer(ctx context.Context) {
 // provider that does not answer delays no other provider's failover.
 func (r *Reconciler) failoverTimerStep(ft *failoverTimer) time.Duration {
 	now := r.clock().UTC()
+	r.alive.storeFailures(r.db.HeartbeatFailures())
 	r.alive.tick(now)
 	deadlines, err := r.failoverDeadlines()
 	if err != nil {

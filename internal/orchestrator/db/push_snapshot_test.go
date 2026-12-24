@@ -34,9 +34,9 @@ func TestLoadAgentPushSnapshot(t *testing.T) {
 		domains int
 		queries int64
 	}{
-		{"few domains", 3, 8},
-		{"one IN list", inChunkSize - 1, 8},
-		{"two IN lists", inChunkSize + 20, 11},
+		{"few domains", 3, 9},
+		{"one IN list", inChunkSize - 1, 9},
+		{"two IN lists", inChunkSize + 20, 12},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

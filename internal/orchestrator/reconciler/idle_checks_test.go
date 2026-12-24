@@ -228,3 +228,114 @@ func TestUnlimitedProviderIsReadEveryCycle(t *testing.T) {
 		}
 	}
 }
+
+// rejectingDesec is deSEC with a token policy that forbids new CNAMEs while
+// reject is set.
+type rejectingDesec struct {
+	*desec.Provider
+	reject  *bool
+	creates *int
+}
+
+func (p rejectingDesec) CreateRecord(ctx context.Context, cfg json.RawMessage, rec provider.Record) (string, error) {
+	if *p.reject && rec.Type == "CNAME" {
+		*p.creates++
+		return "", fmt.Errorf("HTTP 403 (attempt %d)", *p.creates)
+	}
+	return p.Provider.CreateRecord(ctx, cfg, rec)
+}
+
+// Domains whose record is rejected again and again use up no more of the daily
+// limit than healthy ones, and still get their record at once when the wanted
+// state changes or the operator retries.
+func TestRepeatedFailuresStayWithinDailyLimit(t *testing.T) {
+	f := newDesecFixture(t, 2)
+	reject, creates := true, 0
+	provider.Register(rejectingDesec{&desec.Provider{}, &reject, &creates})
+	f.cycles(t, 4)
+	if creates < 6 {
+		t.Fatalf("%d creates in the first 4 minutes, want the first failures repeated at once", creates)
+	}
+	creates = 0
+	// Four hours: 2000 a day are 333.
+	if n := f.cycles(t, 240) + creates; n > 200 || creates == 0 {
+		t.Fatalf("%d requests in 4 hours, %d of them rejected creates, want at most 200 and some", n, creates)
+	}
+
+	creates = 0
+	updateAgent(t, f.d, f.agent.ID, func(a *models.Agent) { a.FQDN = "edge2." + desecZone })
+	f.cycles(t, 1)
+	if creates != 2 {
+		t.Fatalf("%d creates after a new target, want 2 at once", creates)
+	}
+	f.cycles(t, 60)
+	reject = false
+	f.r.ReconcileDomainDNSNow(f.doms[0].ID)
+	if got := f.records(t, "d0", "CNAME"); !slices.Equal(got, []string{"edge2." + desecZone + "."}) {
+		t.Fatalf("d0 after the operator's retry = %v", got)
+	}
+	f.cycles(t, 15)
+	if got := f.records(t, "d1", "CNAME"); !slices.Equal(got, []string{"edge2." + desecZone + "."}) {
+		t.Fatalf("d1 within the check interval = %v", got)
+	}
+}
+
+// A change that failed may have been made all the same. Going back to the state
+// settled before it is a change too and must reach the provider at once.
+func TestIdleChecks_backToSettledStateAfterFailure(t *testing.T) {
+	var c idleChecks
+	loads := []readLoad{{account: "acc", perDay: 1000, reads: 1}}
+	now := time.Now()
+	due := func(state string) bool {
+		now = now.Add(time.Second)
+		ok := c.due("agent:a", state, "", loads, now)
+		if ok {
+			c.request(countRequests(context.Background(), "agent:a"), "acc")
+		}
+		return ok
+	}
+	if !due("A") {
+		t.Fatal("first pass not due")
+	}
+	c.settled("agent:a", now)
+	if due("A") {
+		t.Fatal("settled and unchanged, yet due")
+	}
+	if !due("B") { // fails: never settled
+		t.Fatal("changed state not due")
+	}
+	if !due("A") {
+		t.Fatal("back at A after a failed change to B: not due")
+	}
+}
+
+// The wait after repeated failures grows up to the check interval; a pass that
+// a paused account stopped neither counts nor waits.
+func TestIdleChecks_backsOffRepeatedFailures(t *testing.T) {
+	var c idleChecks
+	loads := []readLoad{{account: "acc", perDay: 144, reads: 1}} // interval 10 min
+	now := time.Now()
+	var ran []int
+	pass := func(minute int, dnsError string, asks bool) {
+		if !c.due("domain:1", "want", dnsError, loads, now.Add(time.Duration(minute)*time.Minute)) {
+			return
+		}
+		ran = append(ran, minute)
+		if asks {
+			c.request(countRequests(context.Background(), "domain:1"), "acc")
+		}
+	}
+	for m := range 40 {
+		pass(m, fmt.Sprintf("failed at %d", m), true) // the text always differs
+	}
+	if want := []int{0, 1, 2, 4, 8, 16, 26, 36}; !slices.Equal(ran, want) {
+		t.Fatalf("passes at minutes %v, want %v", ran, want)
+	}
+	ran = nil
+	for m := 46; m < 50; m++ {
+		pass(m, "paused", false)
+	}
+	if want := []int{46, 47, 48, 49}; !slices.Equal(ran, want) {
+		t.Fatalf("passes while paused at minutes %v, want %v", ran, want)
+	}
+}

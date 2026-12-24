@@ -162,7 +162,7 @@ func buildDesired(agent *models.Agent, snap *db.AgentPushSnapshot, now time.Time
 			}
 		}
 
-		ApplyAgentClientIP(agent, &intent)
+		ApplyAgentClientIP(agent, snap.TunnelTarget, dom, &intent)
 
 		if !intent.IsRaw() && ServesErrorPages(agent) {
 			if page := pages.pick(dom, fqdn); page != nil {

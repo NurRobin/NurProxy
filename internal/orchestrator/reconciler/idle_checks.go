@@ -20,6 +20,9 @@ import (
 // the account, so together they stay within its limit. Any change of the
 // wanted state is a different state and is acted on at once.
 //
+// A pass that keeps failing with the same wanted state, such as a create the
+// provider rejects, is repeated after a growing wait, up to the check interval.
+//
 // It lives in memory: after a restart every record is read once.
 type idleChecks struct {
 	mu      sync.Mutex
@@ -29,8 +32,8 @@ type idleChecks struct {
 // idleCheck is one domain's or agent's DNS pass.
 type idleCheck struct {
 	loads []readLoad
-	// counted are the reads the last pass made, per account: one that found a
-	// conflict reads more than loads says.
+	// counted are the requests the last pass made, per account: one that found
+	// a conflict or tried to write makes more than loads says.
 	counted map[string]int
 	// state is what the last settled pass worked with ("" for none) and at when
 	// it ran; next is the state of the pass running now.
@@ -38,6 +41,29 @@ type idleCheck struct {
 	at          time.Time
 	// conflicts counts the conflicts the running pass reported.
 	conflicts int
+	// tried is what the last pass wanted and triedAt when it started; open
+	// says that it has not settled. failures counts the passes in a row that
+	// asked a provider for the same thing and did not settle.
+	tried    string
+	triedAt  time.Time
+	open     bool
+	failures int
+}
+
+const (
+	// idleFreeRetries is how many failed passes in a row are repeated on the
+	// next cycle before the wait between them grows.
+	idleFreeRetries = 2
+	// idleRetryBase is the unit of that wait, which doubles with each failure.
+	idleRetryBase = time.Minute
+)
+
+// retryWait is how long to wait after the last of failures failed passes.
+func retryWait(failures int, longest time.Duration) time.Duration {
+	if failures <= idleFreeRetries {
+		return 0
+	}
+	return min(idleRetryBase<<min(failures-idleFreeRetries, 20), longest)
 }
 
 // readLoad is what one pass normally reads from one DNS account.
@@ -53,8 +79,10 @@ func newReadLoad(p provider.Provider, cfg json.RawMessage, reads int) readLoad {
 }
 
 // due reports whether the pass key should go to the provider now. Without a
-// limited account among loads it always should.
-func (c *idleChecks) due(key, state string, loads []readLoad, now time.Time) bool {
+// limited account among loads it always should. wanted is everything the pass
+// works with, except dnsError, the error an earlier pass stored: a new error
+// text is no reason to try the same thing again sooner.
+func (c *idleChecks) due(key, wanted, dnsError string, loads []readLoad, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	limited := false
@@ -74,12 +102,26 @@ func (c *idleChecks) due(key, state string, loads []readLoad, now time.Time) boo
 		c.entries[key] = e
 	}
 	for _, l := range loads {
-		state += "|" + l.account
+		wanted += "|" + l.account
 	}
+	state := wanted + "|" + dnsError
 	e.loads, e.next = loads, state
 	if e.state == state && !now.Before(e.at) && now.Sub(e.at) < c.interval(loads) {
 		return false
 	}
+	unasked := e.open && len(e.counted) == 0 // the account was paused
+	if e.tried != wanted {
+		e.failures = 0
+	} else if e.open && !unasked {
+		e.failures++
+	}
+	e.open = false
+	if e.failures > 0 && !unasked && !now.Before(e.triedAt) && now.Sub(e.triedAt) < retryWait(e.failures, c.interval(loads)) {
+		return false
+	}
+	// Until this pass settles nothing is known to be in place: it may write
+	// half of what it wants, and the state before it must not count then.
+	e.state, e.tried, e.triedAt, e.open = "", wanted, now, true
 	e.counted, e.conflicts = map[string]int{}, 0
 	return true
 }
@@ -87,13 +129,13 @@ func (c *idleChecks) due(key, state string, loads []readLoad, now time.Time) boo
 // idleCheckKey is the context key of the pass a provider call belongs to.
 type idleCheckKey struct{}
 
-// countReads returns a context whose reads count for the pass key.
-func countReads(ctx context.Context, key string) context.Context {
+// countRequests returns a context whose requests count for the pass key.
+func countRequests(ctx context.Context, key string) context.Context {
 	return context.WithValue(ctx, idleCheckKey{}, key)
 }
 
-// read counts one read at account for the pass ctx belongs to.
-func (c *idleChecks) read(ctx context.Context, account string) {
+// request counts one request at account for the pass ctx belongs to.
+func (c *idleChecks) request(ctx context.Context, account string) {
 	key, ok := ctx.Value(idleCheckKey{}).(string)
 	if !ok {
 		return
@@ -135,7 +177,7 @@ func (c *idleChecks) settled(key string, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e := c.entries[key]; e != nil {
-		e.state, e.at = e.next, now
+		e.settle(now)
 	}
 }
 
@@ -154,8 +196,12 @@ func (c *idleChecks) settledByConflicts(key string, failures int, now time.Time)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e := c.entries[key]; e != nil && e.conflicts >= failures {
-		e.state, e.at = e.next, now
+		e.settle(now)
 	}
+}
+
+func (e *idleCheck) settle(now time.Time) {
+	e.state, e.at, e.open, e.failures = e.next, now, false, 0
 }
 
 // forget makes the next pass of key go to the provider.
@@ -163,7 +209,7 @@ func (c *idleChecks) forget(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e := c.entries[key]; e != nil {
-		e.state = ""
+		e.state, e.tried, e.open, e.failures = "", "", false, 0
 	}
 }
 
@@ -198,18 +244,19 @@ func anchorState(a *models.Agent) string {
 	return fmt.Sprintf("%#v", []any{a.ID, a.FQDN, a.DNSMode, a.AnchorFamilies, a.PublicIP, a.PublicIP6, anchorOf(a, "A"), anchorOf(a, "AAAA")})
 }
 
-// cnameState is everything a domain's CNAME depends on, wanted and stored.
+// cnameState is everything a domain's CNAME depends on, wanted and stored,
+// except its DNS error.
 func cnameState(dom *models.Domain, fqdn, target string, ttl int) string {
 	proxied := "unset"
 	if dom.Proxied != nil {
 		proxied = fmt.Sprint(*dom.Proxied)
 	}
-	return fmt.Sprintf("%#v", []any{fqdn, target, ttl, proxied, dom.DNSRecordID, dom.DNSRecordContent, dom.DNSManaged, dom.DNSError})
+	return fmt.Sprintf("%#v", []any{fqdn, target, ttl, proxied, dom.DNSRecordID, dom.DNSRecordContent, dom.DNSManaged})
 }
 
 // apexState is cnameState for an apex domain's address records.
-func apexState(dom *models.Domain, fqdn string, a *models.Agent, ttl int, stored []models.DomainApexRecord) string {
-	return fmt.Sprintf("%#v", []any{fqdn, ttl, dom.DNSError, anchorState(a), stored})
+func apexState(fqdn string, a *models.Agent, ttl int, stored []models.DomainApexRecord) string {
+	return fmt.Sprintf("%#v", []any{fqdn, ttl, anchorState(a), stored})
 }
 
 // anchorReadLoad is what staticApexAddress reads at the agent's name: one

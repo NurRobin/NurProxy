@@ -38,6 +38,9 @@ type providerPauses struct {
 type providerPause struct {
 	until time.Time
 	err   *providerPausedError
+	// timeout: the account did not answer in time, as opposed to a reached
+	// request limit.
+	timeout bool
 }
 
 // providerPausedError is returned instead of asking a paused account.
@@ -49,7 +52,9 @@ type providerPausedError struct {
 func (e *providerPausedError) Error() string { return e.msg }
 func (e *providerPausedError) Unwrap() error { return e.cause }
 
-func (p *providerPauses) check(key string, now time.Time) error {
+// check returns why key is paused at now, nil when it is not. A followUp call
+// is only held back by a request limit.
+func (p *providerPauses) check(key string, now time.Time, followUp bool) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	ps, ok := p.paused[key]
@@ -60,18 +65,39 @@ func (p *providerPauses) check(key string, now time.Time) error {
 		delete(p.paused, key)
 		return nil
 	}
+	if followUp && ps.timeout {
+		return nil
+	}
 	return ps.err
 }
 
-func (p *providerPauses) pause(key string, until time.Time, err *providerPausedError) {
+func (p *providerPauses) pause(key string, until time.Time, timeout bool, err *providerPausedError) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.paused == nil {
 		p.paused = map[string]providerPause{}
 	}
 	if !until.Before(p.paused[key].until) {
-		p.paused[key] = providerPause{until: until, err: err}
+		p.paused[key] = providerPause{until: until, err: err, timeout: timeout}
 	}
+}
+
+// followUpKey is the context key that marks a followUp call.
+type followUpKey struct{}
+
+// followUpTimeout bounds a follow-up read whose operation used up its time.
+const followUpTimeout = 10 * time.Second
+
+// followUp returns the context for a read that finds out what became of a
+// change just sent to the provider. Without its answer NurProxy no longer knows
+// its own record, so the read is made although the account is paused after a
+// timeout, and gets time of its own when the change used up ctx's.
+func followUp(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx = context.WithValue(ctx, followUpKey{}, true)
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return context.WithTimeout(context.WithoutCancel(ctx), followUpTimeout)
+	}
+	return context.WithCancel(ctx)
 }
 
 // providerAccount identifies the account or server a provider config talks to:
@@ -91,7 +117,7 @@ func providerAccount(providerType string, config json.RawMessage) string {
 }
 
 // guardedProvider is a DNS provider whose record calls fail at once while its
-// account is paused (providerPauses).
+// account is paused (providerPauses), except follow-up reads (followUp).
 type guardedProvider struct {
 	provider.Provider
 	r *Reconciler
@@ -119,19 +145,18 @@ func (g guardedProvider) call(ctx context.Context, cfg json.RawMessage, write bo
 	account := providerAccount(g.Info().ID, cfg)
 	zoneWrites := ""
 	now := g.r.clock()
-	if err := g.r.pauses.check(account, now); err != nil {
+	follow := ctx.Value(followUpKey{}) != nil
+	if err := g.r.pauses.check(account, now, follow); err != nil {
 		return err
 	}
 	if write {
 		sum := sha256.Sum256(cfg)
 		zoneWrites = account + "|" + hex.EncodeToString(sum[:])
-		if err := g.r.pauses.check(zoneWrites, now); err != nil {
+		if err := g.r.pauses.check(zoneWrites, now, follow); err != nil {
 			return err
 		}
 	}
-	if !write {
-		g.r.idle.read(ctx, account)
-	}
+	g.r.idle.request(ctx, account)
 	started := time.Now()
 	err := fn()
 	if err == nil {
@@ -144,14 +169,14 @@ func (g guardedProvider) call(ctx context.Context, cfg json.RawMessage, write bo
 		if write {
 			key = zoneWrites
 		}
-		g.r.pauses.pause(key, until, &providerPausedError{
+		g.r.pauses.pause(key, until, false, &providerPausedError{
 			msg:   fmt.Sprintf("request limit of the DNS provider %s reached, not asking it again before %s", g.Info().Name, until.UTC().Format("2006-01-02 15:04:05 UTC")),
 			cause: err,
 		})
 		return err
 	}
 	if isTimeout(err) && (ctx.Err() == nil || time.Since(started) >= providerSlowCall) {
-		g.r.pauses.pause(account, now.Add(g.r.providerPause()), &providerPausedError{
+		g.r.pauses.pause(account, now.Add(g.r.providerPause()), true, &providerPausedError{
 			msg:   fmt.Sprintf("the DNS provider %s did not answer in time, asking it again shortly: %v", g.Info().Name, err),
 			cause: err,
 		})

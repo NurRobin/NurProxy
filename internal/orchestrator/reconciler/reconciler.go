@@ -87,7 +87,8 @@ type Reconciler struct {
 	pauses providerPauses
 	// idle spreads drift checks on accounts with a small request limit.
 	idle idleChecks
-	// alive follows the failover timer's ticks (failoverPolicy).
+	// alive knows since when heartbeats have been stored without a break
+	// (failoverPolicy).
 	alive liveness
 	// dnsReadFailures counts consecutive transient failures to read a
 	// domain's DNS record (domain id -> int), so one provider hiccup does not
@@ -1204,10 +1205,10 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 	}
 
 	check := domainCheckKey(dom.ID)
-	if !r.idle.due(check, cnameState(dom, fqdn, expectedTarget, ttl), []readLoad{newReadLoad(dnsProvider, provConfig, 1)}, r.clock()) {
+	if !r.idle.due(check, cnameState(dom, fqdn, expectedTarget, ttl), dom.DNSError, []readLoad{newReadLoad(dnsProvider, provConfig, 1)}, r.clock()) {
 		return
 	}
-	ctx = countReads(ctx, check)
+	ctx = countRequests(ctx, check)
 
 	if dom.DNSRecordID == "" {
 		// No record ID on file — resolve by name (adopt an identical existing
@@ -1696,12 +1697,12 @@ func (r *Reconciler) reconcileOneAgentDNS(ctx context.Context, a *models.Agent) 
 			reads++
 		}
 	}
-	state := anchorState(a) + fmt.Sprintf("%q", []string{zone.ID, a.DNSError})
+	state := anchorState(a) + fmt.Sprintf("%q", zone.ID)
 	check := agentCheckKey(a.ID)
-	if !r.idle.due(check, state, []readLoad{newReadLoad(dnsProvider, provConfig, reads)}, r.clock()) {
+	if !r.idle.due(check, state, a.DNSError, []readLoad{newReadLoad(dnsProvider, provConfig, reads)}, r.clock()) {
 		return
 	}
-	ctx = countReads(ctx, check)
+	ctx = countRequests(ctx, check)
 
 	// FQDN is inside a managed zone — clear any prior "outside zone" error, or a
 	// conflict the pass reports again when it is still there.

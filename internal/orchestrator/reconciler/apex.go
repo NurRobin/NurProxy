@@ -262,10 +262,10 @@ func (r *Reconciler) reconcileApexAddresses(ctx context.Context, dom *models.Dom
 	if l, ok := r.anchorReadLoad(agent); ok {
 		loads = append(loads, l)
 	}
-	if !r.idle.due(check, apexState(dom, fqdn, agent, ttl, stored), loads, r.clock()) {
+	if !r.idle.due(check, apexState(fqdn, agent, ttl, stored), dom.DNSError, loads, r.clock()) {
 		return
 	}
-	ctx = countReads(ctx, check)
+	ctx = countRequests(ctx, check)
 	want, unknown := r.apexAddresses(ctx, agent, stored)
 	if len(want) == 0 && unknown != nil {
 		r.apexReadFailed(dom, fmt.Sprintf("DNS records for %s not checked, retrying next cycle: %v", fqdn, unknown.err))

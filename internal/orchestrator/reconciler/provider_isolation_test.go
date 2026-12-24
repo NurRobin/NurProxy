@@ -2,8 +2,10 @@ package reconciler
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -50,19 +52,26 @@ func (p *deadDNS) ListRecords(context.Context, json.RawMessage, string, string) 
 // addDeadProvider registers a deadDNS and adds n domains to a zone on it.
 func addDeadProvider(t *testing.T, d *db.DB, n int, gate chan struct{}) (*deadDNS, []*models.Domain) {
 	t.Helper()
+	return addNamedDeadProvider(t, d, "dead", n, gate)
+}
+
+// addNamedDeadProvider is addDeadProvider with the provider's type, which is
+// also in the ids it creates.
+func addNamedDeadProvider(t *testing.T, d *db.DB, name string, n int, gate chan struct{}) (*deadDNS, []*models.Domain) {
+	t.Helper()
 	mp := newMockDNSProvider()
-	mp.id = "dead"
+	mp.id = name
 	dead := &deadDNS{mockDNSProvider: mp, gate: gate, entered: make(chan struct{}, 1)}
 	provider.Register(dead)
-	if err := d.CreateProvider(&models.Provider{ID: "prov-dead", Type: "dead", Name: "Dead", Config: `{"api_token":"x"}`}); err != nil {
+	if err := d.CreateProvider(&models.Provider{ID: "prov-" + name, Type: name, Name: name, Config: `{"api_token":"x"}`}); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.CreateZone(&models.Zone{ID: "zone-dead", ProviderID: "prov-dead", ExternalID: "ext-dead", Name: "dead.example"}); err != nil {
+	if err := d.CreateZone(&models.Zone{ID: "zone-" + name, ProviderID: "prov-" + name, ExternalID: "ext-" + name, Name: name + ".example"}); err != nil {
 		t.Fatal(err)
 	}
 	var doms []*models.Domain
 	for i := range n {
-		dom := &models.Domain{Subdomain: fmt.Sprintf("d%d", i), ZoneID: "zone-dead", ServerID: "srv-1", Port: 8080,
+		dom := &models.Domain{Subdomain: fmt.Sprintf("d%d", i), ZoneID: "zone-" + name, ServerID: "srv-1", Port: 8080,
 			SSLMode: models.SSLModeAuto, Status: models.DomainStatusPending}
 		if err := d.CreateDomain(dom); err != nil {
 			t.Fatal(err)
@@ -82,8 +91,8 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-// While a cycle hangs in a provider that does not answer, domains at another
-// provider are created by the same cycle, by an API-triggered pass, and fail
+// While a cycle hangs in two providers that do not answer, each of them is
+// asked, and domains at another provider are created by the same cycle, by an API-triggered pass, and fail
 // over.
 func TestDeadProviderHoldsUpNoOtherProvider(t *testing.T) {
 	d := testDB(t)
@@ -100,15 +109,18 @@ func TestDeadProviderHoldsUpNoOtherProvider(t *testing.T) {
 	r := newFailoverReconciler(d, &start)
 	r.clock = now
 
+	// Two of them: one after the other the cycle would never reach the second,
+	// whatever the order.
 	gate := make(chan struct{})
-	dead, _ := addDeadProvider(t, d, 3, gate)
+	dead, _ := addNamedDeadProvider(t, d, "dead", 3, gate)
+	dead2, _ := addNamedDeadProvider(t, d, "dead2", 3, gate)
 	cycle := make(chan struct{})
 	go func() {
 		defer close(cycle)
 		r.runDomainDNSPhases(context.Background())
 	}()
 	defer func() { close(gate); <-cycle }()
-	<-dead.entered
+	waitFor(t, "the cycle to ask both hanging providers", func() bool { return dead.reads.Load() > 0 && dead2.reads.Load() > 0 })
 
 	f := &renameFixture{d: d, mp: mp, r: r, dom: dom}
 	waitFor(t, "the cycle to create the healthy provider's record", func() bool {
@@ -300,6 +312,65 @@ func TestFailover_longCycleIsNoOutage(t *testing.T) {
 			}
 			if got := cnameContent(t, d, mp, dom.ID); got != want {
 				t.Fatalf("CNAME -> %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+// While heartbeats or failover decisions cannot be stored (a full disk), the
+// ticks go on, but every last_seen gets old. When writing works again and the
+// backup's heartbeat is the first one stored, the domain must not leave a
+// primary that was up all along.
+func TestFailover_unwritableDatabaseIsAnOutage(t *testing.T) {
+	for _, tc := range []struct{ name, table string }{{"heartbeats", "agents"}, {"decisions", "domain_failover"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "np.db")
+			d, err := db.Open(path, make([]byte, 32))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { d.Close() })
+			raw, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { raw.Close() })
+			exec := func(q string) {
+				t.Helper()
+				if _, err := raw.Exec(q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mp := registerMockProvider(t)
+			dom, primary, backup := setupFailover(t, d)
+			now := time.Now().UTC().Truncate(time.Second)
+			r := newFailoverReconciler(d, &now)
+			ft := &failoverTimer{fired: map[int64]time.Time{}}
+			setLastSeen(t, d, primary.ID, now)
+			setLastSeen(t, d, backup.ID, now)
+			r.failoverTimerStep(ft)
+			r.reconcileDomainDNSByID(context.Background(), dom.ID)
+
+			exec(`CREATE TRIGGER full_disk BEFORE UPDATE ON ` + tc.table + ` BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END`)
+			if tc.table == "agents" {
+				if err := d.UpdateAgentHeartbeat(primary.ID, ""); err == nil {
+					t.Fatal("setup: the heartbeat was stored")
+				}
+				for range 60 {
+					now = now.Add(5 * time.Second)
+					r.failoverTimerStep(&failoverTimer{fired: map[int64]time.Time{dom.ID: now.Add(time.Hour)}})
+				}
+			} else {
+				for range 60 {
+					now = now.Add(5 * time.Second)
+					r.failoverTimerStep(ft)
+				}
+			}
+			exec(`DROP TRIGGER full_disk`)
+			setLastSeen(t, d, backup.ID, now)
+			r.reconcileDomainDNSByID(context.Background(), dom.ID)
+			if got := cnameContent(t, d, mp, dom.ID); got != primary.FQDN {
+				t.Fatalf("CNAME -> %s, want %s held for the settle period", got, primary.FQDN)
 			}
 		})
 	}

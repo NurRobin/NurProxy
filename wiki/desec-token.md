@@ -63,7 +63,10 @@ every sync. It spends about 1000 requests a day on looking for records that were
 changed at deSEC, shared by all records of the account: with 4 records each is
 checked about every 6 minutes, with 40 about every hour. Everything NurProxy
 changes itself (a new domain, a new address, a failover) is written at once, and
-**Retry** on a domain always reads its record. Two DNS providers in NurProxy with
+**Retry** on a domain always reads its record.
+A change deSEC keeps rejecting, for example because the token may not write that
+record, is repeated less and less often, down to the same interval; use **Retry**
+after you changed the token's rights at deSEC. Two DNS providers in NurProxy with
 different tokens of the same deSEC account count as two accounts, so use one.
 
 Every certificate costs two writes (the challenge TXT record and its removal),

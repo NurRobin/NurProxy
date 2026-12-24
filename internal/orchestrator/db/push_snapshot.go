@@ -44,6 +44,8 @@ type AgentPushSnapshot struct {
 	// Standby, by domain id. Without one a domain in maintenance shows
 	// errorpage.DefaultMaintenancePage.
 	DomainMaintenancePages map[int64]proxymodel.ErrorPage
+	// TunnelTarget is DB.AgentTunnelTarget of the agent.
+	TunnelTarget string
 }
 
 // ErrorPageByDigest returns the global error page, a domain's own error or
@@ -99,6 +101,9 @@ func (d *DB) LoadAgentPushSnapshot(agentID string) (*AgentPushSnapshot, error) {
 		return nil, err
 	}
 	snap := &AgentPushSnapshot{Domains: domains}
+	if snap.TunnelTarget, err = d.AgentTunnelTarget(agentID); err != nil {
+		return nil, err
+	}
 
 	serverIDs := map[string]struct{}{}
 	for i := range domains {

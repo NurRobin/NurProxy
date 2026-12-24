@@ -150,8 +150,18 @@ func (r *Reconciler) removeLeftTunnels(ctx context.Context) error {
 		if aErr != nil || agent.DNSMode == models.DNSModeTunnel {
 			continue
 		}
-		if rErr := r.removeLeftAgentTunnel(ctx, rows[i].AgentID); rErr != nil {
-			log.Printf("reconciler: removing the tunnel of agent %s: %v", rows[i].AgentID, rErr)
+		// The routes' client IP source follows the tunnel and the records
+		// (ApplyAgentClientIP).
+		if rErr := r.removeLeftAgentTunnel(ctx, agent.ID); rErr != nil {
+			log.Printf("reconciler: removing the tunnel of agent %s: %v", agent.ID, rErr)
+			if agent.Status != models.AgentStatusAdopted {
+				continue
+			}
+			if pErr := r.reconcileRoutes(ctx, agent); pErr != nil {
+				log.Printf("reconciler: routes for agent %s failed: %v", agent.ID, pErr)
+			}
+		} else if pErr := r.PushAgentRoutes(agent.ID); pErr != nil {
+			log.Printf("reconciler: pushing agent %s after its tunnel was removed: %v", agent.ID, pErr)
 		}
 	}
 	return nil
@@ -809,20 +819,34 @@ func (r *Reconciler) sendTunnelAssignmentLocked(agentID string) {
 	}
 }
 
-// ApplyAgentClientIP sets route.ClientIP for the agent that serves it. Every
-// request a tunnel edge serves arrives from its local connector, so all its
-// generated routes trust the visitor header from loopback only
-// (ClientIPSourceTunnel), whatever the domain's proxy setting; a proxied
-// domain elsewhere keeps the Cloudflare source caddygen gave it. One source
-// per agent also keeps Caddy's per-server trusted proxies unmixed. An agent
-// without the client_ip_header capability gets no ClientIP at all: its root
-// helper decodes strictly. Raw routes are left alone.
-func ApplyAgentClientIP(agent *models.Agent, route *proxymodel.Route) {
+// ApplyAgentClientIP sets the ClientIP of dom's route on the agent that serves
+// it. tunnelTarget is the target of the agent's tunnel (db.AgentTunnelTarget).
+// Every request a tunnel edge serves arrives from its local connector, so all
+// its generated routes trust the visitor header from loopback only
+// (ClientIPSourceTunnel), whatever the domain's proxy setting; a proxied domain
+// elsewhere keeps the Cloudflare source caddygen gave it.
+//
+// An agent that left tunnel mode keeps the tunnel, and visitors from it, until
+// no domain record points at it (removeLeftAgentTunnel). Until then its routes
+// keep the tunnel source; a visitor who comes in directly is no loopback peer
+// and counts with his own address. Only a proxied domain whose record is known
+// to point elsewhere again gets the Cloudflare source back.
+//
+// An agent without the client_ip_header capability gets no ClientIP at all: its
+// root helper decodes strictly. Raw routes are left alone.
+func ApplyAgentClientIP(agent *models.Agent, tunnelTarget string, dom *models.Domain, route *proxymodel.Route) {
 	if agent == nil || agent.ProxyCapabilities == nil || !agent.ProxyCapabilities.ClientIPHeader {
 		route.ClientIP = nil
 		return
 	}
-	if agent.DNSMode == models.DNSModeTunnel && !route.IsRaw() {
-		route.ClientIP = &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceTunnel}
+	if route.IsRaw() {
+		return
 	}
+	if agent.DNSMode != models.DNSModeTunnel {
+		movedBack := dom.DNSRecordContent != "" && !sameRecordContent(dom.DNSRecordContent, tunnelTarget)
+		if tunnelTarget == "" || movedBack && route.ClientIP != nil {
+			return
+		}
+	}
+	route.ClientIP = &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceTunnel}
 }

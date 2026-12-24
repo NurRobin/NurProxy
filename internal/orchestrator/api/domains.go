@@ -1097,7 +1097,7 @@ func (s *Server) renderDomainPreview(dom *models.Domain, srv *models.Server, fqd
 		return backend, nil, err
 	}
 	route := caddygen.ConfigFromDomain(*dom, fqdn, srv.Address, routeAddrs)
-	reconciler.ApplyAgentClientIP(agent, &route)
+	s.applyAgentClientIP(agent, dom, &route)
 	certDir := agentCertDir(agent)
 	certPath, keyPath := previewCertPaths(certDir, fqdn)
 	pagePath := ""
@@ -1166,15 +1166,27 @@ func previewErrorPagePath(backend, certDir, digest string) string {
 	return path.Join(path.Dir(defaultAgentCertDir), dirName, name)
 }
 
-// applyServerClientIP sets route.ClientIP for the agent of srv exactly as the
-// reconciler does (reconciler.ApplyAgentClientIP), so the preview and the
-// pushed route agree.
-func (s *Server) applyServerClientIP(srv *models.Server, route *proxymodel.Route) {
+// applyAgentClientIP sets the ClientIP of dom's route on agent (nil: unknown)
+// exactly as the reconciler does (reconciler.ApplyAgentClientIP), so the preview
+// and the pushed route agree.
+func (s *Server) applyAgentClientIP(agent *models.Agent, dom *models.Domain, route *proxymodel.Route) {
+	target := ""
+	if agent != nil {
+		var err error
+		if target, err = s.db.AgentTunnelTarget(agent.ID); err != nil {
+			log.Printf("config preview: domain %d: %v", dom.ID, err)
+		}
+	}
+	reconciler.ApplyAgentClientIP(agent, target, dom, route)
+}
+
+// applyServerClientIP is applyAgentClientIP for the agent of srv.
+func (s *Server) applyServerClientIP(srv *models.Server, dom *models.Domain, route *proxymodel.Route) {
 	agent, err := s.db.GetAgent(srv.AgentID)
 	if err != nil {
 		agent = nil
 	}
-	reconciler.ApplyAgentClientIP(agent, route)
+	s.applyAgentClientIP(agent, dom, route)
 }
 
 // backendForDomain reports the proxy backend the domain's serving agent renders

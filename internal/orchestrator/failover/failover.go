@@ -65,7 +65,7 @@ type Policy struct {
 	// period. Zero disables the check.
 	StaleAfter time.Duration
 	// AwakeSince is since when the deciding orchestrator is known to have run
-	// without a break; zero when it is not known. A pass that follows one from
+	// and stored heartbeats without a break; zero when it is not known. A pass that follows one from
 	// after AwakeSince is not stale, however late it comes: heartbeats were
 	// received in between.
 	AwakeSince time.Time
