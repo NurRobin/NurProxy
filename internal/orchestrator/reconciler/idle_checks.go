@@ -269,6 +269,9 @@ func (c *idleChecks) request(ctx context.Context, account string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e := c.entries[key]; e != nil {
+		if e.counted == nil { // made by forget while the pass runs
+			e.counted = map[string]int{}
+		}
 		e.counted[account]++
 	}
 }

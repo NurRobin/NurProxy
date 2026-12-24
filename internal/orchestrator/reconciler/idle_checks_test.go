@@ -795,3 +795,27 @@ func TestFailOutage(t *testing.T) {
 		}
 	}
 }
+
+// TestIdleChecks_forgetBetweenDueAndRequest: a pass on a provider without a
+// limit has no entry, and forget may make one while it runs.
+func TestIdleChecks_forgetBetweenDueAndRequest(t *testing.T) {
+	var c idleChecks
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	loads := []readLoad{{account: "a", reads: 1}}
+	if !c.due("domain:1", "x", "", loads, now) {
+		t.Fatal("pass without a limit is not due")
+	}
+	c.forget("domain:1")
+	ctx := countRequests(context.Background(), "domain:1")
+	c.request(ctx, "a")
+	c.unavailable(ctx, now)
+	c.heldByOutage(ctx, "a", now)
+	c.failedByOutage(ctx, "a", now, true)
+	c.outageOver(ctx, "a")
+	c.conflict("domain:1")
+	c.settledByConflicts("domain:1", 1, now)
+	c.settled("domain:1", now)
+	if !c.due("domain:1", "x", "", loads, now) || len(c.entries) != 0 {
+		t.Fatalf("entries = %v, want none for a provider without a limit", c.entries)
+	}
+}
