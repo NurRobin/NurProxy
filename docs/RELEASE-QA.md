@@ -262,10 +262,11 @@ Legend: **D** = coverable in dry, **R** = needs a real run.
 ### 2.18 Listen addresses and agent instances — D / R
 - **`NP_LISTEN`:** the orchestrator binds only the listed addresses; a missing one is
   retried for `NP_LISTEN_WAIT`, then the start fails; no fallback to all addresses.
-- **`NP_INSTANCE` (first step):** a named agent reads only its own config dir; in
+- **`NP_INSTANCE`:** a named agent reads only its own config dir; in
   existing mode it refuses to start without its own `NP_PROXY_CONFIG_DIR` and refuses
-  a switch to another directory. The second agent's unit, user and sudo rule are
-  still set up by hand.
+  a switch to another directory. `sudo nurproxy-agent setup --instance NAME` sets up
+  the second agent (`nurproxy-agent@NAME`, user `nurproxy-NAME`, include line) and
+  `helper-bootstrap --instance NAME` its root helper; see `wiki/agent-instances.md`.
 - **Steps:** `docs/qa/27-…` ("`NP_LISTEN`", "Named agent instances").
 
 ---

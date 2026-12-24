@@ -24,12 +24,13 @@ host-file mutator on its own; see [Why a code, not a toggle](#why-a-code-not-a-t
 
 ### In the dashboard
 
-1. Open the agent and choose **Manage existing proxy**.
+1. Open the agent and click **Set up Existing (nginx)** (or **(apache)**). The
+   dialog **Set up Existing proxy** opens.
 2. Confirm the detected proxy type and paths (config dir, test/reload commands).
    NurProxy fills these in from what it found on the host; adjust if your layout
    differs.
-3. Click **Prepare**. You get a one-time **confirmation code** (`XXXX-XXXX`, valid
-   ~15 minutes) and two ready-to-run commands.
+3. Click **Prepare & generate code**. You get a one-time **confirmation code**
+   (`XXXX-XXXX`, valid ~15 minutes) and two ready-to-run commands.
 
 ### On the host
 
@@ -91,11 +92,10 @@ sudo chgrp nurproxy /etc/nginx/sites-available /etc/nginx/sites-enabled
 sudo chmod g+ws /etc/nginx/sites-available /etc/nginx/sites-enabled
 ```
 
-This is the default agent's group. A named agent instance gets its own group
-`nurproxy-<name>` on its own include directory instead; never add an instance
-user to `nurproxy`, which also opens the default agent's root helper socket
-and `agent.env`. `nurproxy-agent apply` prints the right group for the
-instance it runs as.
+This step and the next are for the default agent. An instance set up with
+`setup --instance` needs neither, see [Agent instances](agent-instances#the-unit).
+For a named agent you set up by hand, use its own group `nurproxy-<name>` on its
+own include directory. `nurproxy-agent apply` prints the right group.
 
 The agent only ever writes its own `nurproxy-*.conf` files (plus the matching
 `sites-enabled` symlink on Debian). It never rewrites your hand-written vhosts
@@ -127,8 +127,8 @@ sudo visudo -cf "$f" && sudo install -m 0440 -o root -g root "$f" /etc/sudoers.d
 rm -f "$f"
 ```
 
-The dashboard's **Set up Existing** dialog prints exactly these commands with
-your agent user and detected paths filled in.
+The dashboard's **Set up Existing proxy** dialog prints exactly these commands
+with your agent user and detected paths filled in.
 
 > Pin **absolute** binary paths in both the sudoers line and the agent's
 > test/reload commands. A bare `nginx` resolved off `$PATH` won't match a sudoers
@@ -186,41 +186,38 @@ version to the orchestrator (agent page: *Built-in (Caddy 2.8.4)*).
 ## Several agents on one host
 
 Two operators can share one nginx or Apache, each with its own agent and
-orchestrator (for example a private one and a company one). Rules:
+orchestrator (for example a private one and a company one). The second agent
+is a **named instance**, `nurproxy-agent@<name>`. One command sets it up with its
+own user, data dir, API port and include directory:
+
+```bash
+sudo nurproxy-agent setup --instance work \
+  --orchestrator https://orchestrator.example.com \
+  --fqdn edge-work.example.com
+```
+
+Afterwards you approve it and set up its root helper. [Agent
+instances](agent-instances) has every step, updates, removal and error messages.
+If you already set up a second agent by hand, see [Moving a hand-built
+agent](agent-instances-move).
+
+These rules apply to every agent on a shared host. `setup --instance` takes care
+of the config dir, data dir and API port for you.
 
 - **Own config dir per agent.** Point each agent at its own directory with
   `NP_PROXY_CONFIG_DIR` and include that directory from the main config:
-  for nginx `/etc/nginx/nurproxy-<name>/conf.d` (from `nginx.conf`), for
-  Apache `/etc/apache2/nurproxy-<name>` on Debian/Ubuntu or
-  `/etc/httpd/nurproxy-<name>/conf.d` on RHEL-family systems (with
-  `IncludeOptional` from `apache2.conf` or `httpd.conf`). An agent only adopts, checks
-  and removes files in its own directory. Never give two agents the same
-  directory: each would take the other's `nurproxy-*.conf` for its own and
-  remove the ones its orchestrator does not know. The packages guard against
-  this: an agent locks the directory it manages in `/run/nurproxy-agent-locks`
-  (created by tmpfiles.d as `root:nurproxy-locks`, mode 3770), and a second
-  agent that asks for the same directory, also through a symlink or another
-  name for it, is refused with a health message that names the owner of the
-  lock file. The lock reports a misconfiguration; it is not a security
-  boundary, so it never keeps an agent off its own directory. An instance's
-  directories under `/etc/nginx/nurproxy-<name>`, `/etc/apache2/nurproxy-<name>`
-  and `/etc/httpd/nurproxy-<name>` belong to that instance, and the default
-  layouts (`/etc/nginx/sites-available`, `/etc/nginx/conf.d`,
-  `/etc/apache2/sites-available`, `/etc/httpd/conf.d`) to the default agent.
-  Any other agent is always refused for those directories, lock or not. If the
-  owner finds its lock held by someone else, or created by another user, it
-  still starts and shows a warning in its health: look for the process that
-  holds the lock. The lock is released when the
-  agent switches to built-in or to another directory, or stops. The group
-  `nurproxy-locks` owns only that directory; the packaged units add it with
-  `SupplementaryGroups=nurproxy-locks`, and systemd does not start them
-  without it. The packages create it through sysusers.d
-  (`/usr/lib/sysusers.d/nurproxy-agent.conf`); if it is gone, run
-  `systemd-sysusers`. For the same reason no instance may be called `locks`.
-  Never add an instance user to the
-  group `nurproxy` instead: that group opens the default agent's root helper
-  socket and its `agent.env`. Without the directory (an `install.sh` host), or
-  when the agent may not write it, the agent only logs a warning.
+  - nginx: `/etc/nginx/nurproxy-<name>/conf.d`, from `nginx.conf`;
+  - Apache on Debian/Ubuntu: `/etc/apache2/nurproxy-<name>`, with
+    `IncludeOptional` from `apache2.conf`;
+  - Apache on RHEL-family systems: `/etc/httpd/nurproxy-<name>/conf.d`, with
+    `IncludeOptional` from `httpd.conf`.
+- **Never share a config dir.** An agent only adopts, checks and removes files
+  in its own directory. If two agents share one, each takes the other's
+  `nurproxy-*.conf` for its own and removes the ones its orchestrator does not
+  know. The packages guard against this, see [The config dir
+  lock](#the-config-dir-lock).
+- **Never add an instance user to the group `nurproxy`.** That group opens the
+  default agent's root helper socket and its `agent.env`.
 - **Own data dir.** The data dir holds the agent's identity, token and
   `agent.yaml`. A named agent uses `/var/lib/nurproxy-agent/instances/<name>/state`
   unless `NP_DATA_DIR` (or `data_dir` in its `agent.yaml`) names another one.
@@ -229,41 +226,54 @@ orchestrator (for example a private one and a company one). Rules:
   register as one. Name the instance with `NP_INSTANCE` or `-instance`, not
   only in `agent.yaml`: the agent looks for `agent.yaml` in the instance's
   data dir, so a name found only in the first agent's file is refused too.
-  The package creates `/var/lib/nurproxy-agent` for root only, so create the
-  dir as root before the first start, owned by the second agent's user:
-  `install -d -o <user> -g <user> -m 0700 /var/lib/nurproxy-agent/instances/<name>/state`.
-  A unit copied from the packaged one also needs it in `ReadWritePaths=`.
-- **Own API port.** The local agent API listens on 127.0.0.1:8780 by default;
-  give the second agent another one with `NP_API_PORT`.
+- **Own API port.** The local agent API listens on 127.0.0.1:8780 by default.
+  Every other agent needs its own `NP_API_PORT`. setup picks a free one from
+  8781 on.
 - **Own Caddy admin port.** An agent in built-in mode talks to its bundled
   Caddy on 127.0.0.1:2019. Give a second built-in agent another one with
-  `NP_CADDY_ADMIN_PORT` (and its own `NP_CADDY_HTTP_PORT`/`NP_CADDY_HTTPS_PORT`
-  or `NP_CADDY_LISTEN_HOST`, since only one process can bind :80/:443 on an
-  address). Agents in existing mode do not use it.
-- **Name the second agent** with `NP_INSTANCE=<name>`. A named agent in
-  existing mode refuses to start without its own `NP_PROXY_CONFIG_DIR`, and
-  refuses a switch to any other directory from the dashboard. It reports
-  only what is in its own directory to its orchestrator: no upstreams or
-  certificates from `conf.d`, `nginx.conf`, certbot or acme.sh, which belong
+  `NP_CADDY_ADMIN_PORT`. It also needs its own
+  `NP_CADDY_HTTP_PORT`/`NP_CADDY_HTTPS_PORT` or `NP_CADDY_LISTEN_HOST`, because
+  only one process can bind :80/:443 on an address. `setup --instance` does not
+  set up such an agent. Agents in existing mode do not use the admin port.
+- **Named agents see only their own directory.** A named agent in existing
+  mode refuses to start without its own `NP_PROXY_CONFIG_DIR`, and refuses a
+  switch to any other directory from the dashboard. It reports only what is in
+  its own directory to its orchestrator. Upstreams and certificates from
+  `conf.d`, `nginx.conf`, certbot or acme.sh are left out, because they belong
   to the other operator.
 - **One configuration check for all.** `nginx -t` checks the whole host
   configuration, so a broken file of one operator also stops the other's
   changes until it is fixed.
 
-For example, the environment of a second agent named `work` next to a
-default agent on a Debian nginx host:
+### The config dir lock
 
-```bash
-NP_INSTANCE=work
-NP_ORCHESTRATOR=https://orchestrator.example.com
-NP_FQDN=edge-work.example.com
-NP_API_PORT=8781
-NP_PROXY_MODE=existing
-NP_PROXY_TYPE=nginx
-NP_PROXY_CONFIG_DIR=/etc/nginx/nurproxy-work/conf.d
-# data dir: /var/lib/nurproxy-agent/instances/work/state (default for the name;
-# create it as root first, owned by the agent's user, and add it to ReadWritePaths=)
-```
+An agent cannot use a config dir that belongs to another agent. It is refused,
+and a health message says why. Two checks decide:
 
-The second agent still needs its own service unit, user and sudo rule, set up
-by hand; the root helper serves only the first agent so far.
+- **By path.** The directories under `/etc/nginx/nurproxy-<name>`,
+  `/etc/apache2/nurproxy-<name>` and `/etc/httpd/nurproxy-<name>` belong to the
+  instance `<name>`, and the default layouts (`/etc/nginx/sites-available`,
+  `/etc/nginx/conf.d`, `/etc/apache2/sites-available`, `/etc/httpd/conf.d`) to
+  the default agent. Any other agent is always refused there, lock or not.
+- **By lock.** An agent locks the directory it manages with a file in
+  `/run/nurproxy-agent-locks`. A second agent that asks for the same
+  directory, also through a symlink or another name for it, is refused, and the
+  message names the owner of the lock file. The lock is released when the
+  agent stops or switches to built-in or to another directory.
+
+The lock reports a misconfiguration. It is not a security boundary, so it never
+keeps an agent off its own directory. If the owner finds its lock held by someone
+else, or created by another user, it still starts and shows a warning in its
+health. Look for the process that holds the lock in that case.
+
+The packages set up what the lock needs:
+
+- The group `nurproxy-locks` owns only the lock directory. The packaged units
+  add it with `SupplementaryGroups=nurproxy-locks`, and systemd does not start
+  them without it. If the group is gone, run `sudo systemd-sysusers`, which
+  creates it from `/usr/lib/sysusers.d/nurproxy-agent.conf`. Because of this
+  group no instance may be called `locks`.
+- systemd creates the lock directory at boot (tmpfiles.d, `root:nurproxy-locks`,
+  mode 3770: only members of the group can write in it, and only a file's
+  owner can remove it). Without the directory (an `install.sh` host), or when
+  the agent may not write it, the agent only logs a warning.

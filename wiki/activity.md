@@ -70,7 +70,7 @@ file system a little at a time. After a large cleanup (the first start of this
 version deletes the routine entries of earlier versions) the orchestrator
 rebuilds the file once at start when more than half of it is free and it is
 larger than 16 MB. `nurproxy db vacuum` does the same by hand, see
-[Backup & restore](backup.md#database-size).
+[Backup & restore](backup#database-size).
 
 ## API
 

@@ -1,8 +1,8 @@
 # Agents
 
 An **agent** is the NurProxy daemon running on one of your edge servers. It runs
-Caddy locally and applies the proxy and DNS configuration you set in this
-dashboard.
+its own Caddy or manages the host's nginx or Apache, and applies the proxy and
+DNS configuration you set in this dashboard.
 
 ## Lifecycle
 
@@ -220,13 +220,23 @@ runs only while the viewer is open and travels over the agent's own outbound
 connection. An offline agent cannot be tailed; use the `journalctl` command the
 offline notice shows.
 
+## Several agents on one host
+
+One edge server can run more than one agent, for example when a private
+orchestrator and a company orchestrator share the host's nginx or Apache. The
+second agent is a named instance. You set it up with
+`sudo nurproxy-agent setup --instance <name>`, and it runs as
+`nurproxy-agent@<name>`. Each orchestrator sees only its own agent. See
+[Agent instances](agent-instances).
+
 ## Version and upgrades
 
 The agent reports its version on every heartbeat. When it is older than the
 orchestrator it is marked **outdated**, and you can upgrade it from its detail
 page or upgrade all outdated agents in one rollout. This needs a one-time
 `sudo nurproxy-agent self-update-enable` on the host and is refused for package,
-Homebrew and container installs. See [Agent upgrades](agent-upgrades).
+Homebrew and container installs, and for named instances, which the package
+manager upgrades. See [Agent upgrades](agent-upgrades).
 
 ## Servers (upstreams)
 
@@ -240,6 +250,11 @@ expanded row.
 it: the number of servers and the list of domains (their DNS records and
 certificates are removed too). Type the agent's name to confirm. Afterwards
 remove the service from the host:
+
+- **Named instance** (`nurproxy-agent@<name>`): follow [Removing an
+  instance](agent-instances#removing-an-instance). Do not run `uninstall`. It
+  removes the default agent.
+- **Default agent:**
 
 ```bash
 sudo nurproxy-agent uninstall --purge

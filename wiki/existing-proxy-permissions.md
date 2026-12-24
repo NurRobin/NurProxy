@@ -17,33 +17,35 @@ Fix the grant and the error clears on the next heartbeat. (This mirrors the
 built-in Caddy behavior when ports 80/443 are already taken: report, don't die.)
 
 The examples below are for the **default agent** (group `nurproxy`, sudoers
-file `/etc/sudoers.d/nurproxy-agent`). A named agent instance uses its own
-names instead; see [Named agent instances](#named-agent-instances) first if
-your agent runs with `NP_INSTANCE` or was set up with `setup --instance`.
+file `/etc/sudoers.d/nurproxy-agent`). An instance set up with
+`setup --instance` needs none of these grants, because its include directory
+stays owned by root and its root helper writes, tests and reloads for it (see
+[Agent instances](agent-instances)). For a named agent you set up by hand, read
+[Named agent instances](#named-agent-instances) first.
 
 ## Named agent instances
 
-A second agent on the same host, named `NAME`, gets its own set of grants.
-`nurproxy-agent setup --instance NAME` creates them for you; if you set them
-up by hand, use exactly these names:
+This section is only for a second agent, named `NAME`, that you set up by hand.
+It needs its own set of grants, with exactly these names:
 
-- **User and group** `nurproxy-NAME`. The group owns the instance's include
+- **User and group** `nurproxy-NAME`. The group owns the agent's include
   dir and is the only one it needs write access through. The user's one
   extra group is `nurproxy-locks`, which owns the lock directory all agents
   on the host share.
-- **Config dir** the instance's own include dir, never the default agent's:
+- **Config dir** its own include dir, never the default agent's:
   `/etc/nginx/nurproxy-NAME/conf.d` for nginx, `/etc/apache2/nurproxy-NAME`
   for Apache on Debian/Ubuntu, `/etc/httpd/nurproxy-NAME/conf.d` on RHEL.
 - **Sudoers file** `/etc/sudoers.d/nurproxy-agent-NAME`, so it never
   overwrites the default agent's `/etc/sudoers.d/nurproxy-agent`.
 
-Never add an instance's user to the group `nurproxy`: that group opens the
+Never add a named agent's user to the group `nurproxy`: that group opens the
 default agent's root helper socket, its `agent.env` and its `helper-staging`
 directory. Never give `nurproxy-locks` to a user that is not an agent, and
 never make it the group of a config dir. The names `helper` and `locks` are
-reserved, so `nurproxy-helper` and `nurproxy-locks` are never an instance's.
+reserved, so `nurproxy-helper` and `nurproxy-locks` are never a named agent's.
 
-Example for an nginx instance `work` on Debian/Ubuntu:
+Example for an nginx agent `work` on Debian/Ubuntu, whose user `nurproxy-work`
+already exists:
 
 ```bash
 sudo groupadd -f --system nurproxy-locks
@@ -60,6 +62,9 @@ sudo chmod g+ws          /etc/nginx/nurproxy-work/conf.d
 nurproxy-work ALL=(root) NOPASSWD: /usr/sbin/nginx -t
 nurproxy-work ALL=(root) NOPASSWD: /usr/sbin/nginx -s reload
 ```
+
+Do not use these grants on an instance from `setup --instance`: setup refuses an
+include directory that its group can write to.
 
 ## 1. Write access — via group/ownership, not sudo
 
@@ -92,11 +97,6 @@ sudo chmod g+s    /etc/nginx/conf.d
 
 Apache is the same idea on `/etc/apache2/sites-available` +
 `/etc/apache2/sites-enabled` (Debian) or `/etc/httpd/conf.d` (RHEL).
-
-These examples are for the default agent. A named agent instance uses its own
-group `nurproxy-<name>` on its own include directory; never put an instance
-user into the group `nurproxy`, which also opens the default agent's root
-helper socket and `agent.env`.
 
 ## 2. Reload access — a narrowly-scoped sudoers entry
 
