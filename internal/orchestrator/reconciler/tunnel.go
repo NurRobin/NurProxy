@@ -136,9 +136,10 @@ func (r *Reconciler) reconcileTunnels(ctx context.Context) error {
 
 // removeLeftTunnels deletes the tunnels of agents that are no longer tunnel
 // edges. It runs after the domain DNS phases have pointed their records back
-// at the anchor. A failed delete keeps the row and is retried next cycle: the
-// row is the cleanup queue, and the connector token stays valid until the
-// provider has deleted the tunnel.
+// at the anchor; a tunnel some record still points at stays
+// (removeLeftAgentTunnel). A tunnel that stays or a failed delete keeps the row
+// and is retried next cycle: the row is the cleanup queue, and the connector
+// token stays valid until the provider has deleted the tunnel.
 func (r *Reconciler) removeLeftTunnels(ctx context.Context) error {
 	rows, err := r.db.ListAgentTunnels()
 	if err != nil {
@@ -450,6 +451,20 @@ func (r *Reconciler) removeLeftAgentTunnel(ctx context.Context, agentID string) 
 	if agent.DNSMode == models.DNSModeTunnel {
 		return nil
 	}
+	row, err := r.db.GetAgentTunnel(agentID)
+	if errors.Is(err, db.ErrAgentTunnelNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if row.ExternalID != "" && row.Target != "" {
+		if why := r.domainRecordsTargeting(ctx, agentID, row.Target); why != "" {
+			msg := "the tunnel stays until no domain points at it any more: " + why
+			r.setTunnelError(agent, row, msg)
+			return errors.New(msg)
+		}
+	}
 	return r.removeAgentTunnelLocked(ctx, agentID, true)
 }
 
@@ -550,12 +565,7 @@ func (r *Reconciler) reconcileAgentDomainsDNS(ctx context.Context, agentID strin
 		log.Printf("reconciler: listing domains of agent %s: %v", agentID, err)
 		return
 	}
-	for i := range domains {
-		if ctx.Err() != nil {
-			return
-		}
-		r.reconcileDomainDNSByID(ctx, domains[i].ID)
-	}
+	r.reconcileDomainsDNS(ctx, domains)
 }
 
 // tunnelDNS is where a domain's CNAME points when its agent is a tunnel
@@ -726,8 +736,10 @@ func hasTunnelConnector(features []string) bool {
 	return false
 }
 
-// tunnelAssignmentFor is what the agent should run: its tunnel when it is a
-// tunnel edge whose tunnel exists, otherwise the empty assignment (stop).
+// tunnelAssignmentFor is what the agent should run: its tunnel while that
+// exists, otherwise the empty assignment (stop). An agent that left tunnel mode
+// keeps running its connector until the tunnel is deleted, because domain
+// records may still point at it (removeLeftAgentTunnel).
 // ok is false when the agent cannot run the assignment's connector, or it is
 // not known yet whether it can.
 func (r *Reconciler) tunnelAssignmentFor(agentID string) (a models.TunnelAssignment, ok bool) {
@@ -735,8 +747,7 @@ func (r *Reconciler) tunnelAssignmentFor(agentID string) (a models.TunnelAssignm
 	if !known || !hasTunnelConnector(features) {
 		return a, false
 	}
-	agent, err := r.db.GetAgent(agentID)
-	if err != nil || agent.DNSMode != models.DNSModeTunnel {
+	if _, err := r.db.GetAgent(agentID); err != nil {
 		return a, true
 	}
 	row, err := r.db.GetAgentTunnel(agentID)

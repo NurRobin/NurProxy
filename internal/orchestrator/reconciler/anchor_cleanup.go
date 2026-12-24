@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -258,13 +259,24 @@ func (r *Reconciler) renamedAnchorStillNeeded(ctx context.Context, c *db.AgentAn
 	return reason
 }
 
-// domainRecordsTargeting checks the agent's live domain records at the
-// provider and returns why the old name is (or may still be) in use: a record
-// whose content is still oldFQDN, or one that could not be read. "" means none.
+// domainRecordsTargeting checks live domain records at the provider and returns
+// why oldFQDN is (or may still be) in use: a record whose content is still
+// oldFQDN, or one that could not be read. "" means none. It looks at the
+// agent's domains and at those that moved to another agent while NurProxy last
+// wrote oldFQDN to their record.
 func (r *Reconciler) domainRecordsTargeting(ctx context.Context, agentID, oldFQDN string) string {
 	domains, err := r.db.ListDomains(db.DomainFilter{AgentID: agentID})
 	if err != nil {
 		return fmt.Sprintf("cannot list domains: %v", err)
+	}
+	all, err := r.db.ListDomains(db.DomainFilter{})
+	if err != nil {
+		return fmt.Sprintf("cannot list domains: %v", err)
+	}
+	for _, dom := range all {
+		if sameRecordContent(dom.DNSRecordContent, oldFQDN) && !slices.ContainsFunc(domains, func(d models.Domain) bool { return d.ID == dom.ID }) {
+			domains = append(domains, dom)
+		}
 	}
 	for i := range domains {
 		dom := &domains[i]
