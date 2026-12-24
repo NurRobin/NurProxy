@@ -96,6 +96,9 @@ var errNoAnchorZone = errors.New("none of the agent's DNS zones covers the name"
 // it is an error (an anchorAddressError unless a read failed), not a reason to
 // trust the report.
 //
+// "" means that the agent has no address of the family: it reports none, has no
+// anchor and nothing is at its name.
+//
 // Only while the agent has no anchor and nothing is at its name, or its name
 // is outside its zones, does the reported address count, and then only for a
 // record that does not hold an address of this agent yet.
@@ -107,9 +110,6 @@ func (r *Reconciler) staticApexAddress(ctx context.Context, a *models.Agent, rec
 		}
 	}
 	mine, reported := anchorOf(a, recordType), reportedAddress(a, recordType)
-	if mine.id == "" && reported == "" {
-		return "", nil // the agent has no address of this family
-	}
 	seen, err := r.db.AgentAnchorSeen(a.ID, recordType)
 	if err != nil {
 		return "", err
@@ -163,6 +163,9 @@ func (r *Reconciler) staticApexAddress(ctx context.Context, a *models.Agent, rec
 		return "", anchorAddressError(fmt.Sprintf("agent %s has several %s records at %s and none holds a known address of it (%s); leave one there", a.Name, recordType, a.FQDN, describeRecords(recs)))
 	}
 
+	if mine.id == "" && reported == "" {
+		return "", nil // the agent has no address of this family
+	}
 	cname := firstRecordOfType(all, "CNAME")
 	if mine.id != "" || cname != nil {
 		for _, ip := range known {

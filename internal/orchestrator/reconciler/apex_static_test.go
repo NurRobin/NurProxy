@@ -533,6 +533,34 @@ func TestApexStaticForeignRecord(t *testing.T) {
 		s.down()
 		s.want("A", backupIP)
 	})
+	t.Run("agent reports no address", func(t *testing.T) {
+		s, name := setup(t, "A", backupIP)
+		updateAgent(t, s.d, s.b, func(a *models.Agent) { a.PublicIP = "" })
+		s.down()
+		s.want("A", backupIP)
+		s.want("AAAA")
+		s.up()
+		provider.Register(&failListDNS{Provider: s.fake, name: name})
+		for range 20 { // failover waits after a gap in the passes, as in up
+			s.now = s.now.Add(30 * time.Second)
+			setLastSeen(t, s.d, s.a, s.now)
+			setLastSeen(t, s.d, s.b, s.now)
+			s.pass()
+		}
+		s.down()
+		s.want("A", backupIP) // the address read before
+	})
+	t.Run("agent reports no address and unreadable", func(t *testing.T) {
+		s, name := setup(t, "A", backupIP)
+		updateAgent(t, s.d, s.b, func(a *models.Agent) { a.PublicIP = "" })
+		provider.Register(&failListDNS{Provider: s.fake, name: name})
+		s.down()
+		s.want("A", apexIP4)
+		s.want("AAAA", apexIP6)
+		provider.Register(s.fake)
+		s.pass()
+		s.want("A", backupIP)
+	})
 	t.Run("unreadable", func(t *testing.T) {
 		s, name := setup(t, "A", backupIP)
 		provider.Register(&failListDNS{Provider: s.fake, name: name})
