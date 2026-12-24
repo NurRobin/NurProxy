@@ -337,9 +337,15 @@ func (e *idleCheck) settle(now time.Time) {
 func (c *idleChecks) forget(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if e := c.entries[key]; e != nil {
-		e.forced = true
+	e := c.entries[key]
+	if e == nil { // a new domain or agent, whose first pass must not wait either
+		if c.entries == nil {
+			c.entries = map[string]*idleCheck{}
+		}
+		e = &idleCheck{}
+		c.entries[key] = e
 	}
+	e.forced = true
 }
 
 // retain drops the entries whose key starts with prefix and is not in known,

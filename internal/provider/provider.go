@@ -86,6 +86,10 @@ type ProviderInfo struct {
 	// own limit: changes, failover and DNS-01 use the same one. 0 means no
 	// limit worth caring about; every reconcile cycle then reads every record.
 	IdleReadsPerDay int `json:"-"`
+	// FewWrites says that the provider allows less than a write per minute over
+	// a day. While it answers reads but fails to write, NurProxy then tries
+	// writing less and less often instead of every minute.
+	FewWrites bool `json:"-"`
 }
 
 // RateLimitError is implemented by the errors of providers that know how long

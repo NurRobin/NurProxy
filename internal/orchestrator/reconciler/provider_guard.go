@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"sync"
 	"time"
@@ -86,14 +87,16 @@ func (p *providerPauses) checkOutage(key string, pass outagePass, now time.Time)
 }
 
 // failOutage notes that pass, started at now, met an outage of key. It returns
-// when key is asked again and whether that was put off by this failure. Reads
-// are repeated every minute. Writes have limits of their own, far below that
-// for a whole day, so their wait grows to a tenth of the outage so far.
-func (p *providerPauses) failOutage(key string, pass outagePass, write bool, now time.Time, msg string, cause error) (until time.Time, renewed bool) {
+// when key is asked again and whether that was put off by this failure. It is
+// asked every minute; with fewWrites (provider.ProviderInfo.FewWrites) that
+// would use up a limit, so the wait grows to a tenth of the outage so far.
+func (p *providerPauses) failOutage(key string, pass outagePass, fewWrites bool, now time.Time, msg string, cause error) (until time.Time, renewed bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	// Nobody asked these for long, for example because their token was replaced.
+	maps.DeleteFunc(p.outages, func(_ string, o *providerOutage) bool { return now.Sub(o.until) > outageProbeMax })
 	o := p.outages[key]
-	if o == nil || now.Sub(o.until) > outageProbeMax { // nobody asked for long
+	if o == nil {
 		o = &providerOutage{since: now, failed: map[string]bool{}}
 		if p.outages == nil {
 			p.outages = map[string]*providerOutage{}
@@ -105,7 +108,7 @@ func (p *providerPauses) failOutage(key string, pass outagePass, write bool, now
 		return o.until, false
 	}
 	wait := outageProbeMin
-	if write {
+	if fewWrites {
 		wait = min(max(wait, now.Sub(o.since)/10), outageProbeMax)
 	}
 	o.until, o.extra = now.Add(wait), false
@@ -304,7 +307,7 @@ func (g guardedProvider) call(ctx context.Context, cfg json.RawMessage, write bo
 	}
 	unresponsive := isTimeout(err) && (ctx.Err() == nil || time.Since(started) >= providerSlowCall)
 	if limited && pass.id != "" && provider.IsUnavailable(err) && (unresponsive || ctx.Err() == nil) {
-		until, renewed := g.r.pauses.failOutage(outageKey, pass, write, asked,
+		until, renewed := g.r.pauses.failOutage(outageKey, pass, write && g.Info().FewWrites, asked,
 			fmt.Sprintf("the DNS provider %s is not working at the moment, asking it again shortly: %v", g.Info().Name, err), err)
 		if !write {
 			until = time.Time{}

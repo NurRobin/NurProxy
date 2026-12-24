@@ -128,6 +128,7 @@ func (p *Provider) Info() provider.ProviderInfo {
 		PropagationTimeout: 5 * time.Minute,
 		MinTTL:             DefaultMinTTL,
 		IdleReadsPerDay:    idleReadsPerDay,
+		FewWrites:          true, // 300 per day and domain
 	}
 }
 

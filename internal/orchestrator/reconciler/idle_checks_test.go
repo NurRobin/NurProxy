@@ -724,3 +724,74 @@ func TestIdleChecks_forgetDuringRunningPass(t *testing.T) {
 		})
 	}
 }
+
+// brokenWrites is a deSEC fixture whose writes have failed for so long that
+// NurProxy waits minutes between its tries.
+func brokenWrites(t *testing.T) (f *desecFixture, down *bool) {
+	t.Helper()
+	f, down = newDesecFixture(t, 3), new(bool)
+	provider.Register(brokenDesec{Provider: &desec.Provider{}, fail: func(op, _ string) error {
+		if *down && op != "get" && op != "list" {
+			return &desec.APIError{Status: 500}
+		}
+		return nil
+	}})
+	f.cycles(t, 3)
+	moveDomainsTo(t, f, "agent-moved", "moved."+desecZone)
+	*down = true
+	f.cycles(t, 110)
+	for range 20 { // to the start of a wait
+		for _, o := range f.r.pauses.outages {
+			if o.until.Sub(f.now) > 8*time.Minute {
+				return f, down
+			}
+		}
+		f.cycles(t, 1)
+	}
+	t.Fatal("setup: no long wait between writes")
+	return nil, nil
+}
+
+// TestNewDomainIsTriedDuringOutage: what the operator creates goes to the
+// provider at once, however long the wait for repeated writes has become.
+func TestNewDomainIsTriedDuringOutage(t *testing.T) {
+	f, down := brokenWrites(t)
+	create := func(sub string) {
+		t.Helper()
+		dom := &models.Domain{Subdomain: sub, ZoneID: "zone-desec", ServerID: "srv-1", Port: 8080, SSLMode: models.SSLModeAuto, Status: models.DomainStatusPending}
+		if err := f.d.CreateDomain(dom); err != nil {
+			t.Fatal(err)
+		}
+		f.r.ReconcileDomainDNSNow(dom.ID)
+	}
+	create("n1") // still down; takes the one extra try of this wait
+	*down = false
+	create("n2")
+	if got := f.records(t, "n2", "CNAME"); len(got) != 1 {
+		t.Fatalf("CNAME of the new domain = %v, want it written at once", got)
+	}
+}
+
+// TestFailOutage: the wait between tries only grows where writes are scarce,
+// and outages nobody asked about for long are forgotten.
+func TestFailOutage(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, few := range []bool{false, true} {
+		var p providerPauses
+		now, longest := start, time.Duration(0)
+		for now.Sub(start) < 3*time.Hour {
+			until, renewed := p.failOutage("a", outagePass{id: "x"}, few, now, "", nil)
+			if !renewed {
+				t.Fatalf("fewWrites=%v: failure at %s did not renew the wait", few, now)
+			}
+			longest, now = max(longest, until.Sub(now)), until
+		}
+		if want := map[bool]time.Duration{false: outageProbeMin, true: outageProbeMax}[few]; longest != want {
+			t.Errorf("fewWrites=%v: longest wait %s, want %s", few, longest, want)
+		}
+		p.failOutage("b", outagePass{id: "x"}, few, now.Add(time.Hour), "", nil)
+		if p.inOutage("a") || !p.inOutage("b") {
+			t.Errorf("fewWrites=%v: outages = %v, want only b", few, p.outages)
+		}
+	}
+}

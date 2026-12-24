@@ -74,7 +74,9 @@ While deSEC is down (server errors, no connection), NurProxy asks it about once 
 minute instead of once per record, and writes what is waiting on the first sync
 after it answers again. If deSEC still answers reads and only fails to write,
 every try costs a write, so the time between tries grows to a tenth of the
-outage so far, at most 10 minutes. **Retry** on a domain tries at once.
+outage so far, at most 10 minutes. After such an outage a failover or another
+waiting change can therefore take up to 10 minutes more. A new domain and
+**Retry** on a domain are tried at once.
 
 Two DNS providers in NurProxy with
 different tokens of the same deSEC account count as two accounts, so use one.
