@@ -2159,7 +2159,7 @@ func (r *Reconciler) cleanupCertForDomain(dom *models.Domain) {
 	if strings.HasPrefix(host, "*.") {
 		// A catch-all "*" domain shares its cert with the zone's wildcard
 		// opt-in domains; delete it only when none of them is left.
-		deleted, dErr := r.db.DeleteWildcardCertIfUnused(host, dom.ZoneID)
+		deleted, dErr := r.db.DeleteWildcardCertIfUnused(host)
 		if dErr != nil {
 			log.Printf("reconciler: failed to delete certificate for %s: %v", host, dErr)
 			return

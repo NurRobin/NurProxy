@@ -2,6 +2,7 @@ package reconciler
 
 import (
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -65,18 +66,11 @@ func (r *Reconciler) pruneUnusedWildcardCerts() {
 			}
 		}
 		apex := strings.TrimPrefix(c.Host, "*.")
-		var zoneID string
-		for j := range zones {
-			if zones[j].Name == apex {
-				zoneID = zones[j].ID
-				break
-			}
-		}
-		if zoneID == "" {
+		if !slices.ContainsFunc(zones, func(z models.Zone) bool { return z.Name == apex }) {
 			log.Printf("reconciler: keeping wildcard certificate %s: no zone %q found", c.Host, apex)
 			continue
 		}
-		deleted, dErr := r.db.DeleteWildcardCertIfUnused(c.Host, zoneID)
+		deleted, dErr := r.db.DeleteWildcardCertIfUnused(c.Host)
 		if dErr != nil {
 			log.Printf("reconciler: wildcard cleanup for %s failed: %v", c.Host, dErr)
 			continue
