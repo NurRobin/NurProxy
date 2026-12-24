@@ -139,3 +139,45 @@ func TestReplaceFileNeverWritesThroughALink(t *testing.T) {
 		t.Errorf("entries = %v (%v), want only agent.yaml", entries, err)
 	}
 }
+
+// A directory somebody else creates at the same moment is not ours: its mode
+// stays and it does not count as created.
+func TestOpenServiceDirLeavesALostRaceAlone(t *testing.T) {
+	mkdirat = func(fd int, name string, _ uint32) error {
+		if err := unix.Mkdirat(fd, name, 0o700); err != nil {
+			return err
+		}
+		return unix.EEXIST
+	}
+	t.Cleanup(func() { mkdirat = unix.Mkdirat })
+	path := filepath.Join(t.TempDir(), "state")
+	dir, info, err := OpenServiceDir(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	fi, err := dir.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Created || fi.Mode().Perm() != 0o700 {
+		t.Errorf("created = %v, mode = %v, want an untouched directory", info.Created, fi.Mode())
+	}
+}
+
+func TestOpenServiceDirReportsWritableDirectory(t *testing.T) {
+	for mode, want := range map[os.FileMode]bool{0o755: false, 0o775: true, 0o757: true, 0o777 | os.ModeSticky: true} {
+		path := t.TempDir()
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		dir, info, err := OpenServiceDir(path, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = dir.Close()
+		if info.OthersWrite != want {
+			t.Errorf("mode %v: OthersWrite = %v, want %v", mode, info.OthersWrite, want)
+		}
+	}
+}

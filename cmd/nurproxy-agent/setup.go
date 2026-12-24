@@ -7,11 +7,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -52,6 +54,8 @@ func cmdSetup(args []string) {
 	if os.Geteuid() != 0 {
 		log.Fatalf("setup must run as root (try: sudo %s setup)", filepath.Base(os.Args[0]))
 	}
+
+	install.UseSystemPath()
 
 	in := bufio.NewReader(os.Stdin)
 	orch := strings.TrimSpace(opts.orchestrator)
@@ -95,6 +99,11 @@ func cmdSetup(args []string) {
 			log.Fatalf("setup: %s does not read %s, so --proxy would have no effect; "+
 				"re-run `nurproxy-agent install --orchestrator <URL> --fqdn <FQDN> --proxy <URL>` to rewrite the unit", unit, target.envFile)
 		}
+		if !slices.Contains(packagedUnitPaths, unit) {
+			if err := repairUnit(unit, instance.For(""), os.Stdout); err != nil {
+				log.Fatalf("setup failed: %v", err)
+			}
+		}
 		if err := install.WriteEnvFile(target.envFile, env, defaultAgentGroup, os.Stdout); err != nil {
 			log.Fatalf("setup failed: %v", err)
 		}
@@ -103,12 +112,54 @@ func cmdSetup(args []string) {
 		}
 	} else {
 		// No unit yet (manual binary install) — lay one down that reads the env file.
+		if err := checkInstallDataDir(opts.dataDir, opts.user); err != nil {
+			log.Fatalf("setup: %v", err)
+		}
 		if err := install.Install(setupService(opts, env), os.Stdout); err != nil {
 			log.Fatalf("setup failed: %v", err)
 		}
 	}
 
 	printApproveHint(os.Stdout)
+}
+
+// repairUnit fixes what kept a unit from an earlier install or setup without a
+// package from starting: a write path only packages create, and a directory
+// above state/ that the agent's user could not pass. The rest of the unit, such
+// as an operator's own changes, stays.
+func repairUnit(unit string, paths instance.Paths, out io.Writer) error {
+	if filepath.Clean(unitDataDir(unit)) == paths.DataDir {
+		fi, err := os.Stat(paths.Root)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if err == nil && fi.Mode()&0o001 == 0 {
+			if err := os.Chmod(paths.Root, fi.Mode().Perm()|0o055); err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(out, "• made %s passable for the agent's user\n", paths.Root)
+		}
+	}
+	data, err := os.ReadFile(unit)
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(string(data), "\n")
+	repaired := false
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "ReadWritePaths="+paths.HelperStagingDir {
+			lines[i] = "ReadWritePaths=-" + paths.HelperStagingDir
+			repaired = true
+		}
+	}
+	if !repaired {
+		return nil
+	}
+	if err := os.WriteFile(unit, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(out, "• repaired %s: it starts without %s now\n", unit, paths.HelperStagingDir)
+	return nil
 }
 
 // setupService is the service setup lays down on a host without a unit.

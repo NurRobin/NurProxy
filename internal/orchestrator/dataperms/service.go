@@ -22,6 +22,9 @@ const maxServiceDirLinks = 40
 // rootUID is replaced in tests, which cannot create files owned by root.
 var rootUID uint32
 
+// mkdirat is replaced in tests, to have somebody else create the directory first.
+var mkdirat = unix.Mkdirat
+
 // ServiceDirInfo is what OpenServiceDir learned on the way to a directory.
 type ServiceDirInfo struct {
 	// Created is true when this call created the directory itself.
@@ -29,6 +32,9 @@ type ServiceDirInfo struct {
 	// RootOnlyPath is true when nobody but root can rename or replace any
 	// directory on the way to it. It says nothing about the directory itself.
 	RootOnlyPath bool
+	// OthersWrite is true when the directory's mode lets its group or everybody
+	// write in it. A sticky bit does not change that.
+	OthersWrite bool
 	// UID and GID own the directory.
 	UID, GID int
 }
@@ -68,18 +74,22 @@ func OpenServiceDir(path string, create bool) (*Dir, ServiceDirInfo, error) {
 
 		next, err := unix.Openat(fd, part, flags, 0)
 		if err == unix.ENOENT && create {
-			if err := unix.Mkdirat(fd, part, parentDirMode); err != nil && err != unix.EEXIST {
-				return fail(fmt.Errorf("creating %q for %s: %w", part, abs, err))
+			mkErr := mkdirat(fd, part, parentDirMode)
+			if mkErr != nil && mkErr != unix.EEXIST {
+				return fail(fmt.Errorf("creating %q for %s: %w", part, abs, mkErr))
 			}
 			if next, err = unix.Openat(fd, part, flags, 0); err != nil {
 				return fail(fmt.Errorf("opening new %q for %s: %w", part, abs, err))
 			}
-			// The caller's umask must not lock the service user out.
-			if err := unix.Fchmod(next, parentDirMode); err != nil {
-				_ = unix.Close(next)
-				return fail(err)
+			// With EEXIST somebody else made it in the meantime: not ours to change.
+			if mkErr == nil {
+				// The caller's umask must not lock the service user out.
+				if err := unix.Fchmod(next, parentDirMode); err != nil {
+					_ = unix.Close(next)
+					return fail(err)
+				}
+				info.Created = len(pending) == 0
 			}
-			info.Created = len(pending) == 0
 		} else if err != nil {
 			var st unix.Stat_t
 			if unix.Fstatat(fd, part, &st, unix.AT_SYMLINK_NOFOLLOW) != nil || st.Mode&unix.S_IFMT != unix.S_IFLNK {
@@ -111,6 +121,7 @@ func OpenServiceDir(path string, create bool) (*Dir, ServiceDirInfo, error) {
 		return fail(err)
 	}
 	info.UID, info.GID = int(st.Uid), int(st.Gid)
+	info.OthersWrite = st.Mode&0o022 != 0
 	return &Dir{fd: fd, path: abs}, info, nil
 }
 

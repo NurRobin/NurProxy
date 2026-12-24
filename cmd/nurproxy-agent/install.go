@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	agentconfig "github.com/NurRobin/NurProxy/internal/agent/config"
 	"github.com/NurRobin/NurProxy/internal/agent/instance"
@@ -158,15 +159,47 @@ func namedInstances(dirs ...string) []string {
 	return names
 }
 
-// checkInstallDataDir refuses a data dir that also holds named instances: it
-// would be handed to the default agent's user, who could then replace them.
+// checkInstallDataDir refuses a data dir that also holds named instances or
+// root's own directories, as on a host with the package: it would be handed to
+// the default agent's user, who could then replace them.
 func checkInstallDataDir(dataDir, user string) error {
-	names := namedInstances(filepath.Join(dataDir, "instances"))
-	if len(names) == 0 || user == "" || user == "root" {
+	if user == "" || user == "root" {
 		return nil
 	}
-	return fmt.Errorf("%s also holds the named instances %s and has to stay root's; "+
-		"set the default agent up with `nurproxy-agent setup`, or pass another --data-dir", dataDir, strings.Join(names, ", "))
+	holds := ""
+	if names := namedInstances(filepath.Join(dataDir, "instances")); len(names) > 0 {
+		holds = "the named instances " + strings.Join(names, ", ")
+	} else if names := helperDirsIn(dataDir, 0); len(names) > 0 {
+		holds = "directories of the root helper (" + strings.Join(names, ", ") + ")"
+	} else {
+		return nil
+	}
+	return fmt.Errorf("%s also holds %s and has to stay root's; "+
+		"set the default agent up with `nurproxy-agent setup` without --data-dir, or pass another --data-dir", dataDir, holds)
+}
+
+// helperDirsIn returns the entries of dataDir that the package, the root helper
+// or the self-update keeps as rootUID. There are none when dataDir itself
+// belongs to somebody else, who can replace its entries already.
+func helperDirsIn(dataDir string, rootUID uint32) []string {
+	ownedByRoot := func(path string) bool {
+		fi, err := os.Stat(path)
+		if err != nil {
+			return false
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		return ok && st.Uid == rootUID
+	}
+	if !ownedByRoot(dataDir) {
+		return nil
+	}
+	var names []string
+	for _, name := range []string{"helper", "helper-staging", "certs", "auth", "errorpages", "state.selfupdate"} {
+		if ownedByRoot(filepath.Join(dataDir, name)) {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // checkPurgeDataDir refuses to purge the data of a named instance: uninstall

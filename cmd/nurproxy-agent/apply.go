@@ -99,7 +99,7 @@ func cmdApply(args []string) {
 	code = normalizeCode(code)
 
 	asRoot := os.Geteuid() == 0
-	dir, err := applyDataDir(*dataDir, *instanceName, hostApplyDirs())
+	dir, err := applyDataDir(*dataDir, *instanceName, hostApplyDirs(inContainer()))
 	if err == nil {
 		// From here on nothing in the data directory is read or written as
 		// root when the agent is not root itself.

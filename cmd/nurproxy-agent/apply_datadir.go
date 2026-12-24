@@ -14,9 +14,14 @@ import (
 	"github.com/NurRobin/NurProxy/internal/orchestrator/dataperms"
 )
 
+// containerDataDir is the data directory in the image's CMD, which a command run
+// with docker exec does not see. The image must not name it in NP_DATA_DIR: that
+// would also move an agent started with arguments of its own.
+const containerDataDir = "/data"
+
 // applyDirs is where apply looks for the default agent's data directory.
 type applyDirs struct {
-	// env is NP_DATA_DIR; the Docker image sets it.
+	// env is NP_DATA_DIR.
 	env string
 	// dirs are searched in order for one with an agent identity.
 	dirs []string
@@ -24,12 +29,15 @@ type applyDirs struct {
 	instances []string
 }
 
-// hostApplyDirs reads applyDirs from this host: first the directory in the
-// installed systemd unit, then the one packages and setup use, then the one
-// `nurproxy-agent install` uses.
-func hostApplyDirs() applyDirs {
+// hostApplyDirs reads applyDirs from this host: first the image's directory in
+// a container and the one in the installed systemd unit, then the one packages
+// and setup use, then the one `nurproxy-agent install` uses.
+func hostApplyDirs(container bool) applyDirs {
 	paths := instance.For("")
 	d := applyDirs{env: os.Getenv("NP_DATA_DIR"), instances: namedInstances(filepath.Join(paths.Root, "instances"), instanceEnvDir)}
+	if container {
+		d.dirs = append(d.dirs, containerDataDir)
+	}
 	if unit := installedUnitPath(); unit != "" {
 		if dir := unitDataDir(unit); dir != "" {
 			d.dirs = append(d.dirs, dir)
@@ -139,14 +147,19 @@ func enterDataDirOwner(dataDir string) error {
 }
 
 // applyLeavesRoot decides whether root has to become the data directory's owner.
-// It may stay root when only root controls the directory. In an application
-// container the agent itself is root, while the directory can be a bind mount
-// that belongs to some user of the host; agentIDOwner tells the two apart.
+// It may stay root when only root controls the directory and what is in it. In
+// an application container the agent itself is root, while the directory can be
+// a bind mount that belongs to some user of the host; agentIDOwner tells the
+// two apart.
 func applyLeavesRoot(info dataperms.ServiceDirInfo, agentIDOwner int, container bool) (drop bool, err error) {
 	switch {
 	case info.UID != 0:
 		return !container || agentIDOwner != 0, nil
-	case container || info.RootOnlyPath:
+	case container:
+		return false, nil
+	case info.OthersWrite:
+		return false, errors.New("the directory belongs to root, but other users can write in it; take that away with chmod go-w")
+	case info.RootOnlyPath:
 		return false, nil
 	default:
 		return false, errors.New("the directory belongs to root, but another user can replace it")

@@ -69,8 +69,9 @@ check_service() {
 
 echo "== README command"
 umask 077
+# Debian's plain `su` leaves root with a PATH like this one, without sbin.
 install_agent() {
-  sh /work/install.sh agent --version 0.0.1 --orchestrator http://127.0.0.1:1 --fqdn edge1.example.com >/tmp/out 2>&1 ||
+  PATH=/usr/local/bin:/usr/bin:/bin sh /work/install.sh agent --version 0.0.1 --orchestrator http://127.0.0.1:1 --fqdn edge1.example.com >/tmp/out 2>&1 ||
     { cat /tmp/out; fail "install.sh"; }
 }
 install_agent
@@ -106,6 +107,32 @@ want "$data" "root:root 755"
 want "$data/state" "nurproxy:nurproxy 750"
 as_agent "touch $data/state/probe" || fail "the agent cannot use its data dir"
 [ -f /etc/alpine-release ] || want /etc/nurproxy-agent/agent.env "root:nurproxy 640"
+
+echo "== setup again over what an older release left"
+if [ ! -f /etc/alpine-release ]; then
+  sed -i 's/^ReadWritePaths=-/ReadWritePaths=/' "$service"
+  chmod 0750 "$data"
+  nurproxy-agent setup --orchestrator http://127.0.0.1:1 --fqdn edge1.example.com >/tmp/out 2>&1 || { cat /tmp/out; fail "second setup"; }
+  check_service
+  want "$data" "root:root 755"
+fi
+
+echo "== install refuses to give away root's directories"
+mkdir -p "$data/helper"
+if nurproxy-agent install --orchestrator http://127.0.0.1:1 --fqdn edge1.example.com >/tmp/out 2>&1; then fail "install took $data"; fi
+grep -q 'nurproxy-agent setup' /tmp/out || { cat /tmp/out; fail "no hint at setup"; }
+want "$data" "root:root 755"
+
+echo "== a planted state directory is refused every time"
+rm -rf "$service" "$data/state"
+mkdir "$data/state"
+chown nurproxy:nurproxy "$data"
+for run in 1 2; do
+  if nurproxy-agent setup --orchestrator http://127.0.0.1:1 --fqdn edge1.example.com >/tmp/out 2>&1; then fail "run $run handed over root's directory"; fi
+  grep -q 'refusing to hand' /tmp/out || { cat /tmp/out; fail "run $run failed for another reason"; }
+  case "$(owner "$data/state")" in root:root*) ;; *) fail "state is $(owner "$data/state")" ;; esac
+  want "$data" "nurproxy:nurproxy 755"
+done
 
 echo "== apply as root"
 umask 022

@@ -111,3 +111,20 @@ func TestAgentDataEntriesCoverPostinstallNames(t *testing.T) {
 		}
 	}
 }
+
+// The package keeps root's directories next to state/. Whoever owns their
+// parent can swap them.
+func TestHelperDirsInFindsRootsDirectories(t *testing.T) {
+	data, self := t.TempDir(), uint32(os.Getuid())
+	for _, name := range []string{"state", "logs", "helper", "certs"} {
+		if err := os.Mkdir(filepath.Join(data, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := helperDirsIn(data, self); !slices.Equal(got, []string{"helper", "certs"}) {
+		t.Errorf("root's directory: %v, want helper and certs", got)
+	}
+	if got := helperDirsIn(data, self+1); got != nil {
+		t.Errorf("a directory the agent owns already: %v, want none", got)
+	}
+}

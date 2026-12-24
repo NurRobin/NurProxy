@@ -175,7 +175,7 @@
   - `nurproxy-agent install --orchestrator URL --fqdn FQDN [--data-dir DIR] [--api-port N] [--caddy-admin-port N] [--user U] [--bin PATH]` (`install.go:42-50`). `--orchestrator` and `--fqdn` required (`install.go:52`).
   - `nurproxy-agent setup [--orchestrator URL] [--fqdn FQDN] [--data-dir DIR] [--user U] [--bin PATH]` (`setup.go:25-31`). Prompts interactively for any unset of orchestrator/FQDN; must run as root (`setup.go:33`).
   - `nurproxy-agent uninstall [--data-dir DIR] [--purge] [--yes]` (`install.go:73-77`).
-  - `nurproxy-agent apply <CODE> [--instance NAME] [--data-dir DIR] [--orchestrator URL] [--api-port N]` (`apply.go`). Without `--data-dir`: `NP_DATA_DIR`, then the installed unit's `--data-dir`, then `/var/lib/nurproxy-agent/state`, then `/var/lib/nurproxy-agent`, whichever holds an `agent-id` (`apply_datadir.go`). Started as root it switches to the owner of the data dir. Code is upper-cased/trimmed (`apply.go:96,110`).
+  - `nurproxy-agent apply <CODE> [--instance NAME] [--data-dir DIR] [--orchestrator URL] [--api-port N]` (`apply.go`). Without `--data-dir`: `NP_DATA_DIR`, then `/data` in a container, then the installed unit's `--data-dir`, then `/var/lib/nurproxy-agent/state`, then `/var/lib/nurproxy-agent`, whichever holds an `agent-id` (`apply_datadir.go`). Started as root it switches to the owner of the data dir. Code is upper-cased/trimmed (`apply.go:96,110`).
   - `nurproxy-agent -version` (`main.go:47`).
 - **Prerequisites:** root + systemctl for `install`/`setup`. For `apply`: the host must have been adopted (a `token` + `agent-id` exist) and have started the agent at least once so `runtime.json` resolves orchestrator/api-port zero-arg (`apply.go:117-160`).
 - **Steps (real):**

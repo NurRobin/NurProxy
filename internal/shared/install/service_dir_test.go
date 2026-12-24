@@ -234,8 +234,23 @@ func TestAURPackageCreatesUserAndDirectories(t *testing.T) {
 			t.Errorf(".goreleaser.yml lacks %q", want)
 		}
 	}
-	// docker exec does not see CMD, so apply finds the data dir through ENV.
-	if !strings.Contains(read("deploy", "Dockerfile.agent"), "\nENV NP_DATA_DIR=/data\n") {
-		t.Error("Dockerfile.agent does not set NP_DATA_DIR")
+	// It would also move the data of an agent started with its own arguments.
+	// apply looks in /data by itself.
+	if strings.Contains(read("deploy", "Dockerfile.agent"), "NP_DATA_DIR") {
+		t.Error("Dockerfile.agent sets NP_DATA_DIR")
+	}
+}
+
+func TestUseSystemPath(t *testing.T) {
+	for path, want := range map[string]string{
+		"":                   "/usr/local/sbin:/usr/sbin:/sbin",
+		"/usr/bin:/bin":      "/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
+		"/usr/sbin:/usr/bin": "/usr/sbin:/usr/bin:/usr/local/sbin:/sbin",
+	} {
+		t.Setenv("PATH", path)
+		UseSystemPath()
+		if got := os.Getenv("PATH"); got != want {
+			t.Errorf("PATH %q became %q, want %q", path, got, want)
+		}
 	}
 }

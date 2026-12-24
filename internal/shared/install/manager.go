@@ -11,6 +11,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -48,6 +49,7 @@ func Detect() Manager {
 
 // Install installs s using the manager detected for this host.
 func Install(s Service, out io.Writer) error {
+	UseSystemPath()
 	m := Detect()
 	if err := checkEnvExposure(m.Name(), s); err != nil {
 		return err
@@ -79,7 +81,23 @@ func checkEnvExposure(manager string, s Service) error {
 }
 
 // Uninstall removes s using the manager detected for this host.
-func Uninstall(s Service, purge bool, out io.Writer) error { return Detect().Uninstall(s, purge, out) }
+func Uninstall(s Service, purge bool, out io.Writer) error {
+	UseSystemPath()
+	return Detect().Uninstall(s, purge, out)
+}
+
+// UseSystemPath appends the system administration directories to this process's
+// PATH. Root from a plain `su` on Debian keeps the user's PATH, which lacks
+// them, and with them useradd and other tools an install runs.
+func UseSystemPath() {
+	dirs := filepath.SplitList(os.Getenv("PATH"))
+	for _, dir := range []string{"/usr/local/sbin", "/usr/sbin", "/sbin"} {
+		if !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	_ = os.Setenv("PATH", strings.Join(dirs, string(os.PathListSeparator)))
+}
 
 // hasOpenRC reports whether the host uses OpenRC (Alpine and friends).
 func hasOpenRC() bool {
@@ -155,16 +173,24 @@ func ensureDataDir(s Service, out io.Writer) error {
 
 // ensureServiceDataDir creates or takes over a data dir that belongs to
 // Service.User, below s.RootDir when that is set.
-func ensureServiceDataDir(s Service, mode os.FileMode) error {
+func ensureServiceDataDir(s Service, mode os.FileMode) (err error) {
 	uid, gid, change, err := serviceUserIDs(s)
 	if err != nil {
 		return err
 	}
 	parentSafe := true
 	if s.RootDir != "" {
-		if parentSafe, err = ensureRootDir(s.RootDir); err != nil {
+		var restore func() error
+		if parentSafe, restore, err = ensureRootDir(s.RootDir); err != nil {
 			return err
 		}
+		// Otherwise the next run would find a directory of root and trust
+		// what this one refused.
+		defer func() {
+			if err != nil {
+				err = errors.Join(err, restore())
+			}
+		}()
 	}
 	dir, info, err := dataperms.OpenServiceDir(s.DataDir, true)
 	if err != nil {
@@ -181,7 +207,8 @@ func ensureServiceDataDir(s Service, mode os.FileMode) error {
 	}
 	// Another user could have moved one of root's directories here.
 	if !info.Created && info.UID == 0 && (!info.RootOnlyPath || !parentSafe) {
-		return fmt.Errorf("refusing to hand %s to %s: it belongs to root, but lies in a directory another user can change", s.DataDir, s.User)
+		return fmt.Errorf("refusing to hand %s to %s: it belongs to root, but lies in a directory another user can change; "+
+			"if it is the agent's own, run chown %s %s and try again", s.DataDir, s.User, s.User, s.DataDir)
 	}
 	if err := dir.SetOwner(uid, gid); err != nil {
 		return fmt.Errorf("chowning %s to %s: %w", s.DataDir, s.User, err)
@@ -190,23 +217,37 @@ func ensureServiceDataDir(s Service, mode os.FileMode) error {
 }
 
 // ensureRootDir makes path a directory of root that everybody can pass
-// through. safe is false when another user owned it until now and may have
-// prepared what is in it.
-func ensureRootDir(path string) (safe bool, err error) {
+// through. safe is false when another user could write in it until now and may
+// have prepared what is in it; restore then puts its owner and mode back.
+func ensureRootDir(path string) (safe bool, restore func() error, err error) {
 	dir, info, err := dataperms.OpenServiceDir(path, true)
 	if err != nil {
-		return false, fmt.Errorf("creating %s: %w", path, err)
+		return false, nil, fmt.Errorf("creating %s: %w", path, err)
 	}
 	defer dir.Close()
+	before, err := dir.Stat()
+	if err != nil {
+		return false, nil, err
+	}
 	if os.Geteuid() == 0 {
 		if err := dir.SetOwner(0, 0); err != nil {
-			return false, fmt.Errorf("chowning %s to root: %w", path, err)
+			return false, nil, fmt.Errorf("chowning %s to root: %w", path, err)
 		}
 	}
 	if err := dir.SetMode(0o755); err != nil {
-		return false, fmt.Errorf("setting the mode of %s: %w", path, err)
+		return false, nil, fmt.Errorf("setting the mode of %s: %w", path, err)
 	}
-	return info.UID == 0, nil
+	if info.UID == 0 && !info.OthersWrite {
+		return true, func() error { return nil }, nil
+	}
+	return false, func() error {
+		dir, _, err := dataperms.OpenServiceDir(path, false)
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		return errors.Join(dir.SetMode(before.Mode()), dir.SetOwner(info.UID, info.GID))
+	}, nil
 }
 
 // writeServiceConfig writes s.ConfigFile for the service user (mode 0640).

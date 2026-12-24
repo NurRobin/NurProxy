@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -31,7 +33,7 @@ func TestApplyDataDir(t *testing.T) {
 		want, wantErr        string
 	}{
 		{name: "flag wins", flag: "/srv/a", dirs: applyDirs{env: "/data"}, want: "/srv/a"},
-		{name: "docker image", dirs: applyDirs{env: "/data", dirs: []string{with}}, want: "/data"},
+		{name: "NP_DATA_DIR", dirs: applyDirs{env: "/data", dirs: []string{with}}, want: "/data"},
 		{name: "named instance", instance: "no-such-instance", dirs: applyDirs{env: "/data"}, wantErr: "/var/lib/nurproxy-agent/instances/no-such-instance/state"},
 		{name: "directory with an identity", instance: "default", dirs: applyDirs{dirs: []string{without, with}}, want: with},
 		{name: "invalid instance", instance: "../x", wantErr: "invalid instance name"},
@@ -57,12 +59,18 @@ func TestApplyDataDir(t *testing.T) {
 
 func TestHostApplyDirsKnowsPackageAndInstallLayout(t *testing.T) {
 	t.Setenv("NP_DATA_DIR", "/data")
-	d := hostApplyDirs()
+	d := hostApplyDirs(false)
 	if d.env != "/data" {
 		t.Errorf("env = %q", d.env)
 	}
 	if n := len(d.dirs); n < 2 || d.dirs[n-2] != "/var/lib/nurproxy-agent/state" || d.dirs[n-1] != "/var/lib/nurproxy-agent" {
 		t.Errorf("dirs = %v", d.dirs)
+	}
+	if slices.Contains(d.dirs, "/data") {
+		t.Errorf("dirs = %v, but /data means nothing outside a container", d.dirs)
+	}
+	if dirs := hostApplyDirs(true).dirs; dirs[0] != "/data" {
+		t.Errorf("dirs in a container = %v, want the image's /data first", dirs)
 	}
 }
 
@@ -87,6 +95,7 @@ func TestApplyLeavesRoot(t *testing.T) {
 	agents := dataperms.ServiceDirInfo{UID: 990, RootOnlyPath: true}
 	roots := dataperms.ServiceDirInfo{UID: 0, RootOnlyPath: true}
 	replaceable := dataperms.ServiceDirInfo{UID: 0}
+	writable := dataperms.ServiceDirInfo{UID: 0, RootOnlyPath: true, OthersWrite: true}
 	tests := []struct {
 		name      string
 		info      dataperms.ServiceDirInfo
@@ -98,6 +107,7 @@ func TestApplyLeavesRoot(t *testing.T) {
 		{"package agent, root's agent-id moved in", agents, 0, false, true, true},
 		{"root agent", roots, 0, false, false, true},
 		{"root's directory below the agent's", replaceable, 0, false, false, false},
+		{"root's directory others can write in", writable, 0, false, false, false},
 		{"container volume", roots, 0, true, false, true},
 		{"container bind mount of a host user", agents, 0, true, false, true},
 		{"unprivileged agent in a container", agents, 990, true, true, true},
@@ -186,6 +196,35 @@ func TestRunApplyKeepsTheCodeWhenConfigIsUnreadable(t *testing.T) {
 	}
 }
 
+// checkThreadIdentities fails when a thread of this process has another user or
+// group than id.
+func checkThreadIdentities(t *testing.T, id string) {
+	t.Helper()
+	files, err := filepath.Glob("/proc/self/task/*/status")
+	if err != nil || (runtime.GOOS == "linux" && len(files) < 5) {
+		t.Fatalf("found %d threads (%v), want at least 5", len(files), err)
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if os.IsNotExist(err) {
+			continue // the thread has ended
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			name, ids, _ := strings.Cut(line, ":")
+			if name != "Uid" && name != "Gid" && name != "Groups" {
+				continue
+			}
+			fields := strings.Fields(ids)
+			if len(fields) == 0 || slices.ContainsFunc(fields, func(f string) bool { return f != id }) {
+				t.Errorf("%s: %q, want only %s", file, line, id)
+			}
+		}
+	}
+}
+
 const applyAsRootEnv = "NP_TEST_APPLY_AS_ROOT"
 
 // TestApplyAsRootWorksAsTheAgent runs the whole command as root on a data dir
@@ -193,7 +232,21 @@ const applyAsRootEnv = "NP_TEST_APPLY_AS_ROOT"
 // a container), in a child process because the switch of users is final.
 func TestApplyAsRootWorksAsTheAgent(t *testing.T) {
 	if dir := os.Getenv(applyAsRootEnv); dir != "" {
+		// Threads that exist before the switch are the ones that could keep
+		// root's groups.
+		release := make(chan struct{})
+		defer close(release)
+		for range 4 {
+			locked := make(chan struct{})
+			go func() {
+				runtime.LockOSThread()
+				close(locked)
+				<-release
+			}()
+			<-locked
+		}
 		cmdApply([]string{"ABCD-1234", "--data-dir", dir})
+		checkThreadIdentities(t, "65534")
 		return
 	}
 	if os.Geteuid() != 0 {
