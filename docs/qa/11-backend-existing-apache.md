@@ -225,8 +225,10 @@
   and only allowed because it is already live. The next config the helper writes, or
   deleting the domain, removes it with its link in the same apply; without the marker it
   is left in place and reported as a leftover
-  (`go test ./internal/agent/helper/ -run WildcardRename -v`). Without the helper, Prune
-  removes it and keeps the host's certificate and basic-auth files.
+  (`go test ./internal/agent/helper/ -run WildcardRename -v`). Without the helper,
+  Prune leaves it alone while the host is wanted and Apply takes it out in the same
+  batch, so a failed configtest or reload brings it back with its link
+  (`go test ./internal/agent/proxy/apache/ -run Wildcard -v`).
   On RHEL conf.d the `.conf` suffix is load-bearing (only `*.conf`
   auto-include) — the in-flight temp suffix `.nurproxy-tmp` deliberately does NOT
   end in `.conf` so a stray temp is never auto-included mid-apply

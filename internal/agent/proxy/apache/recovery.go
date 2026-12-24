@@ -61,7 +61,11 @@ func (b *Backend) InspectRecovery(_ context.Context, desired proxy.RecoveryDesir
 		if _, wanted := keep[path]; wanted {
 			continue
 		}
-		host := recoveryHostFromFileBase(strings.TrimSuffix(strings.TrimPrefix(name, managedPrefix), confSuffix))
+		host := managedFileHost(name)
+		if keepHosts[host] && name == LegacyManagedFileName(host) {
+			// Still serving the host until an apply replaces it (see Prune).
+			continue
+		}
 		identities := []proxy.RecoveryPathIdentity{identity}
 		if enabled != "" {
 			linkPath := filepath.Join(enabled, name)
@@ -209,6 +213,11 @@ func recoveryLinkTargets(identity proxy.RecoveryPathIdentity, parent, target str
 		resolved = filepath.Join(parent, resolved)
 	}
 	return filepath.Clean(resolved) == target
+}
+
+// managedFileHost returns the host whose config a managed file name holds.
+func managedFileHost(name string) string {
+	return recoveryHostFromFileBase(strings.TrimSuffix(strings.TrimPrefix(name, managedPrefix), confSuffix))
 }
 
 // recoveryHostFromFileBase reverses ManagedFileName's host part. A wildcard

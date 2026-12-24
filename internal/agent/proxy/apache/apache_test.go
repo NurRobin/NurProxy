@@ -1109,27 +1109,32 @@ func TestPrune_scrubsCertArtifacts(t *testing.T) {
 }
 
 // TestRenamedWildcardKeepsHostFiles: a wildcard's file under its previous name
-// is an orphan, but the certificate and basic-auth files belong to the host and
-// stay until the host itself is gone.
+// stays while the host is wanted and has no newer one. Its certificate and
+// basic-auth files belong to the host and go with the host only.
 func TestRenamedWildcardKeepsHostFiles(t *testing.T) {
 	const host = "*.example.com"
-	remove := map[string]func(*Backend, []proxy.Target) error{
-		"prune": func(b *Backend, keep []proxy.Target) error {
+	remove := map[string]func(*Backend, []proxy.Target, int) error{
+		"prune": func(b *Backend, keep []proxy.Target, want int) error {
 			n, err := b.Prune(context.Background(), keep)
-			if err == nil && n != 1 {
-				err = fmt.Errorf("pruned %d configs, want 1", n)
+			if err == nil && n != want {
+				err = fmt.Errorf("pruned %d configs, want %d", n, want)
 			}
 			return err
 		},
-		"recovery": func(b *Backend, keep []proxy.Target) error {
+		"recovery": func(b *Backend, keep []proxy.Target, want int) error {
 			candidates, err := b.InspectRecovery(context.Background(), proxy.RecoveryDesired{KeepTargets: keep})
 			if err != nil {
 				return err
 			}
-			if len(candidates) != 1 {
-				return fmt.Errorf("candidates = %+v, want 1", candidates)
+			if len(candidates) != want {
+				return fmt.Errorf("candidates = %+v, want %d", candidates, want)
 			}
-			return b.ExecuteRecovery(context.Background(), candidates[0], nil)
+			for _, candidate := range candidates {
+				if err := b.ExecuteRecovery(context.Background(), candidate, nil); err != nil {
+					return err
+				}
+			}
+			return nil
 		},
 	}
 	for name, run := range remove {
@@ -1156,21 +1161,108 @@ func TestRenamedWildcardKeepsHostFiles(t *testing.T) {
 			write(certs.SourceKeyPath, "key")
 
 			current := layout.AvailablePath(host)
-			if err := run(b, []proxy.Target{{Kind: proxy.TargetKindFile, Path: current}}); err != nil {
+			if err := run(b, []proxy.Target{{Kind: proxy.TargetKindFile, Path: current}}, 0); err != nil {
 				t.Fatal(err)
 			}
-			assertGone(t, []string{old})
-			for _, path := range hostFiles {
+			for _, path := range append([]string{old}, hostFiles...) {
 				if _, err := os.Stat(path); err != nil {
 					t.Errorf("file of a wanted host was removed: %v", err)
 				}
 			}
 
+			if err := os.Remove(old); err != nil {
+				t.Fatal(err)
+			}
 			write(current, proxy.StampManagedArtifact("<VirtualHost/>\n"))
-			if err := run(b, nil); err != nil {
+			if err := run(b, nil, 1); err != nil {
 				t.Fatal(err)
 			}
 			assertGone(t, append(hostFiles, current))
+		})
+	}
+}
+
+// TestApplyReplacesPreviousWildcardFile: the file under a wildcard's previous
+// name goes when the new one is live, and it is back with its link and
+// permissions when the apply fails. Another wanted config that has that name
+// stays.
+func TestApplyReplacesPreviousWildcardFile(t *testing.T) {
+	const old = "nurproxy-_wildcard.example.com.conf"
+	stamped := proxy.StampManagedArtifact("<VirtualHost/>\n")
+	for _, tt := range []struct {
+		name     string
+		runner   fakeRunner
+		confD    bool
+		content  string
+		keep     bool
+		wantKept bool
+	}{
+		{name: "applied", content: stamped},
+		{name: "applied on conf.d", confD: true, content: stamped},
+		{name: "configtest fails", runner: fakeRunner{testErr: errors.New("exit 1")}, content: stamped, wantKept: true},
+		{name: "configtest fails on conf.d", confD: true, runner: fakeRunner{testErr: errors.New("exit 1")}, content: stamped, wantKept: true},
+		{name: "reload fails", runner: fakeRunner{reloadErr: errors.New("exit 1")}, content: stamped, wantKept: true},
+		{name: "not ours", content: "<VirtualHost/>\n", wantKept: true},
+		{name: "wanted by another domain", content: stamped, keep: true, wantKept: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "sites-available")
+			if tt.confD {
+				dir = filepath.Join(root, "conf.d")
+			}
+			runner := tt.runner
+			b := New(proxy.Config{Type: "apache", ConfigDir: dir}).WithRunner(&runner)
+			path, link := filepath.Join(dir, old), filepath.Join(root, "sites-enabled", old)
+			linkTarget := filepath.Join("..", "sites-available", old)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(tt.content), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			if !tt.confD {
+				if err := os.Mkdir(filepath.Dir(link), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(linkTarget, link); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			art := sampleArtifact(b, "*.example.com", stamped)
+			keep := []proxy.Target{art.Target}
+			if tt.keep {
+				keep = append(keep, proxy.Target{Kind: proxy.TargetKindFile, Path: path})
+			}
+			if n, err := b.Prune(context.Background(), keep); err != nil || n != 0 || runner.reloads != 0 {
+				t.Fatalf("Prune = %d, %v with %d reloads, want nothing removed", n, err, runner.reloads)
+			}
+			wantErr := tt.runner.testErr != nil || tt.runner.reloadErr != nil
+			if err := b.Apply(context.Background(), []proxy.Artifact{art}); (err != nil) != wantErr {
+				t.Fatalf("Apply: %v, want error %v", err, wantErr)
+			}
+
+			if _, err := os.Stat(art.Target.Path); (err == nil) == wantErr {
+				t.Errorf("new config: %v after apply error %v", err, wantErr)
+			}
+			assertGone(t, []string{path + tempSuffix, art.Target.Path + tempSuffix})
+			if !tt.wantKept {
+				assertGone(t, []string{path, link})
+				return
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if content, err := os.ReadFile(path); err != nil || string(content) != tt.content || info.Mode().Perm() != 0o640 {
+				t.Errorf("previous config = %q, %v, %v", content, info.Mode(), err)
+			}
+			if !tt.confD {
+				if got, err := os.Readlink(link); err != nil || got != linkTarget {
+					t.Errorf("previous link = %q, %v", got, err)
+				}
+			}
 		})
 	}
 }
