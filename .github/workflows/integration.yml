@@ -68,7 +68,8 @@ jobs:
             httpd:2.4-alpine \
             caddy:2-alpine \
             powerdns/pdns-auth-49:4.9.20 \
-            internetsystemsconsortium/bind9:9.20; do
+            internetsystemsconsortium/bind9:9.20 \
+            cznic/knot:v3.6.3; do
             docker pull --quiet "$image"
           done
       - name: Compile everything with the integration tag

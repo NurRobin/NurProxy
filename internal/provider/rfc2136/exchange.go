@@ -20,14 +20,30 @@ const (
 	// kindProbe only checks the key and the connection: any response code
 	// is fine as long as the server raised no TSIG error.
 	kindProbe
+	// kindCheck is an update that only holds prerequisites. NXDOMAIN and
+	// YXRRSET are its answers, not errors.
+	kindCheck
 )
+
+// accepts reports whether rcode is an answer to a request of this kind.
+func (k kind) accepts(rcode int) bool {
+	switch rcode {
+	case dns.RcodeSuccess:
+		return true
+	case dns.RcodeNameError:
+		return k == kindQuery || k == kindCheck
+	case dns.RcodeYXRrset:
+		return k == kindCheck
+	}
+	return false
+}
 
 // exchange signs m with the config's key, sends it over TCP and turns every
 // failure into a message an operator can act on. A reply that is not signed
 // is only accepted as an error answer (or for a probe): a successful answer
 // without a valid signature could come from anyone on the path.
 func (p *Provider) exchange(ctx context.Context, c *config, m *dns.Msg, k kind) (*dns.Msg, error) {
-	isUpdate := k == kindUpdate
+	isUpdate := k == kindUpdate || k == kindCheck
 	m.SetTsig(c.keyName, c.algorithm, tsigFudge, p.now().Unix())
 	client := &dns.Client{
 		Net:        "tcp",
@@ -42,7 +58,7 @@ func (p *Provider) exchange(ctx context.Context, c *config, m *dns.Msg, k kind) 
 		if k == kindProbe && err == nil {
 			return r, nil
 		}
-		if k != kindProbe && r.Rcode != dns.RcodeSuccess && (r.Rcode != dns.RcodeNameError || isUpdate) {
+		if k != kindProbe && !k.accepts(r.Rcode) {
 			return nil, c.rcodeError(m, r.Rcode, isUpdate)
 		}
 	}
@@ -81,9 +97,12 @@ func (c *config) tsigError(code uint16) error {
 // rcodeError explains a DNS response code.
 func (c *config) rcodeError(m *dns.Msg, rcode int, isUpdate bool) error {
 	name := ""
-	if len(m.Ns) > 0 {
+	switch {
+	case len(m.Ns) > 0:
 		name = strings.TrimSuffix(m.Ns[0].Header().Name, ".")
-	} else if len(m.Question) > 0 {
+	case len(m.Answer) > 0:
+		name = strings.TrimSuffix(m.Answer[0].Header().Name, ".")
+	case len(m.Question) > 0:
 		name = strings.TrimSuffix(m.Question[0].Name, ".")
 	}
 	switch rcode {

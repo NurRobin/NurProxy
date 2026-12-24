@@ -2,8 +2,8 @@
 // that takes TSIG-signed DNS UPDATE messages and keeps its zones in memory.
 // It answers the way BIND does where it matters to the provider: TSIG errors
 // come back as NOTAUTH with BADKEY, BADSIG or BADTIME, prerequisites are
-// checked before any change, and a CNAME never shares its name with other
-// data. Unit tests and the sandbox use it; it is never part of a binary.
+// checked before any change, a CNAME never shares its name with other data,
+// and a wildcard answers queries for names that do not exist. Unit tests and the sandbox use it; it is never part of a binary.
 package rfc2136test
 
 import (
@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,15 +31,18 @@ type Change struct {
 // Server is the fake. Create it with New, add keys and zones, then Start.
 type Server struct {
 	mu       sync.Mutex
-	keys     map[string]string // key FQDN -> base64 secret
-	readOnly map[string]bool   // keys that may query but not update
-	zones    map[string]bool   // zone FQDN
+	keys     map[string]string   // key FQDN -> base64 secret
+	readOnly map[string]bool     // keys that may query but not update
+	allowed  map[string][]uint16 // key FQDN -> types it may write, all when absent
+	zones    map[string]bool     // zone FQDN
 	records  map[string][]dns.RR
 	history  []Change
 	// dropUpdates is how many more updates are applied but not answered.
 	dropUpdates int
-	srv         *dns.Server
-	addr        string
+	// hidden are types the server holds but leaves out of its answers.
+	hidden map[uint16]bool
+	srv    *dns.Server
+	addr   string
 }
 
 // New returns a server for the given zones.
@@ -45,8 +50,10 @@ func New(zones ...string) *Server {
 	s := &Server{
 		keys:     map[string]string{},
 		readOnly: map[string]bool{},
+		allowed:  map[string][]uint16{},
 		zones:    map[string]bool{},
 		records:  map[string][]dns.RR{},
+		hidden:   map[uint16]bool{},
 	}
 	for _, z := range zones {
 		s.zones[canon(z)] = true
@@ -71,6 +78,18 @@ func (s *Server) AddKey(name, secret string, readOnly bool) {
 	defer s.mu.Unlock()
 	s.keys[canon(name)] = secret
 	s.readOnly[canon(name)] = readOnly
+}
+
+// LimitKey lets a key change records of these types only, like "grant <key>
+// zonesub A TXT;" in BIND: an update with any other type is REFUSED whole.
+func (s *Server) LimitKey(name string, types ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	allowed := []uint16{}
+	for _, t := range types {
+		allowed = append(allowed, typeCode(t))
+	}
+	s.allowed[canon(name)] = allowed
 }
 
 // Start listens on a free TCP port on 127.0.0.1.
@@ -115,6 +134,27 @@ func (s *Server) Close() {
 	}
 }
 
+// Seed adds a record in zone file form, such as "mail.example.test. 300 IN MX
+// 10 mx.example.test.", as if an operator had written it.
+func (s *Server) Seed(record string) error {
+	rr, err := dns.NewRR(record)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.apply(rr)
+	return nil
+}
+
+// HideType makes queries answer as if there were no records of this type, as
+// servers do with types of their own.
+func (s *Server) HideType(typ string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hidden[typeCode(typ)] = true
+}
+
 // Lookup returns the values of one name and type, sorted. TXT strings are
 // joined.
 func (s *Server) Lookup(name, typ string) []string {
@@ -148,6 +188,19 @@ func (s *Server) History() []Change {
 }
 
 func canon(name string) string { return dns.Fqdn(strings.ToLower(strings.TrimSpace(name))) }
+
+// typeCode reads a type name, also in the TYPE65402 form of RFC 3597.
+func typeCode(typ string) uint16 {
+	typ = strings.ToUpper(typ)
+	if t, ok := dns.StringToType[typ]; ok {
+		return t
+	}
+	n, err := strconv.ParseUint(strings.TrimPrefix(typ, "TYPE"), 10, 16)
+	if err != nil {
+		panic("rfc2136test: unknown record type " + typ)
+	}
+	return uint16(n)
+}
 
 func content(rr dns.RR) string {
 	switch v := rr.(type) {
@@ -251,22 +304,61 @@ func (s *Server) query(r, reply *dns.Msg) {
 	}
 	q := r.Question[0]
 	name := canon(q.Name)
-	if s.zoneOf(name) == "" {
+	if q.Qtype == 65282 {
+		// Technitium refuses queries for its own APP type.
+		reply.Rcode = dns.RcodeRefused
+		return
+	}
+	zone := s.zoneOf(name)
+	if zone == "" {
 		reply.Rcode = dns.RcodeRefused
 		reply.Authoritative = false
 		return
 	}
 	rrs := s.records[name]
-	if len(rrs) == 0 {
-		reply.Rcode = dns.RcodeNameError
-		return
+	if !s.exists(name) {
+		if rrs = s.wildcard(name, zone); len(rrs) == 0 {
+			reply.Rcode = dns.RcodeNameError
+			return
+		}
 	}
 	for _, rr := range rrs {
 		h := rr.Header()
+		if s.hidden[h.Rrtype] {
+			continue
+		}
 		if h.Rrtype == q.Qtype || (h.Rrtype == dns.TypeCNAME && q.Qtype != dns.TypeCNAME) {
-			reply.Answer = append(reply.Answer, dns.Copy(rr))
+			answer := dns.Copy(rr)
+			answer.Header().Name = name
+			reply.Answer = append(reply.Answer, answer)
 		}
 	}
+}
+
+// exists reports whether name has records or a name below it does.
+func (s *Server) exists(name string) bool {
+	for n := range s.records {
+		if dns.IsSubDomain(name, n) {
+			return true
+		}
+	}
+	return false
+}
+
+// wildcard returns the records that answer for a name that does not exist:
+// those of "*" directly below its closest existing ancestor (RFC 4592).
+func (s *Server) wildcard(name, zone string) []dns.RR {
+	for name != zone {
+		i, end := dns.NextLabel(name, 0)
+		if end {
+			return nil
+		}
+		name = name[i:]
+		if name == zone || s.exists(name) {
+			return s.records["*."+name]
+		}
+	}
+	return nil
 }
 
 func (s *Server) update(r, reply *dns.Msg, key string) {
@@ -294,6 +386,14 @@ func (s *Server) update(r, reply *dns.Msg, key string) {
 	if rc := s.prerequisites(r.Answer); rc != dns.RcodeSuccess {
 		reply.Rcode = rc
 		return
+	}
+	if allowed, limited := s.allowed[key]; limited {
+		for _, rr := range r.Ns {
+			if !slices.Contains(allowed, rr.Header().Rrtype) {
+				reply.Rcode = dns.RcodeRefused
+				return
+			}
+		}
 	}
 	for _, rr := range r.Ns {
 		s.apply(rr)

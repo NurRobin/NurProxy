@@ -47,6 +47,32 @@ func TestContract(t *testing.T) {
 	})
 }
 
+// TestForeignRecordsCanBeListedAndDeleted: a takeover has to see and remove
+// what the operator wrote, also a TXT value split differently.
+func TestForeignRecordsCanBeListedAndDeleted(t *testing.T) {
+	fake, p := newFake(t)
+	fake.AddZone("example.com", "primary")
+	values := map[string]string{"MX": "10 mx.example.com.", "CAA": `0 issue "ca.example.net"`, "TXT": `"v=DKIM1; " "p=abc"`}
+	for typ, v := range values {
+		fake.SetRRSet("example.com", "mail", typ, 0, v)
+	}
+	c, ctx := cfg(fakeCredential, "example.com"), context.Background()
+	recs, err := p.ListRecords(ctx, c, "mail.example.com", "")
+	if err != nil || len(recs) != 3 {
+		t.Fatalf("ListRecords = %+v, %v, want 3 records", recs, err)
+	}
+	for _, rec := range recs {
+		if err := p.DeleteRecord(ctx, c, rec.ID); err != nil {
+			t.Errorf("DeleteRecord %s: %v", rec.Type, err)
+		}
+	}
+	for typ := range values {
+		if left, _, ok := fake.RRSet("example.com", "mail", typ); ok {
+			t.Errorf("%s left at the server: %v", typ, left)
+		}
+	}
+}
+
 func TestInfo(t *testing.T) {
 	info := New("").Info()
 	if info.ID != ID || !info.ListsZones || info.ApexCNAME || info.SupportsProxied {

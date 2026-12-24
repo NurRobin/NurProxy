@@ -567,3 +567,28 @@ func TestRedirectErrorSuggestsUsableAPIURL(t *testing.T) {
 		})
 	}
 }
+
+// TestForeignRecordsCanBeListedAndDeleted: a takeover has to see and remove
+// what the operator wrote, also a TXT value split differently.
+func TestForeignRecordsCanBeListedAndDeleted(t *testing.T) {
+	e := newEnv(t)
+	ctx, c := context.Background(), e.cfg("example.test.")
+	values := map[string]string{"MX": "10 mx.example.test.", "CAA": `0 issue "ca.example.net"`, "TXT": `"v=DKIM1; " "p=abc"`}
+	for typ, v := range values {
+		e.fake.SetRRset("example.test", pdnsfake.RRset{Name: "mail.example.test", Type: typ, TTL: 300, Records: []pdnsfake.Record{{Content: v}}})
+	}
+	recs, err := e.p.ListRecords(ctx, c, "mail.example.test", "")
+	if err != nil || len(recs) != 3 {
+		t.Fatalf("ListRecords = %+v, %v, want 3 records", recs, err)
+	}
+	for _, rec := range recs {
+		if err := e.p.DeleteRecord(ctx, c, rec.ID); err != nil {
+			t.Errorf("DeleteRecord %s: %v", rec.Type, err)
+		}
+	}
+	for typ := range values {
+		if left := e.fake.RRset("example.test", "mail.example.test", typ); left != nil {
+			t.Errorf("%s left at the server: %+v", typ, left)
+		}
+	}
+}

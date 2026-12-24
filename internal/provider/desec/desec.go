@@ -365,10 +365,13 @@ func (p *Provider) DeleteRecord(ctx context.Context, cfg json.RawMessage, record
 	if err != nil {
 		return err
 	}
-	if set == nil || !slices.Contains(set.Records, value) {
+	// Compared by meaning: a TXT value NurProxy did not write may be split
+	// into other strings than toAPI makes.
+	same := func(v string) bool { return v == value || fromAPI(t.typ, v) == fromAPI(t.typ, value) }
+	if set == nil || !slices.ContainsFunc(set.Records, same) {
 		return fmt.Errorf("%w: desec: %s %s has no value %q", provider.ErrRecordNotFound, t.typ, t.fqdn(), id.Content)
 	}
-	rest := slices.DeleteFunc(slices.Clone(set.Records), func(v string) bool { return v == value })
+	rest := slices.DeleteFunc(slices.Clone(set.Records), same)
 	if len(rest) == 0 {
 		err = p.write(ctx, c.APIToken, t, request{method: http.MethodDelete, path: t.setPath()})
 	} else {

@@ -362,6 +362,82 @@ func TestRecords(t *testing.T) {
 	}
 }
 
+// TestWildcardAnswersAreNotRecords: a server answers from a wildcard for every
+// name that does not exist. Only records at the name itself count.
+func TestWildcardAnswersAreNotRecords(t *testing.T) {
+	f := newFixture(t)
+	p, cfg, ctx := New(), f.config(t, nil), context.Background()
+	for _, r := range []string{
+		"*." + zone + ". 300 IN CNAME edge1." + zone + ".",
+		"*.dev." + zone + ". 300 IN A 192.0.2.1",
+		"*.dev." + zone + ". 300 IN MX 10 mx." + zone + ".",
+		"real." + zone + ". 300 IN CNAME edge1." + zone + ".",
+	} {
+		if err := f.srv.Seed(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tt := range []struct {
+		name, typ string
+		want      int
+	}{
+		{"app." + zone, "", 0},
+		{"app." + zone, "CNAME", 0},
+		{"a.b.dev." + zone, "", 0},
+		{"a.dev." + zone, "A", 0},
+		{"real." + zone, "", 1},
+		{"real." + zone, "CNAME", 1},
+		{"*." + zone, "", 1},
+		{"*.dev." + zone, "", 2},
+	} {
+		recs, err := p.ListRecords(ctx, cfg, tt.name, tt.typ)
+		if err != nil || len(recs) != tt.want {
+			t.Errorf("ListRecords(%s, %q) = %+v, %v, want %d records", tt.name, tt.typ, recs, err, tt.want)
+		}
+	}
+	id := recordID("CNAME", "app."+zone, "edge1."+zone)
+	if rec, err := p.GetRecord(ctx, cfg, id); !errors.Is(err, provider.ErrRecordNotFound) {
+		t.Errorf("GetRecord of a synthesized record = %+v, %v, want ErrRecordNotFound", rec, err)
+	}
+}
+
+// TestForeignRecordsCanBeListedAndDeleted covers what an operator may have at
+// a name that a takeover clears: other types, and TXT values split otherwise
+// than NurProxy splits them.
+func TestForeignRecordsCanBeListedAndDeleted(t *testing.T) {
+	for _, data := range []string{
+		"MX 10 Mail." + zone + ".",
+		"SRV 1 2 443 host." + zone + ".",
+		`CAA 0 issue "ca.example.net"`,
+		"NS ns1.example.net.",
+		`HTTPS 1 . alpn="h2,h3"`,
+		"SSHFP 4 2 123456789abcdef67890123456789abcdef67890123456789abcdef123456789",
+		"TYPE65401 \\# 3 016100",
+		`TXT "v=DKIM1; " "p=a;b\"c"`,
+	} {
+		t.Run(strings.Fields(data)[0], func(t *testing.T) {
+			f := newFixture(t)
+			p, cfg, ctx := New(), f.config(t, nil), context.Background()
+			if err := f.srv.Seed("x." + zone + ". 300 IN " + data); err != nil {
+				t.Fatal(err)
+			}
+			recs, err := p.ListRecords(ctx, cfg, "x."+zone, "")
+			if err != nil || len(recs) != 1 {
+				t.Fatalf("ListRecords = %+v, %v, want one record", recs, err)
+			}
+			if want := strings.Fields(data)[0]; recs[0].Type != want || recs[0].Content == "" {
+				t.Errorf("record = %+v, want type %s with content", recs[0], want)
+			}
+			if err := p.DeleteRecord(ctx, cfg, recs[0].ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.CreateRecord(ctx, cfg, provider.Record{Type: "CNAME", Name: "x." + zone, Content: "edge." + zone}); err != nil {
+				t.Errorf("the name is not free after the delete: %v", err)
+			}
+		})
+	}
+}
+
 func TestRedact(t *testing.T) {
 	c := &config{secret: rfc2136test.NewSecret()}
 	err := c.redact(errors.New("dial: " + c.secret + " broke"))

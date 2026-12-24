@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 
@@ -50,7 +51,7 @@ func (e *DNSTakeoverIncompleteError) Error() string {
 			e.FQDN, describeOrNone(e.Deleted), what, e.Err)
 	}
 	return fmt.Sprintf("DNS takeover for %s is incomplete: the old records (%s) were already deleted, but creating %s failed: %v. "+
-		"%s has no DNS record now. Retry the takeover: the name is free and it creates the CNAME.",
+		"%s may have no DNS record now. Once the cause is fixed, retry the takeover: it looks at the name again and creates the CNAME.",
 		e.FQDN, describeRecords(e.Deleted), what, e.Err, e.FQDN)
 }
 
@@ -163,7 +164,7 @@ func (r *Reconciler) resolveTakeover(ctx context.Context, domID int64, apply boo
 		}
 	}
 
-	existing, err := lookupRecordsByName(ctx, dnsProvider, provConfig, fqdn)
+	existing, err := lookupAllRecordsByName(ctx, dnsProvider, provConfig, fqdn)
 	if err != nil {
 		return nil, fmt.Errorf("looking up existing DNS records for %s: %w", fqdn, err)
 	}
@@ -212,6 +213,9 @@ func (r *Reconciler) resolveTakeover(ctx context.Context, domID int64, apply boo
 		// The new CNAME inherits the proxy state of what it replaces (any
 		// proxied record at the name means the name was behind Cloudflare),
 		// unless the operator set one explicitly.
+		slices.SortStableFunc(existing, func(a, b provider.Record) int {
+			return takeoverDeleteRank(a) - takeoverDeleteRank(b)
+		})
 		wasProxied := false
 		for _, rec := range existing {
 			wasProxied = wasProxied || rec.Proxied
@@ -220,6 +224,20 @@ func (r *Reconciler) resolveTakeover(ctx context.Context, domID int64, apply boo
 		plan.Proxied = desiredProxied(dom, wasProxied)
 	}
 	return &takeoverTarget{dom: dom, agentID: srv.AgentID, provider: dnsProvider, config: provConfig, existing: existing, plan: plan}, nil
+}
+
+// takeoverDeleteRank orders the deletes of a takeover. Types NurProxy never
+// writes (MX, CAA, ...) go first: credentials limited to the types it needs
+// fail on them before anything is gone. The records that say where the name
+// points go last.
+func takeoverDeleteRank(rec provider.Record) int {
+	switch {
+	case isAddressType(rec.Type) || strings.EqualFold(rec.Type, "CNAME"):
+		return 2
+	case strings.EqualFold(rec.Type, "TXT"):
+		return 1
+	}
+	return 0
 }
 
 func recordInfo(rec provider.Record) models.DNSRecordInfo {

@@ -5,6 +5,7 @@ package rfc2136
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -21,11 +22,12 @@ import (
 	"github.com/NurRobin/NurProxy/internal/provider/rfc2136/rfc2136test"
 )
 
-// The servers the integration tests run. Both run as an unprivileged user,
+// The servers the integration tests run. They run as an unprivileged user,
 // listen on port 5300 in the container and are published on loopback only.
 const (
 	powerDNSImage = "powerdns/pdns-auth-49:4.9.20"
 	bindImage     = "internetsystemsconsortium/bind9:9.20"
+	knotImage     = "cznic/knot:v3.6.3"
 	testZone      = "rfc.test"
 )
 
@@ -43,15 +45,20 @@ func needDocker(t *testing.T) {
 // loopback address its port 5300 is published on.
 func runContainer(t *testing.T, args ...string) (string, string) {
 	t.Helper()
-	out, err := exec.Command("docker", append([]string{"run", "-d", "--rm", "-p", "127.0.0.1::5300/tcp"}, args...)...).CombinedOutput()
+	// Only stdout: pulling a missing image writes its progress to stderr.
+	var stderr strings.Builder
+	run := exec.Command("docker", append([]string{"run", "-d", "-p", "127.0.0.1::5300/tcp"}, args...)...)
+	run.Stderr = &stderr
+	out, err := run.Output()
 	if err != nil {
-		t.Fatalf("docker run: %v\n%s", err, out)
+		t.Fatalf("docker run: %v\n%s", err, stderr.String())
 	}
 	id := strings.TrimSpace(string(out))
-	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", id).Run() })
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", "-v", id).Run() })
 	portOut, err := exec.Command("docker", "port", id, "5300/tcp").Output()
-	if err != nil {
-		t.Fatalf("docker port: %v", err)
+	if err != nil { // the container is gone, its log says why
+		logs, _ := exec.Command("docker", "logs", id).CombinedOutput()
+		t.Fatalf("docker port: %v\n%s", err, logs)
 	}
 	addr := strings.TrimSpace(strings.Split(string(portOut), "\n")[0])
 	if _, _, err := net.SplitHostPort(addr); err != nil {
@@ -86,7 +93,7 @@ func TestIntegration_PowerDNS(t *testing.T) {
 	// PowerDNS answers every key problem on an update with a bare REFUSED
 	// and does not check signatures on queries.
 	runServerChecks(t, addr, secret, serverBehaviour{
-		wrongSecret: "REFUSED", unknownKey: "REFUSED", probeChecksKey: false,
+		wrongSecret: "REFUSED", unknownKey: "REFUSED", noRights: "REFUSED", probeChecksKey: false,
 	})
 }
 
@@ -115,10 +122,11 @@ func TestIntegration_BIND(t *testing.T) {
 };
 key "nurproxy" { algorithm hmac-sha256; secret "%[1]s"; };
 key "reader" { algorithm hmac-sha256; secret "%[1]s"; };
+key "narrow" { algorithm hmac-sha256; secret "%[1]s"; };
 zone "%[2]s" {
 	type primary;
 	file "/work/%[2]s.zone";
-	update-policy { grant nurproxy zonesub ANY; };
+	update-policy { grant nurproxy zonesub ANY; grant narrow zonesub A AAAA CNAME TXT; };
 };
 `, secret, testZone)
 	zoneFile := "$TTL 300\n@ SOA ns1 hostmaster 1 3600 600 86400 300\n@ NS ns1\nns1 A 192.0.2.53\n"
@@ -133,7 +141,80 @@ zone "%[2]s" {
 	_, addr := runContainer(t, "--user", "53:53", "-v", dir+":/work", "--entrypoint", "/usr/sbin/named",
 		bindImage, "-g", "-c", "/work/named.conf")
 	runServerChecks(t, addr, secret, serverBehaviour{
-		wrongSecret: "BADSIG", unknownKey: "BADKEY", probeChecksKey: true,
+		wrongSecret: "BADSIG", unknownKey: "BADKEY", noRights: "REFUSED", probeChecksKey: true,
+	})
+	t.Run("narrow update policy", func(t *testing.T) {
+		ctx, p := context.Background(), New()
+		raw := func(key string) json.RawMessage {
+			b, _ := json.Marshal(map[string]string{"server": addr, "tsig_key_name": key, "tsig_secret": secret, "zone_id": testZone})
+			return b
+		}
+		c, err := withZone(raw("nurproxy"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		add := c.update()
+		for _, d := range []string{"A 192.0.2.1", `TXT "v=spf1 -all"`, "MX 10 mx.example.net."} {
+			rr, err := dns.NewRR("narrow." + testZone + ". 300 IN " + d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			add.Insert([]dns.RR{rr})
+		}
+		if _, err := p.exchange(ctx, c, add, kindUpdate); err != nil {
+			t.Fatal(err)
+		}
+		recs, err := p.ListRecords(ctx, raw("narrow"), "narrow."+testZone, "")
+		if err != nil || len(recs) != 3 {
+			t.Fatalf("ListRecords = %+v, %v, want 3 records", recs, err)
+		}
+		for _, r := range recs {
+			err := p.DeleteRecord(ctx, raw("narrow"), r.ID)
+			if r.Type == "MX" && (err == nil || !strings.Contains(err.Error(), "REFUSED")) {
+				t.Errorf("delete MX = %v, want REFUSED", err)
+			}
+			if r.Type != "MX" && err != nil {
+				t.Errorf("delete %s: %v", r.Type, err)
+			}
+		}
+	})
+}
+
+// TestIntegration_Knot runs against Knot DNS with the snippet from
+// wiki/rfc2136.md.
+func TestIntegration_Knot(t *testing.T) {
+	needDocker(t)
+	secret := rfc2136test.NewSecret()
+	conf := fmt.Sprintf(`server:
+    listen: 0.0.0.0@5300
+    rundir: /tmp
+database:
+    storage: /tmp
+key:
+  - id: nurproxy
+    algorithm: hmac-sha256
+    secret: %[1]s
+  - id: reader
+    algorithm: hmac-sha256
+    secret: %[1]s
+acl:
+  - id: nurproxy_update
+    key: nurproxy
+    action: update
+zone:
+  - domain: %[2]s
+    storage: /tmp
+    file: %[2]s.zone
+    acl: nurproxy_update
+`, secret, testZone)
+	zoneFile := "$TTL 300\n@ SOA ns1 hostmaster 1 3600 600 86400 300\n@ NS ns1\nns1 A 192.0.2.53\n"
+	script := fmt.Sprintf("printf '%%s' \"$CONF\" > /tmp/knot.conf; printf '%%s' \"$ZONE\" > /tmp/%s.zone; exec knotd -c /tmp/knot.conf", testZone)
+	_, addr := runContainer(t, "--user", "53:53", "-e", "CONF="+conf, "-e", "ZONE="+zoneFile, "--entrypoint", "/bin/sh",
+		knotImage, "-c", script)
+	// Knot answers an update whose key no ACL names with a plain NOTAUTH, and
+	// a query outside its zones without looking at the key.
+	runServerChecks(t, addr, secret, serverBehaviour{
+		wrongSecret: "BADSIG", unknownKey: "NOTAUTH", noRights: "NOTAUTH", probeChecksKey: false,
 	})
 }
 
@@ -141,6 +222,8 @@ zone "%[2]s" {
 type serverBehaviour struct {
 	// wrongSecret and unknownKey are the codes an update with such a key gets.
 	wrongSecret, unknownKey string
+	// noRights is the code for a known key that may not update.
+	noRights string
 	// probeChecksKey says the server checks signatures on queries, so "Test"
 	// without a zone already catches a wrong secret.
 	probeChecksKey bool
@@ -173,6 +256,100 @@ func runServerChecks(t *testing.T, addr, secret string, want serverBehaviour) {
 			t.Fatalf("check record: %+v, %v", recs, err)
 		}
 	})
+	t.Run("wildcard answers are not records", func(t *testing.T) {
+		c := cfg("nurproxy", secret, true)
+		id, err := p.CreateRecord(ctx, c, provider.Record{Type: "CNAME", Name: "*." + testZone, Content: "edge1.example.net"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.DeleteRecord(ctx, c, id) })
+		for _, typ := range []string{"", "CNAME"} {
+			if recs, err := p.ListRecords(ctx, c, "app."+testZone, typ); err != nil || len(recs) != 0 {
+				t.Errorf("free name, type %q: %+v, %v", typ, recs, err)
+			}
+			if recs, err := p.ListRecords(ctx, c, "*."+testZone, typ); err != nil || len(recs) != 1 {
+				t.Errorf("wildcard itself, type %q: %+v, %v", typ, recs, err)
+			}
+		}
+		own, err := p.CreateRecord(ctx, c, provider.Record{Type: "CNAME", Name: "app." + testZone, Content: "edge1.example.net"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.GetRecord(ctx, c, own); err != nil {
+			t.Errorf("own record beside the wildcard: %v", err)
+		}
+		if err := p.DeleteRecord(ctx, c, own); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Run("foreign records are listed and deleted", func(t *testing.T) {
+		raw := cfg("nurproxy", secret, true)
+		c, err := withZone(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		add := c.update()
+		name := "mail." + testZone
+		data := []string{"A 192.0.2.1", "MX 10 Mx.example.net.", `CAA 0 issue "ca.example.net"`,
+			"SRV 1 2 443 host.example.net.", `HTTPS 1 . alpn="h2,h3"`, `TXT "v=DKIM1; " "p=a;b\"c"`}
+		for _, d := range data {
+			rr, err := dns.NewRR(name + ". 300 IN " + d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			add.Insert([]dns.RR{rr})
+		}
+		if _, err := p.exchange(ctx, c, add, kindUpdate); err != nil {
+			t.Fatal(err)
+		}
+		recs, err := p.ListRecords(ctx, raw, name, "")
+		if err != nil || len(recs) != len(data) {
+			t.Fatalf("ListRecords = %+v, %v, want %d records", recs, err, len(data))
+		}
+		for _, r := range recs {
+			if err := p.DeleteRecord(ctx, raw, r.ID); err != nil {
+				t.Errorf("delete %s: %v", r.Type, err)
+			}
+		}
+		id, err := p.CreateRecord(ctx, raw, provider.Record{Type: "CNAME", Name: name, Content: "edge1." + testZone})
+		if err != nil {
+			t.Fatalf("the name is not free: %v", err)
+		}
+		if err := p.DeleteRecord(ctx, raw, id); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Run("glue at a delegated name is not missed", func(t *testing.T) {
+		raw := cfg("nurproxy", secret, true)
+		c, err := withZone(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := "sub." + testZone
+		var rrs []dns.RR
+		for _, d := range []string{"NS " + name + ".", "A 192.0.2.9"} {
+			rr, err := dns.NewRR(name + ". 300 IN " + d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rrs = append(rrs, rr)
+		}
+		add, del := c.update(), c.update()
+		add.Insert(rrs)
+		del.RemoveName(rrs[:1])
+		if _, err := p.exchange(ctx, c, add, kindUpdate); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = p.exchange(ctx, c, del, kindUpdate) })
+		recs, err := p.ListRecords(ctx, raw, name, "")
+		t.Logf("%+v, %v", recs, err)
+		if errors.Is(err, provider.ErrUnreadableRecords) {
+			return // the server answers with the delegation only
+		}
+		if err != nil || len(recs) != 2 {
+			t.Errorf("ListRecords = %+v, %v, want NS and A or ErrUnreadableRecords", recs, err)
+		}
+	})
 	t.Run("probe without zone", func(t *testing.T) {
 		if err := p.ValidateConfig(ctx, cfg("nurproxy", secret, false)); err != nil {
 			t.Fatalf("right secret: %v", err)
@@ -187,7 +364,7 @@ func runServerChecks(t *testing.T, addr, secret string, want serverBehaviour) {
 	}{
 		{"wrong secret", "nurproxy", wrong, want.wrongSecret},
 		{"unknown key", "nobody", secret, want.unknownKey},
-		{"key without update rights", "reader", secret, "REFUSED"},
+		{"key without update rights", "reader", secret, want.noRights},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := p.CreateRecord(ctx, cfg(tt.key, tt.secret, true), provider.Record{Type: "A", Name: "x." + testZone, Content: "192.0.2.1"})
