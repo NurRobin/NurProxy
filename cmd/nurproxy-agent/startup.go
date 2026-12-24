@@ -644,7 +644,7 @@ func (a *agentRun) wire(ctx context.Context) {
 	// agent and any problems it's reporting.
 	hb := ddns.New(cfg.OrchestratorURL, mgr.AgentID(), mgr.Token(), version, beatInterval(cfg.DryRun), hs.Snapshot)
 	a.hb = hb
-	features := []string{models.AgentFeatureBackendProbes, models.AgentFeatureProxyRestart, models.AgentFeatureDetectNow, models.AgentFeatureDesiredRevision, models.AgentFeatureIPRefresh}
+	features := []string{models.AgentFeatureBackendProbes, models.AgentFeatureProxyRestart, models.AgentFeatureDetectNow, models.AgentFeatureDesiredRevision, models.AgentFeatureIPRefresh, models.AgentFeatureInstance}
 	if offlineStart {
 		features = append(features, models.AgentFeatureOfflineStart)
 	}

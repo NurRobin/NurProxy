@@ -172,7 +172,9 @@ function shellWord(pieces: Piece[]): string {
 // The config roots the dashboard may hand out group write in, per proxy kind.
 // A config dir must be one of them or one level below (sites-available,
 // conf.d), so every managed directory's parent is a root the agent never gets
-// write access to, and nothing like /etc/sudoers.d can be named.
+// write access to, and nothing like /etc/sudoers.d can be named. The one
+// exception is a named instance's own include dir (instanceConfigDirs), whose
+// parent nurproxy-NAME is created by root and never granted either.
 const PERM_CONFIG_ROOTS: Record<string, string[]> = {
   nginx: ['/etc/nginx'],
   apache: ['/etc/apache2', '/etc/httpd'],
@@ -185,6 +187,11 @@ const PERM_CONFIG_ROOTS: Record<string, string[]> = {
 // hand. Caddy's whole directory is granted, so it has to be the root itself.
 export function permConfigDirAllowed(kind: string, configDir: string): boolean {
   const dir = configDir.trim().replace(/\/+$/, '');
+  const name = instanceOfConfigDir(kind, dir);
+  // nurproxy-X where X is no valid instance name (a reserved one such as
+  // locks, or a malformed one) is never a plain config dir either.
+  if (name === 'invalid') return false;
+  if (typeof name === 'object' && instanceConfigDirs(kind, name.named).includes(dir)) return true;
   return (PERM_CONFIG_ROOTS[kind] ?? []).some((root) => {
     if (dir === root) return true;
     if (kind === 'caddy' || !dir.startsWith(`${root}/`)) return false;
@@ -193,26 +200,191 @@ export function permConfigDirAllowed(kind: string, configDir: string): boolean {
   });
 }
 
+// A named agent instance as the agent validates it (internal/agent/instance):
+// 1 to 32 lowercase letters, digits and inner dashes, minus the reserved names.
+const INSTANCE_NAME = /^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$/;
+
+// The names instance.Validate refuses (instance.reserved): "helper" would
+// collide with the default instance's helper paths, and "locks" would make
+// nurproxy-locks, the lock group every instance user on the host shares, an
+// instance's own group.
+const RESERVED_INSTANCE_NAMES: ReadonlySet<string> = new Set(['helper', 'locks']);
+
+// instanceConfigDirs lists the include dirs a named instance's existing proxy
+// uses, mirroring instance.Paths: nginx's conf.d, Apache's flat Debian dir and
+// RHEL conf.d. Empty for the default instance, an invalid name and Caddy.
+export function instanceConfigDirs(kind: string, instance: string | undefined): string[] {
+  const hint = instanceFromName(instance?.trim() ?? '');
+  if (typeof hint !== 'object') return [];
+  const dir = `${DEFAULT_AGENT_USER}-${hint.named}`;
+  if (kind === 'nginx') return [`/etc/nginx/${dir}/conf.d`];
+  if (kind === 'apache') return [`/etc/apache2/${dir}`, `/etc/httpd/${dir}/conf.d`];
+  return [];
+}
+
+// instanceConfigDir picks the include dir of a named instance for the layout
+// near (a config dir from detection or the OS default): RHEL's for a path
+// below /etc/httpd, else the first. '' when the instance has none.
+export function instanceConfigDir(kind: string, instance: string | undefined, near: string): string {
+  const dirs = instanceConfigDirs(kind, instance);
+  if (dirs.length === 0) return '';
+  const clean = near.trim().replace(/\/+$/, '');
+  if (dirs.includes(clean)) return clean;
+  const rhel = kind === 'apache' && (clean === '/etc/httpd' || clean.startsWith('/etc/httpd/'));
+  return rhel ? dirs[1] : dirs[0];
+}
+
+// Where a value points: the default instance, a named one, or nothing
+// conclusive (a custom user name). A name that looks like an instance's but
+// is not a valid one is 'invalid' and blocks any grant.
+type InstanceHint = { named: string } | 'default' | 'unknown' | 'invalid';
+
+function instanceFromName(name: string): InstanceHint {
+  if (name === '' || name === 'default') return 'default';
+  return INSTANCE_NAME.test(name) && !RESERVED_INSTANCE_NAMES.has(name) ? { named: name } : 'invalid';
+}
+
+// The instance a user name belongs to: nurproxy is the default agent's user,
+// nurproxy-NAME the user `setup --instance NAME` creates. Any other name says
+// nothing about the instance.
+function instanceOfUser(user: string): InstanceHint {
+  if (user === DEFAULT_AGENT_USER) return 'default';
+  if (!user.startsWith(`${DEFAULT_AGENT_USER}-`)) return 'unknown';
+  const hint = instanceFromName(user.slice(DEFAULT_AGENT_USER.length + 1));
+  return hint === 'default' ? 'invalid' : hint;
+}
+
+// The instance a config directory belongs to: a nurproxy-NAME directory right
+// below the proxy root is instance NAME's (instance.Paths), anything else is
+// the default agent's.
+function instanceOfConfigDir(kind: string, configDir: string): InstanceHint {
+  const dir = configDir.trim().replace(/\/+$/, '');
+  for (const root of PERM_CONFIG_ROOTS[kind] ?? []) {
+    if (!dir.startsWith(`${root}/`)) continue;
+    const first = dir.slice(root.length + 1).split('/')[0];
+    if (!first.startsWith(`${DEFAULT_AGENT_USER}-`)) return 'default';
+    const hint = instanceFromName(first.slice(DEFAULT_AGENT_USER.length + 1));
+    return hint === 'default' ? 'invalid' : hint;
+  }
+  return 'default';
+}
+
+// agentReportedInstance is the instance the agent reported, as the permission
+// helpers take it: its name, '' for the default instance, or undefined when
+// the agent did not say (an older agent or an invalid name). A missing name
+// alone is not the default instance.
+export function agentReportedInstance(agent: { instance?: string; instance_reported?: boolean }): string | undefined {
+  if (agent.instance) return agent.instance;
+  return agent.instance_reported ? '' : undefined;
+}
+
+export type ExistingPermTarget = {
+  // The agent instance the grants are for; '' is the default instance.
+  instance: string;
+  // The group that gets write access and that the user joins.
+  group: string;
+  // The user the grants are for.
+  user: string;
+  // The sudoers drop-in for the test + reload commands.
+  sudoersFile: string;
+};
+
+// existingPermTarget decides whose grants the permission block hands out,
+// mirroring BuildRemediation in internal/agent/proxy/permcheck: the default
+// instance uses the group nurproxy and /etc/sudoers.d/nurproxy-agent, a named
+// instance its own group nurproxy-NAME and /etc/sudoers.d/nurproxy-agent-NAME.
+// The group nurproxy opens the default agent's root helper socket, agent.env
+// and helper-staging, so an instance's user must never join it. The instance
+// comes from the agent's report, its user name and the config directory; when
+// they do not name the same instance the result is null and no command may be
+// shown. instance undefined means the agent reported none, which is not the
+// default instance: then the user or the directory has to name the instance,
+// or the result is null too (permInstanceUnreported).
+export function existingPermTarget(opts: { kind: string; configDir: string; user?: string; instance?: string }): ExistingPermTarget | null {
+  const reportedUser = opts.user?.trim() ?? '';
+  const hints: InstanceHint[] = [
+    instanceOfConfigDir(opts.kind, opts.configDir),
+    reportedUser ? instanceOfUser(reportedUser) : 'unknown',
+  ];
+  if (opts.instance !== undefined) hints.push(instanceFromName(opts.instance.trim()));
+  if (hints.includes('invalid')) return null;
+  if (permInstanceUnreported(opts)) return null;
+  const known = hints.filter((h): h is { named: string } | 'default' => h !== 'unknown');
+  const name = (h: { named: string } | 'default') => (h === 'default' ? '' : h.named);
+  const instance = known.length > 0 ? name(known[0]) : '';
+  if (known.some((h) => name(h) !== instance)) return null;
+  if (instance === '') {
+    return { instance, group: DEFAULT_AGENT_USER, user: reportedUser || DEFAULT_AGENT_USER, sudoersFile: SUDOERS_FILE };
+  }
+  const own = `${DEFAULT_AGENT_USER}-${instance}`;
+  return { instance, group: own, user: reportedUser || own, sudoersFile: `${SUDOERS_FILE}-${instance}` };
+}
+
+// permInstanceUnreported: the agent reported no instance (instance undefined),
+// its user is neither nurproxy nor nurproxy-NAME and the config directory is
+// no instance's own, so nothing says whose grants these are. The user may be
+// a named instance's on an older agent, and the group nurproxy would open the
+// default agent's helper socket, agent.env and helper-staging to it.
+export function permInstanceUnreported(opts: { kind: string; configDir: string; user?: string; instance?: string }): boolean {
+  if (opts.instance !== undefined) return false;
+  const user = opts.user?.trim() ?? '';
+  if (user && instanceOfUser(user) !== 'unknown') return false;
+  return typeof instanceOfConfigDir(opts.kind, opts.configDir) !== 'object';
+}
+
+// What to tell the operator when existingPermTarget refuses: when the agent
+// reported no instance and nothing else names one (unreported), the agent has
+// to be updated or the grants set by hand. When the agent's user and its
+// reported instance agree on a named instance, only the config dir is wrong,
+// so the instance's own dirs are named (configDirs). Otherwise the agent
+// itself is not set up as one instance and `setup --instance` is the fix, for
+// the instance named by the report, the dir or the user.
+export type ExistingPermFix = { configDirs: string[]; instance?: string; unreported?: true };
+
+export function existingPermFix(opts: { kind: string; configDir: string; user?: string; instance?: string }): ExistingPermFix {
+  if (permInstanceUnreported(opts)) return { configDirs: [], unreported: true };
+  const user = opts.user?.trim() ?? '';
+  const agent = [
+    user ? instanceOfUser(user) : 'unknown',
+    opts.instance !== undefined ? instanceFromName(opts.instance.trim()) : 'unknown',
+  ].filter((h) => h !== 'unknown');
+  const first = agent[0];
+  if (typeof first === 'object' && agent.every((h) => typeof h === 'object' && h.named === first.named)) {
+    const configDirs = instanceConfigDirs(opts.kind, first.named);
+    if (configDirs.length > 0) return { configDirs, instance: first.named };
+  }
+  const hints = [
+    instanceFromName(opts.instance?.trim() ?? ''),
+    instanceOfConfigDir(opts.kind, opts.configDir),
+    instanceOfUser(user),
+  ];
+  for (const h of hints) if (typeof h === 'object') return { configDirs: [], instance: h.named };
+  return { configDirs: [] };
+}
+
 // existingPermBlock builds the shell commands that let an unprivileged agent
 // write its proxy config and run exactly the test + reload commands as root.
 // The sudoers line goes to a temp file first and is only installed when
 // `visudo -cf` accepts it, so a bad line can never break sudo on the host.
 // It runs in a subshell that stops before chgrp when a managed directory is a
 // symlink or resolves elsewhere, so the grant can never land on, say, /usr/sbin.
-// An empty string means no block can be offered (see permConfigDirAllowed).
-export function existingPermBlock(opts: { kind: string; configDir: string; testCmd: string; reloadCmd: string; user?: string }): string {
+// An empty string means no block can be offered (see permConfigDirAllowed and
+// existingPermTarget).
+export function existingPermBlock(opts: { kind: string; configDir: string; testCmd: string; reloadCmd: string; user?: string; instance?: string }): string {
   if (opts.configDir.trim() && !permConfigDirAllowed(opts.kind, opts.configDir)) return '';
-  const user = opts.user?.trim() || DEFAULT_AGENT_USER;
+  const target = existingPermTarget(opts);
+  if (!target) return '';
+  const { user, group } = target;
   const dirs = existingManagedDirs(opts.kind, opts.configDir).map(shellQuote).join(' ');
   const cmds = [opts.testCmd, opts.reloadCmd].map(sudoersCommand).filter((c) => c.length > 0);
   const lines = [
     '(',
     'set -e',
-    'sudo groupadd -f nurproxy',
-    `sudo usermod -aG nurproxy ${shellQuote(user)}`,
+    `sudo groupadd -f ${group}`,
+    `sudo usermod -aG ${group} ${shellQuote(user)}`,
     `sudo mkdir -p ${dirs}`,
     `for d in ${dirs}; do if [ -L "$d" ] || [ "$(readlink -f -- "$d")" != "$d" ]; then echo "nurproxy: $d is a symlink or resolves elsewhere, stopping" >&2; exit 1; fi; done`,
-    `sudo chgrp -h nurproxy ${dirs}`,
+    `sudo chgrp -h ${group} ${dirs}`,
     `sudo chmod g+ws ${dirs}`,
   ];
   // A user name or binary that sudoers would parse as its own syntax gets no
@@ -224,7 +396,7 @@ export function existingPermBlock(opts: { kind: string; configDir: string; testC
       'f=$(mktemp)',
       // printf, not echo: some shells' echo rewrites backslashes.
       `printf '%s\\n' ${shellWord(line)} > "$f"`,
-      `sudo visudo -cf "$f" && sudo install -m 0440 -o root -g root "$f" ${SUDOERS_FILE}`,
+      `sudo visudo -cf "$f" && sudo install -m 0440 -o root -g root "$f" ${target.sudoersFile}`,
       'rm -f "$f"',
     );
   }

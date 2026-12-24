@@ -60,8 +60,8 @@ API: `PUT /api/v1/domains/{id}/backups` with `{"server_ids": [...]}`, and
 
 ## Settings
 
-**Settings → Reconciliation** has the offline timeout next to the reconcile
-interval and, folded in below it, **Failover timing** with the other four
+**Settings → Sync** has the offline timeout (**Agent offline after**) next to
+the sync interval and, folded in below it, **Failover timings** with the other four
 values. The fold only appears when a domain has backup servers or a value
 differs from its default; its summary shows the effective time ("Switch
 after 120 s"). The same values through the settings API

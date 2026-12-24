@@ -43,6 +43,10 @@ type agentLive struct {
 type liveStore struct {
 	mu     sync.Mutex
 	agents map[string]agentLive
+	// instances holds, per agent, whether its latest beat reported its
+	// instance (models.Agent.InstanceReported). It has no TTL: the instance
+	// only changes with a restart, and a restarted agent beats again.
+	instances map[string]bool
 }
 
 // record stores an agent's report from a heartbeat. probes is nil when the
@@ -67,6 +71,24 @@ func (l *liveStore) record(agentID string, now time.Time, probes *[]models.Backe
 	l.agents[agentID] = live
 }
 
+// noteInstance stores whether the agent's latest beat reported its instance.
+func (l *liveStore) noteInstance(agentID string, reported bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.instances == nil {
+		l.instances = map[string]bool{}
+	}
+	l.instances[agentID] = reported
+}
+
+// instanceReported reports whether the agent's latest beat since the
+// orchestrator started reported its instance.
+func (l *liveStore) instanceReported(agentID string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.instances[agentID]
+}
+
 // get returns the agent's report while it is fresh.
 func (l *liveStore) get(agentID string, now time.Time) (agentLive, bool) {
 	l.mu.Lock()
@@ -83,6 +105,7 @@ func (l *liveStore) forget(agentID string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	delete(l.agents, agentID)
+	delete(l.instances, agentID)
 }
 
 // backendPorts returns, per server, the ports traffic is sent to: the port of
@@ -405,6 +428,7 @@ func serverProbes(live agentLive, known bool, srv models.Server, ports []int) *[
 func (s *Server) attachLive(agents []models.Agent) {
 	now := time.Now()
 	for i := range agents {
+		agents[i].InstanceReported = s.live.instanceReported(agents[i].ID)
 		live, ok := s.live.get(agents[i].ID, now)
 		if !ok {
 			continue
