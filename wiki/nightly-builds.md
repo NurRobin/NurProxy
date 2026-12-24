@@ -64,33 +64,74 @@ Agent packages before 0.8.0 do not know the directories `instances/` and
 the default agent's data directory `state/` and gives them to the user
 `nurproxy`. The default agent can then read the token of every
 [named instance](agent-instances), and the instances no longer find their data.
-Move the directories out first:
+Move the directories out before you install the older package. Skip steps 1 and 2
+if the host has no named instance.
 
-```bash
-# For each named instance (older packages cannot run them):
-sudo systemctl disable --now nurproxy-agent@NAME.service nurproxy-agent-helper@NAME.socket
-sudo systemctl stop nurproxy-agent-helper@NAME.service
+**The domains of named instances are offline until you upgrade again**, because
+older packages cannot run instances.
 
-sudo install -d -m 0700 /root/nurproxy-agent-0.8
-for d in instances errorpages; do
-  sudo test ! -e "/var/lib/nurproxy-agent/$d" || sudo mv "/var/lib/nurproxy-agent/$d" /root/nurproxy-agent-0.8/
-done
-sudo apt install nurproxy-agent=<version>
-```
+1. For each instance, stop and disable its units:
 
-After you upgrade to 0.8.0 or newer again, move them back and enable the
-instances with `sudo systemctl enable --now`. Also remove `idle_exit_seconds`
-from the root helper's file before you go back to 0.6.0 or older
-([Security](security#root-helper)).
+   ```bash
+   sudo systemctl disable --now nurproxy-agent@NAME.service nurproxy-agent-helper@NAME.socket
+   sudo systemctl stop nurproxy-agent-helper@NAME.service
+   ```
 
-**You already went back without this step.** The next upgrade to 0.8.0 or newer
-moves what it finds in `state/` to a new directory
-`/var/backups/nurproxy-agent/downgrade.XXXXXX`, which only root can open, and
-prints where. Empty directories are removed. It does not put instance data back
-by itself, because the default agent could have changed it. For each instance:
+2. For each instance, comment out its include line in the main nginx or Apache
+   configuration, then test and reload. [Remove the
+   include](agent-instances#3-remove-the-include) shows how to find the line; the
+   files and commands for Apache are under [Proxy
+   files](agent-instances#proxy-files). On nginx:
 
-1. Take over only its identity and settings, not `helper/` or `certs/`
-   (as root; replace `NAME` and `XXXXXX`):
+   ```bash
+   sudo nginx -t && sudo systemctl reload nginx
+   ```
+
+   Do not skip this. The instance's vhosts name certificates in `instances/`.
+   If the include stays active when that directory is gone, the test of the whole
+   configuration fails: the default agent cannot apply changes any more, and
+   nginx or Apache does not come back after a restart or reboot, which takes
+   down every site on the host.
+3. Move the directories out and install the older package:
+
+   ```bash
+   sudo install -d -m 0700 /root/nurproxy-agent-0.8
+   for d in instances errorpages; do
+     sudo test ! -e "/var/lib/nurproxy-agent/$d" || sudo mv "/var/lib/nurproxy-agent/$d" /root/nurproxy-agent-0.8/
+   done
+   sudo apt install nurproxy-agent=<version>
+   ```
+
+Also remove `idle_exit_seconds` from the root helper's file before you go back
+to 0.6.0 or older ([Security](security#root-helper)).
+
+After you upgrade to 0.8.0 or newer again, keep this order:
+
+1. Move the directories back to `/var/lib/nurproxy-agent/`, `instances/` with
+   everything in it.
+2. Only then make the include lines active again, test and reload.
+3. Enable each instance:
+   `sudo systemctl enable --now nurproxy-agent-helper@NAME.socket nurproxy-agent@NAME.service`.
+
+**You already went back without these steps.** If the host has named instances,
+comment out their include lines now (step 2 above), before nginx or Apache
+restarts: the downgrade has moved their certificates away. Leave the lines
+commented out until the certificates are back.
+
+The next upgrade to 0.8.0 or newer moves what it finds in `state/` to a new
+directory `/var/backups/nurproxy-agent/downgrade.XXXXXX`, which only root can
+open, and prints where. Empty directories are removed. It does not put instance
+data back by itself, because the default agent could have changed it. That
+includes the key of the instance's root helper. For each instance, decide whether
+you trust everybody who can act as the user `nurproxy` on this host.
+
+**If you do not,** [remove the instance](agent-instances#removing-an-instance),
+including its include line and its vhosts, and [set it up
+again](agent-instances#setting-it-up) as a new agent.
+
+**If you do,** put its data back (as root; replace `NAME` and `XXXXXX`):
+
+1. Its identity and settings:
 
    ```bash
    install -d -m 0755 /var/lib/nurproxy-agent/instances /var/lib/nurproxy-agent/instances/NAME
@@ -99,12 +140,15 @@ by itself, because the default agent could have changed it. For each instance:
    chmod 0700 /var/lib/nurproxy-agent/instances/NAME/state
    ```
 
-2. Its root helper's own key is in `helper/`. If you trust everybody who can
-   act as the user `nurproxy` on this host, copy `helper/` and `certs/` the same
-   way, but owned by `root:root` with mode 0700. Otherwise set the instance up
-   again as a new agent.
+2. `helper/` and `certs/` from the same place, but owned by `root:root` with
+   mode 0700.
 3. Run `nurproxy-agent setup --instance NAME` again with the same answers. It
-   creates what is missing and starts the agent.
+   creates what is missing, adds the include line again and starts the agent.
+   The configuration test it runs fails if `certs/` is not back yet.
+4. Delete the include line you commented out and the marker line above it, then
+   test and reload.
+5. Start its root helper's socket:
+   `systemctl enable --now nurproxy-agent-helper@NAME.socket`.
 
 If an older package ends with `NurProxy agent state migration collision:
 instances` and leaves the agent stopped, the same leftovers are the cause. Move
