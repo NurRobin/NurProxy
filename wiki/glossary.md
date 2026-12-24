@@ -31,7 +31,8 @@ if you want a different anchor hostname than the server's own.
 **Domain (in NurProxy)** — a subdomain proxied to a server, e.g. `app.example.com`.
 See [Domains](domains).
 
-**Provider** — a DNS service NurProxy talks to via API (currently Cloudflare).
+**Provider**: a DNS service NurProxy talks to via API: Cloudflare,
+deSEC, Hetzner, PowerDNS or any server that accepts [RFC 2136](rfc2136) updates.
 
 **Approval / Adoption** — confirming a pending agent so NurProxy trusts and
 manages it.

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { pathRouteEdit, proxyConfigChanges, splitTypedName, wildcardEligible, type ProxyConfigFormEdits } from '../src/lib/proxy-config.ts';
-import type { ProxyConfig } from '../src/lib/types.ts';
+import { pathRouteEdit, proxyConfigChanges, splitTypedName, switchChanges, wildcardEligible, type ProxyConfigFormEdits } from '../src/lib/proxy-config.ts';
+import { domainUpdate, type DomainFormContext, type DomainFormEdits } from '../src/lib/domain-update.ts';
+import { accessDraftFromConfig } from '../src/lib/access.ts';
+import type { Domain, ProxyConfig } from '../src/lib/types.ts';
 
 const stored = {
   websocket: true,
@@ -103,4 +105,44 @@ test('a typed full name picks its zone, longest match first', () => {
   assert.equal(splitTypedName('app', zones), null);
   assert.equal(splitTypedName('app.example.co', zones), null);
   assert.equal(splitTypedName('xexample.com', zones), null);
+});
+
+test('only switches the user changed are saved, a stale one is not sent back', () => {
+  const filled = { websocket: false, force_https: true };
+  assert.deepEqual(switchChanges(filled, filled), {});
+  assert.deepEqual(switchChanges(filled, { websocket: true, force_https: true }), { websocket: true });
+  assert.deepEqual(switchChanges(filled, { websocket: false, force_https: false }), { force_https: false });
+  // force_https is on at the domain itself, not in proxy_config: an untouched
+  // switch must not write it there either.
+  assert.equal(proxyConfigChanges(stored, { ...unchanged, websocket: undefined, force_https: undefined, ...switchChanges(filled, filled) }), undefined);
+});
+
+const domain = { id: 1, server_id: 's1', port: 8080, proxied: true, websocket: false, force_https: true, proxy_config: stored } as Domain;
+const access = accessDraftFromConfig(stored);
+const context: DomainFormContext = {
+  filledSwitches: { websocket: true, force_https: true }, proxySupported: true, access: { draft: access, baseline: access },
+};
+const edits: DomainFormEdits = {
+  server_id: 's1', port: '8080', upstream_scheme: '', proxied: 'on', websocket: true, force_https: true,
+  max_body_size: '10m', access_log: '', error_log_level: '', tls_wildcard: false,
+  custom_request_headers: [{ key: 'X-A', value: '1' }, { key: 'X-B', value: '2' }], routes: [],
+};
+
+test('the domain save leaves untouched switches out of the whole body', () => {
+  assert.deepEqual(domainUpdate(domain, edits, context), {});
+  assert.deepEqual(domainUpdate(domain, { ...edits, port: '9090' }, context), { port: 9090 });
+  assert.deepEqual(domainUpdate(domain, { ...edits, force_https: false }, context), { force_https: false });
+  assert.deepEqual(domainUpdate(domain, { ...edits, websocket: false }, context), { websocket: false, proxy_config: { websocket: false } });
+});
+
+test('the domain save sends server, scheme, proxied and access changes', () => {
+  assert.deepEqual(domainUpdate(domain, { ...edits, server_id: 's2', upstream_scheme: 'https', proxied: 'off' }, context),
+    { server_id: 's2', proxied: false, proxy_config: { upstream_scheme: 'https' } });
+  assert.deepEqual(domainUpdate(domain, { ...edits, proxied: 'off' }, { ...context, proxySupported: false }), {});
+  const copied = { ...access, authUser: 'ops', passwordFrom: { id: 7, fqdn: 'b.example.com' } };
+  const body = domainUpdate(domain, edits, { ...context, access: { draft: copied, baseline: access } });
+  assert.equal(body.basic_auth_from, 7);
+  assert.deepEqual(Object.keys(body.proxy_config ?? {}), ['basic_auth']);
+  // A cert-only domain has no port, scheme or proxied choice to change.
+  assert.deepEqual(domainUpdate({ ...domain, cert_only: true }, { ...edits, port: '', upstream_scheme: 'https', proxied: 'off' }, context), {});
 });

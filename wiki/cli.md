@@ -1,9 +1,10 @@
 # Command-line interface
 
-The `nurproxy` binary doubles as a management CLI. Everything the dashboard does
-is reachable here, so a **headless** orchestrator (built with `make
-build-headless`, no embedded dashboard) is fully usable on its own — handy for
-servers, CI, and automation.
+The `nurproxy` binary doubles as a management CLI. It covers setup, providers,
+zones, agents, servers, domains, certificates and settings, so you can run a
+**headless** orchestrator (built with `make build-headless`, no embedded
+dashboard) with it. For some things the dashboard does there is no command; see
+[What has no command](#what-has-no-command).
 
 The CLI is a thin client over the orchestrator's REST API. It does not touch the
 database directly, so it works against a local *or* remote orchestrator, and
@@ -346,6 +347,7 @@ nurproxy audit --q token --since 7d        # who touched a token this week
 
 ```bash
 nurproxy domain list [--agent <id>] [--server <id>] [--status <s>]
+nurproxy domain get <domain-id>             # one domain: target, DNS record, status, reason
 nurproxy domain add --subdomain api --zone <zone-id> --server <server-id> --port 8080 \
                     [--websocket] [--force-https] [--ssl-mode auto] \
                     [--access-log off] [--error-log-level crit] [--tls-wildcard] \
@@ -355,6 +357,8 @@ nurproxy domain update <domain-id> [--subdomain s] [--zone <zone-id>] [--port n]
 nurproxy domain delete <domain-id>          # marks for deletion; reconciler cleans up
 nurproxy domain backups <domain-id> [--set <server-id>,<server-id> | --clear]
 nurproxy domain failover <domain-id>        # candidates, their health, the active agent
+nurproxy domain maintenance <domain-id>     # show maintenance mode; the flags below change it
+nurproxy domain dns-takeover <domain-id> [--dry-run] [--expect-delete <record-id>,<record-id>|none]
 nurproxy domain set-cert <domain-id> --cert fullchain.pem --key-file privkey.pem [--keep]
 nurproxy domain cert-candidates <domain-id> # certificates agents found on disk
 nurproxy domain adopt-cert <domain-id> [--fingerprint FP [--from-agent <agent-id>]]
@@ -365,6 +369,28 @@ nurproxy domain issue-cert <domain-id>      # order now instead of waiting to ad
 `--key-file`). Let's Encrypt replaces it 30 days before it expires unless you
 add `--keep`; `--keep=false` hands a kept one back to renewal. See
 [Certificates](certificates#your-own-certificate).
+
+`domain add` and `domain update` print only the domain's ID. Notes from the
+orchestrator, such as a name too deep for Cloudflare's certificate on a tunnel
+edge or a hand-written config that ignores the change, are in the answer you get
+with `--json` (`warnings`, `manual_override`).
+
+`domain maintenance` changes what its flags name and leaves the rest:
+
+```bash
+nurproxy domain maintenance <domain-id> --on [--until <RFC 3339> | --for 2h] [--allow <ip>,<cidr>]
+nurproxy domain maintenance <domain-id> --off
+nurproxy domain maintenance <domain-id> --no-end                 # remove the end time
+nurproxy domain maintenance <domain-id> --allow none             # empty the allow list
+nurproxy domain maintenance <domain-id> --page-file page.html    # own page; --standard-page removes it
+```
+
+See [Maintenance mode](maintenance).
+
+`domain dns-takeover` replaces the records that already exist at the domain's
+name with NurProxy's own. It **deletes** those records, so list them first with
+`--dry-run`. Pass the listed IDs with `--expect-delete` (`none` if it listed
+none), and the takeover is refused when the records have changed since.
 
 `domain backups` without flags shows the same view as `domain failover`. With
 `--set` it replaces the backup servers (most preferred first, each on its own
@@ -406,6 +432,27 @@ domain of the zone. See [Domains](domains#zone-wildcard-certificate).
 For advanced per-domain proxy options (custom headers, timeouts, basic auth, IP
 allow/block lists, path rewriting), pass a `ProxyConfig` JSON document via
 `--proxy-config-file`.
+
+## What has no command
+
+Use the dashboard or the REST API with an API key (`Authorization: Bearer …`)
+for these:
+
+| Task | REST |
+|---|---|
+| Tunnel accesses | `GET`, `POST /api/v1/tunnel-providers`, `PUT`, `DELETE /api/v1/tunnel-providers/{id}` |
+| Make an agent a [tunnel edge](cloudflare-tunnel) | `PUT /api/v1/agents/{id}/tunnel` with `{"tunnel_provider_id": "…"}` |
+| Switch it back | `DELETE /api/v1/agents/{id}/tunnel?dns_mode=static` (or `ddns`) |
+| Global [error page](error-pages) | `GET`, `PUT /api/v1/settings/error-page` |
+| A domain's own error page | `GET`, `PUT`, `DELETE /api/v1/domains/{id}/error-page` |
+| [Reachability check](agents#reachability-from-outside) of an agent | `POST /api/v1/agents/{id}/reachability/check`, result with `GET /api/v1/agents/{id}/reachability` |
+| Try a failed domain again | `POST /api/v1/domains/{id}/retry` |
+| Restart an agent's built-in proxy | `POST /api/v1/agents/{id}/proxy/restart` |
+| Edit a config by hand | `PUT /api/v1/artifacts/{id}/content` |
+
+`agent update --dns-mode tunnel` is refused; assign the tunnel as above.
+Switching an agent to an [existing proxy](existing-proxies), agent logs and
+repairs start in the dashboard.
 
 ## End-to-end example
 

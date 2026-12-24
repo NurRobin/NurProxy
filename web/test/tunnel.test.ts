@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  clientIPHeaderMissing, domainClientIPMissing, hasConnector, isTunnelEdge, subdomainLevels,
+  clientIPHeaderMissing, dnsModeKey, domainClientIPMissing, hasConnector, isTunnelEdge, subdomainLevels,
   tunnelAccessSaveError, tunnelRefusal, tunnelStatusView, tunnelWarnings, TUNNEL_REFUSAL_CODES,
 } from '../src/lib/tunnel.ts';
+import { agentRows } from '../src/lib/topology.ts';
+import type { Agent } from '../src/lib/types.ts';
 
 test('refusal: tunnel codes are read with hostname and zone, other errors are not', () => {
   assert.equal(tunnelRefusal(undefined), null);
@@ -134,4 +136,18 @@ test('texts: every refusal has title, explanation and next step in both language
     }
   }
   assert.ok(slugs.includes('cloudflare-tunnel'), 'wiki page cloudflare-tunnel is not listed');
+});
+
+test('the anchor mode label names tunnel edges', () => {
+  assert.equal(dnsModeKey('tunnel'), 'tunnel.mode');
+  assert.equal(dnsModeKey('ddns'), 'setup.ddns');
+  assert.equal(dnsModeKey('static'), 'setup.static');
+  assert.equal(dnsModeKey(undefined), 'setup.static');
+});
+
+test('the topology inspector shows a tunnel edge as one', () => {
+  const agent = { fqdn: 'edge1.example.com', dns_mode: 'tunnel' } as Agent;
+  const rows = Object.fromEntries(agentRows((key) => key, agent, 'now', 2));
+  assert.equal(rows['agents.dnsMode'], 'tunnel.mode');
+  assert.equal(rows['nav.servers'], '2');
 });

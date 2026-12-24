@@ -1,7 +1,7 @@
 import { createElement } from 'react';
 import type { Agent, HardRecoveryAction, HardRecoveryPlan, RecoveryDiagnostic, RecoveryOperation } from './types';
 import type { RecoveryBreaker } from './types';
-import { instanceGrantRoute } from './install.ts';
+import { agentReportedInstance, instanceGrantRoute } from './install.ts';
 import { isDegraded, tunnelDown } from './status.ts';
 
 export interface RepairAvailability {
@@ -235,6 +235,52 @@ export function helperHostNames(instance?: string): { breakerFile: string; helpe
     helperUnit: `nurproxy-agent-helper${suffix}`,
     agentUnit: `nurproxy-agent${suffix}`,
   };
+}
+
+/**
+ * The instance host commands may name: the agent's valid instance name, '' when
+ * it reported to be the host's default agent, or undefined when it reported
+ * neither (an older agent, an invalid name, no heartbeat since the orchestrator
+ * started).
+ */
+export function agentHostInstance(agent: Pick<Agent, 'instance' | 'instance_reported'>): string | undefined {
+  const reported = agentReportedInstance(agent);
+  return reported ? namedInstance(reported) : reported;
+}
+
+/**
+ * The commands that show how the agent's service is doing. An agent that did
+ * not report its instance gets all agent services of the host.
+ */
+export function agentCheckCommands(agent: Pick<Agent, 'instance' | 'instance_reported'>): string {
+  const instance = agentHostInstance(agent);
+  const unit = instance === undefined ? "'nurproxy-agent*'" : helperHostNames(instance).agentUnit;
+  return `sudo systemctl status ${unit}\nsudo journalctl -u ${unit} -n 50 --no-pager`;
+}
+
+/**
+ * The command that restarts the agent's service. Without a reported instance
+ * it only lists the agent services of the host: the default agent may be
+ * another one, and restarting it takes down its sites for nothing.
+ */
+export function agentRestartCommand(agent: Pick<Agent, 'instance' | 'instance_reported'>): string {
+  const instance = agentHostInstance(agent);
+  return instance === undefined ? LIST_AGENT_UNITS : `sudo systemctl restart ${helperHostNames(instance).agentUnit}`;
+}
+
+const LIST_AGENT_UNITS = "systemctl list-units --all 'nurproxy-agent*'";
+
+/**
+ * The host command after an agent was deleted in the dashboard: uninstall for
+ * the default agent, stopping its units for a named instance (the rest is in
+ * the guide), and only listing the services when the instance is not known.
+ */
+export function agentRemovalCommand(agent: Pick<Agent, 'instance' | 'instance_reported'>): string {
+  const instance = agentHostInstance(agent);
+  if (instance === '') return 'sudo nurproxy-agent uninstall --purge';
+  if (instance === undefined) return LIST_AGENT_UNITS;
+  const { agentUnit, helperUnit } = helperHostNames(instance);
+  return `sudo systemctl disable --now ${agentUnit}.service ${helperUnit}.socket\nsudo systemctl stop ${helperUnit}.service`;
 }
 
 /**

@@ -35,12 +35,13 @@ import { AnchorFamiliesField, AnchorFamiliesValue, IPv6OnlyWarning } from '../co
 import { anchorFamilies, anchorIPv6Only, type AnchorFamilies } from '../lib/anchorFamilies';
 import { ReachabilityPanel } from '../components/Reachability';
 import { AgentTunnelPanel, ClientIPNote, TunnelModeFields, TunnelRefusalCallout } from '../components/AgentTunnel';
-import { clientIPHeaderMissing, isTunnelEdge, tunnelRefusal, tunnelWarnings, type TunnelRefusal, type TunnelWarning } from '../lib/tunnel';
+import { clientIPHeaderMissing, dnsModeKey, isTunnelEdge, tunnelRefusal, tunnelWarnings, type TunnelRefusal, type TunnelWarning } from '../lib/tunnel';
+import AgentRemoval from '../components/AgentRemoval';
 import AddAgentPanel, { ApproveAgentDialog, DdnsIntervalField, DnsModeToggle, ZonePicker } from '../components/AddAgentPanel';
 import { isPrerelease, outdatedAgents, rolloutRunning, updateOnHost } from '../lib/upgrade';
-import { AGENT_UNINSTALL_COMMAND, fqdnInZone, fqdnTaken, normalizeFqdn } from '../lib/install';
+import { fqdnInZone, fqdnTaken, normalizeFqdn } from '../lib/install';
 import {
-  agentErrorInfo, agentProblem, agentRef, isOwnAgentLog, portCheckCommand, problemRank, proxyDown, resolveAgentRef, secondsUntil,
+  agentCheckCommands, agentErrorInfo, agentHostInstance, agentProblem, agentRef, agentRestartCommand, isOwnAgentLog, portCheckCommand, problemRank, proxyDown, resolveAgentRef, secondsUntil,
   type AgentProblem,
 } from '../lib/recovery-ui';
 
@@ -71,10 +72,6 @@ function rolloutSkipReason(a: Agent, t: (key: string) => string): string | null 
   if (a.self_update && !a.self_update.supported) return a.self_update.reason || t('agents.upgrade.unsupported');
   return null;
 }
-
-const AGENT_RESTART_COMMAND = 'sudo systemctl restart nurproxy-agent';
-
-const AGENT_CHECK_COMMANDS = 'sudo systemctl status nurproxy-agent\nsudo journalctl -u nurproxy-agent -n 50 --no-pager';
 
 const isDesktop = () => window.matchMedia('(min-width: 768px)').matches;
 
@@ -709,7 +706,7 @@ export default function Agents() {
                         )}
                       </h3>
                       <dl className="mt-3 space-y-2 text-sm">
-                        <Row label={<span className="flex items-center gap-1">{t('agents.dnsMode')} <HelpTip term="dns-mode" /></span>} value={selected.dns_mode === 'ddns' ? t('setup.ddns') : selected.dns_mode === 'tunnel' ? t('tunnel.mode') : t('setup.static')} />
+                        <Row label={<span className="flex items-center gap-1">{t('agents.dnsMode')} <HelpTip term="dns-mode" /></span>} value={t(dnsModeKey(selected.dns_mode))} />
                         {selected.dns_mode === 'ddns' && <Row label={t('agents.ddnsInterval')} value={`${selected.ddns_interval}s`} />}
                         {selected.zones && selected.zones.length > 0 && <Row label={t('agents.zones')} value={selected.zones.map((z) => z.name).join(', ')} />}
                         {(selected.public_ip || selected.public_ip6) && <Row label={t('agents.ip')} value={<AgentIps agent={selected} />} />}
@@ -1160,7 +1157,7 @@ function OfflineCallout({ agent, domainCount }: { agent: Agent; domainCount: num
       <Callout tone="danger" title={agent.last_seen ? t('agents.offline.title', { when: formatRelativeTime(agent.last_seen) }) : t('agents.offline.titleNever')}>
         {domainCount > 0 && <p>{t('agents.offline.domains', { count: domainCount })}</p>}
         <div className="mt-3">
-          <CommandBlock text={AGENT_CHECK_COMMANDS} label={t('agents.offline.check')} />
+          <CommandBlock text={agentCheckCommands(agent)} label={t('agents.offline.check')} />
         </div>
         <button
           type="button"
@@ -1239,10 +1236,10 @@ function ProxyProblemCallout({ agent, down, domainCount, onRestarted }: { agent:
         {(portInUse || down) && (retry || canRestart ? (
           <details className="group mt-3">
             <summary className={disclosure}>{chevron}{t('agents.proxyErr.fixByHand')}</summary>
-            <HostCommands ports={ports} portInUse={portInUse} down={down} />
+            <HostCommands agent={agent} ports={ports} portInUse={portInUse} down={down} />
           </details>
         ) : (
-          <HostCommands ports={ports} portInUse={portInUse} down={down} />
+          <HostCommands agent={agent} ports={ports} portInUse={portInUse} down={down} />
         ))}
         {info.kind !== 'unknown' && agent.last_error && (
           <details className="group mt-1">
@@ -1257,16 +1254,19 @@ function ProxyProblemCallout({ agent, down, domainCount, onRestarted }: { agent:
 }
 
 // HostCommands are the SSH way back: who holds the port, then restart the
-// agent. "Then" only where a step comes before it.
-function HostCommands({ ports, portInUse, down }: { ports: number[]; portInUse: boolean; down: boolean }) {
+// agent. "Then" only where a step comes before it. An agent that did not report
+// its instance gets the list of services, not the default agent's restart.
+function HostCommands({ agent, ports, portInUse, down }: { agent: Agent; ports: number[]; portInUse: boolean; down: boolean }) {
   const { t } = useTranslation();
+  const restartLabel = agentHostInstance(agent) === undefined ? 'agents.proxyErr.restartUnknown'
+    : portInUse ? 'agents.proxyErr.thenRestart' : 'agents.proxyErr.restart';
   return (
     <>
       {portInUse && (
         <div className="mt-3"><CommandBlock text={portCheckCommand(ports)} label={t('agents.proxyErr.whoHoldsPort')} /></div>
       )}
       {down && (
-        <div className="mt-3"><CommandBlock text={AGENT_RESTART_COMMAND} label={t(portInUse ? 'agents.proxyErr.thenRestart' : 'agents.proxyErr.restart')} /></div>
+        <div className="mt-3"><CommandBlock text={agentRestartCommand(agent)} label={t(restartLabel)} /></div>
       )}
     </>
   );
@@ -1300,8 +1300,8 @@ function RetryLine({ retry }: { retry: NonNullable<Agent['proxy_retry']> }) {
 }
 
 // DeleteAgentDialog confirms the whole removal in one step: how many servers
-// and domains go with the agent (named), and the command that removes the
-// service from the host afterwards.
+// and domains go with the agent (named), and what to do on the host
+// afterwards.
 function DeleteAgentDialog({ agent, servers, domains, loading, onClose, onConfirm }: {
   agent: Agent | null;
   servers?: Server[];
@@ -1345,7 +1345,7 @@ function DeleteAgentDialog({ agent, servers, domains, loading, onClose, onConfir
               )}
             </div>
           )}
-          <CommandBlock text={AGENT_UNINSTALL_COMMAND} label={t('agents.delete.thenOnHost')} />
+          <AgentRemoval agent={agent} />
           <Field label={t('agents.delete.typeName', { name: agent.name })} htmlFor="delete-agent-name">
             <Input id="delete-agent-name" value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete="off" />
           </Field>

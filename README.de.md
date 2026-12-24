@@ -8,7 +8,7 @@
 
 [English](README.md) · **Deutsch**
 
-[![Release](https://img.shields.io/github/v/release/NurRobin/NurProxy?style=flat-square&color=bd5a2c&label=release)](https://github.com/NurRobin/NurProxy/releases) [![Lizenz: MIT](https://img.shields.io/badge/lizenz-MIT-2b2622?style=flat-square)](LICENSE) [![Plattformen](https://img.shields.io/badge/l%C3%A4uft%20auf-Linux%20%C2%B7%20macOS%20%C2%B7%20FreeBSD%20%C2%B7%20Docker-2b2622?style=flat-square)](#installieren) [![DNS](https://img.shields.io/badge/dns-Cloudflare-2b2622?style=flat-square)](wiki/cloudflare-token.md)
+[![Release](https://img.shields.io/github/v/release/NurRobin/NurProxy?style=flat-square&color=bd5a2c&label=release)](https://github.com/NurRobin/NurProxy/releases) [![Lizenz: MIT](https://img.shields.io/badge/lizenz-MIT-2b2622?style=flat-square)](LICENSE) [![Plattformen](https://img.shields.io/badge/l%C3%A4uft%20auf-Linux%20%C2%B7%20macOS%20%C2%B7%20FreeBSD%20%C2%B7%20Docker-2b2622?style=flat-square)](#installieren) [![DNS](https://img.shields.io/badge/dns-Cloudflare%20%C2%B7%20deSEC%20%C2%B7%20Hetzner%20%C2%B7%20PowerDNS%20%C2%B7%20RFC%202136-2b2622?style=flat-square)](#dns-provider)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.webp" />
@@ -29,7 +29,7 @@
 
 ## So geht's
 
-1. **Installieren:** einmal den Orchestrator. Er ist das Dashboard und hält dein DNS-Token.
+1. **Installieren:** einmal den Orchestrator. Er ist das Dashboard und hält die Zugangsdaten deines DNS-Providers.
 2. **Agent hinzufügen:** auf jedem Server, der Traffic annehmen soll, und im Dashboard freigeben.
 3. **Domain anlegen:** Subdomain, Server, Port.
 4. **Fertig:** Der DNS-Eintrag steht, das Zertifikat ist ausgestellt, der Proxy liefert die Seite aus.
@@ -45,7 +45,7 @@ Dein DNS-Token verlässt den Orchestrator nie. Agents bekommen Routen und Zertif
   <img src="docs/media/domains-light.webp" width="880" alt="Der Dialog Create domain mit Subdomain immich, Zone example.com, Server docker-01 am Agent homelab und Port 2283, dahinter die Domainliste." />
 </picture>
 
-**Agents.** Ein Agent pro Server. Er bringt seinen eigenen Caddy mit oder steuert den nginx oder Apache, der schon installiert ist. Agents, die mit dem Installskript eingerichtet wurden, lassen sich aus dem Dashboard aktualisieren.
+**Agents.** Ein Agent pro Server. Er startet einen eigenen Caddy-Prozess (Caddy 2.7 oder neuer, auf dem Host installiert; im Docker-Image ist er enthalten) oder steuert den nginx oder Apache, der schon installiert ist. Agents, die mit dem Installskript eingerichtet wurden, lassen sich aus dem Dashboard aktualisieren.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/agents-dark.webp" />
@@ -80,7 +80,7 @@ Dein DNS-Token verlässt den Orchestrator nie. Agents bekommen Routen und Zertif
   <img src="docs/media/mobile-light.webp" width="880" alt="Drei Handy-Bildschirme: die Übersicht mit drei Agents online, die Domainliste und die Zertifikatsliste." />
 </picture>
 
-Außerdem dabei: dynamisches DNS für Server mit wechselnder IP, Failover auf einen zweiten Agent, Server-Erkennung aus Proxmox VE, Drift-Erkennung mit Versionsverlauf für jede Config, Erreichbarkeitsprüfung der Backends, Backup und Restore mit einem Befehl, eine CLI für alles, was das Dashboard kann, und ein MCP-Endpunkt zum Einschalten. Das Dashboard gibt es auf Englisch und Deutsch.
+Außerdem dabei: Tunnel-Edges für Server ohne offene Ports (über Cloudflare Tunnel), dynamisches DNS für Server mit wechselnder IP, Failover auf einen zweiten Agent, Wartungsmodus und eigene Fehlerseiten, Server-Erkennung aus Proxmox VE, Drift-Erkennung mit Versionsverlauf für jede Config, Erreichbarkeitsprüfung der Backends, eine Prüfung, ob die Ports eines Agents von außen offen sind, Backup und Restore mit einem Befehl, eine [CLI](wiki/cli.md) für das meiste, was das Dashboard kann, und ein MCP-Endpunkt zum Einschalten. Das Dashboard gibt es auf Englisch und Deutsch.
 
 Die Screenshots stammen aus der eingebauten Dry-run-Sandbox (`make dev-sandbox`) mit erfundenen Namen. Deshalb steht als Aussteller der Zertifikate „NurProxy dry-run“; eine echte Installation zeigt dort Let's Encrypt.
 
@@ -88,10 +88,21 @@ Die Screenshots stammen aus der eingebauten Dry-run-Sandbox (`make dev-sandbox`)
 
 Dann bleibt er. Der Agent erkennt den installierten Proxy und bietet an, ihn zu verwalten: Er schreibt eigene `nurproxy-*.conf`-Dateien, testet und lädt den Dienst neu und lässt deine handgeschriebenen vHosts in Ruhe. Es gibt keinen zweiten Proxy davor und keinen Portkonflikt. Ändert jemand eine erzeugte Datei auf dem Host, zeigt das Dashboard den Unterschied, und du übernimmst ihn oder setzt ihn zurück. Anleitung: [Bestehende Proxys verwalten](wiki/existing-proxies.md).
 
-## Noch nicht
+## DNS-Provider
 
-- **Cloudflare ist der einzige DNS-Provider.** Die Provider-Schnittstelle ist als Plugin gebaut, aber in 0.7 ist nichts anderes dabei.
-- **Kein Tunnel.** Damit eine Seite öffentlich erreichbar ist, muss ihr Agent aus dem Internet auf Port 80 und 443 erreichbar sein. Server hinter CGNAT gehen noch nicht; ein Tunnel ist für 0.8 geplant.
+| Provider | Was er braucht |
+|---|---|
+| Cloudflare | [API-Token](wiki/cloudflare-token.md) |
+| deSEC | [API-Token](wiki/desec-token.md) |
+| Hetzner DNS | [API-Token](wiki/hetzner-token.md) des Projekts, in dem die Zonen liegen |
+| PowerDNS | [HTTP-API und ihren Schlüssel](wiki/powerdns.md) |
+| BIND, Knot DNS und andere Server, die signierte Updates annehmen | [RFC 2136 mit einem TSIG-Schlüssel](wiki/rfc2136.md) |
+
+## Grenzen
+
+- **Andere DNS-Provider werden nicht unterstützt.** Die Provider-Schnittstelle ist als Plugin gebaut, es lässt sich also einer ergänzen.
+- **Eine öffentliche Seite braucht offene Ports oder einen Cloudflare Tunnel.** Ohne Tunnel müssen Besucher den Agent auf Port 80 und 443 erreichen. Hinter CGNAT, DS-Lite oder einer geschlossenen Firewall kann der Agent stattdessen eine [Tunnel-Edge](wiki/cloudflare-tunnel.md) sein. Eine andere Tunnelart gibt es nicht. Das geht mit Zonen, die bei Cloudflare im Konto des Tunnels liegen, Cloudflare sieht den Traffic unverschlüsselt, und Failover und Wildcard-Domains funktionieren damit nicht.
+- **Auf dem nackten Zonennamen** (`example.com` selbst) bekommt nur Cloudflare einen CNAME. Bei den anderen Providern stehen dort A/AAAA-Einträge mit den Adressen des Agents.
 - **Kein Windows.** Nimm WSL2, eine Linux-VM oder Docker. Agents auf macOS und FreeBSD sind experimentell.
 
 ## Installieren
@@ -103,7 +114,7 @@ curl -fsSL https://raw.githubusercontent.com/NurRobin/NurProxy/main/scripts/inst
   | sh -s -- orchestrator --port 8080
 ```
 
-Öffne `http://dein-server:8080`. Die Einrichtung fragt nach dem einmaligen Setup-Token aus dem Log des Orchestrators oder aus `/var/lib/nurproxy/setup-token` ([warum](wiki/security.md#first-launch-the-setup-token)), danach nach einem Cloudflare-API-Token ([welche Rechte](wiki/cloudflare-token.md)).
+Öffne `http://dein-server:8080`. Die Einrichtung fragt nach dem einmaligen Setup-Token aus dem Log des Orchestrators oder aus `/var/lib/nurproxy/setup-token` ([warum](wiki/security.md#first-launch-the-setup-token)), danach nach den Zugangsdaten deines [DNS-Providers](#dns-provider).
 
 **Agent**, auf jedem Server, der Traffic ausliefern soll:
 
@@ -172,7 +183,10 @@ Das Wiki ist auf Englisch.
 | Agents, Upgrades, Erreichbarkeit | [Agents](wiki/agents.md) · [Upgrades](wiki/agent-upgrades.md) · [Reachability](wiki/agent-reachability.md) |
 | nginx und Apache | [Existing proxies](wiki/existing-proxies.md) · [Permissions](wiki/existing-proxy-permissions.md) · [Agent instances](wiki/agent-instances.md) |
 | Zertifikate: ausstellen, importieren, übernehmen, herunterladen | [Certificates](wiki/certificates.md) |
+| DNS-Provider verbinden | [Cloudflare](wiki/cloudflare-token.md) · [deSEC](wiki/desec-token.md) · [Hetzner](wiki/hetzner-token.md) · [PowerDNS](wiki/powerdns.md) · [RFC 2136](wiki/rfc2136.md) |
 | DNS-Modi und dynamisches DNS | [DNS modes](wiki/dns-modes.md) |
+| Server ohne offene Ports | [Cloudflare Tunnel](wiki/cloudflare-tunnel.md) |
+| Fehlerseiten und Wartungsmodus | [Error pages](wiki/error-pages.md) · [Maintenance](wiki/maintenance.md) |
 | Server und Proxmox-Erkennung | [Servers](wiki/servers.md) · [Discovery](wiki/server-discovery.md) |
 | Failover | [Failover](wiki/failover.md) |
 | Meldungen | [Notifications](wiki/notifications.md) |
