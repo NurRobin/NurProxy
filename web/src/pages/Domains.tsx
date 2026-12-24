@@ -7,8 +7,9 @@ import { useUnsavedGuard } from '../lib/useUnsavedGuard';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Check, ExternalLink, FileText, HelpCircle, History, Lock, Pencil, Plus, RotateCw, Search, Trash2, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
-import { proxyConfigChanges, wildcardEligible, pathRouteEdit, splitTypedName, type PathRouteEdit, type ProxyConfigUpdate } from '../lib/proxy-config';
-import { accessDraftFromConfig, accessPatch, accessErrors, accessDirtyTabs, accessErrorFromApi, accessErrorTab, accessPasswordFrom, copyAccessFrom, hasAccessSettings, isProtected, type AccessDraft } from '../lib/access';
+import { wildcardEligible, pathRouteEdit, splitTypedName, type DomainSwitches, type PathRouteEdit } from '../lib/proxy-config';
+import { domainUpdate, proxiedChoice, proxiedValue, type ProxiedChoice } from '../lib/domain-update';
+import { accessDraftFromConfig, accessErrors, accessDirtyTabs, accessErrorFromApi, accessErrorTab, copyAccessFrom, hasAccessSettings, isProtected, type AccessDraft } from '../lib/access';
 import LoadError from '../components/LoadError';
 import { ResetToSettingsDialog } from '../components/ResetToSettingsDialog';
 import DomainAccessPanel from '../components/DomainAccessPanel';
@@ -35,6 +36,8 @@ import DomainFailoverPanel, { MAX_BACKUPS } from '../components/DomainFailoverPa
 import DomainErrorPagePanel from '../components/DomainErrorPagePanel';
 import DomainMaintenancePanel from '../components/DomainMaintenancePanel';
 import { maintenanceActive } from '../lib/maintenance';
+import { useDomainMaintenance } from '../lib/useDomainMaintenance';
+import { EDIT_TABS, unsavedTabs, type EditTab } from '../lib/domain-tabs';
 import { domainErrorPageDraft, domainErrorPageProblem, type DomainErrorPageView } from '../lib/error-page';
 import { IPv6OnlyWarning } from '../components/AnchorFamilies';
 import { ClientIPNote, TunnelRefusalCallout, TunnelWarnings } from '../components/AgentTunnel';
@@ -194,8 +197,6 @@ function validPort(text: string): boolean {
   return Number.isInteger(n) && n >= 1 && n <= 65535 && String(n) === text.trim();
 }
 
-type EditTab = 'general' | 'headers' | 'routes' | 'access' | 'failover' | 'certificate' | 'advanced';
-const EDIT_TABS: EditTab[] = ['general', 'headers', 'routes', 'access', 'failover', 'certificate', 'advanced'];
 // Cert-only domains serve no vhost and have no generated proxy config, so
 // only the server and the certificate mean anything there.
 const CERT_ONLY_TABS: EditTab[] = ['general', 'certificate'];
@@ -205,19 +206,6 @@ const defaultTab = (d: Domain): EditTab => (d.cert_only ? 'certificate' : 'gener
 // How long the inline "Saved" stays next to the Save button.
 const SAVED_NOTE_MS = 5000;
 type FormTab = 'general' | 'headers' | 'routes' | 'advanced';
-type ProxiedChoice = 'keep' | 'on' | 'off';
-
-function proxiedChoice(p: boolean | null | undefined): ProxiedChoice {
-  if (p === true) return 'on';
-  if (p === false) return 'off';
-  return 'keep';
-}
-
-function proxiedValue(c: ProxiedChoice): boolean | null {
-  if (c === 'on') return true;
-  if (c === 'off') return false;
-  return null;
-}
 
 interface EditForm {
   serverId: string;
@@ -347,6 +335,8 @@ export default function Domains() {
   const [editTab, setEditTab] = useState<EditTab>('general');
   const [editWebsocket, setEditWebsocket] = useState(false);
   const [editForceHttps, setEditForceHttps] = useState(true);
+  // The two switches as the form was filled; only a changed one is saved.
+  const [filledSwitches, setFilledSwitches] = useState<DomainSwitches>({ websocket: false, force_https: true });
   const [editMaxBody, setEditMaxBody] = useState('');
   const [editProxied, setEditProxied] = useState<ProxiedChoice>('keep');
   const [editAccessLog, setEditAccessLog] = useState('');
@@ -367,6 +357,7 @@ export default function Domains() {
   const [errorPageView, setErrorPageView] = useState<DomainErrorPageView | null>(null);
   const [errorPageLoadError, setErrorPageLoadError] = useState('');
   const [editErrorPage, setEditErrorPage] = useState<string | null>(null);
+  const maintenance = useDomainMaintenance();
   const [accessDraft, setAccessDraft] = useState<AccessDraft | null>(null);
   const [accessBaseline, setAccessBaseline] = useState<AccessDraft | null>(null);
   // A field the API refused on the last Save; cleared by the next edit there.
@@ -832,6 +823,7 @@ export default function Domains() {
     };
     setEditWebsocket(form.websocket);
     setEditForceHttps(form.forceHttps);
+    setFilledSwitches({ websocket: form.websocket, force_https: form.forceHttps });
     setEditMaxBody(form.maxBody);
     setEditProxied(form.proxied);
     setEditAccessLog(form.accessLog);
@@ -883,6 +875,7 @@ export default function Domains() {
     setErrorPageView(null);
     setEditErrorPage(null);
     if (!d.cert_only) loadErrorPage(d.id);
+    maintenance.open(d.cert_only ? null : d.id);
   }
 
   function loadErrorPage(id: number) {
@@ -971,22 +964,23 @@ export default function Domains() {
     if (saveAttempted || accessTouched.has(key)) accessShown[key] = msg;
   }
   // Every tab with an unsaved edit, in tab order, for the footer and the dots.
-  const unsavedLabels: EditTab[] = EDIT_TABS.filter((tab) =>
-    (dirtyTabs as EditTab[]).includes(tab) || (tab === 'failover' && backupsDirty) || (tab === 'advanced' && errorPageDirty)
-    || (tab === 'access' && accessTabsDirty.access) || (tab === 'headers' && accessTabsDirty.headers));
+  const unsavedLabels = unsavedTabs(dirtyTabs, {
+    maintenance: maintenance.dirty, backups: backupsDirty, errorPage: errorPageDirty,
+    access: accessTabsDirty.access, headers: accessTabsDirty.headers,
+  });
   const detailDirty = !!detailDomain && unsavedLabels.length > 0;
   // Problems per tab. The form fields mark themselves as they are typed; the
   // access fields count once they are shown.
   const errorCount: Partial<Record<EditTab, number>> = {};
   const addErrors = (tab: EditTab, n: number) => { if (n > 0) errorCount[tab] = (errorCount[tab] ?? 0) + n; };
-  addErrors('general', portInvalid ? 1 : 0);
+  addErrors('general', (portInvalid ? 1 : 0) + (maintenance.problem ? 1 : 0));
   addErrors('advanced', (bodyInvalid ? 1 : 0) + (errorPageInvalid ? 1 : 0));
   addErrors('routes', routeProblems.filter((p, i) => p && (editRoutes[i].path !== '' || saveAttempted)).length + routePortInvalid.filter(Boolean).length);
   for (const key of Object.keys(accessShown)) addErrors(accessErrorTab(key), 1);
   const errorTabs = EDIT_TABS.filter((tab) => (errorCount[tab] ?? 0) > 0);
   const shownErrors = errorTabs.reduce((n, tab) => n + (errorCount[tab] ?? 0), 0);
   // Any problem at all, shown or not yet: Save then goes to it instead of the API.
-  const saveBlocked = portInvalid || bodyInvalid || routesInvalid || errorPageInvalid || Object.keys(accessProblems).length > 0;
+  const saveBlocked = portInvalid || bodyInvalid || routesInvalid || errorPageInvalid || maintenance.problem !== '' || Object.keys(accessProblems).length > 0;
   // Links inside the dialog (Edit in Config, Open agent, …) ask first while
   // something is unsaved.
   const guard = useUnsavedGuard(detailDirty);
@@ -1137,17 +1131,17 @@ export default function Domains() {
   }
 
   // One Save for the whole dialog: the form tabs and Access go out in one
-  // PUT, a changed backup list right after it. The dialog stays open, takes
-  // the saved state as its new baseline and shows the live status.
+  // PUT, a changed backup list, error page and maintenance right after it.
+  // The dialog stays open, takes the saved state as its new baseline and
+  // shows the live status.
   async function handleSaveDetail() {
     if (!detailDomain) return;
-    const certOnly = !!detailDomain.cert_only;
     if (saveBlocked) {
       // Save stays clickable: it reveals every problem and goes to the first.
       setSaveAttempted(true);
       const accessTabs = new Set<EditTab>(Object.keys(accessProblems).map(accessErrorTab));
       const firstTab = EDIT_TABS.find((tab) =>
-        (tab === 'general' && portInvalid) || (tab === 'advanced' && (bodyInvalid || errorPageInvalid)) || (tab === 'routes' && routesInvalid) || accessTabs.has(tab));
+        (tab === 'general' && (portInvalid || maintenance.problem !== '')) || (tab === 'advanced' && (bodyInvalid || errorPageInvalid)) || (tab === 'routes' && routesInvalid) || accessTabs.has(tab));
       if (firstTab) selectTab(firstTab);
       window.setTimeout(() => {
         const el = document.querySelector<HTMLElement>('[role="dialog"] [aria-invalid="true"]');
@@ -1157,42 +1151,28 @@ export default function Domains() {
       return;
     }
     const id = detailDomain.id;
+    // The dialog can be closed, and another domain opened, while this runs.
+    const stillOpen = () => openDomainId.current === id;
     const formChanged = dirtyTabs.length > 0 || accessChanged;
     const serverChanged = !!editServer && editServer !== detailDomain.server_id;
     const movedTo = serverChanged && moveTarget ? moveTarget.agentName : '';
     let formSaved = false;
+    let maintenanceFailed = false;
     let savedWarnings: TunnelWarning[] = [];
     setEditLoading(true);
     setEditRefusal(null);
     try {
       if (formChanged) {
-        const proxiedChanged = !certOnly && zoneSupportsProxy(detailDomain.zone_id) &&
-          editProxied !== proxiedChoice(detailDomain.proxied);
-        const port = Number(editPort);
-        const portChanged = !certOnly && port !== detailDomain.port;
-        const schemeChanged = !certOnly && editScheme !== (detailDomain.proxy_config?.upstream_scheme === 'https' ? 'https' : '');
-        const copyPasswordFrom = accessChanged && accessDraft ? accessPasswordFrom(accessDraft) : undefined;
-        const proxyConfig: ProxyConfigUpdate = {
-          ...proxyConfigChanges(detailDomain.proxy_config, {
-            websocket: editWebsocket, force_https: editForceHttps,
-            max_body_size: editMaxBody, custom_request_headers: editHeaders,
-            access_log: editAccessLog, error_log_level: editErrorLogLevel,
-            routes: certOnly ? undefined : editRoutes,
-            tls_wildcard: editWildcard,
-          }),
-          ...(schemeChanged ? { upstream_scheme: editScheme || null } : {}),
-          ...(accessChanged && accessDraft && accessBaseline ? accessPatch(accessDraft, accessBaseline) as ProxyConfigUpdate : {}),
-        };
-        // basic_auth_from: a password copied from another domain is taken
-        // over on the server, since the browser never sees the hash.
-        const body: Parameters<typeof api.updateDomain>[1] & { basic_auth_from?: number } = {
-          ...(serverChanged ? { server_id: editServer } : {}),
-          ...(portChanged ? { port } : {}),
-          ...(proxiedChanged ? { proxied: proxiedValue(editProxied) } : {}),
+        const body = domainUpdate(detailDomain, {
+          server_id: editServer, port: editPort, upstream_scheme: editScheme, proxied: editProxied,
           websocket: editWebsocket, force_https: editForceHttps,
-          proxy_config: Object.keys(proxyConfig).length > 0 ? proxyConfig : undefined,
-          ...(copyPasswordFrom !== undefined ? { basic_auth_from: copyPasswordFrom } : {}),
-        };
+          max_body_size: editMaxBody, custom_request_headers: editHeaders,
+          access_log: editAccessLog, error_log_level: editErrorLogLevel,
+          routes: editRoutes, tls_wildcard: editWildcard,
+        }, {
+          filledSwitches, proxySupported: zoneSupportsProxy(detailDomain.zone_id),
+          access: accessDraft && accessBaseline ? { draft: accessDraft, baseline: accessBaseline } : null,
+        });
         const saved = await api.updateDomain(id, body);
         savedWarnings = tunnelWarnings(saved);
         formSaved = true;
@@ -1200,19 +1180,26 @@ export default function Domains() {
       if (backupsDirty) await api.setDomainBackups(id, editBackups);
       if (errorPageDirty) {
         const v = await api.updateDomainErrorPage(id, editErrorPage);
-        if (openDomainId.current === id) {
+        if (stillOpen()) {
           setErrorPageView(v);
           setEditErrorPage(domainErrorPageDraft(v));
         }
       }
+      if (maintenance.dirty) {
+        maintenanceFailed = true;
+        await maintenance.save();
+        maintenanceFailed = false;
+      }
       const fresh = await api.getDomain(id).catch(() => null);
-      if (openDomainId.current === id && fresh) {
+      if (stillOpen() && fresh) {
         setDetailDomain(fresh);
         initForm(fresh);
       }
       setFailoverReload((n) => n + 1);
-      setEditWarnings(savedWarnings);
-      setSavedNote({ text: movedTo ? t('domains.savedMoving', { agent: movedTo }) : t('domains.savedInline'), at: Date.now() });
+      if (stillOpen()) {
+        setEditWarnings(savedWarnings);
+        setSavedNote({ text: movedTo ? t('domains.savedMoving', { agent: movedTo }) : t('domains.savedInline'), at: Date.now() });
+      }
       if (configManual && formChanged) toast.push(t('domains.updatedManual'), 'info');
       fetchData();
       followDomain(id, notPending);
@@ -1221,18 +1208,19 @@ export default function Domains() {
       // A refused access field is shown at the field, on its tab; a domain
       // the agent's tunnel cannot carry gets its reason above the form.
       const refusal = !formSaved && err instanceof ApiError ? tunnelRefusal(err.data) : null;
-      if (refusal) setEditRefusal(refusal);
-      const accessErr = formSaved ? undefined : accessErrorFromApi(err);
-      if (accessErr) {
+      if (refusal && stillOpen()) setEditRefusal(refusal);
+      const accessErr = formSaved || maintenanceFailed ? undefined : accessErrorFromApi(err);
+      if (accessErr && stillOpen()) {
         setAccessApiErrors(accessErr);
         selectTab(accessErrorTab(Object.keys(accessErr)[0]));
       }
-      toast.error(errMessage(err, backupsDirty && (formSaved || !formChanged) ? t('failover.saveFailed') : t('domains.saveFailed')));
-      // The settings went through but the backups did not: take the saved
-      // settings as the new baseline and keep the backup list unsaved.
-      if (formSaved) {
+      if (maintenanceFailed && stillOpen()) selectTab('general');
+      toast.error(errMessage(err, maintenanceFailed ? t('maintenance.saveFailed') : backupsDirty && (formSaved || !formChanged) ? t('failover.saveFailed') : t('domains.saveFailed')));
+      // The settings went through but something after them did not: take the
+      // saved settings as the new baseline and keep the backup list as edited.
+      if (formSaved || maintenanceFailed) {
         const fresh = await api.getDomain(id).catch(() => null);
-        if (openDomainId.current === id && fresh) {
+        if (stillOpen() && fresh) {
           setDetailDomain(fresh);
           initForm(fresh, true);
         }
@@ -2232,7 +2220,7 @@ export default function Domains() {
                 )}
                 {!d.cert_only && (
                   <div className="border-t border-border pt-4">
-                    <DomainMaintenancePanel key={d.id} domainId={d.id} manualConfig={configManual} onSaved={() => fetchData()} />
+                    <DomainMaintenancePanel key={d.id} draft={maintenance} manualConfig={configManual} disabled={editLoading} onSaved={() => fetchData()} />
                   </div>
                 )}
               </div>

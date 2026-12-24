@@ -64,6 +64,20 @@ type Policy struct {
 	// (the orchestrator was stopped, stuck or cut off) starts a settle
 	// period. Zero disables the check.
 	StaleAfter time.Duration
+	// AwakeSince is since when the deciding orchestrator is known to have run
+	// and stored heartbeats without a break; zero when it is not known. A pass that follows one from
+	// after AwakeSince is not stale, however late it comes: heartbeats were
+	// received in between.
+	AwakeSince time.Time
+}
+
+// stale reports whether the pass at now comes so late after the previous one
+// that the orchestrator may have missed heartbeats in between.
+func (p Policy) stale(evaluatedAt *time.Time, now time.Time) bool {
+	if evaluatedAt == nil || p.StaleAfter <= 0 || now.Sub(*evaluatedAt) <= p.StaleAfter {
+		return false
+	}
+	return p.AwakeSince.IsZero() || evaluatedAt.Before(p.AwakeSince)
 }
 
 // OfflineTimeout reads agent_offline_timeout (seconds), clamped to a floor so
@@ -82,8 +96,8 @@ func OfflineTimeout(s SettingsReader) time.Duration {
 }
 
 // LoadPolicy reads the failover settings. Unset or unparsable values fall
-// back to the defaults; negative durations count as zero. StartedAt and
-// StaleAfter are the caller's to fill in.
+// back to the defaults; negative durations count as zero. StartedAt, StaleAfter
+// and AwakeSince are the caller's to fill in.
 func LoadPolicy(s SettingsReader) Policy {
 	return Policy{
 		DownAfter:     OfflineTimeout(s) + seconds(s, "failover_grace", DefaultGrace),
@@ -223,7 +237,7 @@ func Decide(cands []Candidate, st models.DomainFailoverState, p Policy, now time
 		events = append(events, ev)
 	}
 
-	if st.EvaluatedAt != nil && p.StaleAfter > 0 && now.Sub(*st.EvaluatedAt) > p.StaleAfter {
+	if p.stale(st.EvaluatedAt, now) {
 		next.SettleSince = &stamp
 	}
 

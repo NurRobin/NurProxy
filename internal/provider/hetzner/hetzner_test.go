@@ -411,3 +411,28 @@ func TestAPIErrorText(t *testing.T) {
 		t.Errorf("maintenance 403 blamed the token: %s", e)
 	}
 }
+
+// RateLimit-Reset names the time the whole hour's allowance is back, so the
+// wait after a 429 is capped.
+func TestRetryIn(t *testing.T) {
+	tests := []struct {
+		name   string
+		err    *APIError
+		ok     bool
+		lo, hi time.Duration
+	}{
+		{"reset in an hour", &APIError{Status: http.StatusTooManyRequests, RetryAt: time.Now().Add(time.Hour)}, true, maxRetryIn, maxRetryIn},
+		{"reset in 20 s", &APIError{Status: http.StatusTooManyRequests, RetryAt: time.Now().Add(20 * time.Second)}, true, 15 * time.Second, 20 * time.Second},
+		{"no reset", &APIError{Status: http.StatusTooManyRequests}, true, maxRetryIn, maxRetryIn},
+		{"reset passed", &APIError{Status: http.StatusTooManyRequests, RetryAt: time.Now().Add(-time.Hour)}, true, 0, 0},
+		{"not a limit", &APIError{Status: http.StatusConflict}, false, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wait, ok := provider.RetryIn(tt.err)
+			if ok != tt.ok || wait < tt.lo || wait > tt.hi {
+				t.Fatalf("RetryIn = %s, %t", wait, ok)
+			}
+		})
+	}
+}

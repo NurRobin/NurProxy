@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/NurRobin/NurProxy/internal/agent/instance"
 	"github.com/NurRobin/NurProxy/internal/agent/proxy"
@@ -23,6 +24,10 @@ import (
 // agentSandboxDropInName is the NurProxy drop-in inside an agent unit's
 // drop-in directory.
 const agentSandboxDropInName = "50-nurproxy-recovery-paths.conf"
+
+// sandboxRollbackTimeout bounds a rollback on its own: the request that
+// installed the drop-in may have run out of time by then.
+const sandboxRollbackTimeout = 30 * time.Second
 
 // agentSandboxTarget is the agent unit of one instance and the paths its
 // sandbox must expose. It comes only from instance.For, never from a request.
@@ -108,7 +113,7 @@ func (a *agentSandboxAction) Plan(ctx context.Context, request helperprotocol.Pl
 		ExecutionPlanHash: executionHash,
 		ResourceFingerprint: recoverypolicy.HardDiagnosticFingerprint(
 			recoverymodel.CodeSystemdSandboxDenied, a.backend, "systemd_sandbox", nil),
-		RollbackCoverage: helperprotocol.RollbackCoveragePartial,
+		RollbackCoverage: helperprotocol.RollbackCoverageFull,
 	}, nil
 }
 
@@ -134,7 +139,7 @@ func (a *agentSandboxAction) Prepare(ctx context.Context, operationID string, pl
 	if err != nil {
 		return PreparedAction{}, err
 	}
-	return PreparedAction{SnapshotDigest: snapshotDigest, RollbackCoverage: helperprotocol.RollbackCoveragePartial}, nil
+	return PreparedAction{SnapshotDigest: snapshotDigest, RollbackCoverage: helperprotocol.RollbackCoverageFull}, nil
 }
 
 func (a *agentSandboxAction) Execute(ctx context.Context, operationID string, plan helperprotocol.HelperPlan, prepared PreparedAction) (ActionResult, error) {
@@ -164,7 +169,32 @@ func (a *agentSandboxAction) Rollback(ctx context.Context, operationID string, _
 	if err != nil {
 		return err
 	}
-	return a.host.Restore(ctx, snapshot)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sandboxRollbackTimeout)
+	defer cancel()
+	// Install can fail before it changes anything; then there is nothing to
+	// undo and no reason to restart the agent.
+	if a.matchesSnapshot(ctx, snapshot) == nil {
+		return nil
+	}
+	if err := a.host.Restore(ctx, snapshot); err != nil {
+		return err
+	}
+	return a.matchesSnapshot(ctx, snapshot)
+}
+
+// matchesSnapshot proves that the unit and its drop-in are in the state the
+// snapshot recorded. The plan's full rollback coverage rests on this check.
+func (a *agentSandboxAction) matchesSnapshot(ctx context.Context, snapshot agentSandboxFacts) error {
+	current, err := a.host.Inspect(ctx)
+	if err != nil {
+		return err
+	}
+	currentDigest, currentErr := sandboxFactsDigest(current)
+	snapshotDigest, snapshotErr := sandboxFactsDigest(snapshot)
+	if currentErr != nil || snapshotErr != nil || currentDigest != snapshotDigest {
+		return fmt.Errorf("agent sandbox pre-state was not restored")
+	}
+	return nil
 }
 
 func (a *agentSandboxAction) inspectRepairable(ctx context.Context) (agentSandboxFacts, error) {
@@ -208,6 +238,8 @@ func sandboxFactsDigest(facts agentSandboxFacts) (string, error) {
 type systemAgentSandboxHost struct {
 	systemctl string
 	target    agentSandboxTarget
+	// ownerUID owns the drop-in and its directories; 0 (root) outside tests.
+	ownerUID uint32
 }
 
 func (h systemAgentSandboxHost) Inspect(ctx context.Context) (agentSandboxFacts, error) {
@@ -218,7 +250,7 @@ func (h systemAgentSandboxHost) Inspect(ctx context.Context) (agentSandboxFacts,
 	}
 	properties := parseSystemdProperties(output)
 	facts.LoadState, facts.Active = properties["LoadState"], properties["ActiveState"] == "active"
-	for _, token := range strings.Fields(properties["ReadWritePaths"]) {
+	for _, token := range readWritePaths(output) {
 		path := strings.TrimLeft(token, "-+")
 		facts.StateWritable = facts.StateWritable || path == h.target.stateDir
 		facts.StagingWritable = facts.StagingWritable || path == h.target.stageDir
@@ -231,7 +263,7 @@ func (h systemAgentSandboxHost) Inspect(ctx context.Context) (agentSandboxFacts,
 		return facts, fmt.Errorf("sandbox drop-in identity is invalid")
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat.Uid != 0 || info.Mode().Perm()&0o022 != 0 {
+	if !ok || stat.Uid != h.ownerUID || info.Mode().Perm()&0o022 != 0 {
 		return facts, fmt.Errorf("sandbox drop-in ownership is invalid")
 	}
 	content, err := readNoFollowFile(h.target.dropIn, info.Size())
@@ -245,8 +277,20 @@ func (h systemAgentSandboxHost) Inspect(ctx context.Context) (agentSandboxFacts,
 	return facts, nil
 }
 
+// readWritePaths returns the entries of the ReadWritePaths line that
+// `systemctl show` prints, with their "-" and "+" prefixes.
+func readWritePaths(output string) []string {
+	var paths []string
+	for _, line := range strings.Split(output, "\n") {
+		if value, ok := strings.CutPrefix(strings.TrimSpace(line), "ReadWritePaths="); ok {
+			paths = append(paths, strings.Fields(value)...)
+		}
+	}
+	return paths
+}
+
 func (h systemAgentSandboxHost) Install(ctx context.Context) error {
-	if err := writeSandboxDropIn(h.target.dropIn, h.target.content, 0o644); err != nil {
+	if err := writeSandboxDropIn(h.target.dropIn, h.target.content, 0o644, h.ownerUID); err != nil {
 		return err
 	}
 	if _, err := runBounded(ctx, h.systemctl, "daemon-reload"); err != nil {
@@ -262,7 +306,7 @@ func (h systemAgentSandboxHost) Restore(ctx context.Context, snapshot agentSandb
 		return fmt.Errorf("sandbox rollback target is not exact NurProxy provenance")
 	}
 	if snapshot.DropInExists {
-		if err := writeSandboxDropIn(h.target.dropIn, snapshot.DropInContent, os.FileMode(snapshot.DropInMode)); err != nil {
+		if err := writeSandboxDropIn(h.target.dropIn, snapshot.DropInContent, os.FileMode(snapshot.DropInMode), h.ownerUID); err != nil {
 			return err
 		}
 		if err := os.Chown(h.target.dropIn, int(snapshot.DropInUID), int(snapshot.DropInGID)); err != nil {
@@ -281,11 +325,11 @@ func (h systemAgentSandboxHost) Restore(ctx context.Context, snapshot agentSandb
 	return err
 }
 
-func writeSandboxDropIn(dropIn string, content []byte, mode os.FileMode) error {
+func writeSandboxDropIn(dropIn string, content []byte, mode os.FileMode, ownerUID uint32) error {
 	directory := filepath.Dir(dropIn)
 	if _, err := os.Lstat(directory); errors.Is(err, os.ErrNotExist) {
 		parent := filepath.Dir(directory)
-		if err := validateTrustedDirectory(parent, 0); err != nil {
+		if err := validateTrustedDirectory(parent, ownerUID); err != nil {
 			return err
 		}
 		if err := os.Mkdir(directory, 0o755); err != nil {
@@ -295,7 +339,7 @@ func writeSandboxDropIn(dropIn string, content []byte, mode os.FileMode) error {
 			return err
 		}
 	}
-	if err := validateTrustedDirectory(directory, 0); err != nil {
+	if err := validateTrustedDirectory(directory, ownerUID); err != nil {
 		return err
 	}
 	temporary, err := os.CreateTemp(directory, ".nurproxy-sandbox-*")

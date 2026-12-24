@@ -209,7 +209,7 @@ somewhere else:
         - targets: ["nurproxy.example.com"]
   ```
 
-  Create a key of its own for the monitor (**Settings → API & tools**, or
+  Create a key of its own for the monitor (**Settings → API keys**, or
   `nurproxy apikey create --name prometheus`), so you can revoke it without
   touching your scripts.
 

@@ -92,6 +92,12 @@ export function isTunnelEdge(agent: { dns_mode?: string } | null | undefined): b
   return agent?.dns_mode === 'tunnel';
 }
 
+/** Locale key of an agent's anchor mode. */
+export function dnsModeKey(mode: string | undefined): string {
+  if (mode === 'tunnel') return 'tunnel.mode';
+  return mode === 'ddns' ? 'setup.ddns' : 'setup.static';
+}
+
 /**
  * Whether the agent can run a connector of the given feature. Agents that
  * report no features at all (older ones) cannot: the feature is announced only

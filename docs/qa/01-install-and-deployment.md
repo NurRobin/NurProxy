@@ -101,7 +101,7 @@
   - On a host without systemctl, install silently degrades to OpenRC or "laid out files only" (`manager.go:25,123`); the service is **not** started. Watch the stdout line (`! no supported service manager found — laid out files only.`).
 
 ### Orchestrator backup & restore
-- **Must:** `backup` writes a gzip tar containing a **consistent** `nurproxy.db` snapshot plus `encryption.key` and `acme-account.key`; `restore` reconstitutes them losslessly into a data dir; a fresh orchestrator boots on the restored dir and can decrypt its secrets.
+- **Must:** `backup` writes a gzip tar containing a **consistent** `nurproxy.db` snapshot plus `encryption.key`, `acme-account.key` and `recovery-authority.key`; `restore` reconstitutes them losslessly into a data dir; a fresh orchestrator boots on the restored dir and can decrypt its secrets.
 - **Access:** CLI subcommands (`cmd/nurproxy/main.go:53-58`, `cmd/nurproxy/backup.go`).
   - `nurproxy backup [--data-dir DIR] [-o OUTFILE]` (`backup.go:45-61`). Default outfile `nurproxy-backup-<UTC timestamp>.tar.gz` (`backup.go:54`).
   - `nurproxy restore [--data-dir DIR] [--force] ARCHIVE` (`backup.go:123-140`). Exactly one positional archive arg required (`backup.go:129`).
@@ -110,9 +110,9 @@
   ```bash
   # Seed a dry orchestrator first (see dev-sandbox), then:
   ./nurproxy backup --data-dir /tmp/np-orch -o /tmp/np.tgz
-  sha256sum /tmp/np-orch/encryption.key /tmp/np-orch/acme-account.key
+  sha256sum /tmp/np-orch/encryption.key /tmp/np-orch/acme-account.key /tmp/np-orch/recovery-authority.key
   ./nurproxy restore --data-dir /tmp/np-restored /tmp/np.tgz
-  sha256sum /tmp/np-restored/encryption.key /tmp/np-restored/acme-account.key   # must match
+  sha256sum /tmp/np-restored/encryption.key /tmp/np-restored/acme-account.key /tmp/np-restored/recovery-authority.key   # must match
   NP_DRY_RUN=true ./nurproxy -port 18099 -data-dir /tmp/np-restored
   curl -s http://localhost:18099/api/v1/health     # database:ok
   ```

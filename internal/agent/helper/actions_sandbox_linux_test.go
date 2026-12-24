@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -60,7 +61,7 @@ func TestAgentSandboxActionPlansAppliesAndRollsBackExactDropIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := recoverypolicy.HardDiagnosticFingerprint(recoverymodel.CodeSystemdSandboxDenied, "nginx", "systemd_sandbox", nil)
-	if plan.ResourceFingerprint != want || plan.RollbackCoverage != helperprotocol.RollbackCoveragePartial {
+	if plan.ResourceFingerprint != want || plan.RollbackCoverage != helperprotocol.RollbackCoverageFull {
 		t.Fatalf("plan = %+v", plan)
 	}
 	helperPlan := helperprotocol.HelperPlan{Action: request.Action, ExecutionPlanHash: plan.ExecutionPlanHash}
@@ -207,5 +208,174 @@ func TestAgentSandboxActionNamedInstanceRepairsOnlyItsOwnUnit(t *testing.T) {
 	})
 	if _, err := newAgentSandboxAction("nginx", agentSandboxTarget{}, journal, host); err == nil {
 		t.Fatal("sandbox action accepted an empty target")
+	}
+}
+
+// newSystemSandboxHost is the real systemd host against a stub systemctl. The
+// stub's unit exposes what FILE unit-paths lists, plus the drop-in's paths once
+// it was reloaded and restarted; a file no-effect hides those, and a file
+// fail-restart makes every restart fail.
+func newSystemSandboxHost(t *testing.T, unitPaths string) (systemAgentSandboxHost, string) {
+	t.Helper()
+	dir := t.TempDir()
+	units := filepath.Join(dir, "system")
+	if err := os.Mkdir(units, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := mustSandboxTarget(t, "")
+	target.dropIn = filepath.Join(units, target.unit+".d", agentSandboxDropInName)
+	if err := os.WriteFile(filepath.Join(dir, "unit-paths"), []byte(unitPaths), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+cd "` + dir + `" || exit 1
+printf '%s\n' "$*" >> calls
+case "$1" in
+  show)
+    extra=
+    if [ -e loaded ] && [ ! -e no-effect ]; then extra=" $(cat loaded)"; fi
+    echo "LoadState=loaded"
+    echo "ActiveState=active"
+    echo "ReadWritePaths=$(cat unit-paths)$extra"
+    ;;
+  daemon-reload)
+    rm -f loaded
+    if [ -e "` + target.dropIn + `" ]; then sed -n 's/^ReadWritePaths=//p' "` + target.dropIn + `" > loaded; fi
+    ;;
+  restart)
+    if [ -e fail-restart ]; then exit 1; fi
+    ;;
+esac
+`
+	systemctl := filepath.Join(dir, "systemctl")
+	if err := os.WriteFile(systemctl, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return systemAgentSandboxHost{systemctl: systemctl, target: target, ownerUID: uint32(os.Getuid())}, dir
+}
+
+func TestSystemAgentSandboxHostReadsReadWritePaths(t *testing.T) {
+	const state, staging = "/var/lib/nurproxy-agent/state", "/var/lib/nurproxy-agent/helper-staging"
+	for name, test := range map[string]struct {
+		paths                          string
+		stateWritable, stagingWritable bool
+	}{
+		"packaged unit":  {state + " " + staging + " -/run/nurproxy-agent-locks", true, true},
+		"prefixed":       {"-" + state + " -+" + staging, true, true},
+		"staging absent": {state, true, false},
+		"other instance": {"/var/lib/nurproxy-agent/instances/work/state", false, false},
+		"none":           {"", false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			host, _ := newSystemSandboxHost(t, test.paths)
+			facts, err := host.Inspect(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !facts.Active || facts.LoadState != "loaded" || facts.StateWritable != test.stateWritable || facts.StagingWritable != test.stagingWritable {
+				t.Errorf("facts = %+v", facts)
+			}
+		})
+	}
+}
+
+// The whole repair through the engine: only a rollback that cannot be proven
+// may open the breaker, because it stops every later change on the host.
+func TestEngineAgentSandboxRepair(t *testing.T) {
+	for name, test := range map[string]struct {
+		marker     string // file that makes the stub misbehave
+		prepare    func(*testing.T, systemAgentSandboxHost)
+		state      helperprotocol.JournalState
+		dropIn     bool
+		breaker    bool
+		noRestarts bool
+	}{
+		"succeeds":                      {state: helperprotocol.JournalSucceeded, dropIn: true},
+		"has no effect":                 {marker: "no-effect", state: helperprotocol.JournalRolledBack},
+		"agent does not start again":    {marker: "fail-restart", state: helperprotocol.JournalRollbackFailed, breaker: true},
+		"drop-in directory not trusted": {prepare: untrustedDropInDirectory, state: helperprotocol.JournalRolledBack, noRestarts: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newEngineFixture(t)
+			host, dir := newSystemSandboxHost(t, "/var/lib/nurproxy-agent/state")
+			if test.marker != "" {
+				if err := os.WriteFile(filepath.Join(dir, test.marker), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.prepare != nil {
+				test.prepare(t, host)
+			}
+			action, err := newAgentSandboxAction("nginx", host.target, fixture.journal, host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixture.engine.actions[helperprotocol.ActionRepairAgentSandboxPaths] = action
+			plan, err := fixture.engine.Plan(context.Background(), helperprotocol.PlanActionRequest{
+				RequestID: "request-1", Action: helperprotocol.ActionRepairAgentSandboxPaths,
+				LogicalTarget: helperprotocol.LogicalTargetAgentUnit, DiagnosticReference: "diagnostic-1",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt, err := fixture.engine.Execute(context.Background(), fixture.executeRequest(t, plan.Envelope.Payload, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := receipt.Envelope.Payload; got.State != test.state {
+				t.Errorf("state = %s (%s), want %s", got.State, got.SanitizedResult, test.state)
+			}
+			if got := fixture.journal.BreakerOpen(); got != test.breaker {
+				t.Errorf("breaker open = %v, want %v", got, test.breaker)
+			}
+			if _, err := os.Lstat(host.target.dropIn); (err == nil) != test.dropIn {
+				t.Errorf("drop-in: %v, want present %v", err, test.dropIn)
+			}
+			calls, err := os.ReadFile(filepath.Join(dir, "calls"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.noRestarts && strings.Contains(string(calls), "restart") {
+				t.Errorf("agent restarted although nothing changed:\n%s", calls)
+			}
+		})
+	}
+}
+
+func untrustedDropInDirectory(t *testing.T, host systemAgentSandboxHost) {
+	t.Helper()
+	dir := filepath.Dir(host.target.dropIn)
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The request's deadline may be used up by the failed restart; the rollback
+// must run all the same.
+func TestAgentSandboxRollbackOutlivesRequest(t *testing.T) {
+	fixture := newEngineFixture(t)
+	host, _ := newSystemSandboxHost(t, "")
+	action, err := newAgentSandboxAction("nginx", host.target, fixture.journal, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := helperprotocol.HelperPlan{Action: helperprotocol.ActionRepairAgentSandboxPaths}
+	prepared, err := action.Prepare(context.Background(), "operation-1", plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := host.Install(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := action.Rollback(expired, "operation-1", plan, prepared); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(host.target.dropIn); !os.IsNotExist(err) {
+		t.Errorf("drop-in still there: %v", err)
 	}
 }

@@ -75,9 +75,9 @@ func TestFailoverTimer_retriesWhileTheDNSLockIsHeld(t *testing.T) {
 	setLastSeen(t, d, backup.ID, now)
 	now = now.Add(21 * time.Second)
 
-	r.dnsMu.Lock()
+	r.domainDNSLock(dom.ID).Lock()
 	wait := r.failoverTimerStep(ft)
-	r.dnsMu.Unlock()
+	r.domainDNSLock(dom.ID).Unlock()
 	if wait != failoverTimerRetry {
 		t.Fatalf("wait with the lock held = %s, want the retry %s", wait, failoverTimerRetry)
 	}

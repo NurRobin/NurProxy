@@ -67,6 +67,15 @@ func (r *Reconciler) domainDNSLock(domainID int64) *sync.Mutex {
 	return l.(*sync.Mutex)
 }
 
+// dnsNameLock returns the mutex that serializes changes to the records at one
+// DNS name: a domain's pass, and the cleanup of a record another domain, or the
+// same one, left there. Without it the cleanup could delete a record that a
+// domain renamed to that name just took back.
+func (r *Reconciler) dnsNameLock(fqdn string) *sync.Mutex {
+	l, _ := r.dnsNameLocks.LoadOrStore(normalizeDNSName(fqdn), &sync.Mutex{})
+	return l.(*sync.Mutex)
+}
+
 // takeoverTarget is everything a takeover of one domain works with.
 type takeoverTarget struct {
 	dom      *models.Domain

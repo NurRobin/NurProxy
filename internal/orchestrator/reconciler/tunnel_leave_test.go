@@ -3,12 +3,16 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"maps"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/NurRobin/NurProxy/internal/provider"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
+	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 	"github.com/NurRobin/NurProxy/internal/tunnel"
 	tunneldry "github.com/NurRobin/NurProxy/internal/tunnel/dryrun"
 )
@@ -283,4 +287,176 @@ func TestTunnelRefusedDomainGetsNoCNAME(t *testing.T) {
 			t.Fatalf("takeover preview error = %v", err)
 		}
 	})
+}
+
+// unwritableDNS is the fixture's DNS provider with updates that fail while
+// fail is set.
+type unwritableDNS struct {
+	*mockDNSProvider
+	fail bool
+	only string // limits fail to the records at this name
+}
+
+func (p *unwritableDNS) UpdateRecord(ctx context.Context, cfg json.RawMessage, id string, rec provider.Record) error {
+	if p.fail && (p.only == "" || p.only == rec.Name) {
+		return errors.New("token is not allowed to write")
+	}
+	return p.mockDNSProvider.UpdateRecord(ctx, cfg, id, rec)
+}
+
+// TestTunnelLeaveWaitsForDomainRecords: the tunnel of an agent that left tunnel
+// mode, and its connector, stay while a domain's CNAME still points at it: the
+// update failed, the record cannot be read, or the domain moved to another
+// agent. Once every record points elsewhere the tunnel is deleted.
+func TestTunnelLeaveWaitsForDomainRecords(t *testing.T) {
+	tests := []struct {
+		name         string
+		break_, heal func(*tunnelFixture, *unwritableDNS)
+		move         bool
+	}{
+		{name: "update fails",
+			break_: func(_ *tunnelFixture, p *unwritableDNS) { p.fail = true },
+			heal:   func(_ *tunnelFixture, p *unwritableDNS) { p.fail = false }},
+		{name: "record unreadable",
+			break_: func(f *tunnelFixture, _ *unwritableDNS) { f.cf.getErr = errors.New("token rejected") },
+			heal:   func(f *tunnelFixture, _ *unwritableDNS) { f.cf.getErr = nil }},
+		{name: "domain moved to another agent", move: true,
+			break_: func(_ *tunnelFixture, p *unwritableDNS) { p.fail = true },
+			heal:   func(_ *tunnelFixture, p *unwritableDNS) { p.fail = false }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTunnelFixture(t)
+			dns := &unwritableDNS{mockDNSProvider: f.cf}
+			provider.Register(dns)
+			f.hub.connected[f.agent.ID] = true
+			f.r.noteTunnelFeatures(f.agent.ID, []string{models.AgentFeatureTunnelCloudflared})
+			before := f.enter(t)
+			if rec := f.domainRecord(t); rec.Content != before.Target {
+				t.Fatalf("setup: record = %+v", rec)
+			}
+			if tc.move {
+				now := time.Now().UTC()
+				other := &models.Agent{ID: "agent-2", Name: "Two", FQDN: "edge2.example.net", TokenHash: "h2",
+					DNSMode: models.DNSModeStatic, Status: models.AgentStatusAdopted, LastSeen: &now}
+				if err := f.d.CreateAgent(other); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.d.CreateServer(&models.Server{ID: "srv-2", AgentID: other.ID, Name: "B", Address: "10.0.0.2"}); err != nil {
+					t.Fatal(err)
+				}
+				dom, _ := f.d.GetDomain(f.dom.ID)
+				dom.ServerID = "srv-2"
+				if err := f.d.UpdateDomain(dom); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			tc.break_(f, dns)
+			if err := f.d.SetAgentDNSMode(f.agent.ID, models.DNSModeStatic); err != nil {
+				t.Fatal(err)
+			}
+			f.r.TunnelModeLeft(f.agent.ID)
+			f.domainDNS(t)
+			if err := f.r.removeLeftTunnels(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			f.assertTunnelKept(t, before)
+			if n := auditCount(t, f.d, "tunnel_error"); n != 1 {
+				t.Fatalf("%d tunnel_error entries, want the reason once", n)
+			}
+			// A new stream must not stop the connector the records depend on.
+			f.r.TunnelStreamConnected(f.agent.ID)
+			if as := f.hub.assignments(t, f.agent.ID); len(as) == 0 || as[len(as)-1].TunnelID != before.ExternalID {
+				t.Fatalf("assignments = %+v, want tunnel %s to keep running", as, before.ExternalID)
+			}
+
+			tc.heal(f, dns)
+			f.domainDNS(t)
+			if err := f.r.removeLeftTunnels(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.d.GetAgentTunnel(f.agent.ID); err == nil {
+				t.Fatal("tunnel kept although no record points at it any more")
+			}
+			if tunneldry.Default().Routes(before.ExternalID) != nil {
+				t.Fatal("tunnel kept at the provider")
+			}
+			if as := f.hub.assignments(t, f.agent.ID); as[len(as)-1].TunnelID != "" {
+				t.Fatalf("last assignment = %+v, want the connector stopped", as[len(as)-1])
+			}
+		})
+	}
+}
+
+// TestTunnelLeaveKeepsClientIPSource: while the tunnel of an agent that left
+// tunnel mode is kept, visitors still arrive from the local connector, so the
+// routes keep taking their address from its header; without it IP lists would
+// see 127.0.0.1. A proxied domain that points at the anchor again is reached
+// through Cloudflare. Once the tunnel is gone the routes are pushed without it.
+func TestTunnelLeaveKeepsClientIPSource(t *testing.T) {
+	f := newTunnelFixture(t)
+	dns := &unwritableDNS{mockDNSProvider: f.cf}
+	provider.Register(dns)
+	f.hub.connected[f.agent.ID] = true
+	if err := f.d.UpdateAgentCapabilities(f.agent.ID, &models.ProxyCapabilities{ReverseProxy: true, IPFilter: true, ClientIPHeader: true}); err != nil {
+		t.Fatal(err)
+	}
+	dom, err := f.d.GetDomain(f.dom.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dom.ProxyConfig.IPBlocklist = []string{"198.51.100.0/24"}
+	if err := f.d.UpdateDomain(dom); err != nil {
+		t.Fatal(err)
+	}
+	proxied := true
+	if err := f.d.CreateDomain(&models.Domain{Subdomain: "shop", ZoneID: "zone-cf", ServerID: f.dom.ServerID, Port: 8080, Proxied: &proxied,
+		SSLMode: models.SSLModeAuto, Status: models.DomainStatusPending}); err != nil {
+		t.Fatal(err)
+	}
+	f.enter(t)
+	wantSources := func(when string, want map[string]proxymodel.ClientIPSource) {
+		t.Helper()
+		set, ok := f.hub.lastSet(f.agent.ID)
+		if !ok {
+			t.Fatalf("%s: nothing pushed", when)
+		}
+		got := map[string]proxymodel.ClientIPSource{}
+		for _, in := range set.Intents {
+			got[in.Route.Host] = ""
+			if in.Route.ClientIP != nil {
+				got[in.Route.Host] = in.Route.ClientIP.Source
+			}
+		}
+		if !maps.Equal(got, want) {
+			t.Fatalf("%s: client IP sources = %v, want %v", when, got, want)
+		}
+	}
+	const app, shop = "app.example.net", "shop.example.net"
+	wantSources("tunnel edge", map[string]proxymodel.ClientIPSource{app: proxymodel.ClientIPSourceTunnel, shop: proxymodel.ClientIPSourceTunnel})
+
+	// Leave while no record can be written.
+	dns.fail = true
+	if err := f.d.SetAgentDNSMode(f.agent.ID, models.DNSModeStatic); err != nil {
+		t.Fatal(err)
+	}
+	f.r.TunnelModeLeft(f.agent.ID)
+	wantSources("no record moved", map[string]proxymodel.ClientIPSource{app: proxymodel.ClientIPSourceTunnel, shop: proxymodel.ClientIPSourceTunnel})
+
+	// One domain moves back; the same cycle pushes its new source.
+	dns.only = app
+	if err := f.r.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	wantSources("shop moved back", map[string]proxymodel.ClientIPSource{app: proxymodel.ClientIPSourceTunnel, shop: proxymodel.ClientIPSourceCloudflare})
+
+	dns.fail = false
+	if err := f.r.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.GetAgentTunnel(f.agent.ID); err == nil {
+		t.Fatal("tunnel kept although no record points at it any more")
+	}
+	wantSources("tunnel removed", map[string]proxymodel.ClientIPSource{app: "", shop: proxymodel.ClientIPSourceCloudflare})
 }

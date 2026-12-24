@@ -219,7 +219,9 @@ What must already be true before any test in this file:
   `active` with `dns_managed=true`), plus out-of-band write access to the provider to
   forge the drift.
 - **Steps (R):** with a managed CNAME in place, hand-edit it at the provider to point
-  elsewhere; wait a cycle.
+  elsewhere; wait a cycle. On deSEC, and on Hetzner with many records, wait for the
+  check interval instead (`ProviderInfo.IdleReadsPerDay`: all records of the account
+  share that many reads a day; 4 records on deSEC are each read about every 6 minutes).
 - **Pass:** the CNAME is restored to `agent.FQDN`; audit `dns_updated` records the
   old → new content.
 - **Coverage:** D (logic) / R (real provider write). DNS-drift correction needs write
@@ -272,6 +274,11 @@ What must already be true before any test in this file:
   - A blank `public_ip6` on a beat leaves the orchestrator's stored value and any AAAA
     untouched (`ddns.go:178-182`, `reconciler.go:921`); IPv6 is strictly best-effort and
     must never affect the IPv4 path.
+  - In DDNS mode an AAAA (or A) goes only after three heartbeats in a row, over at
+    least 45 s, whose lookup found no address (`ip_state` `none` with `checked`). An
+    agent restarted before its IPv6 address is there keeps its AAAA. An agent that
+    does not send `checked` repeats an old answer, so its IPv6 needs 65 minutes
+    (`api/agents_ip_state.go`).
   - The agent's `FQDN` must be **inside** an assigned zone or the A/AAAA can't be made;
     see the next test.
 

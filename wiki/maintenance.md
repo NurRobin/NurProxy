@@ -25,6 +25,10 @@ Open the domain, tab **General**, section **Maintenance mode**:
   512 entries.
 - **Use an own maintenance page**: your HTML instead of the standard page.
 
+**Apply maintenance settings** saves only this section. **Save changes** at the
+bottom of the dialog saves it together with the other tabs. Until then the
+settings are a draft: the dialog marks the tab and asks before it closes.
+
 The domain list shows a **Maintenance** chip while a domain is in maintenance.
 
 From a shell the same is `nurproxy domain maintenance <id>`:

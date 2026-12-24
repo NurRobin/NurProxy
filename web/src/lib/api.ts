@@ -1,7 +1,7 @@
 import type { ProviderType, ZoneResult } from './provider-form';
 import type { AgentTunnel, TunnelAccess, TunnelAssignResult, TunnelType } from './tunnel';
 import type { Provider, Zone, Agent, Server, DiscoveryType, DiscoverySource, DiscoveryView, DiscoveryImportResult, Domain, DNSTakeoverPlan, DomainFailoverStatus, AuditLogEntry, Setting, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, LogTailPoll, AdminOpType, PreparedAdminOp, AdminOpView, RecoveryAction, RecoveryDiagnostic, RecoveryOperation, HardRecoveryPlan, RecoveryHelperInstance, RecoveryHelperStatus, AgentUpgrade, UpgradeRollout, CertCandidates, AgentReachabilityReport } from './types';
-import type { ProxyConfigUpdate } from './proxy-config';
+import type { DomainUpdate } from './domain-update';
 import type { CertificateView } from './certificates';
 import type { DomainErrorPageView, ErrorPageSetting, ErrorPageView } from './error-page';
 import type { MaintenanceUpdate, MaintenanceView } from './maintenance';
@@ -358,7 +358,7 @@ export const api = {
   createDomain: (data: Partial<Domain>) =>
     request<Domain>('/domains', { method: 'POST', body: JSON.stringify(data) }),
   getDomain: (id: number) => request<Domain>(`/domains/${id}`),
-  updateDomain: (id: number, data: Partial<Omit<Domain, 'proxy_config'>> & { proxy_config?: ProxyConfigUpdate }) =>
+  updateDomain: (id: number, data: DomainUpdate) =>
     request<Domain>(`/domains/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteDomain: (id: number) => request<{ message: string }>(`/domains/${id}`, { method: 'DELETE' }),
   getDomainFailover: (id: number) => request<DomainFailoverStatus>(`/domains/${id}/failover`),

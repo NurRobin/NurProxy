@@ -94,6 +94,8 @@ func rereadRecordID(ctx context.Context, p provider.Provider, cfg json.RawMessag
 	if !db.IsRecordSetID(oldID) {
 		return oldID, nil
 	}
+	ctx, cancel := followUp(ctx)
+	defer cancel()
 	recs, err := lookupRecordsByName(ctx, p, cfg, fqdn)
 	if err != nil {
 		return "", err
@@ -121,6 +123,8 @@ func updateRecord(ctx context.Context, p provider.Provider, cfg json.RawMessage,
 	if pErr != nil {
 		return err
 	}
+	ctx, cancel := followUp(ctx)
+	defer cancel()
 	recs, lErr := lookupRecordsByName(ctx, p, cfg, full.Name)
 	if lErr != nil || matchingRecord(recs, full.Type, old.Content) != nil || matchingRecord(recs, full.Type, *patch.Content) == nil {
 		return err

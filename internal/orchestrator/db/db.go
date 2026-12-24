@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/shared/models"
@@ -39,6 +40,8 @@ type DB struct {
 	auditNotify func(models.AuditLogEntry)
 	// changeNotify, when set, hears of state the dashboard shows (changes.go).
 	changeNotify func(topic, id string)
+	// heartbeatFailures counts heartbeats that could not be stored.
+	heartbeatFailures atomic.Uint64
 
 	flushStop chan struct{} // nil when no flush loop runs (in-memory databases)
 	flushDone chan struct{}

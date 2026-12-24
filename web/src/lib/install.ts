@@ -485,10 +485,6 @@ export function proxyBinary(kind: string, detectedBinary?: string): string {
   return name === wanted ? detected : fallback;
 }
 
-// The host command that removes the agent service and its data after the agent
-// was deleted in the dashboard (the token it holds is useless by then).
-export const AGENT_UNINSTALL_COMMAND = 'sudo nurproxy-agent uninstall --purge';
-
 // normalizeFqdn lower-cases a hostname and drops a trailing dot and spaces.
 export function normalizeFqdn(fqdn: string): string {
   return fqdn.trim().toLowerCase().replace(/\.$/, '');
