@@ -1,19 +1,23 @@
-import { useParams, Link, useNavigate } from 'react-router-dom';
+import { useParams, Link, useLocation, useNavigate } from 'react-router-dom';
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import Markdown from '../components/Markdown';
 import { Select } from '../components/Field';
 import { cn } from '../lib/cn';
-import { TOPICS, TOPIC_GROUPS, TOPIC_GROUP_TITLES, getTopic, getHeadings, type Heading } from '../lib/wiki';
+import { TOPICS, TOPIC_GROUPS, TOPIC_GROUP_TITLES, anchorId, getTopic, getHeadings, type Heading } from '../lib/wiki';
 import { useTopicContent } from '../lib/useWikiContent';
 import { ChunkLoadFailed, DelayedSpinner } from '../components/ChunkBoundary';
 
-/** Smoothly scrolls to a heading and records it in the URL without a history entry. */
-function useJumpTo() {
+/**
+ * Smoothly scrolls to a heading and records it in the URL without a history
+ * entry. jumpedRef tells the page that this change of the hash is already handled.
+ */
+function useJumpTo(jumpedRef: RefObject<boolean>) {
   const navigate = useNavigate();
   return (e: MouseEvent, id: string) => {
     e.preventDefault();
+    jumpedRef.current = true;
     document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     navigate({ hash: id }, { replace: true });
   };
@@ -127,19 +131,29 @@ export default function Help() {
   const gridRef = useRef<HTMLDivElement>(null);
   const stickyTop = useStickyTop(gridRef);
   const active = useActiveHeading(headings, stickyTop);
-  const jumpTo = useJumpTo();
+  const jumpedRef = useRef(false);
+  const jumpTo = useJumpTo(jumpedRef);
   const index = TOPICS.findIndex((x) => x.slug === current.slug);
   const prev = index > 0 ? TOPICS[index - 1] : null;
   const next = index < TOPICS.length - 1 ? TOPICS[index + 1] : null;
   const showToc = headings.length >= 2;
 
   // A new topic starts at the top, unless the URL points at a section of it.
+  // A link to a section of the open topic only changes the hash; location.key
+  // also changes when the same link is followed again.
+  const { hash, key: locationKey } = useLocation();
+  const shown = useRef<string | null>(null);
   useEffect(() => {
-    const id = decodeURIComponent(window.location.hash.slice(1));
+    const page = content === null ? null : current.slug;
+    const newPage = shown.current !== page;
+    shown.current = page;
+    const id = anchorId(hash);
     const el = id ? document.getElementById(id) : null;
-    if (el) el.scrollIntoView();
-    else (scrollParent(gridRef.current) ?? window).scrollTo({ top: 0 });
-  }, [current.slug, content]);
+    // The table of contents has started its own smooth scroll (useJumpTo).
+    if (el && (newPage || !jumpedRef.current)) el.scrollIntoView();
+    else if (newPage) (scrollParent(gridRef.current) ?? window).scrollTo({ top: 0 });
+    jumpedRef.current = false;
+  }, [current.slug, content, hash, locationKey]);
 
   return (
     <div className="space-y-6">

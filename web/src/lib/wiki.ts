@@ -59,6 +59,43 @@ export function getTopic(slug?: string): Topic {
   return TOPICS.find((t) => t.slug === slug) ?? TOPICS.find((t) => t.slug === DEFAULT_SLUG)!;
 }
 
+/* ---------- links between pages ---------- */
+
+/** A place in the wiki: a page and, when `anchor` is set, a heading on it. */
+export interface HelpTarget { slug: string; anchor: string }
+
+const pageSlug = (path: string) => path.replace(/^\/help(\/|$)/, '').replace(/^\.\//, '').replace(/\.md$/, '');
+
+/**
+ * Splits an internal wiki link ("agents", "agents#dns-anchor-fqdn",
+ * "agents.md#dns-anchor-fqdn" or "#section" on the page `current`).
+ */
+export function parseHelpLink(href: string, current: string): HelpTarget {
+  const hash = href.indexOf('#');
+  const path = hash < 0 ? href : href.slice(0, hash);
+  return { slug: pageSlug(path) || current, anchor: hash < 0 ? '' : anchorId(href.slice(hash)) };
+}
+
+/**
+ * The router target of an internal wiki link on the help page. "#section"
+ * stays as it is, which the router resolves against the open page; an absolute
+ * path is used unchanged.
+ */
+export function helpLinkTo(href: string): string {
+  if (href.startsWith('#') || href.startsWith('/')) return href;
+  const { slug, anchor } = parseHelpLink(href, DEFAULT_SLUG);
+  return `/help/${slug}${anchor && `#${anchor}`}`;
+}
+
+/** The heading id a URL hash names; '' for none or a malformed escape. */
+export function anchorId(hash: string): string {
+  try {
+    return decodeURIComponent(hash.replace(/^#/, ''));
+  } catch {
+    return '';
+  }
+}
+
 /* ---------- heading ids, shared by the Markdown renderer and the table of contents ---------- */
 
 export const HEADING = /^(#{1,4})\s+(.*)$/;
