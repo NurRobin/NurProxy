@@ -45,9 +45,13 @@ func needDocker(t *testing.T) {
 // loopback address its port 5300 is published on.
 func runContainer(t *testing.T, args ...string) (string, string) {
 	t.Helper()
-	out, err := exec.Command("docker", append([]string{"run", "-d", "-p", "127.0.0.1::5300/tcp"}, args...)...).CombinedOutput()
+	// Only stdout: pulling a missing image writes its progress to stderr.
+	var stderr strings.Builder
+	run := exec.Command("docker", append([]string{"run", "-d", "-p", "127.0.0.1::5300/tcp"}, args...)...)
+	run.Stderr = &stderr
+	out, err := run.Output()
 	if err != nil {
-		t.Fatalf("docker run: %v\n%s", err, out)
+		t.Fatalf("docker run: %v\n%s", err, stderr.String())
 	}
 	id := strings.TrimSpace(string(out))
 	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", "-v", id).Run() })
