@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { adoptZonePreselection, agentAddresses, agentReportedInstance, agentInstallCommand, agentInstallInvalid, agentOrchestratorUrl, agentUrlInvalid, existingManagedDirs, existingPermBlock, existingPermFix, existingPermTarget, firstLabel, fqdnInZone, fqdnTaken, instanceConfigDir, instanceConfigDirs, instanceGrantRoute, latestAgent, localHostname, permConfigDirAllowed, permInstanceUnreported, proxyBinary, shellQuote, trustedBinaryPath } from '../src/lib/install.ts';
+import { adoptZonePreselection, agentAddresses, agentReportedInstance, agentInstallCommand, agentInstallInvalid, agentOrchestratorUrl, agentUrlInvalid, existingManagedDirs, existingPermBlock, existingPermFix, existingPermRefusal, existingPermTarget, firstLabel, fqdnInZone, fqdnTaken, instanceConfigDir, instanceConfigDirs, instanceGrantRoute, latestAgent, localHostname, permConfigDirAllowed, permInstanceUnreported, proxyBinary, shellQuote, trustedBinaryPath } from '../src/lib/install.ts';
 
 test('existingManagedDirs mirrors the agent layouts and never returns the whole config root', () => {
   const cases: [string, string, string[]][] = [
@@ -281,6 +281,23 @@ test('existingPermFix names the instance dir when only the config dir is wrong',
   // A custom user name does not contradict the reported instance.
   assert.deepEqual(existingPermFix({ kind: 'nginx', configDir: '/etc/nginx', user: 'np-agent', instance: 'edge' }),
     { configDirs: ['/etc/nginx/nurproxy-edge/conf.d'], instance: 'edge' });
+});
+
+test('existingPermRefusal never tells an instance from setup --instance to set permissions by hand', () => {
+  const own = { configDirs: ['/etc/nginx/nurproxy-work/conf.d'], instance: 'work' };
+  const agents = [{ user: 'nurproxy-work', instance: 'work' }, { user: 'nurproxy-work' }, { instance: 'work' }];
+  for (const configDir of ['/etc/nginx/nurproxy-work/vhosts', '/etc/nginx/nurproxy-work', '/srv/x', '/etc/nginx/conf.d']) {
+    for (const agent of agents) {
+      const opts = { kind: 'nginx', configDir, ...agent };
+      const label = JSON.stringify(opts);
+      for (const route of ['helper', 'either'] as const) assert.deepEqual(existingPermRefusal(opts, route), own, `${route} ${label}`);
+    }
+  }
+  // Built by hand, or the default agent: outside the roots it stays manual.
+  assert.equal(existingPermRefusal({ kind: 'nginx', configDir: '/srv/x', user: 'nurproxy-work', instance: 'work' }, 'grants'), null);
+  assert.equal(existingPermRefusal({ kind: 'nginx', configDir: '/srv/x', user: 'nurproxy', instance: '' }, 'grants'), null);
+  assert.deepEqual(existingPermRefusal({ kind: 'nginx', configDir: '/etc/nginx', user: 'nurproxy-work', instance: 'work' }, 'grants'), own);
+  assert.deepEqual(existingPermRefusal({ kind: 'nginx', configDir: '', user: 'np-agent' }, 'grants'), { configDirs: [], unreported: true });
 });
 
 test('existingPermFix points to setup --instance when user and instance disagree', () => {

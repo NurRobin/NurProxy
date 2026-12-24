@@ -336,13 +336,17 @@ export function permInstanceUnreported(opts: { kind: string; configDir: string; 
 // reported no instance and nothing else names one (unreported), the agent has
 // to be updated or the grants set by hand. When the agent's user and its
 // reported instance agree on a named instance, only the config dir is wrong,
-// so the instance's own dirs are named (configDirs). Otherwise the agent
+// so the instance's own dirs are named (configDirs). The same goes for a
+// target whose dir is not one the block may cover, such as another dir below
+// nurproxy-NAME. Otherwise the agent
 // itself is not set up as one instance and `setup --instance` is the fix, for
 // the instance named by the report, the dir or the user.
 export type ExistingPermFix = { configDirs: string[]; instance?: string; unreported?: true };
 
 export function existingPermFix(opts: { kind: string; configDir: string; user?: string; instance?: string }): ExistingPermFix {
   if (permInstanceUnreported(opts)) return { configDirs: [], unreported: true };
+  const target = existingPermTarget(opts);
+  if (target?.instance) return { configDirs: instanceConfigDirs(opts.kind, target.instance), instance: target.instance };
   const user = opts.user?.trim() ?? '';
   const agent = [
     user ? instanceOfUser(user) : 'unknown',
@@ -390,6 +394,19 @@ export function instanceGrantRoute(
   if (env?.unit === `nurproxy-agent@${name.named}.service` || certDir === `${root}/certs`) return 'helper';
   if (env && (env.unit || !env.managed)) return 'grants';
   return certDir && certDir !== `${root}/state/certs` ? 'grants' : 'either';
+}
+
+// existingPermRefusal is what to say when existingPermBlock is empty: the fix
+// for the instance or its config dir, or null when the dir lies outside the
+// proxy roots and the operator sets the permissions by hand. An instance that
+// may come from `setup --instance` never gets that last advice: permissions
+// set by hand do nothing under its unit.
+export function existingPermRefusal(
+  opts: { kind: string; configDir: string; user?: string; instance?: string },
+  route: InstanceGrantRoute,
+): ExistingPermFix | null {
+  if (route === 'grants' && opts.configDir.trim() && !permConfigDirAllowed(opts.kind, opts.configDir)) return null;
+  return existingPermFix(opts);
 }
 
 // existingPermBlock builds the shell commands that let an unprivileged agent
