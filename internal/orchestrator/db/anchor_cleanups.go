@@ -151,6 +151,9 @@ func (d *DB) SetAgentAnchorRecord(agentID, fqdn, recordType, recordID, zoneID st
 	); err != nil {
 		return false, fmt.Errorf("updating agent %s record: %w", recordType, err)
 	}
+	if err := forgetAnchorSeenTx(tx, agentID, recordType); err != nil {
+		return false, err
+	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("committing anchor update: %w", err)
 	}
@@ -255,6 +258,11 @@ func (d *DB) UpdateAgentAnchorRecord(agentID, fqdn, oldID string, rec AnchorReco
 		return fmt.Errorf("updating agent %s record: %w", rec.RecordType, err)
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 {
+		if err := forgetAnchorSeenTx(tx, agentID, rec.RecordType); err != nil {
+			return err
+		}
+	}
 	if n == 0 && rec.Owned {
 		if err := queueAnchorCleanupTx(tx, AgentAnchorCleanup{
 			AgentID: agentID, FQDN: fqdn, RecordType: rec.RecordType, RecordID: rec.RecordID,

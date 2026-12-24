@@ -1,9 +1,12 @@
 package reconciler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -288,24 +291,180 @@ func TestApexStaticOperatorMovesAnchor(t *testing.T) {
 	})
 }
 
+// deleteAnchor is the operator deleting the agent's A record at the provider.
+func (s *staticApex) deleteAnchor(name string) {
+	s.t.Helper()
+	ctx := context.Background()
+	recs, err := s.fake.ListRecords(ctx, apexFakeConfig, name, "A")
+	if err != nil || len(recs) != 1 {
+		s.t.Fatalf("anchor of %s = %+v, %v", name, recs, err)
+	}
+	if err := s.fake.DeleteRecord(ctx, apexFakeConfig, recs[0].ID); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+func (s *staticApex) create(typ, name, content string) {
+	s.t.Helper()
+	if _, err := s.fake.CreateRecord(context.Background(), apexFakeConfig, provider.Record{Type: typ, Name: name, Content: content}); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+// refused runs enough passes for a lasting problem to be reported and checks
+// that the apex kept ip and the domain's DNS error contains msg.
+func (s *staticApex) refused(ip, msg string) {
+	s.t.Helper()
+	for range dnsReadFailureLimit {
+		s.pass()
+	}
+	s.want("A", ip)
+	if got := domainDNSError(s.t, s.d, s.dom.ID); !strings.Contains(got, msg) {
+		s.t.Fatalf("dns_error = %q, want %q in it", got, msg)
+	}
+}
+
 // TestApexStaticAnchorGone: a static anchor deleted at the provider is not
 // created again; the apex keeps its address, also over a failover.
 func TestApexStaticAnchorGone(t *testing.T) {
+	t.Run("as created", func(t *testing.T) {
+		s := newStaticApex(t)
+		s.deleteAnchor(s.aN)
+		s.report(s.a, otherIP4, apexIP6)
+		s.pass()
+		s.want("A", apexIP4)
+		s.down()
+		s.up()
+		s.want("A", apexIP4)
+	})
+	t.Run("moved by the operator before", func(t *testing.T) {
+		s := newStaticApex(t)
+		s.editAnchor(s.aN, otherIP4)
+		s.pass()
+		s.want("A", otherIP4)
+		s.deleteAnchor(s.aN)
+		s.pass()
+		s.want("A", otherIP4)
+		s.down()
+		s.up()
+		s.want("A", otherIP4)
+	})
+	t.Run("address unknown", func(t *testing.T) {
+		s := newStaticApex(t)
+		s.forget(s.b)
+		s.deleteAnchor(s.bN)
+		s.report(s.b, backupIP2, "")
+		s.down()
+		s.refused(apexIP4, "is gone")
+		s.create("A", s.bN, backupIP)
+		s.pass()
+		s.want("A", backupIP)
+	})
+}
+
+// TestApexStaticAnchorSeveral: of several addresses at the anchor's name the
+// apex keeps the one it has; when none is known, nothing is written.
+func TestApexStaticAnchorSeveral(t *testing.T) {
+	t.Run("second value added", func(t *testing.T) {
+		s := newStaticApex(t)
+		s.editAnchor(s.aN, otherIP4)
+		s.pass()
+		for _, ip := range []string{"198.51.100.5", apexIP4} {
+			s.create("A", s.aN, ip)
+			s.pass()
+			s.want("A", otherIP4)
+		}
+		if msg := domainDNSError(t, s.d, s.dom.ID); msg != "" {
+			t.Fatalf("dns_error = %q", msg)
+		}
+	})
+	t.Run("none known", func(t *testing.T) {
+		s := newStaticApex(t)
+		s.deleteAnchor(s.aN)
+		s.create("A", s.aN, "198.51.100.5")
+		s.create("A", s.aN, "198.51.100.6")
+		s.refused(apexIP4, "several A records")
+	})
+}
+
+// TestApexStaticMovedAnchorUnreadable: after the operator moved the anchor and
+// a failover, a failed read does not bring the address NurProxy once wrote back.
+func TestApexStaticMovedAnchorUnreadable(t *testing.T) {
 	s := newStaticApex(t)
-	ctx := context.Background()
-	recs, err := s.fake.ListRecords(ctx, apexFakeConfig, s.aN, "A")
-	if err != nil || len(recs) != 1 {
-		t.Fatalf("anchor = %+v, %v", recs, err)
-	}
-	if err := s.fake.DeleteRecord(ctx, apexFakeConfig, recs[0].ID); err != nil {
-		t.Fatal(err)
-	}
-	s.report(s.a, otherIP4, apexIP6)
+	s.editAnchor(s.aN, otherIP4)
 	s.pass()
-	s.want("A", apexIP4)
 	s.down()
+	s.want("A", backupIP)
+	provider.Register(&failListDNS{Provider: s.fake, name: s.aN})
 	s.up()
-	s.want("A", apexIP4)
+	s.want("A", otherIP4)
+}
+
+// TestApexStaticForeignRecord: a record at the static backup's name that
+// NurProxy did not adopt is what a CNAME would lead to, so the apex uses it,
+// not the reported address.
+func TestApexStaticForeignRecord(t *testing.T) {
+	setup := func(t *testing.T, typ, content string) (*staticApex, string) {
+		s, name := newStaticApex(t), "agent3."+apexZone
+		s.create(typ, name, content)
+		updateAgent(t, s.d, s.b, func(a *models.Agent) { a.FQDN, a.PublicIP = name, backupIP2 })
+		s.anchors()
+		if a, err := s.d.GetAgent(s.b); err != nil || a.DNSRecordID != "" || a.DNSError == "" {
+			t.Fatalf("agent = %+v, %v, want a conflict and no anchor", a, err)
+		}
+		return s, name
+	}
+	t.Run("another address", func(t *testing.T) {
+		s, _ := setup(t, "A", backupIP)
+		s.down()
+		s.want("A", backupIP)
+	})
+	t.Run("unreadable", func(t *testing.T) {
+		s, name := setup(t, "A", backupIP)
+		provider.Register(&failListDNS{Provider: s.fake, name: name})
+		s.down()
+		s.refused(apexIP4, "cannot read the A record")
+	})
+	t.Run("CNAME", func(t *testing.T) {
+		s, _ := setup(t, "CNAME", "host.example.net")
+		s.down()
+		s.refused(apexIP4, "has a CNAME")
+	})
+}
+
+// TestApexStaticNoAnchor: with nothing in the DNS to copy, a static agent's
+// reported address is used and logged once. While the record is this agent's
+// it stays, but after a failover there and back the newly reported one counts.
+func TestApexStaticNoAnchor(t *testing.T) {
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	logged := func(ip string, want int) {
+		t.Helper()
+		if n := strings.Count(out.String(), "using "+ip+", which it reports"); n != want {
+			t.Fatalf("%s logged %d times, want %d:\n%s", ip, n, want, out.String())
+		}
+	}
+	t.Run("name outside the agent's zones", func(t *testing.T) {
+		s := newStaticApex(t)
+		updateAgent(t, s.d, s.a, func(a *models.Agent) { a.FQDN = "agent1.elsewhere.test" })
+		s.report(s.a, otherIP4, otherIP6)
+		s.pass()
+		s.want("A", apexIP4)
+		logged(otherIP4, 0)
+		s.down()
+		s.up()
+		s.want("A", otherIP4)
+		logged(otherIP4, 1)
+	})
+	t.Run("anchor not created yet", func(t *testing.T) {
+		s := newStaticApex(t)
+		updateAgent(t, s.d, s.b, func(a *models.Agent) { a.FQDN, a.PublicIP = "agent3."+apexZone, backupIP2 })
+		s.down()
+		s.want("A", backupIP2)
+		s.pass()
+		logged(backupIP2, 1)
+	})
 }
 
 // TestApexStaticTakeoverUsesAnchor: a takeover right after the failover writes

@@ -56,14 +56,23 @@ func (r *Reconciler) apexAddresses(ctx context.Context, a *models.Agent, stored 
 	return out, nil
 }
 
+// errNoAnchorZone: the agent's name lies in none of its DNS zones, so there is
+// no anchor NurProxy could read.
+var errNoAnchorZone = errors.New("none of the agent's DNS zones covers the name")
+
 // staticApexAddress returns the address of an agent outside DDNS mode for one
-// family: what its anchor holds at the provider, so a change the operator made
+// family: what the DNS holds at the agent's name, so a change the operator made
 // there counts and one the agent merely reports does not, whichever agent the
-// domain pointed at before. When the anchor cannot be read, the address the
-// domain's record already holds for this agent stays, then the one stored with
-// the anchor; with neither it is an error, not a reason to trust the report.
-// Without an anchor the domain's record keeps its address for this agent, and
-// only a record that was not this agent's gets the reported one.
+// domain pointed at before. That includes a record at the name NurProxy did
+// not take as the anchor. When the name cannot be read, or the anchor is gone,
+// the last known address stays: the one last read there, then the one the
+// domain's record holds for this agent, then the one stored with the anchor.
+// Of several records at the name a known address is taken. With nothing known
+// it is an error, not a reason to trust the report.
+//
+// Only while the agent has no anchor and nothing is at its name, or its name
+// is outside its zones, does the reported address count, and then only for a
+// record that does not hold an address of this agent yet.
 func (r *Reconciler) staticApexAddress(ctx context.Context, a *models.Agent, recordType string, stored []models.DomainApexRecord) (string, error) {
 	row := ""
 	for i := range stored {
@@ -71,41 +80,85 @@ func (r *Reconciler) staticApexAddress(ctx context.Context, a *models.Agent, rec
 			row = stored[i].Content
 		}
 	}
-	reported := reportedAddress(a, recordType)
-	if mine := anchorOf(a, recordType); mine.id != "" {
-		recs, err := r.anchorRecords(ctx, a, mine.zoneID)
-		if err != nil {
-			if row != "" {
-				return row, nil
+	mine, reported := anchorOf(a, recordType), reportedAddress(a, recordType)
+	if mine.id == "" && reported == "" {
+		return "", nil // the agent has no address of this family
+	}
+	seen, err := r.db.AgentAnchorSeen(a.ID, recordType)
+	if err != nil {
+		return "", err
+	}
+	known := []string{seen, row, mine.content}
+
+	all, err := r.anchorRecords(ctx, a, mine.zoneID)
+	if err != nil && (mine.id != "" || !errors.Is(err, errNoAnchorZone)) {
+		for i, ip := range known {
+			if ip == "" {
+				continue
 			}
-			if mine.content != "" {
-				return mine.content, nil
+			if i == len(known)-1 {
+				log.Printf("reconciler: cannot read the %s record of agent %s at %s, using %s, the address NurProxy last wrote there: %v", recordType, a.Name, a.FQDN, ip, err)
 			}
-			return "", fmt.Errorf("cannot read the %s record of agent %s at %s, whose address is not known: %w", recordType, a.Name, a.FQDN, err)
+			return ip, nil
 		}
-		if own := ownRecord(recs, ownRef{mine.id, a.FQDN, recordType, mine.content}); own != nil {
-			return own.Content, nil
-		}
-		// With record sets the operator's change gives the record another id.
-		recs = slices.DeleteFunc(recs, func(rec provider.Record) bool { return !strings.EqualFold(rec.Type, recordType) })
-		if len(recs) == 1 {
-			return recs[0].Content, nil
-		}
-		if mine.content != "" {
-			return mine.content, nil
-		}
-		if row == "" {
-			log.Printf("reconciler: the %s anchor record %s of agent %s is not at %s and its address is not known; using the reported address %s", recordType, mine.id, a.ID, a.FQDN, reported)
+		return "", fmt.Errorf("cannot read the %s record of agent %s at %s, whose address is not known: %w", recordType, a.Name, a.FQDN, err)
+	}
+
+	var recs []provider.Record
+	for _, rec := range all {
+		if strings.EqualFold(rec.Type, recordType) {
+			recs = append(recs, rec)
 		}
 	}
-	if row != "" && reported != "" {
+	// A provider's own id names the anchor among several records. A record set
+	// id is only the content NurProxy wrote, which the operator may have
+	// replaced since; then a single record is the anchor.
+	var anchor *provider.Record
+	if mine.id != "" && !db.IsRecordSetID(mine.id) {
+		anchor = ownRecord(recs, ownRef{mine.id, a.FQDN, recordType, mine.content})
+	}
+	if anchor == nil && len(recs) == 1 {
+		anchor = &recs[0]
+	}
+	if anchor != nil {
+		if !sameRecordContent(anchor.Content, seen) && (seen != "" || !sameRecordContent(anchor.Content, mine.content)) {
+			if err := r.db.SetAgentAnchorSeen(a.ID, a.FQDN, recordType, mine.id, mine.content, anchor.Content); err != nil {
+				log.Printf("reconciler: %v", err)
+			}
+		}
+		return anchor.Content, nil
+	}
+	if len(recs) > 1 {
+		for _, ip := range append(known, reported) {
+			if ip != "" && matchingRecord(recs, recordType, ip) != nil {
+				return ip, nil
+			}
+		}
+		return "", fmt.Errorf("agent %s has several %s records at %s and none holds a known address of it (%s); leave one there", a.Name, recordType, a.FQDN, describeRecords(recs))
+	}
+
+	cname := firstRecordOfType(all, "CNAME")
+	if mine.id != "" || cname != nil {
+		for _, ip := range known {
+			if ip != "" {
+				return ip, nil
+			}
+		}
+		if cname != nil {
+			return "", fmt.Errorf("agent %s has a CNAME instead of an %s record at %s, so its address is not known; put an %s record there or switch the agent to DDNS mode", a.Name, recordType, a.FQDN, recordType)
+		}
+		return "", fmt.Errorf("the %s record of agent %s at %s is gone and its address is not known; create the record at the DNS provider or switch the agent to DDNS mode", recordType, a.Name, a.FQDN)
+	}
+	if row != "" {
 		return row, nil
 	}
+	log.Printf("reconciler: static agent %s has no %s record at %s to copy the address from; using %s, which it reports", a.Name, recordType, a.FQDN, reported)
 	return reported, nil
 }
 
 // anchorRecords returns the provider's records at the agent's name, read from
-// zoneID, or from the agent's zone that covers the name when zoneID is "".
+// zoneID, or from the agent's zone that covers the name when zoneID is ""
+// (errNoAnchorZone when there is none).
 func (r *Reconciler) anchorRecords(ctx context.Context, a *models.Agent, zoneID string) ([]provider.Record, error) {
 	if zoneID == "" {
 		zones, err := r.db.ListAgentZones(a.ID)
@@ -114,7 +167,7 @@ func (r *Reconciler) anchorRecords(ctx context.Context, a *models.Agent, zoneID 
 		}
 		zone := matchZoneForFQDN(a.FQDN, zones)
 		if zone == nil {
-			return nil, errors.New("none of the agent's DNS zones covers the name")
+			return nil, errNoAnchorZone
 		}
 		zoneID = zone.ID
 	}
