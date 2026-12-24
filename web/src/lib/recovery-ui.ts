@@ -361,7 +361,7 @@ export type AgentProblem = 'offline' | 'error' | 'degraded' | 'outdated';
  * preselection: unreachable, then serving nothing or reporting open error
  * diagnostics, then limited, then outdated.
  */
-export function agentProblem(agent: Pick<Agent, 'status' | 'proxy_mode' | 'caddy_running' | 'open_issues' | 'last_error' | 'proxy_permissions' | 'version_status' | 'tunnel'>): AgentProblem | null {
+export function agentProblem(agent: Pick<Agent, 'status' | 'proxy_mode' | 'caddy_running' | 'open_issues' | 'last_error' | 'proxy_permissions' | 'version_status' | 'tunnel' | 'config_too_large'>): AgentProblem | null {
   if (agent.status === 'offline') return 'offline';
   if (agent.status === 'error' || proxyDown(agent) || tunnelDown(agent) || (agent.open_issues ?? 0) > 0) return 'error';
   if (agent.status === 'pending') return null;

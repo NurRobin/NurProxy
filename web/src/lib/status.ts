@@ -54,9 +54,11 @@ export function isDegraded(agent: {
   last_error?: string;
   proxy_permissions?: { checked?: boolean; ok?: boolean };
   tunnel?: { status: string };
+  config_too_large?: unknown;
 }): boolean {
   if (agent.status === 'offline' || agent.status === 'error') return false; // own state
   if (agent.last_error) return true;
+  if (agent.status === 'adopted' && agent.config_too_large) return true;
   // Its provider refuses changes; one that carries no traffic is tunnelDown.
   if (agent.status === 'adopted' && agent.tunnel?.status === 'error') return true;
   const p = agent.proxy_permissions;
@@ -95,10 +97,12 @@ export function tunnelDown(agent: Pick<AgentLike, 'status' | 'tunnel'>): boolean
 }
 
 /**
- * An existing-mode agent whose permission self-test says it may not reload the
- * host proxy: what runs keeps running, but no change reaches it.
+ * What the agent runs keeps running, but no change reaches it: its
+ * configuration is too large to send, or it is in existing mode and its
+ * permission self-test says it may not reload the host proxy.
  */
 export function cannotApply(agent: AgentLike): boolean {
+  if (agent.status === 'adopted' && agent.config_too_large) return true;
   const p = agent.proxy_permissions;
   return agent.status === 'adopted' && agent.proxy_mode === 'existing' && !!p?.checked && p.can_reload === false;
 }

@@ -47,6 +47,10 @@ test('agent health: a stopped built-in proxy is an error', () => {
 test('an agent that cannot reload its host proxy keeps serving, but changes are not applied', () => {
   assert.equal(cannotApply(agents.noReload), true);
   assert.equal(cannotApply(agents.existing), false);
+  const tooLarge = { status: 'adopted', caddy_running: true, config_too_large: { bytes: 5 << 20, limit: 4 << 20, since: '' } };
+  assert.equal(cannotApply(tooLarge), true);
+  assert.equal(agentHealth(tooLarge), 'degraded');
+  assert.equal(cannotApply({ ...tooLarge, status: 'offline' }), false);
   assert.equal(cannotApply({ ...agents.noReload, proxy_mode: 'built-in' }), false);
   assert.equal(effectiveDomainStatus({ status: 'active' }, 'not_applied'), 'not_applied');
   // An error or a limited domain says more than "not applied".

@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/NurRobin/NurProxy/internal/agent/instance"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/agenthub"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/shared/auth"
 	"github.com/NurRobin/NurProxy/internal/shared/dnsname"
@@ -88,6 +89,9 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		Connection *agentConnection `json:"connection,omitempty"`
 		// Tunnel is set for a tunnel edge.
 		Tunnel *agentTunnelState `json:"tunnel,omitempty"`
+		// ConfigTooLarge is set while the agent's desired state is longer than
+		// it reads: it keeps what it runs and gets no change.
+		ConfigTooLarge *agenthub.Oversize `json:"config_too_large,omitempty"`
 	}
 	tunnels := s.tunnelStates()
 	resp := make([]agentResponse, len(agents))
@@ -106,6 +110,11 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 			OpenIssues: s.openIssueCount(a.ID),
 			Connection: s.connectionOf(a),
 			Tunnel:     tunnels[a.ID],
+		}
+		if s.hub != nil {
+			if o, over := s.hub.Oversized(a.ID); over {
+				resp[i].ConfigTooLarge = &o
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)

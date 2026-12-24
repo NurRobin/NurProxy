@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/NurRobin/NurProxy/internal/orchestrator/agenthub"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/failover"
 	"github.com/NurRobin/NurProxy/internal/provider"
@@ -186,6 +187,22 @@ func (r *Reconciler) wrapDNS(p provider.Provider) provider.Provider {
 // inbound agent client.
 func (r *Reconciler) SetHub(hub RouteHub) {
 	r.hub = hub
+	if h, ok := hub.(oversizeHub); ok {
+		h.OnOversize(func(agentID string, o agenthub.Oversize, over bool) {
+			if over {
+				r.audit("agent", agentID, "config_push_failed", o.String())
+			} else {
+				r.audit("agent", agentID, "config_push_recovered", "the configuration fits into one push again and was sent")
+			}
+		})
+	}
+}
+
+// oversizeHub is a RouteHub that refuses a desired state too large for the
+// agent to read and remembers which agents that applies to.
+type oversizeHub interface {
+	Oversized(agentID string) (agenthub.Oversize, bool)
+	OnOversize(fn func(agentID string, o agenthub.Oversize, over bool))
 }
 
 // PushAgentRoutes computes an agent's desired route set and delivers it over its
@@ -258,6 +275,12 @@ func (r *Reconciler) pushAgent(agent *models.Agent) (bool, string, error) {
 	published := r.publishIntentSet(agent, set, rev)
 	if published {
 		r.notePushed(agent.ID, rev)
+	} else if h, ok := r.hub.(oversizeHub); ok {
+		// Push again every cycle, also once the desired state is back at what
+		// the agent runs: only a push that goes out ends the problem.
+		if _, over := h.Oversized(agent.ID); over {
+			r.markDirty(agent.ID)
+		}
 	}
 	return published, rev, nil
 }

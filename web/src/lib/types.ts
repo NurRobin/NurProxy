@@ -282,6 +282,8 @@ export interface Agent {
   open_issues?: number;
   /** State of a tunnel edge's tunnel (GET /agents only); down: no domain of the agent is reachable. */
   tunnel?: { status: string; status_detail?: string; down: boolean };
+  /** Set while the agent's configuration is too large to send, so it gets no change (GET /agents only). */
+  config_too_large?: { bytes: number; limit: number; since: string };
   /** Set while the agent keeps retrying to start its built-in proxy. */
   proxy_retry?: { attempts: number; next_at?: string; last_error?: string } | null;
   /** What the agent announced it can do ("backend_probes", "proxy_restart"); absent for older agents. */

@@ -664,6 +664,17 @@ export default function Agents() {
                   <ProxyProblemCallout agent={selected} down={selectedProxyDown} domainCount={agentDomains(selected).length} onRestarted={fetchData} />
                 )}
                 <StreamMissingCallout agent={selected} />
+                {selected.status === 'adopted' && selected.config_too_large && (
+                  <div className="mt-4">
+                    <Callout tone="warning" title={t('agents.configTooLarge')}>
+                      {t('agents.configTooLargeBody', {
+                        size: Math.ceil(selected.config_too_large.bytes / 1024),
+                        limit: Math.floor(selected.config_too_large.limit / 1024),
+                        time: formatRelativeTime(selected.config_too_large.since),
+                      })}
+                    </Callout>
+                  </div>
+                )}
                 <OfflineStartCallout agent={selected} />
                 {anchorIPv6Only(selected) && (
                   <div className="mt-4"><IPv6OnlyWarning domainCount={agentDomains(selected).length} /></div>

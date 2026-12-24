@@ -11,7 +11,7 @@ package agenthub
 
 import (
 	"encoding/json"
-	"log"
+	"fmt"
 	"sync"
 	"time"
 
@@ -190,6 +190,63 @@ type Hub struct {
 	hist    map[string]*agentHistory
 	now     func() time.Time
 	started time.Time
+
+	oversizeMu sync.Mutex
+	oversized  map[string]Oversize // agents whose desired state is too large to send
+	onOversize func(agentID string, o Oversize, over bool)
+}
+
+// Oversize says that an agent's desired state is longer than the agent reads,
+// so the agent gets no change until it is smaller.
+type Oversize struct {
+	Bytes int       `json:"bytes"`
+	Limit int       `json:"limit"`
+	Since time.Time `json:"since"`
+}
+
+func (o Oversize) String() string {
+	return fmt.Sprintf("the agent gets no changes and no renewed certificates: its configuration takes %d KiB and it reads at most %d KiB; use fewer or smaller error pages, or fewer domains on this agent",
+		(o.Bytes+1023)>>10, o.Limit>>10)
+}
+
+// Oversized returns the state of an agent whose desired state was last refused
+// as too large and not sent since. It starts empty with every orchestrator
+// start and is filled again by the next push.
+func (h *Hub) Oversized(agentID string) (Oversize, bool) {
+	h.oversizeMu.Lock()
+	defer h.oversizeMu.Unlock()
+	o, ok := h.oversized[agentID]
+	return o, ok
+}
+
+// OnOversize sets the function called when an agent's desired state becomes
+// too large to send (over) and when one was sent again. Set it before the
+// first push.
+func (h *Hub) OnOversize(fn func(agentID string, o Oversize, over bool)) {
+	h.oversizeMu.Lock()
+	defer h.oversizeMu.Unlock()
+	h.onOversize = fn
+}
+
+// noteOversize stores whether agentID's desired state is too large and reports
+// a change of that.
+func (h *Hub) noteOversize(agentID string, bytes int, over bool) {
+	h.oversizeMu.Lock()
+	o, was := h.oversized[agentID]
+	if over {
+		if !was {
+			o.Since = h.now().UTC()
+		}
+		o.Bytes, o.Limit = bytes, proxymodel.MaxStreamLineBytes
+		h.oversized[agentID] = o
+	} else {
+		delete(h.oversized, agentID)
+	}
+	fn := h.onOversize
+	h.oversizeMu.Unlock()
+	if over != was && fn != nil {
+		fn(agentID, o, over)
+	}
 }
 
 // New creates an empty Hub.
@@ -198,7 +255,7 @@ func New() *Hub {
 }
 
 func newWithClock(now func() time.Time) *Hub {
-	return &Hub{subs: make(map[string]map[*subscriber]struct{}), hist: make(map[string]*agentHistory), now: now, started: now()}
+	return &Hub{subs: make(map[string]map[*subscriber]struct{}), hist: make(map[string]*agentHistory), oversized: make(map[string]Oversize), now: now, started: now()}
 }
 
 // Subscribe registers a new connection for agentID and returns its event channel
@@ -375,11 +432,14 @@ func (h *Hub) PublishIntentSetRev(agentID string, set proxymodel.IntentSet, rev 
 // every reconnect; without it the agent keeps what it runs and stays reachable.
 func (h *Hub) publishSnapshot(agentID string, ev Event) bool {
 	if n := len("data: \n") + len(ev.Data); n > proxymodel.MaxStreamLineBytes {
-		log.Printf("agenthub: agent %s: its configuration is not sent, it takes %d KiB and the agent reads at most %d KiB; use fewer or smaller error pages, or fewer domains on this agent",
-			agentID, (n+1023)>>10, proxymodel.MaxStreamLineBytes>>10)
+		h.noteOversize(agentID, n, true)
 		return false
 	}
-	return h.Publish(agentID, ev)
+	if !h.Publish(agentID, ev) {
+		return false
+	}
+	h.noteOversize(agentID, 0, false)
+	return true
 }
 
 // PublishUpgrade pushes a self-update command. It reports whether a live

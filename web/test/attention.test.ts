@@ -149,6 +149,14 @@ test('a tunnel that is connected but refused a change is limited, an offline age
   assert.equal(off.agentsTunnelDown, 0);
 });
 
+test('an agent whose configuration is too large to send counts once', () => {
+  const a = computeAttention({ ...healthy, agents: [agent('a1', 'adopted', { config_too_large: { bytes: 5 << 20, limit: 4 << 20, since: '' } })], serverAgent: { s1: 'a1' } });
+  assert.equal(a.agentsCantApply, 1);
+  assert.equal(a.agentsDegraded, 0);
+  assert.equal(a.notAppliedDomains, 1);
+  assert.equal(a.total, 1);
+});
+
 test('open error diagnostics count for reachable agents only', () => {
   const a = computeAttention({ ...healthy, agents: [agent('a1', 'adopted'), agent('a2', 'offline')], diagnostics: { a1: 2, a2: 1 } });
   assert.equal(a.agentsWithIssues, 1);

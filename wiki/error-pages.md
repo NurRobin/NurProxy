@@ -61,6 +61,12 @@ while the backend is down, so it cannot load anything from it.
   orchestrator logs which domains that are. The global page is always counted
   first, so it always fits.
 
+A whole push, with routes, certificates and pages, is at most 4 MiB. An agent
+whose configuration is larger keeps what it runs but gets no changes and no
+renewed certificates. It then shows **Changes not applied** with the sizes on
+its page, and the activity log has an entry. Use fewer or smaller pages, or move
+domains to another agent.
+
 ## How each backend serves it
 
 The HTML never goes into a proxy config. The agent writes each page once as a
