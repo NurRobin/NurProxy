@@ -139,10 +139,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   address and version, and use what recovery and `nurproxy-agent apply` need.
   Any other agent request gets 403 until you approve the agent. Agents from
   0.6.0 on register and are approved as before.
-- Webhooks with the default event selection now also get "proxy stopped /
-  running again", "backend not reachable / reachable again" and
-  "configuration too large to send / sent again". A selection you chose
-  yourself is not changed.
+- Webhooks with the default event selection now get more events: agent offline
+  or online again, failover, failed agent upgrades, issued certificates, DNS
+  and route push failures, config drift, proxy stopped or running again,
+  backend not reachable or reachable again, edge not reachable from outside,
+  tunnel down or up again, and configuration too large to send or sent again.
+  A selection you chose yourself is not changed.
 - Building from source needs Go 1.26.
 - **Agent settings in the environment now take effect.** `NP_API_PORT`,
   `NP_DATA_DIR`, `NP_API_BIND` and the matching `agent.yaml` keys used to be
@@ -454,9 +456,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   global page for that domain, also when the global page is off. Same
   limits (static HTML, 64 KiB, UTF-8); domains with the same page share one
   file. One agent holds at most 1 MiB of distinct pages, and at most 3.5 MiB
-  as sent (1.75 MiB for nginx and Apache with the root helper), which only
-  pages made almost entirely of tags reach first, because each `<`, `>` and
-  `&` takes six bytes there. A page that would cross a limit is refused (409),
+  as sent (1.75 MiB for nginx and Apache with the root helper). Each `<`, `>`
+  and `&` takes six bytes there, so pages with a lot of markup can reach the
+  second limit first. A page that would cross a limit is refused (409),
   and a domain whose page no longer fits (e.g. after a move) shows the global
   page. Domain responses carry only size and digest (`error_page`), the audit
   too. New endpoints `GET`/`PUT`/`DELETE /api/v1/domains/{id}/error-page`
@@ -483,10 +485,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   servers that take TSIG-signed dynamic updates: A, AAAA, CNAME and TXT
   records, DNS-01 for certificates, zones entered by name. Reads with plain
   queries, no zone transfer needed. A domain or agent beside a wildcard record
-  gets a record of its own. A DNS takeover lists and deletes every record type
-  at the name, MX, CAA and SRV included. It changes nothing when the key may
-  not delete one of them or when the server holds a record there that it does
-  not return to queries, such as PowerDNS `ALIAS`. The TSIG secret is stored
+  gets a record of its own. Below the zone apex, a DNS takeover lists and
+  deletes every record type at the name, MX, CAA and SRV included. It changes
+  nothing when the key may only write A, AAAA, CNAME and TXT and another type
+  is in the way, or when the server holds a record there that it does not
+  return to queries, such as PowerDNS `ALIAS`. The TSIG secret is stored
   encrypted and never returned or logged. Setup for BIND and PowerDNS in the
   wiki page "RFC 2136 DNS servers".
 - **PowerDNS as DNS provider** through the HTTP API of the Authoritative
@@ -500,8 +503,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deSEC's record sets. Records get at least the domain's minimum TTL (usually
   3600 s), also DDNS anchors and failover records, which the provider form
   explains. deSEC's rate limits are respected: writes on one domain are spaced,
-  a short `429 Retry-After` is waited out, a longer one is shown as an error
-  and the account is left alone until then. To stay within the 2000 requests
+  a short `429 Retry-After` is waited out, a longer one is shown as an error.
+  Until then NurProxy stops writing to that domain, or stops asking the
+  account when the limit was hit while reading. To stay within the 2000 requests
   per day, unchanged records are read less often: with 4 records each is
   checked about every 6 minutes, with 40 about every hour, so a change made at
   deSEC itself is noticed later. NurProxy's own changes and Retry on a domain
@@ -662,8 +666,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not know; a server address with a port is refused with 400; a server
   name must be unique per agent (409); a domain port of 0 or above 65535 is
   refused with 400; restoring a config version that is already
-  live answers 409 `already_current`; adding a zone that the DNS provider does
-  not list is refused with 400; a text such as `"10MB"` as `max_size` in a
+  live answers 409 `already_current`; adding a zone without its ID is refused
+  with 400 when the DNS provider does not list a zone of that name; a text such as `"10MB"` as `max_size` in a
   manual Caddy config, which Caddy does not accept, is refused.
 - `nurproxy-agent uninstall --purge` deletes only what the default agent
   and its root helper store in the data directory, and lists what stays.
@@ -800,9 +804,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nurproxy backup` and `restore` include `recovery-authority.key`, the key the
   root helpers on the agent hosts trust. After a restore without it, the
   orchestrator silently created a new one and every root helper refused its
-  changes. `restore` now warns about an archive without the key when agents
-  use a root helper, and the orchestrator logs a warning when it has to create
-  a new one.
+  changes. When agents use a root helper, `restore` now warns about an archive
+  without the key, and the orchestrator logs a warning if it has to create a
+  new one.
 - `install.sh` followed by `nurproxy-agent install`, and `nurproxy-agent setup`
   without a package, work on an empty Linux host. They create the system user
   `nurproxy` when it is missing, and the service no longer needs a directory
@@ -880,8 +884,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Certificate paths of cert-only domains and the config preview show the
   directory the agent's proxy loads certificates from, instead of always
   `/var/lib/nurproxy-agent/certs`. Needs an agent from this release.
-- Adding a DNS provider in the settings no longer leaves a provider without
-  zones behind, or a second one after a retry, when saving its zones fails.
+- Adding a DNS provider in the settings or the setup wizard no longer leaves a
+  provider without zones behind, or a second one after a retry, when saving
+  its zones fails.
 - Built-in agents say what is wrong with their Caddy. The packages and the
   install script never contained Caddy, although the documentation said it
   was bundled; the documentation now says to install Caddy 2.7 or newer.
