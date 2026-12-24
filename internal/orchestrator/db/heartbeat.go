@@ -146,6 +146,12 @@ func (d *DB) ApplyHeartbeat(prev *models.Agent, u HeartbeatUpdate) (*models.Agen
 	set("updated_at", stamp)
 	next.UpdatedAt, _ = time.Parse(time.RFC3339, stamp)
 
+	stored := false
+	defer func() {
+		if !stored {
+			d.heartbeatFailures.Add(1)
+		}
+	}()
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return nil, fmt.Errorf("beginning heartbeat: %w", err)
@@ -156,6 +162,7 @@ func (d *DB) ApplyHeartbeat(prev *models.Agent, u HeartbeatUpdate) (*models.Agen
 		return nil, fmt.Errorf("storing heartbeat: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
+		stored = true // nothing to store: the agent was deleted meanwhile
 		return nil, fmt.Errorf("agent not found: %s", prev.ID)
 	}
 	if u.SelfUpdate != nil {
@@ -173,11 +180,17 @@ func (d *DB) ApplyHeartbeat(prev *models.Agent, u HeartbeatUpdate) (*models.Agen
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("committing heartbeat: %w", err)
 	}
+	stored = true
 	if changed {
 		d.agentChanged(prev.ID)
 	}
 	return &next, nil
 }
+
+// HeartbeatFailures is how many heartbeats could not be stored since the
+// database was opened, for example because the disk is full. While that goes
+// on, last_seen gets old although the agents report.
+func (d *DB) HeartbeatFailures() uint64 { return d.heartbeatFailures.Load() }
 
 // ArtifactDriftState is what the drift check of a heartbeat compares a
 // reported checksum against.

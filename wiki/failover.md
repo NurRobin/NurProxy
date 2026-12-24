@@ -97,6 +97,8 @@ missing there is at its default. Accepted ranges: `agent_offline_timeout`
   without it, expect up to the record's TTL (300 s with Cloudflare's "auto").
 - Failover needs a running orchestrator and a reachable DNS provider. While
   the orchestrator is down, the record stays where it is.
+- With several DNS providers, one that does not answer only affects the domains
+  in its own zones. The others fail over as usual.
 - A server that is a backup cannot be deleted until it is removed from the
   backup lists (or delete it with cascade, which does that for you).
 - The backup the record currently points at cannot be removed while no other

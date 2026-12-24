@@ -311,6 +311,11 @@ func TestServerErrorRetriedOnlyForReads(t *testing.T) {
 		t.Errorf("read was not retried: waits %v", s.list())
 	}
 
+	f.Fail(1, http.StatusServiceUnavailable)
+	if _, err := p.ListRecords(provider.WithSingleAttempt(ctx), cfg("example.test"), "x.example.test", "A"); err == nil {
+		t.Error("a read with a single attempt was retried")
+	}
+
 	// Warm the min-TTL cache and the set read, so the next failure hits the write.
 	if _, err := p.CreateRecord(ctx, cfg("example.test"), provider.Record{Type: "A", Name: "w.example.test", Content: "192.0.2.1"}); err != nil {
 		t.Fatal(err)
@@ -538,5 +543,17 @@ func TestUnknownDomain(t *testing.T) {
 	_, err := p.CreateRecord(context.Background(), cfg("other.test"), provider.Record{Type: "A", Name: "a.other.test", Content: "192.0.2.1"})
 	if err == nil || !strings.Contains(err.Error(), "not in this token's account") {
 		t.Errorf("err = %v, want a clear unknown-domain error", err)
+	}
+}
+
+// Only a 429 tells the caller to leave the account alone, for as long as
+// deSEC says.
+func TestRetryIn(t *testing.T) {
+	limited := fmt.Errorf("desec: reading: %w", &APIError{Status: http.StatusTooManyRequests, RetryAfter: time.Hour})
+	if wait, ok := provider.RetryIn(limited); !ok || wait != time.Hour {
+		t.Fatalf("429: %s, %t", wait, ok)
+	}
+	if _, ok := provider.RetryIn(&APIError{Status: http.StatusBadGateway}); ok {
+		t.Fatal("502 counted as a limit")
 	}
 }

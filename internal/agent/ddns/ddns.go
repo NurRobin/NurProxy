@@ -75,6 +75,8 @@ type Heartbeat struct {
 	// ip4State and ip6State are the models.IPState* outcome of the last
 	// lookup of each family, reported as ip_state.
 	ip4State, ip6State string
+	// ip6Nones counts the IPv6 lookups in a row that found no address.
+	ip6Nones int
 	// forgetIPs makes the next beat look the addresses up again (Refresh).
 	forgetIPs atomic.Bool
 	// ipRefreshEvery replaces ipRefresh while the orchestrator asks for a
@@ -97,6 +99,11 @@ const (
 	// ip6FailedRetry is how long a failed IPv6 lookup is remembered. Hosts
 	// without IPv6 would otherwise wait for three lookups on every beat.
 	ip6FailedRetry = 30 * time.Minute
+	// ip6NoneLookups is how many lookups in a row, one per beat, must find no
+	// IPv6 before ip6FailedRetry applies. A host that just started may get its
+	// address a moment later, and the orchestrator forgets the stored one
+	// after three "none" in a row.
+	ip6NoneLookups = 3
 	// reportRefresh is the longest an unchanged detection or capability
 	// report is left out of the beat.
 	reportRefresh = 10 * time.Minute
@@ -250,8 +257,9 @@ func (h *Heartbeat) OrchestratorSupports(feature string) bool {
 }
 
 // publicIPs returns the agent's public IPv4 and IPv6, looked up again only
-// when the cached value is older than ipRefresh (ip6FailedRetry for a host
-// without IPv6). A failed IPv4 lookup returns "" and is retried on the next
+// when the cached value is older than ipRefresh. Without IPv6 it is looked up
+// on each of the first ip6NoneLookups beats, then every ip6FailedRetry or as
+// soon as an interface has an address. A failed IPv4 lookup returns "" and is retried on the next
 // beat; the orchestrator keeps the last known address for a blank one.
 func (h *Heartbeat) publicIPs(ctx context.Context) (string, string) {
 	if h.forgetIPs.Swap(false) {
@@ -273,6 +281,9 @@ func (h *Heartbeat) publicIPs(ctx context.Context) (string, string) {
 	retry := refresh
 	if h.ip6 == "" {
 		retry = ip6FailedRetry
+		if h.ip6State == models.IPStateNone && (h.ip6Nones < ip6NoneLookups || hostHasAddress(wantIPv6)) {
+			retry = 0
+		}
 	}
 	if h.ip6At.IsZero() || now.Sub(h.ip6At) >= retry {
 		ip6, err := h.lookupIP6(ctx)
@@ -280,16 +291,23 @@ func (h *Heartbeat) publicIPs(ctx context.Context) (string, string) {
 			ip6 = ""
 		}
 		h.ip6, h.ip6At, h.ip6State = ip6, now, lookupState(err)
+		if h.ip6State == models.IPStateNone {
+			h.ip6Nones++
+		} else {
+			h.ip6Nones = 0
+		}
 	}
 	return h.ip4, h.ip6
 }
 
-// ipState is the outcome of the last lookups, nil before the first one.
+// ipState is the outcome of the last lookups, nil before the first one. A
+// "none" is always current: publicIPs looks IPv4 up again on every beat without
+// one, and without IPv6 at least at the host's interfaces.
 func (h *Heartbeat) ipState() *models.PublicIPState {
 	if h.ip4State == "" && h.ip6State == "" {
 		return nil
 	}
-	return &models.PublicIPState{V4: h.ip4State, V6: h.ip6State}
+	return &models.PublicIPState{V4: h.ip4State, V6: h.ip6State, Checked: true}
 }
 
 // ErrNoAddress is returned by an address lookup when the host has no address

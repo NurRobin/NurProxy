@@ -52,11 +52,34 @@ written to logs.
 
 deSEC throttles strictly: per domain at most 2 record changes per second,
 15 per minute, 100 per hour and 300 per day; reads up to 10 per second and
-50 per minute for the whole account. NurProxy spaces its writes on one domain
+50 per minute for the whole account, and at most **2000 requests per day** for
+the whole account, whatever they do. NurProxy spaces its writes on one domain
 and waits when deSEC answers `429 Too Many Requests` with a short
 `Retry-After`. A longer wait shows up as an error on the domain ("rate limit
-reached, deSEC accepts the next request in …"), and NurProxy tries again on the
-next cycle.
+reached …"), and NurProxy leaves the account alone until that time.
+
+To stay within the daily limit, NurProxy does not read unchanged records on
+every sync. It spends about 1000 requests a day on looking for records that were
+changed at deSEC, shared by all records of the account: with 4 records each is
+checked about every 6 minutes, with 40 about every hour. Everything NurProxy
+changes itself (a new domain, a new address, a failover) is written at once, and
+**Retry** on a domain always reads its record.
+A change deSEC keeps rejecting, for example because the token may not write or
+delete that record, is repeated less and less often, down to the same interval;
+after you changed the token's rights at deSEC, use **Retry** on the domain, or
+wait for the interval for an agent's own records. A change that waits because
+a limit is reached is written on the first sync after that.
+
+While deSEC is down (server errors, no connection), NurProxy asks it about once a
+minute instead of once per record, and writes what is waiting on the first sync
+after it answers again. If deSEC still answers reads and only fails to write,
+every try costs a write, so the time between tries grows to a tenth of the
+outage so far, at most 10 minutes. After such an outage a failover or another
+waiting change can therefore take up to 10 minutes more. A new domain and
+**Retry** on a domain are tried at once.
+
+Two DNS providers in NurProxy with
+different tokens of the same deSEC account count as two accounts, so use one.
 
 Every certificate costs two writes (the challenge TXT record and its removal),
 every new domain one more. Creating many domains at once on one deSEC domain can

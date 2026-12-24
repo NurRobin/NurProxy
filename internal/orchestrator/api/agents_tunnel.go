@@ -430,7 +430,8 @@ func (s *Server) handlePutAgentTunnel(w http.ResponseWriter, r *http.Request) {
 // DELETE /api/v1/agents/{id}/tunnel?dns_mode=static|ddns — the agent is an
 // anchored edge again (static unless ddns is asked for). Its anchor records
 // are written, its domains point back at the anchor, and then its tunnel is
-// deleted at the provider; a failed delete is retried every cycle.
+// deleted at the provider. While a domain's record still points at the tunnel it
+// stays; that and a failed delete are retried every cycle.
 func (s *Server) handleDeleteAgentTunnel(w http.ResponseWriter, r *http.Request) {
 	id := pathParam(r, "id")
 	agent, err := s.db.GetAgent(id)

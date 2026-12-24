@@ -663,7 +663,7 @@ func (s *Server) renderModelContent(domainID int64, backend string) (string, err
 		return "", err
 	}
 	intent := caddygen.ConfigFromDomain(*dom, dom.FQDN(zone.Name), srv.Address, routeAddrs)
-	s.applyServerClientIP(srv, &intent)
+	s.applyServerClientIP(srv, dom, &intent)
 
 	switch backend {
 	case "caddy":

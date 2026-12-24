@@ -54,6 +54,7 @@ func TestHeartbeatReportsIPState(t *testing.T) {
 				return "2001:db8::1", nil
 			}
 			h.sendHeartbeat(context.Background())
+			tt.want.Checked = true
 			if got.IPState == nil || *got.IPState != tt.want {
 				t.Fatalf("ip_state = %+v, want %+v", got.IPState, tt.want)
 			}
@@ -104,5 +105,55 @@ func TestDetectPublicIPNoAddress(t *testing.T) {
 	hostHasAddress = func(ipFamily) bool { return true }
 	if _, err := DetectPublicIP6(ctx); err == nil || errors.Is(err, ErrNoAddress) {
 		t.Fatalf("host with IPv6: err = %v, want a plain failure", err)
+	}
+}
+
+// TestIP6NoneIsCheckedAgain: a host whose IPv6 address appears a moment after
+// the start, or later, is noticed on the next beat instead of 30 minutes later,
+// while a host that never has one is looked up only a few times. A failed
+// lookup on a host with an address is still remembered for 30 minutes.
+func TestIP6NoneIsCheckedAgain(t *testing.T) {
+	oldHas := hostHasAddress
+	t.Cleanup(func() { hostHasAddress = oldHas })
+	const beat = 30 * time.Second
+	tests := []struct {
+		name        string
+		appearsAt   time.Duration // when the host gets its address
+		fails       bool          // the lookup fails although there is one
+		until       time.Duration
+		wantState   string
+		wantLookups int
+	}{
+		{"address 20 s after the start", 20 * time.Second, false, beat, models.IPStateOK, 2},
+		{"address after 10 minutes", 10*time.Minute - time.Second, false, 10 * time.Minute, models.IPStateOK, ip6NoneLookups + 1},
+		{"never", 24 * time.Hour, false, 29 * time.Minute, models.IPStateNone, ip6NoneLookups},
+		{"address the services cannot see", 0, true, 29 * time.Minute, models.IPStateError, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+			now, lookups := start, 0
+			has := func() bool { return now.Sub(start) >= tt.appearsAt }
+			hostHasAddress = func(ipFamily) bool { return has() }
+			h := New("http://unused", "agent-1", "token", "v1", time.Hour, nil)
+			h.now = func() time.Time { return now }
+			h.lookupIP4 = func(context.Context) (string, error) { return "203.0.113.1", nil }
+			h.lookupIP6 = func(context.Context) (string, error) {
+				lookups++
+				switch {
+				case !has():
+					return "", ErrNoAddress
+				case tt.fails:
+					return "", errors.New("timeout")
+				}
+				return "2001:db8::1", nil
+			}
+			for ; now.Sub(start) <= tt.until; now = now.Add(beat) {
+				h.publicIPs(context.Background())
+			}
+			if st := h.ipState(); st.V6 != tt.wantState || !st.Checked || lookups != tt.wantLookups {
+				t.Fatalf("state %+v after %d lookups, want v6 %s after %d", st, lookups, tt.wantState, tt.wantLookups)
+			}
+		})
 	}
 }

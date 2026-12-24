@@ -42,7 +42,7 @@ func TestUpdateDomainKeepsRecordStoredMeanwhile(t *testing.T) {
 }
 
 // The immediate pass only touches the renamed domain. While another pass
-// holds the DNS lock it retries, and gives up only after the retries.
+// holds the domain's DNS lock it retries, and gives up only after the retries.
 func TestReconcileDomainDNSNow(t *testing.T) {
 	retries, retry := immediateDNSPassRetries, immediateDNSPassRetry
 	immediateDNSPassRetries, immediateDNSPassRetry = 3, 10*time.Millisecond
@@ -58,23 +58,23 @@ func TestReconcileDomainDNSNow(t *testing.T) {
 	f := &renameFixture{d: d, mp: mp, r: r}
 
 	// Held for longer than all retries: the pass gives up.
-	r.dnsMu.Lock()
+	r.domainDNSLock(dom.ID).Lock()
 	r.ReconcileDomainDNSNow(dom.ID)
-	r.dnsMu.Unlock()
+	r.domainDNSLock(dom.ID).Unlock()
 	if _, ok := f.recordAt("app.example.com"); ok {
-		t.Fatal("immediate pass ran while another pass held the DNS lock")
+		t.Fatal("immediate pass ran while another pass held the domain's DNS lock")
 	}
 
 	// Released during the retries: the pass runs once the lock is free.
 	immediateDNSPassRetries = 500
-	r.dnsMu.Lock()
+	r.domainDNSLock(dom.ID).Lock()
 	done := make(chan struct{})
 	go func() {
 		r.ReconcileDomainDNSNow(dom.ID)
 		close(done)
 	}()
 	time.Sleep(15 * time.Millisecond)
-	r.dnsMu.Unlock()
+	r.domainDNSLock(dom.ID).Unlock()
 	<-done
 	if _, ok := f.recordAt("app.example.com"); !ok {
 		t.Fatal("immediate pass created no record for the domain after the lock was released")

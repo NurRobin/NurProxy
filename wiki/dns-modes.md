@@ -48,6 +48,7 @@ too, put the domains on an agent with public IPv4 or on a
 
 When you deselect a family, NurProxy deletes the record it created for it.
 A record it adopted (one that existed before) stays and is only noted in the
-activity log. In DDNS mode, an agent that reports three times in a row that it
-has no address of a family any more has that record removed the same way;
-a failed lookup never removes anything.
+activity log. In DDNS mode, an agent that finds three times in a row, over about
+a minute, that it has no address of a family any more has that record removed the
+same way; a failed lookup never removes anything. An agent older than 0.8.0 looks
+for IPv6 less often, so there it takes about an hour.

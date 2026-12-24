@@ -624,6 +624,7 @@ func (d *DB) UpdateAgentHeartbeat(id string, ip string) error {
 		now, ip, ip, now, id,
 	)
 	if err != nil {
+		d.heartbeatFailures.Add(1)
 		return fmt.Errorf("updating agent heartbeat: %w", err)
 	}
 

@@ -39,6 +39,12 @@ const (
 	BaseURLEnv = "NP_DNS_API_BASE_HETZNER"
 	// minTTL is the shortest RRSet TTL the API accepts.
 	minTTL = 60
+	// idleReadsPerDay is half of the 3600 requests per hour Hetzner allows one
+	// project; the rest is for changes, DNS-01 and the project's other tools.
+	idleReadsPerDay = 24 * 3600 / 2
+	// maxRetryIn is the longest wait after a 429. RateLimit-Reset names the
+	// time the whole allowance is back, but it refills by one request a second.
+	maxRetryIn = time.Minute
 	// perPage is the largest page the API serves.
 	perPage = 50
 	// maxPages bounds a listing, so a misbehaving server cannot loop us.
@@ -111,6 +117,7 @@ func (p *Provider) Info() provider.ProviderInfo {
 		// minute; leave room for slow secondaries.
 		PropagationTimeout: 3 * time.Minute,
 		MinTTL:             minTTL,
+		IdleReadsPerDay:    idleReadsPerDay,
 	}
 }
 
@@ -706,6 +713,23 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("HTTP %d: %s%s", e.Status, msg, hint)
 }
 
+// RetryIn implements provider.RateLimitError.
+func (e *APIError) RetryIn() (time.Duration, bool) {
+	if e.Status != http.StatusTooManyRequests {
+		return 0, false
+	}
+	if e.RetryAt.IsZero() {
+		return maxRetryIn, true
+	}
+	return min(max(time.Until(e.RetryAt), 0), maxRetryIn), true
+}
+
+// Unavailable tells a server error, a reached limit or a set another change
+// still locks (409) from a refused request (provider.IsUnavailable).
+func (e *APIError) Unavailable() bool {
+	return e.Status == http.StatusTooManyRequests || e.Status >= 500 || retryable(e.Status)
+}
+
 func retryable(status int) bool {
 	switch status {
 	case http.StatusConflict, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
@@ -771,7 +795,7 @@ func (p *Provider) once(ctx context.Context, cfg config, method, path string, pa
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return nil, fmt.Errorf("%s %s: read answer: %w", method, path, err)
+		return nil, fmt.Errorf("%s %s: read answer: %w", method, path, &provider.UnavailableError{Err: err})
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return data, nil
@@ -809,7 +833,7 @@ func (p *Provider) getJSON(ctx context.Context, cfg config, path string, out any
 		return err
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return fmt.Errorf("GET %s: unexpected answer: %w", path, err)
+		return fmt.Errorf("GET %s: unexpected answer: %w", path, &provider.UnavailableError{Err: err})
 	}
 	return nil
 }
@@ -833,7 +857,7 @@ func (p *Provider) action(ctx context.Context, cfg config, path string, body any
 		Action apiAction `json:"action"`
 	}
 	if err := json.Unmarshal(data, &resp); err != nil {
-		return fmt.Errorf("POST %s: unexpected answer: %w", path, err)
+		return fmt.Errorf("POST %s: unexpected answer: %w", path, &provider.UnavailableError{Err: err})
 	}
 	return p.waitAction(ctx, cfg, resp.Action)
 }

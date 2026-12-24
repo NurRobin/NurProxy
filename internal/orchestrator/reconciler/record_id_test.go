@@ -923,15 +923,28 @@ func TestRecordSetAnchorTargetAlreadyThere(t *testing.T) {
 // answered with an error keeps the record NurProxy's own, and it follows the
 // next change.
 func TestRecordSetUpdateDoneDespiteError(t *testing.T) {
-	timeout := errors.New("timeout waiting for the answer")
+	// As an HTTP client reports it. It pauses the account, which must not keep
+	// the update from being checked. Every second change comes while the account
+	// is paused and is made after the pause.
+	timeout := fmt.Errorf("PATCH: %w", context.DeadlineExceeded)
+	pausedClock := func(r *Reconciler) (wait func()) {
+		now := time.Now().UTC()
+		r.clock = func() time.Time { return now }
+		return func() { now = now.Add(2 * providerPauseMax) }
+	}
 	t.Run("anchor", func(t *testing.T) {
 		f := newRecordSetFixture(t)
+		wait := pausedClock(f.r)
 		f.setAddress(t, apexIP4, "")
 		f.anchorPass()
 		f.dns.updateErr = timeout
-		for _, ip := range []string{"203.0.113.11", "203.0.113.12"} {
+		for i, ip := range []string{"203.0.113.11", "203.0.113.12", "203.0.113.13"} {
 			f.setAddress(t, ip, "")
 			f.anchorPass()
+			if i > 0 {
+				wait()
+				f.anchorPass()
+			}
 			a := f.getAgent(t)
 			f.wantRecord(t, setAnchor, "A", ip, a.DNSRecordID)
 			if !a.DNSRecordOwned || a.DNSError != "" {
@@ -941,11 +954,16 @@ func TestRecordSetUpdateDoneDespiteError(t *testing.T) {
 	})
 	t.Run("cname", func(t *testing.T) {
 		f := newRecordSetFixture(t)
+		wait := pausedClock(f.r)
 		f.domainPass()
 		f.dns.updateErr = timeout
-		for _, target := range []string{"edge2." + apexZone, "edge3." + apexZone} {
+		for i, target := range []string{"edge2." + apexZone, "edge3." + apexZone, "edge4." + apexZone} {
 			updateAgent(t, f.d, f.agent, func(a *models.Agent) { a.FQDN = target })
 			f.domainPass()
+			if i > 0 {
+				wait()
+				f.domainPass()
+			}
 			dom := f.getDomain(t)
 			f.wantRecord(t, setApp, "CNAME", target, dom.DNSRecordID)
 			if !dom.DNSManaged || dom.DNSError != "" {
@@ -956,12 +974,37 @@ func TestRecordSetUpdateDoneDespiteError(t *testing.T) {
 	t.Run("apex", func(t *testing.T) {
 		d := testDB(t)
 		fake, dom, agent, r := setupApexReadbackFail(t, d)
+		wait := pausedClock(r)
 		fake.updateErr = timeout
-		updateAgent(t, d, agent.ID, func(a *models.Agent) { a.PublicIP = "203.0.113.12" })
-		r.reconcileDomainDNSByID(context.Background(), dom.ID)
-		st := storedApex(t, d, dom.ID)["A"]
-		if got := apexContents(t, fake.Provider, "A"); !slices.Equal(got, []string{"203.0.113.12"}) || st.Content != "203.0.113.12" || !st.Managed {
-			t.Fatalf("records = %v, stored %+v", got, st)
+		for i, ip := range []string{"203.0.113.12", "203.0.113.13", "203.0.113.14"} {
+			updateAgent(t, d, agent.ID, func(a *models.Agent) { a.PublicIP = ip })
+			r.reconcileDomainDNSByID(context.Background(), dom.ID)
+			if i > 0 {
+				wait()
+				r.reconcileDomainDNSByID(context.Background(), dom.ID)
+			}
+			st := storedApex(t, d, dom.ID)["A"]
+			if got := apexContents(t, fake.Provider, "A"); !slices.Equal(got, []string{ip}) || st.Content != ip || !st.Managed {
+				t.Fatalf("records = %v, stored %+v", got, st)
+			}
+			if msg := domainDNSError(t, d, dom.ID); msg != "" {
+				t.Fatalf("dns_error = %q", msg)
+			}
+		}
+	})
+	t.Run("the update used up the pass's time", func(t *testing.T) {
+		f := newRecordSetFixture(t)
+		f.setAddress(t, apexIP4, "")
+		f.anchorPass()
+		provider.Register(expiringUpdateDNS{f.dns})
+		f.setAddress(t, "203.0.113.11", "")
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		f.r.reconcileAgentDNSByID(ctx, f.agent)
+		a := f.getAgent(t)
+		f.wantRecord(t, setAnchor, "A", "203.0.113.11", a.DNSRecordID)
+		if !a.DNSRecordOwned || a.DNSError != "" {
+			t.Fatalf("owned = %v, dns_error = %q", a.DNSRecordOwned, a.DNSError)
 		}
 	})
 	t.Run("not read back", func(t *testing.T) {
@@ -977,6 +1020,25 @@ func TestRecordSetUpdateDoneDespiteError(t *testing.T) {
 			t.Fatalf("stored id %q, want %q and a failed update in the audit log", a.DNSRecordID, before)
 		}
 	})
+}
+
+// expiringUpdateDNS makes an update and answers only when the caller's time is
+// up. Like a real client it reads nothing once that has happened.
+type expiringUpdateDNS struct{ *readbackFailDNS }
+
+func (p expiringUpdateDNS) UpdateRecord(ctx context.Context, raw json.RawMessage, id string, rec provider.Record) error {
+	if err := p.readbackFailDNS.UpdateRecord(ctx, raw, id, rec); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (p expiringUpdateDNS) ListRecords(ctx context.Context, raw json.RawMessage, name, typ string) ([]provider.Record, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return p.readbackFailDNS.ListRecords(ctx, raw, name, typ)
 }
 
 // failingUpdateDNS fails updates, after doing what replace does.
