@@ -60,6 +60,9 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
 - [ ] `domain add` (`--subdomain`, `--zone`, `--server`, `--port`, `--websocket`, `--force-https`, `--ssl-mode`, `--proxy-config-file`)
 - [ ] `domain update <id>` (same flags; tri-state bool handling)
 - [ ] `domain delete <id>`
+- [ ] `domain get <id>`
+- [ ] `domain maintenance <id>` (`--on`/`--off`, `--until`/`--for`/`--no-end`, `--allow`, `--page-file`/`--standard-page`)
+- [ ] `domain dns-takeover <id>` (`--dry-run`, `--expect-delete`)
 - [ ] `domain set-cert <id> --cert FILE --key-file FILE [--keep]` (import an existing certificate; see 06-tls-acme §16)
 - [ ] `domain cert-candidates <id>` (certificates agents found on disk for the host; see 06-tls-acme §17)
 - [ ] `domain adopt-cert <id> [--fingerprint FP [--from-agent ID]]` (adopt one; the fingerprint may be omitted when the serving agent has exactly one adoptable cert; another agent's cert needs both flags)

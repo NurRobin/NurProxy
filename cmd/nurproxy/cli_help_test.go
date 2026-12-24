@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -83,6 +84,10 @@ func TestEverySubcommandHelp(t *testing.T) {
 	}
 	sort.Strings(groups)
 
+	guide, err := os.ReadFile("../../wiki/cli.md")
+	if err != nil {
+		t.Fatal(err)
+	}
 	visited := map[string]bool{}
 	var visit func(path []string)
 	visit = func(path []string) {
@@ -105,6 +110,8 @@ func TestEverySubcommandHelp(t *testing.T) {
 			}
 		case code != 0 && code != 2, !strings.Contains(strings.ToLower(out), "usage"):
 			t.Errorf("nurproxy %s -h: exit %d without usage:\n%s", name, code, out)
+		case cliGroups[path[0]] != nil && !regexp.MustCompile(`(?m)^nurproxy `+regexp.QuoteMeta(name)+`(\s|$)`).Match(guide):
+			t.Errorf("wiki/cli.md does not list nurproxy %s", name)
 		}
 	}
 	for _, g := range groups {

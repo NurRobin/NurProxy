@@ -23,15 +23,20 @@ is not done yet; connecting the same token again does not add its zones twice.
 
 ## 1. Connect a DNS provider
 
-NurProxy creates and updates DNS records for you, so it needs an API token from
-your DNS provider. Today that's **Cloudflare**.
+NurProxy creates and updates DNS records for you, so it needs access to your DNS
+provider. Pick the type and enter what it asks for:
 
-- Paste a scoped API token.
-- NurProxy detects the domains (**zones**) the token can manage.
-- Pick which zones you want NurProxy to control.
+| Provider | Guide |
+|---|---|
+| Cloudflare | [API token](cloudflare-token) |
+| deSEC | [API token](desec-token) |
+| Hetzner DNS | [API token](hetzner-token) |
+| PowerDNS | [HTTP API](powerdns) |
+| BIND, Knot DNS and other servers that accept signed updates | [RFC 2136 with a TSIG key](rfc2136) |
 
-See [Creating a Cloudflare API token](cloudflare-token) for the exact clicks and
-permissions.
+NurProxy then lists the domains (**zones**) these credentials can manage, and you
+pick the ones it should control. An RFC 2136 server does not list its zones, so
+you type their names in.
 
 ## 2. Set the TLS email
 
@@ -72,6 +77,10 @@ resolve; the assistant warns before you approve it that way.
 > The `--orchestrator` address must be reachable **from the edge server** — it is
 > often different from the URL you use in your browser. If your agent never shows
 > up, that's almost always why. See [Agent can't connect](agent-reachability).
+
+Visitors reach the agent on ports 80 and 443. If you cannot open them (CGNAT,
+DS-Lite, a firewall you do not control) and your zones are on Cloudflare, make
+the agent a [tunnel edge](cloudflare-tunnel).
 
 ## 4. Add a server and your first domain
 

@@ -8,7 +8,7 @@
 
 **English** · [Deutsch](README.de.md)
 
-[![Release](https://img.shields.io/github/v/release/NurRobin/NurProxy?style=flat-square&color=bd5a2c&label=release)](https://github.com/NurRobin/NurProxy/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-2b2622?style=flat-square)](LICENSE) [![Platforms](https://img.shields.io/badge/runs%20on-Linux%20%C2%B7%20macOS%20%C2%B7%20FreeBSD%20%C2%B7%20Docker-2b2622?style=flat-square)](#install) [![DNS](https://img.shields.io/badge/dns-Cloudflare-2b2622?style=flat-square)](wiki/cloudflare-token.md)
+[![Release](https://img.shields.io/github/v/release/NurRobin/NurProxy?style=flat-square&color=bd5a2c&label=release)](https://github.com/NurRobin/NurProxy/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-2b2622?style=flat-square)](LICENSE) [![Platforms](https://img.shields.io/badge/runs%20on-Linux%20%C2%B7%20macOS%20%C2%B7%20FreeBSD%20%C2%B7%20Docker-2b2622?style=flat-square)](#install) [![DNS](https://img.shields.io/badge/dns-Cloudflare%20%C2%B7%20deSEC%20%C2%B7%20Hetzner%20%C2%B7%20PowerDNS%20%C2%B7%20RFC%202136-2b2622?style=flat-square)](#dns-providers)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.webp" />
@@ -29,7 +29,7 @@
 
 ## How it works
 
-1. **Install** the orchestrator once. It is the dashboard and it holds your DNS token.
+1. **Install** the orchestrator once. It is the dashboard and it holds the credentials for your DNS provider.
 2. **Add an agent** on every server that should take traffic, and approve it in the dashboard.
 3. **Create a domain:** subdomain, server, port.
 4. **Done:** the DNS record exists, the certificate is issued and the proxy serves the site.
@@ -80,7 +80,7 @@ Your DNS token never leaves the orchestrator. Agents get routes and certificates
   <img src="docs/media/mobile-light.webp" width="880" alt="Three phone screens: the overview with three agents online, the domain list and the certificate list." />
 </picture>
 
-Also in the box: dynamic DNS for servers behind a changing IP, failover to a second agent, server discovery from Proxmox VE, drift detection with a version history for every config, backend reachability checks, backup and restore in one command, a CLI for everything the dashboard does, and an opt-in MCP endpoint. The dashboard speaks English and German.
+Also in the box: tunnel edges for servers without open ports (through Cloudflare Tunnel), dynamic DNS for servers behind a changing IP, failover to a second agent, maintenance mode and error pages of your own, server discovery from Proxmox VE, drift detection with a version history for every config, backend reachability checks, a check whether an agent's ports are open from outside, backup and restore in one command, a [CLI](wiki/cli.md) for most of what the dashboard does, and an opt-in MCP endpoint. The dashboard speaks English and German.
 
 The screenshots come from the built-in dry-run sandbox (`make dev-sandbox`) with made-up names. That is why the certificate issuer reads "NurProxy dry-run"; a real install shows Let's Encrypt there.
 
@@ -88,10 +88,21 @@ The screenshots come from the built-in dry-run sandbox (`make dev-sandbox`) with
 
 Keep it. The agent detects the installed proxy and offers to manage it: it writes its own `nurproxy-*.conf` files, tests and reloads the service, and leaves your hand-written vhosts alone. There is no second proxy in front and no port conflict. If someone edits a generated file on the host, the dashboard shows the diff and lets you accept or revert it. Guide: [Managing existing proxies](wiki/existing-proxies.md).
 
-## Not yet
+## DNS providers
 
-- **Cloudflare is the only DNS provider.** The provider interface is a plugin point, but nothing else ships in 0.7.
-- **No tunnel.** For a site to be public, its agent has to be reachable from the internet on ports 80 and 443. Servers behind CGNAT are not covered yet; a tunnel is planned for 0.8.
+| Provider | What it needs |
+|---|---|
+| Cloudflare | [API token](wiki/cloudflare-token.md) |
+| deSEC | [API token](wiki/desec-token.md) |
+| Hetzner DNS | [API token](wiki/hetzner-token.md) of the project that holds the zones |
+| PowerDNS | [HTTP API and its key](wiki/powerdns.md) |
+| BIND, Knot DNS and other servers that accept signed updates | [RFC 2136 with a TSIG key](wiki/rfc2136.md) |
+
+## Limits
+
+- **Other DNS providers are not supported.** The provider interface is a plugin point, so one can be added.
+- **A public site needs open ports or a Cloudflare Tunnel.** Without a tunnel, visitors have to reach the agent on ports 80 and 443. Behind CGNAT, DS-Lite or a closed firewall the agent can be a [tunnel edge](wiki/cloudflare-tunnel.md) instead. That is the only tunnel type. It works for zones on Cloudflare in the account of the tunnel, Cloudflare sees the traffic unencrypted, and failover and wildcard domains do not work with it.
+- **On the bare zone name** (`example.com` itself), only Cloudflare gets a CNAME. The other providers get A/AAAA records with the agent's addresses.
 - **No Windows.** Use WSL2, a Linux VM or Docker. Agents on macOS and FreeBSD are experimental.
 
 ## Install
@@ -103,7 +114,7 @@ curl -fsSL https://raw.githubusercontent.com/NurRobin/NurProxy/main/scripts/inst
   | sh -s -- orchestrator --port 8080
 ```
 
-Open `http://your-server:8080`. The setup asks for the one-time setup token from the orchestrator's log or `/var/lib/nurproxy/setup-token` ([why](wiki/security.md#first-launch-the-setup-token)), then for a Cloudflare API token ([which permissions](wiki/cloudflare-token.md)).
+Open `http://your-server:8080`. The setup asks for the one-time setup token from the orchestrator's log or `/var/lib/nurproxy/setup-token` ([why](wiki/security.md#first-launch-the-setup-token)), then for the credentials of your [DNS provider](#dns-providers).
 
 **Agent**, on each server that should serve traffic:
 
@@ -170,7 +181,10 @@ Both programs are single binaries without runtime dependencies. On my own setup 
 | Agents, upgrades, reachability | [Agents](wiki/agents.md) · [Upgrades](wiki/agent-upgrades.md) · [Reachability](wiki/agent-reachability.md) |
 | nginx and Apache | [Existing proxies](wiki/existing-proxies.md) · [Permissions](wiki/existing-proxy-permissions.md) · [Agent instances](wiki/agent-instances.md) |
 | Certificates: issue, import, adopt, download | [Certificates](wiki/certificates.md) |
+| Connecting a DNS provider | [Cloudflare](wiki/cloudflare-token.md) · [deSEC](wiki/desec-token.md) · [Hetzner](wiki/hetzner-token.md) · [PowerDNS](wiki/powerdns.md) · [RFC 2136](wiki/rfc2136.md) |
 | DNS modes and dynamic DNS | [DNS modes](wiki/dns-modes.md) |
+| Servers without open ports | [Cloudflare Tunnel](wiki/cloudflare-tunnel.md) |
+| Error pages and maintenance mode | [Error pages](wiki/error-pages.md) · [Maintenance](wiki/maintenance.md) |
 | Servers and Proxmox discovery | [Servers](wiki/servers.md) · [Discovery](wiki/server-discovery.md) |
 | Failover | [Failover](wiki/failover.md) |
 | Alerts | [Notifications](wiki/notifications.md) |
