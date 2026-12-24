@@ -188,8 +188,11 @@ func (c *idleChecks) outagePass(ctx context.Context) outagePass {
 	if e == nil {
 		return outagePass{}
 	}
-	return outagePass{id: key + "|" + e.tried, insist: e.insist}
+	return outagePass{id: e.passID(key), insist: e.insist}
 }
+
+// passID is the outagePass.id of the last pass of e, the entry of key.
+func (e *idleCheck) passID(key string) string { return key + "|" + e.tried }
 
 // heldByOutage is unavailable for a pass that was not let through to outage.
 func (c *idleChecks) heldByOutage(ctx context.Context, outage string, until time.Time) {
@@ -199,9 +202,10 @@ func (c *idleChecks) heldByOutage(ctx context.Context, outage string, until time
 
 // failedByOutage is unavailable for a pass whose own request met outage. When
 // that put off the next probe (renewed), the other passes the outage stopped
-// wait as well instead of reading their records for nothing. One that was only
-// held back so far does not: it may find that the provider works for it.
-func (c *idleChecks) failedByOutage(ctx context.Context, outage string, until time.Time, renewed bool) {
+// wait as well instead of reading their records for nothing. One that has not
+// failed in this outage yet (failed are the ones that did, by outagePass.id)
+// does not: it may find that the provider works for it.
+func (c *idleChecks) failedByOutage(ctx context.Context, outage string, until time.Time, renewed bool, failed map[string]bool) {
 	c.unavailable(ctx, until)
 	c.metOutage(ctx, outage, false)
 	if !renewed || until.IsZero() {
@@ -209,16 +213,16 @@ func (c *idleChecks) failedByOutage(ctx context.Context, outage string, until ti
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	spared := false
-	for _, e := range c.entries {
-		if e.outage != outage {
-			continue
+	spared := ""
+	for key, e := range c.entries {
+		if e.outage == outage && e.denied && !failed[e.passID(key)] && (spared == "" || key < spared) {
+			spared = key
 		}
-		if e.denied && !spared {
-			spared = true
-			continue
+	}
+	for key, e := range c.entries {
+		if e.outage == outage && key != spared {
+			e.heldUntil = until
 		}
-		e.heldUntil = until
 	}
 }
 

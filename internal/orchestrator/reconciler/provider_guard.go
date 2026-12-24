@@ -116,6 +116,16 @@ func (p *providerPauses) failOutage(key string, pass outagePass, fewWrites bool,
 	return o.until, true
 }
 
+// failedPasses returns the passes that failed in the outage of key.
+func (p *providerPauses) failedPasses(key string) map[string]bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if o := p.outages[key]; o != nil {
+		return maps.Clone(o.failed)
+	}
+	return nil
+}
+
 // endOutage forgets the outage of key and reports whether there was one.
 func (p *providerPauses) endOutage(key string) bool {
 	p.mu.Lock()
@@ -312,7 +322,7 @@ func (g guardedProvider) call(ctx context.Context, cfg json.RawMessage, write bo
 		if !write {
 			until = time.Time{}
 		}
-		g.r.idle.failedByOutage(ctx, outageKey, until, renewed)
+		g.r.idle.failedByOutage(ctx, outageKey, until, renewed, g.r.pauses.failedPasses(outageKey))
 	}
 	if unresponsive {
 		g.r.pauses.pause(account, now.Add(g.r.providerPause()), true, &providerPausedError{

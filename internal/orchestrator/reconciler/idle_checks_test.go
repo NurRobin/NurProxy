@@ -810,12 +810,42 @@ func TestIdleChecks_forgetBetweenDueAndRequest(t *testing.T) {
 	c.request(ctx, "a")
 	c.unavailable(ctx, now)
 	c.heldByOutage(ctx, "a", now)
-	c.failedByOutage(ctx, "a", now, true)
+	c.failedByOutage(ctx, "a", now, true, nil)
 	c.outageOver(ctx, "a")
 	c.conflict("domain:1")
 	c.settledByConflicts("domain:1", 1, now)
 	c.settled("domain:1", now)
 	if !c.due("domain:1", "x", "", loads, now) || len(c.entries) != 0 {
 		t.Fatalf("entries = %v, want none for a provider without a limit", c.entries)
+	}
+}
+
+// TestIdleChecks_sparesPassThatDidNotFail: the one pass that may probe during
+// the next wait is never one that already failed in this outage.
+func TestIdleChecks_sparesPassThatDidNotFail(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	loads := []readLoad{{account: "a", perDay: 1000, reads: 1}}
+	for range 50 { // the entries are in a map
+		var c idleChecks
+		failed := map[string]bool{}
+		for _, key := range []string{"domain:0", "domain:1", "domain:2", "domain:3"} {
+			if !c.due(key, "x", "", loads, start) {
+				t.Fatalf("%s is not due", key)
+			}
+			ctx := countRequests(context.Background(), key)
+			if key != "domain:0" {
+				c.heldByOutage(ctx, "a", time.Time{})
+			}
+			if key < "domain:2" {
+				failed[c.outagePass(ctx).id] = true
+			}
+		}
+		until := start.Add(time.Hour)
+		c.failedByOutage(countRequests(context.Background(), "domain:0"), "a", until, true, failed)
+		for key, e := range c.entries {
+			if want := key != "domain:2"; e.heldUntil.Equal(until) != want {
+				t.Fatalf("%s held = %v, want %v", key, !want, want)
+			}
+		}
 	}
 }
