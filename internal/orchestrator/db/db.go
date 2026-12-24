@@ -120,6 +120,13 @@ func open(dbPath string, cryptoKey []byte, openPool func(dsn string) (*sql.DB, e
 		cryptoKey: cryptoKey,
 	}
 
+	if isInMemory(dbPath) {
+		if err := loadMigratedMemory(sqlDB); err != nil {
+			_ = d.Close()
+			return nil, fmt.Errorf("loading the migrated in-memory database: %w", err)
+		}
+	}
+
 	// Migrations are writes — run them on the writer before the reader pool serves
 	// any query, so a fresh database's schema exists by the time reads arrive.
 	if err := d.migrate(); err != nil {
