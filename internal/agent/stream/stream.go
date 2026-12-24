@@ -33,6 +33,7 @@ import (
 	nginxproxy "github.com/NurRobin/NurProxy/internal/agent/proxy/nginx"
 	"github.com/NurRobin/NurProxy/internal/agent/recovery"
 	"github.com/NurRobin/NurProxy/internal/agent/recoverycontrol"
+	"github.com/NurRobin/NurProxy/internal/shared/caddygen"
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
@@ -43,7 +44,7 @@ import (
 const (
 	maxBackoff = 30 * time.Second
 	// maxLine bounds a single SSE data line; route snapshots can be large.
-	maxLine = 4 << 20 // 4 MiB
+	maxLine = proxymodel.MaxStreamLineBytes
 	// suppressionTTL bounds how long an unchanged push may skip the apply phase.
 	// Suppression works off the agent's in-memory record of its last clean apply,
 	// so out-of-band divergence it cannot see (a proxy restarted empty, a managed
@@ -1418,7 +1419,7 @@ func (c *Client) apply(ctx context.Context, set proxymodel.IntentSet, rev string
 	// applied. A failure is logged + surfaced via health but never aborts the
 	// apply (invariant #1: the running Caddy path keeps serving; self-ACME still
 	// covers TLS).
-	if !c.applyServerTLS(ctx, intents) {
+	if !c.applyServerTLS(ctx, intents, set.Certs) {
 		clean = false
 		failedSteps = append(failedSteps, "server TLS")
 	}
@@ -1434,6 +1435,11 @@ func (c *Client) apply(ctx context.Context, set proxymodel.IntentSet, rev string
 	// (the cert is written on the issuing apply, then deleted on the next one).
 	var caddyKept []proxy.Target
 
+	// Caddy serves a request with the first matching route, so a catch-all
+	// must not come before the single hosts it also matches.
+	sort.SliceStable(caddyArts, func(i, j int) bool {
+		return !caddygen.IsWildcardHost(caddyArts[i].intent.Route.Host) && caddygen.IsWildcardHost(caddyArts[j].intent.Route.Host)
+	})
 	for _, ca := range caddyArts {
 		if err := c.caddy.AddRoute(ctx, json.RawMessage(ca.art.Content)); err != nil {
 			log.Printf("Stream: failed to apply route for %s: %v", ca.intent.Route.Host, err)
@@ -1672,7 +1678,8 @@ func (c *Client) carryKeepManaged(keep []string, managed map[string]managedArtif
 
 // setFingerprint condenses everything a push would make live — the rendered
 // artifacts (content checksums and per-artifact render errors), the pushed cert
-// material, the keep paths, and each host's TLS policy — into one hash for the
+// material, the keep paths, and each host's TLS policy and client address
+// source — into one hash for the
 // change-suppression gate. Components are sorted first: intents arrive in map
 // order from the orchestrator, so the same set must fingerprint identically
 // regardless of ordering.
@@ -1688,13 +1695,17 @@ func setFingerprint(reports []proxymodel.ArtifactReport, set proxymodel.IntentSe
 	for _, p := range set.Keep {
 		lines = append(lines, "keep|"+p)
 	}
-	// TLS policies feed EnsureServerTLS but not the rendered route content, so
-	// they need their own component (a policy flip must defeat suppression).
+	// The TLS policy feeds EnsureServerTLS and the client address source feeds
+	// EnsureServerClientIP; neither shows in the rendered route content, so
+	// they need their own components (a change must defeat suppression).
 	for _, in := range set.Intents {
-		if in.Route.IsRaw() || in.Route.Host == "" {
+		if in.Route.Host == "" {
 			continue
 		}
 		lines = append(lines, "tls|"+in.Route.Host+"|"+string(in.Route.TLS.Policy))
+		if in.Route.ClientIP != nil {
+			lines = append(lines, "clientip|"+in.Route.Host+"|"+string(in.Route.ClientIP.Source))
+		}
 	}
 	sort.Strings(lines)
 	return checksum(strings.Join(lines, "\n"))
@@ -1738,21 +1749,30 @@ func (c *Client) installCerts(ctx context.Context, certs []proxymodel.CertBundle
 // the backend to configure the bundled Caddy's TLS strategy (§7). The default
 // policy is central provided certs (automatic_https disabled, the installed
 // bundle fed in); a host whose Route.TLS.Policy is self-acme keeps Caddy's own
-// ACME as the explicit fallback. Raw-escape-hatch routes carry no structured TLS
-// policy, so they are left out (the operator's raw config owns its own TLS).
+// ACME as the explicit fallback. A raw route is included too: a Caddy route cannot
+// configure TLS itself, so without an entry here its host has no certificate. An
+// older orchestrator sends raw routes without a policy; such a host counts as
+// central when certs has a bundle for it and is left out otherwise.
 //
 // A failure is logged and surfaced via health but never aborts the apply: the
 // already-running Caddy keeps serving and self-ACME still covers TLS, preserving
 // invariant #1. The returned ok feeds the suppression gate — a failed TLS
 // configure must not count as a clean apply.
-func (c *Client) applyServerTLS(ctx context.Context, intents []proxymodel.RouteIntent) bool {
+func (c *Client) applyServerTLS(ctx context.Context, intents []proxymodel.RouteIntent, certs []proxymodel.CertBundle) bool {
+	hasCert := make(map[string]bool, len(certs))
+	for _, cb := range certs {
+		hasCert[cb.Host] = true
+	}
 	tlsIntents := make([]proxy.TLSIntent, 0, len(intents))
 	for _, in := range intents {
-		if in.Route.IsRaw() || in.Route.Host == "" {
+		if in.Route.Host == "" {
 			continue
 		}
 		policy := in.Route.TLS.Policy
 		if policy == "" {
+			if in.Route.IsRaw() && !hasCert[in.Route.Host] {
+				continue
+			}
 			policy = proxymodel.TLSPolicyCentral
 		}
 		tlsIntents = append(tlsIntents, proxy.TLSIntent{Host: in.Route.Host, Policy: policy})
@@ -1769,7 +1789,7 @@ func (c *Client) applyServerTLS(ctx context.Context, intents []proxymodel.RouteI
 }
 
 // applyServerClientIP sets the server-level client address settings of a
-// backend that keeps them there (the built-in Caddy) from every structured
+// backend that keeps them there (the built-in Caddy) from every
 // route of the push; other backends render them per route. A failure is
 // logged and surfaced like a TLS strategy failure: routes with ClientIP then
 // fall back to the TCP peer until the next push.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/shared/crypto"
@@ -17,7 +18,8 @@ import (
 var ErrCertNotFound = errors.New("certificate not found")
 
 // ErrDomainDeleting rejects writing a certificate for a domain that is gone or
-// being torn down; the teardown would never clean the new row up.
+// being torn down (the teardown would never clean the new row up), and an
+// UpdateDomain that would take a domain out of its teardown.
 var ErrDomainDeleting = errors.New("domain is missing or being deleted")
 
 // UpsertCertificate inserts or replaces the certificate for a host. The private
@@ -248,23 +250,23 @@ func (d *DB) DeleteCertificate(host string) error {
 }
 
 // DeleteWildcardCertIfUnused removes the certificate stored under host
-// ("*.<zone>") unless a domain of zoneID that is not being deleted still uses
-// it. Two kinds of domains use that one cert: a catch-all domain whose
-// subdomain is "*" (its FQDN is "*.<zone>") and any domain opted into the zone
-// wildcard cert. Check and delete are one statement, so a domain that starts
+// ("*.<zone>") unless a domain of a zone with that name that is not being
+// deleted still uses it; two providers can both have the zone. Two kinds of
+// domains use that one cert: a catch-all domain whose subdomain is "*" (its
+// FQDN is "*.<zone>") and any domain opted into the zone wildcard cert. Check and delete are one statement, so a domain that starts
 // using the cert concurrently either keeps the row or finds it gone and
 // triggers a fresh issuance; the row is never removed from under a committed
 // user. It reports whether a row was deleted.
-func (d *DB) DeleteWildcardCertIfUnused(host, zoneID string) (bool, error) {
+func (d *DB) DeleteWildcardCertIfUnused(host string) (bool, error) {
 	res, err := d.sql.Exec(`
 		DELETE FROM certificates
 		WHERE host = ?
 		  AND NOT EXISTS (
 			SELECT 1 FROM domains
-			WHERE zone_id = ? AND status != ?
+			WHERE zone_id IN (SELECT id FROM zones WHERE name = ?) AND status != ?
 			  AND (subdomain = '*' OR json_extract(proxy_config, '$.tls_wildcard') = 1)
 		  )`,
-		host, zoneID, string(models.DomainStatusDeleting))
+		host, strings.TrimPrefix(host, "*."), string(models.DomainStatusDeleting))
 	if err != nil {
 		return false, fmt.Errorf("deleting unused wildcard certificate %s: %w", host, err)
 	}

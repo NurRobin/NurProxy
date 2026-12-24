@@ -154,7 +154,7 @@ func (s *CertRenewalStore) DueForRenewal(_ context.Context, window time.Duration
 		if inBackoff(c.Host) {
 			continue
 		}
-		t, ok := s.resolveTarget(c.Host, append([]string(nil), c.Names...), c.IsWildcard, zones)
+		t, ok := s.resolveTarget(c.Host, append([]string(nil), c.Names...), c.IsWildcard, zones, domains)
 		if !ok {
 			log.Printf("reconciler: renewal: cannot resolve zone/provider for cert host %q, skipping", c.Host)
 			continue
@@ -201,7 +201,7 @@ func (s *CertRenewalStore) DueForRenewal(_ context.Context, window time.Duration
 		if !isWildcard && s.awaitingAdoption(dom, fqdn, time.Now().UTC()) {
 			continue
 		}
-		t, ok := s.resolveTarget(fqdn, []string{fqdn}, isWildcard, zones)
+		t, ok := s.resolveTarget(fqdn, []string{fqdn}, isWildcard, zones, domains)
 		if !ok {
 			log.Printf("reconciler: first-issuance: cannot resolve zone/provider for %q, skipping", fqdn)
 			continue
@@ -258,7 +258,11 @@ func (s *CertRenewalStore) TargetForHost(_ context.Context, host string) (*tls.R
 	if dom := s.domainForHost(host, zones); !isWildcard && dom != nil && s.awaitingAdoption(dom, host, time.Now().UTC()) {
 		return nil, nil
 	}
-	t, ok := s.resolveTarget(host, []string{host}, isWildcard, zones)
+	domains, err := s.db.ListDomains(db.DomainFilter{})
+	if err != nil {
+		return nil, fmt.Errorf("listing domains for %q: %w", host, err)
+	}
+	t, ok := s.resolveTarget(host, []string{host}, isWildcard, zones, domains)
 	if !ok {
 		return nil, nil // no zone/provider covers this host — nothing to issue against
 	}
@@ -422,12 +426,16 @@ func (s *CertRenewalStore) coveredOnlyByWildcard(host string, zones []models.Zon
 	return matched, nil
 }
 
-// resolveTarget builds a RenewTarget for a host by finding its zone and that
-// zone's DNS provider (the same provider that creates the host's records, which
+// resolveTarget builds a RenewTarget for a host by finding its zone (the one of
+// the domain it is for, else by name) and that zone's DNS provider (the same
+// provider that creates the host's records, which
 // DNS-01 must drive). Returns ok=false when the zone or provider cannot be
 // resolved.
-func (s *CertRenewalStore) resolveTarget(host string, names []string, isWildcard bool, zones []models.Zone) (tls.RenewTarget, bool) {
-	zone := zoneForHost(host, isWildcard, zones)
+func (s *CertRenewalStore) resolveTarget(host string, names []string, isWildcard bool, zones []models.Zone, domains []models.Domain) (tls.RenewTarget, bool) {
+	zone := zoneServingHost(host, isWildcard, zones, domains)
+	if zone == nil {
+		zone = zoneForHost(host, isWildcard, zones)
+	}
 	if zone == nil {
 		return tls.RenewTarget{}, false
 	}
@@ -552,7 +560,41 @@ func certHasCentralConsumer(c *models.Certificate, centralHosts map[string]bool)
 	return false
 }
 
-// zoneForHost picks the zone a certificate host belongs to. For a per-host cert
+// zoneServingHost returns the zone of a live central-TLS domain that uses the
+// certificate stored under host, or nil. Its records are written through that
+// zone, so its provider is the one that must publish the ACME TXT record: two
+// providers can both have a zone of the same name, which the name alone cannot
+// tell apart. When domains in several zones use the certificate, the first of
+// them in zones wins.
+func zoneServingHost(host string, isWildcard bool, zones []models.Zone, domains []models.Domain) *models.Zone {
+	for i := range zones {
+		z := &zones[i]
+		inZone := host == z.Name || strings.HasSuffix(host, "."+z.Name)
+		if !inZone {
+			continue
+		}
+		for j := range domains {
+			dom := &domains[j]
+			if dom.ZoneID != z.ID || dom.Status == models.DomainStatusDeleting ||
+				caddygen.TLSPolicyForDomain(*dom) != proxymodel.TLSPolicyCentral {
+				continue
+			}
+			fqdn := dom.FQDN(z.Name)
+			served := fqdn
+			if wild := caddygen.WildcardCertHost(*dom, z.Name); wild != "" {
+				served = wild
+			}
+			// An older wildcard cert is stored under the bare name it covers.
+			if served == host || (isWildcard && strings.HasSuffix(fqdn, "."+host)) {
+				return z
+			}
+		}
+	}
+	return nil
+}
+
+// zoneForHost picks the zone a certificate host belongs to by name, for a host
+// no domain uses. For a per-host cert
 // the host is an FQDN inside the zone; for a wildcard the host is the apex the
 // "*." applies to. In both cases the longest matching zone suffix wins (so
 // "a.sub.example.com" prefers "sub.example.com" over "example.com").

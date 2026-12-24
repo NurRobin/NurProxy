@@ -31,9 +31,9 @@ func goldenFullRoute() proxymodel.Route {
 	}
 }
 
-// TestGenerateRoute_golden pins the route JSON. full.golden was written by
-// the renderer as it was before path routes existed, so a diff there means
-// every built-in Caddy route would change.
+// TestGenerateRoute_golden pins the route JSON. A diff in full.golden means
+// routes without path routes, pages or a client address header change too, and
+// every such route on a built-in Caddy gets a new config version.
 func TestGenerateRoute_golden(t *testing.T) {
 	withPaths := goldenFullRoute()
 	withPaths.PathRoutes = []proxymodel.PathRoute{

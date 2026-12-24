@@ -129,8 +129,21 @@ func (s *Server) noteAPIKeyUse(id int64) {
 	}
 }
 
-// requireAgentAuth wraps a handler to require agent-specific auth.
+// requireAgentAuth wraps a handler to require the token of an approved agent.
+// Registration is open and the caller picks its own token, so a pending
+// agent's token proves nothing: it gets 403 here.
 func (s *Server) requireAgentAuth(next http.HandlerFunc) http.HandlerFunc {
+	return s.agentAuth(next, false)
+}
+
+// requireAnyAgentAuth is requireAgentAuth that also accepts a pending agent.
+// Only for what an agent needs before its approval, and never for a handler
+// that stores what a pending agent sends without a tight bound.
+func (s *Server) requireAnyAgentAuth(next http.HandlerFunc) http.HandlerFunc {
+	return s.agentAuth(next, true)
+}
+
+func (s *Server) agentAuth(next http.HandlerFunc, allowPending bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token := bearerToken(r)
 		if token == "" {
@@ -147,6 +160,10 @@ func (s *Server) requireAgentAuth(next http.HandlerFunc) http.HandlerFunc {
 		tokenHash := auth.HashToken(token)
 		for _, a := range agents {
 			if a.TokenHash == tokenHash {
+				if a.Status == models.AgentStatusPending && !allowPending {
+					writeError(w, http.StatusForbidden, "agent is not approved yet")
+					return
+				}
 				// Backfill the encrypted-at-rest token for rows that predate it
 				// (migration 19 leaves token_enc empty): the verified plaintext is in
 				// hand right now, and the reconciler's inbound fallback needs it. Once

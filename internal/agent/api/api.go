@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/NurRobin/NurProxy/internal/agent/health"
 	"github.com/NurRobin/NurProxy/internal/agent/proxy"
+	"github.com/NurRobin/NurProxy/internal/shared/caddygen"
 	"github.com/NurRobin/NurProxy/internal/shared/proxyenv"
 )
 
@@ -33,6 +35,7 @@ type caddyBackend interface {
 	EnsureServer(ctx context.Context) error
 	ClearRoutes(ctx context.Context) error
 	AddRoute(ctx context.Context, route json.RawMessage) error
+	InsertRouteFirst(ctx context.Context, route json.RawMessage) error
 	RemoveRoute(ctx context.Context, routeID string) error
 	GetConfig(ctx context.Context) (json.RawMessage, error)
 }
@@ -282,7 +285,7 @@ func (s *Server) handleSyncRoutes(w http.ResponseWriter, r *http.Request) {
 
 	// Add all new routes.
 	for domain, route := range newRoutes {
-		if err := s.caddyClient.AddRoute(ctx, route); err != nil {
+		if err := s.addRoute(ctx, domain, route); err != nil {
 			log.Printf("Warning: failed to add route for %s: %v", domain, err)
 		}
 	}
@@ -292,6 +295,32 @@ func (s *Server) handleSyncRoutes(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "synced"})
+}
+
+// addRoute puts a route live. Caddy serves a request with the first matching
+// route, so a single host goes in front of the catch-all routes that would
+// also match it.
+func (s *Server) addRoute(ctx context.Context, domain string, route json.RawMessage) error {
+	if caddygen.IsWildcardHost(domain) {
+		return s.caddyClient.AddRoute(ctx, route)
+	}
+	err := s.caddyClient.InsertRouteFirst(ctx, route)
+	if errors.Is(err, proxy.ErrNoAdminAPI) {
+		return s.caddyClient.AddRoute(ctx, route)
+	}
+	return err
+}
+
+// storedRouteID is the admin-API @id of a domain's live route. The route names
+// it itself; the domain's slug is only the fallback for one that does not.
+func storedRouteID(domain string, route json.RawMessage) string {
+	var named struct {
+		ID string `json:"@id"`
+	}
+	if err := json.Unmarshal(route, &named); err == nil && named.ID != "" {
+		return named.ID
+	}
+	return "domain-" + slugify(domain)
 }
 
 // handleAddRoute adds or updates a single route.
@@ -320,18 +349,18 @@ func (s *Server) handleAddRoute(w http.ResponseWriter, r *http.Request) {
 
 	// Remove old route if it exists.
 	s.mu.RLock()
-	_, exists := s.routes[payload.Domain]
+	old, exists := s.routes[payload.Domain]
 	s.mu.RUnlock()
 
 	if exists {
-		routeID := "domain-" + slugify(payload.Domain)
+		routeID := storedRouteID(payload.Domain, old)
 		if err := s.caddyClient.RemoveRoute(ctx, routeID); err != nil {
 			log.Printf("Warning: failed to remove old route for %s: %v", payload.Domain, err)
 		}
 	}
 
 	// Add new route.
-	if err := s.caddyClient.AddRoute(ctx, payload.Route); err != nil {
+	if err := s.addRoute(ctx, payload.Domain, payload.Route); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to add route: " + err.Error()})
 		return
 	}
@@ -346,7 +375,7 @@ func (s *Server) handleAddRoute(w http.ResponseWriter, r *http.Request) {
 // handleDeleteRoute removes a route by domain.
 func (s *Server) handleDeleteRoute(w http.ResponseWriter, r *http.Request, domain string) {
 	s.mu.RLock()
-	_, exists := s.routes[domain]
+	stored, exists := s.routes[domain]
 	s.mu.RUnlock()
 
 	if !exists {
@@ -354,7 +383,7 @@ func (s *Server) handleDeleteRoute(w http.ResponseWriter, r *http.Request, domai
 		return
 	}
 
-	routeID := "domain-" + slugify(domain)
+	routeID := storedRouteID(domain, stored)
 	if err := s.caddyClient.RemoveRoute(r.Context(), routeID); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to remove route: " + err.Error()})
 		return

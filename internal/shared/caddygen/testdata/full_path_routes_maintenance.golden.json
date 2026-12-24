@@ -153,7 +153,7 @@
             {
               "handler": "rate_limit",
               "rate_limits": {
-                "default": {
+                "app.example.com": {
                   "key": "{http.request.remote.host}",
                   "max_events": 5,
                   "window": "1s"
@@ -162,7 +162,7 @@
             },
             {
               "handler": "request_body",
-              "max_size": "50MB"
+              "max_size": 52428800
             },
             {
               "handler": "subroute",
@@ -287,6 +287,9 @@
                       "headers": {
                         "request": {
                           "set": {
+                            "Host": [
+                              "{http.request.hostport}"
+                            ],
                             "X-Forwarded-Proto": [
                               "{http.request.scheme}"
                             ],

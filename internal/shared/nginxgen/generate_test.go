@@ -503,6 +503,42 @@ func TestSlugify(t *testing.T) {
 	}
 }
 
+// TestRender_rateLimitZoneIsUnique: nginx refuses the whole config when two
+// vhosts declare one zone name. A host no other host can collide with keeps
+// the name it always had, so an upgrade does not rewrite its vhost.
+func TestRender_rateLimitZoneIsUnique(t *testing.T) {
+	names := map[string]string{}
+	for host, plain := range map[string]string{
+		"example.com":     "nurproxy_example_com",
+		"a.b.example.com": "nurproxy_a_b_example_com",
+		"*.example.com":   "",
+		"a-b.example.com": "",
+		"a_b.example.com": "",
+	} {
+		r := proxymodel.Route{
+			Host:      host,
+			Upstream:  proxymodel.Upstream{Addr: "10.0.0.4", Port: 80},
+			TLS:       proxymodel.TLSConfig{Policy: proxymodel.TLSPolicyOff},
+			RateLimit: proxymodel.RateLimit{RequestsPerSecond: 5},
+		}
+		res, err := Render(Input{Route: r})
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := rateLimitZoneName(host)
+		if !strings.Contains(res.HTTPPreamble, "zone="+name+":10m ") || !strings.Contains(res.Server, "limit_req zone="+name+" ") {
+			t.Errorf("%s: zone %s not declared and used:\n%s%s", host, name, res.HTTPPreamble, res.Server)
+		}
+		if plain != "" && name != plain {
+			t.Errorf("%s: zone = %s, want the unchanged %s", host, name, plain)
+		}
+		if other, dup := names[name]; dup {
+			t.Errorf("%s and %s share zone %s", host, other, name)
+		}
+		names[name] = host
+	}
+}
+
 func TestFormatRate(t *testing.T) {
 	tests := []struct {
 		in   float64

@@ -156,8 +156,8 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
 
 ### `provider zones <id>`
 
-- **Must:** lists the zones discoverable at the provider (live provider call; mocked in dry).
-- **Access:** `nurproxy provider zones <id>`. REST: `GET /api/v1/providers/{id}/zones`.
+- **Must:** lists the provider's zones stored in NurProxy; with `--available` the zones its credentials reach, with their IDs (live provider call; mocked in dry).
+- **Access:** `nurproxy provider zones <id> [--available]`. REST: `GET /api/v1/providers/{id}/zones`, `POST /api/v1/providers/{id}/test`.
 - **Steps:** `./nurproxy provider zones <provider-id>` ; add `-json`
 - **Pass:** table `ID  NAME  PROVIDER  EXTERNAL_ID` via `printZones`
   (`cli_commands.go:550-560`); EXTERNAL_ID empty renders as `-`. `-json` prints
@@ -183,8 +183,10 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
   (`cli_commands.go:124` → `error: --provider and --name are required`).
 - **Coverage:** D
 - **Pitfalls:** `--external-id` is optional; an empty value is still sent as
-  `"external_id":""` in the body (it is a plain `map[string]string`, not the
-  `putStr` helper).
+  `"external_id":""` and the orchestrator looks the ID up by name (refused with
+  `400` when the provider does not list the zone). A zone that already exists
+  prints `zone already exists: <id>`; one that stays with another provider
+  prints `zone not added: …` with that provider (with `-json` on stderr).
 
 ### `zone delete <id>`
 

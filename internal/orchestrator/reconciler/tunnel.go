@@ -837,13 +837,14 @@ func (r *Reconciler) sendTunnelAssignmentLocked(agentID string) {
 // to point elsewhere again gets the Cloudflare source back.
 //
 // An agent without the client_ip_header capability gets no ClientIP at all: its
-// root helper decodes strictly. Raw routes are left alone.
+// root helper decodes strictly. A raw route of a file backend is left alone; a
+// raw Caddy route may match on client_ip, which the server resolves.
 func ApplyAgentClientIP(agent *models.Agent, tunnelTarget string, dom *models.Domain, route *proxymodel.Route) {
 	if agent == nil || agent.ProxyCapabilities == nil || !agent.ProxyCapabilities.ClientIPHeader {
 		route.ClientIP = nil
 		return
 	}
-	if route.IsRaw() {
+	if route.IsRaw() && route.Raw.Backend != "caddy" {
 		return
 	}
 	if agent.DNSMode != models.DNSModeTunnel {

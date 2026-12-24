@@ -1,4 +1,4 @@
-import type { ProviderType } from './provider-form';
+import type { ProviderType, ZoneResult } from './provider-form';
 import type { AgentTunnel, TunnelAccess, TunnelAssignResult, TunnelType } from './tunnel';
 import type { Provider, Zone, Agent, Server, DiscoveryType, DiscoverySource, DiscoveryView, DiscoveryImportResult, Domain, DNSTakeoverPlan, DomainFailoverStatus, AuditLogEntry, Setting, ConfigArtifact, ConfigArtifactVersion, ArtifactMask, LogTailPoll, AdminOpType, PreparedAdminOp, AdminOpView, RecoveryAction, RecoveryDiagnostic, RecoveryOperation, HardRecoveryPlan, RecoveryHelperInstance, RecoveryHelperStatus, AgentUpgrade, UpgradeRollout, CertCandidates, AgentReachabilityReport } from './types';
 import type { ProxyConfigUpdate } from './proxy-config';
@@ -269,7 +269,7 @@ export const api = {
   // Zones
   listAllZones: () => request<Zone[]>('/zones'),
   createZonesBatch: (data: { provider_id: string; zones: Array<{ external_id: string; name: string }> }) =>
-    request<Array<{ id: string; name: string }>>('/zones/batch', { method: 'POST', body: JSON.stringify(data) }),
+    request<ZoneResult[]>('/zones/batch', { method: 'POST', body: JSON.stringify(data) }),
   deleteZone: (id: string, cascade = false) => request<{ message: string }>(`/zones/${id}${cascade ? '?cascade=true' : ''}`, { method: 'DELETE' }),
 
   // Agents

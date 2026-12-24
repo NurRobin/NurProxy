@@ -294,6 +294,28 @@ func (d *DB) ListAgentTunnels() ([]models.AgentTunnel, error) {
 	return out, rows.Err()
 }
 
+// ListAgentTunnelStates returns the tunnels of all agents in tunnel mode with
+// their id and status columns only, without the token.
+func (d *DB) ListAgentTunnelStates() ([]models.AgentTunnel, error) {
+	rows, err := d.read.Query(`
+		SELECT t.agent_id, t.external_id, t.status, t.status_detail, t.connections
+		FROM agent_tunnels t JOIN agents a ON a.id = t.agent_id
+		WHERE a.dns_mode = ?`, string(models.DNSModeTunnel))
+	if err != nil {
+		return nil, fmt.Errorf("listing agent tunnel states: %w", err)
+	}
+	defer rows.Close()
+	var out []models.AgentTunnel
+	for rows.Next() {
+		var t models.AgentTunnel
+		if err := rows.Scan(&t.AgentID, &t.ExternalID, &t.Status, &t.StatusDetail, &t.Connections); err != nil {
+			return nil, fmt.Errorf("scanning agent tunnel state: %w", err)
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
 // ReleaseAgentTunnel is DeleteAgentTunnel for an agent that left tunnel
 // mode, called after its tunnel was deleted at the provider. When the agent
 // is a tunnel edge again by then (AssignAgentTunnel kept the row), the row is

@@ -638,6 +638,49 @@ func cmpOr(a, b string) string {
 	return b
 }
 
+// agentTunnelState is the state of a tunnel edge's tunnel in GET /agents.
+type agentTunnelState struct {
+	Status       string `json:"status"`
+	StatusDetail string `json:"status_detail,omitempty"`
+	// Down means no traffic gets through: every domain of the agent is
+	// unreachable. A tunnel in state error can still be connected, for
+	// example when only its routes could not be updated.
+	Down bool `json:"down"`
+}
+
+// tunnelStates returns the tunnel state of every tunnel edge, by agent id.
+func (s *Server) tunnelStates() map[string]*agentTunnelState {
+	rows, err := s.db.ListAgentTunnelStates()
+	if err != nil {
+		log.Printf("agents: reading tunnel states: %v", err)
+		return nil
+	}
+	out := make(map[string]*agentTunnelState, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		st := &agentTunnelState{Status: row.Status, StatusDetail: row.StatusDetail}
+		switch row.Status {
+		case models.AgentTunnelDown:
+			// The reconciler also sets down when it clears an error; until the
+			// next heartbeat only the report knows the connector never dropped.
+			st.Down = true
+			if rep := s.tunnelWatch.report(row.AgentID); rep != nil {
+				status, _, _ := tunnelStatusFromReport(rep, row.ExternalID)
+				st.Down = status == models.AgentTunnelDown
+			}
+		case models.AgentTunnelError:
+			if rep := s.tunnelWatch.report(row.AgentID); rep != nil {
+				status, _, _ := tunnelStatusFromReport(rep, row.ExternalID)
+				st.Down = status == models.AgentTunnelDown
+			} else {
+				st.Down = row.Connections == 0
+			}
+		}
+		out[row.AgentID] = st
+	}
+	return out
+}
+
 // noteTunnelReport stores what a tunnel edge's heartbeat says about its
 // connector and writes debounced tunnel_down / tunnel_recovered events. Only
 // an agent that announces the tunnel type's connector and whose tunnel exists

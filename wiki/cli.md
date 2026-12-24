@@ -133,7 +133,8 @@ for `revoke` are refused there with a message that says why.
 nurproxy provider list
 nurproxy provider add --type cloudflare --name "CF" --config '{"api_token":"..."}'
 nurproxy provider add --type cloudflare --name "CF" --config-file ./cf.json   # or - for stdin
-nurproxy provider zones <provider-id>       # zones the provider can manage
+nurproxy provider zones <provider-id>       # its zones in NurProxy
+nurproxy provider zones <provider-id> --available   # zones its credentials can manage, with their IDs
 nurproxy provider update <provider-id> --name "Home CF"                       # rename
 nurproxy provider update <provider-id> --config '{"api_token":"..."}'         # rotate the token (tested before it is saved)
 nurproxy provider delete <provider-id>      # refused while the provider still has zones; remove them first
@@ -146,6 +147,51 @@ nurproxy zone list
 nurproxy zone add --provider <provider-id> --name example.com [--external-id <id>]
 nurproxy zone delete <zone-id>
 ```
+
+`zone add` looks the zone's ID up at the provider by its name. `--external-id`
+is only needed when the provider has several zones of that name (`provider zones
+--available` lists the IDs). A zone the provider does not list is refused.
+
+Zones that were added without an ID by an older version cannot get DNS records.
+Run `zone add` with the same provider and name again: it fills the ID in and
+keeps the zone and its domains.
+
+When the same zone is already connected through another provider entry for the
+same account or server, it stays there and the command says which provider that
+is. A zone of the same name at a different account, server or DNS provider is
+added as its own zone.
+
+For Hetzner and deSEC, NurProxy recognizes the same account only by the same
+token. To replace a token, change it on the existing provider (`provider update
+<provider-id> --config ...`). A second provider entry with a new token for the
+same account adds the zone a second time, and every zone list shows it twice.
+
+#### Moving a zone to another DNS provider
+
+Adding the zone at the new provider moves nothing by itself, and moving the
+domains does not move the agent's own name (its [anchor](agents)), which their
+CNAMEs point at. Move both before you switch the name servers:
+
+```bash
+nurproxy zone add --provider <new-provider-id> --name example.com
+nurproxy domain update <domain-id> --zone <new-zone-id>          # each domain of the zone
+nurproxy agent update <agent-id> --zones <new-zone-id>           # the new zone instead of the old one, plus the agent's other zones
+nurproxy agent update <agent-id> --fqdn edge1b.example.com       # a new name in the zone
+```
+
+- Assign the new zone to every agent that serves the zone, including
+  [backups](failover). `--zones` replaces the whole list. While both zones are
+  assigned, the anchor stays in the one that was added to NurProxy first.
+- After that, rename every agent whose name is in the zone.
+- The new name is needed because a record that already exists usually stays at
+  the old provider when only the zones change, always so in static DNS mode. The
+  agent shows no error then. A [tunnel edge](cloudflare-tunnel) has no anchor
+  and needs no new name.
+- Check at the new provider that the agent's A/AAAA record, the domains' records
+  and all records NurProxy does not manage (such as MX) are there. Then switch
+  the name servers at your registrar.
+- NurProxy deletes its old records at the old provider, so the domains can be
+  unreachable until the switch has spread. Do the steps shortly before it.
 
 ### agent
 
@@ -304,7 +350,7 @@ nurproxy domain add --subdomain api --zone <zone-id> --server <server-id> --port
                     [--websocket] [--force-https] [--ssl-mode auto] \
                     [--access-log off] [--error-log-level crit] [--tls-wildcard] \
                     [--proxy-config-file ./proxy.json]
-nurproxy domain update <domain-id> [--subdomain s] [--port n] [--websocket] [--force-https] [--ssl-mode m] \
+nurproxy domain update <domain-id> [--subdomain s] [--zone <zone-id>] [--port n] [--websocket] [--force-https] [--ssl-mode m] \
                     [--access-log off|default] [--error-log-level <level>|default] [--tls-wildcard[=false]]
 nurproxy domain delete <domain-id>          # marks for deletion; reconciler cleans up
 nurproxy domain backups <domain-id> [--set <server-id>,<server-id> | --clear]

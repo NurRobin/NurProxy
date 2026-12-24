@@ -704,6 +704,18 @@ var policyTestRenderedRefused = map[string]string{
 	"listen 80 ssl":             strings.Replace(policyTestRendered, "listen 443 ssl", "listen 80 ssl", 1),
 }
 
+// TestValidateRenderedAdmitsBothZoneNames: agent and orchestrator can run
+// different versions, so a host that got a hashed zone name (nginxgen) must
+// pass under its old name too.
+func TestValidateRenderedAdmitsBothZoneNames(t *testing.T) {
+	for _, zone := range []string{"nurproxy_app_example_test", "nurproxy_app_example_test__0123456789abcdef"} {
+		content := strings.ReplaceAll(policyTestRendered, "nurproxy_app_example_test", zone)
+		if err := ValidateRendered(content, policyTestPolicy); err != nil {
+			t.Errorf("zone %s refused: %v", zone, err)
+		}
+	}
+}
+
 func TestValidateRenderedRefusesOtherForms(t *testing.T) {
 	if err := ValidateRendered(policyTestRendered, policyTestPolicy); err != nil {
 		t.Fatalf("rendered sample refused: %v", err)

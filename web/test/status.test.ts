@@ -7,6 +7,7 @@ const agents = {
   off: { status: 'offline' },
   stopped: { status: 'adopted', caddy_running: false },
   existing: { status: 'adopted', caddy_running: false, proxy_mode: 'existing' },
+  tunnelDown: { status: 'adopted', caddy_running: true, tunnel: { status: 'down', down: true } },
   noReload: { status: 'adopted', proxy_mode: 'existing', proxy_permissions: { checked: true, ok: false, can_reload: false } },
 };
 const of = (sid: string) => (agents as Record<string, { status: string }>)[sid];
@@ -18,6 +19,7 @@ test('serving follows the agent of the active server', () => {
     ['failed over to a healthy agent', { server_id: 'off', active_server_id: 'up' }, 'served'],
     ['stopped built-in proxy', { server_id: 'stopped' }, 'proxy_down'],
     ['existing-mode proxy has no Caddy flag', { server_id: 'existing' }, 'served'],
+    ['tunnel down', { server_id: 'tunnelDown' }, 'tunnel_down'],
     ['unknown server', { server_id: 'nope' }, 'served'],
     ['existing agent without reload right', { server_id: 'noReload' }, 'not_applied'],
   ];
@@ -27,6 +29,7 @@ test('serving follows the agent of the active server', () => {
 test('effective status: not served replaces active/limited/pending, keeps error and deleting', () => {
   assert.equal(effectiveDomainStatus({ status: 'active' }, 'agent_offline'), 'not_served');
   assert.equal(effectiveDomainStatus({ status: 'degraded' }, 'proxy_down'), 'not_served');
+  assert.equal(effectiveDomainStatus({ status: 'active' }, 'tunnel_down'), 'not_served');
   assert.equal(effectiveDomainStatus({ status: 'error' }, 'proxy_down'), 'error');
   assert.equal(effectiveDomainStatus({ status: 'deleting' }, 'agent_offline'), 'deleting');
   assert.equal(effectiveDomainStatus({ status: 'active' }, 'served'), 'active');
@@ -36,6 +39,7 @@ test('effective status: not served replaces active/limited/pending, keeps error 
 
 test('agent health: a stopped built-in proxy is an error', () => {
   assert.equal(agentHealth(agents.stopped), 'error');
+  assert.equal(agentHealth(agents.tunnelDown), 'error');
   assert.equal(agentHealth(agents.existing), 'online');
   assert.equal(agentHealth(agents.up), 'online');
 });
@@ -43,6 +47,10 @@ test('agent health: a stopped built-in proxy is an error', () => {
 test('an agent that cannot reload its host proxy keeps serving, but changes are not applied', () => {
   assert.equal(cannotApply(agents.noReload), true);
   assert.equal(cannotApply(agents.existing), false);
+  const tooLarge = { status: 'adopted', caddy_running: true, config_too_large: { bytes: 5 << 20, limit: 4 << 20, since: '' } };
+  assert.equal(cannotApply(tooLarge), true);
+  assert.equal(agentHealth(tooLarge), 'degraded');
+  assert.equal(cannotApply({ ...tooLarge, status: 'offline' }), false);
   assert.equal(cannotApply({ ...agents.noReload, proxy_mode: 'built-in' }), false);
   assert.equal(effectiveDomainStatus({ status: 'active' }, 'not_applied'), 'not_applied');
   // An error or a limited domain says more than "not applied".

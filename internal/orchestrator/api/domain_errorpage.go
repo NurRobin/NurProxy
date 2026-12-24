@@ -177,9 +177,8 @@ func (s *Server) newDomainErrorPageResponse(domainID int64) domainErrorPageRespo
 	return resp
 }
 
-// domainErrorPageFits checks that every agent serving the domain stays within
-// proxymodel.MaxErrorPagesBytes of distinct pages with html as the domain's
-// error page (db.DomainPagesFit).
+// domainErrorPageFits checks that every agent serving the domain can carry its
+// pages with html as the domain's error page (db.DomainPagesFit).
 func (s *Server) domainErrorPageFits(domainID int64, html string) error {
 	err := s.db.DomainPagesFit(domainID, &html, nil)
 	if errors.Is(err, db.ErrDomainPagesTooLarge) {

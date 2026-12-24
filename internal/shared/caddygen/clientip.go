@@ -12,6 +12,8 @@ import (
 // built-in agent sets them on srv0 from all of its routes. The zero value
 // means neither key is set, which is how srv0 looked before ClientIP existed.
 //
+// A raw route counts like a structured one: its content may match on client_ip.
+//
 // A route without ClientIP is not affected: it matches IP lists on remote_ip
 // and sends the TCP peer as X-Real-IP and rate-limit key. Only Caddy's own
 // access log (client_ip) and its X-Forwarded-For passthrough follow the server
@@ -37,12 +39,12 @@ func (s ServerClientIP) IsZero() bool {
 }
 
 // GenerateServerClientIP merges the trusted proxies and headers of every
-// structured route with an active ClientIP. Ranges and headers are sorted and
+// route with an active ClientIP. Ranges and headers are sorted and
 // unique, so the same route set always yields the same config.
 func GenerateServerClientIP(routes []proxymodel.Route) ServerClientIP {
 	var ranges, headers []string
 	for _, r := range routes {
-		if r.IsRaw() || !r.ClientIP.Active() {
+		if !r.ClientIP.Active() {
 			continue
 		}
 		ranges = append(ranges, r.ClientIP.TrustedProxies()...)

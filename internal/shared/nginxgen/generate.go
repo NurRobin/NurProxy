@@ -210,7 +210,7 @@ func Render(in Input) (Result, error) {
 	// limit_req zone lives in http context, keyed per route by host.
 	zoneName := ""
 	if route.RateLimit.RequestsPerSecond > 0 {
-		zoneName = "nurproxy_" + slugify(route.Host)
+		zoneName = rateLimitZoneName(route.Host)
 		// nginx rate is an integer requests/second (r/s) or r/m; we use r/s and
 		// floor sub-1 rates to r/m to avoid losing a fractional limit silently.
 		rate := formatRate(route.RateLimit.RequestsPerSecond)
@@ -638,6 +638,18 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// rateLimitZoneName is the limit_req zone of a host. nginx refuses the whole
+// config when two vhosts declare one zone name, so a host whose slug another
+// host can share gets a hash behind a double underscore, which no slug
+// contains.
+func rateLimitZoneName(host string) string {
+	name := "nurproxy_" + slugify(host)
+	if suffix := proxymodel.HostNameSuffix(host); suffix != "" {
+		name += "__" + suffix
+	}
+	return name
 }
 
 // slugify converts an FQDN into a safe nginx identifier (zone names allow

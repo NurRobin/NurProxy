@@ -46,8 +46,8 @@ then refused rather than left open: restart the orchestrator so it writes a new
   reset; store it somewhere safe.
 - Change it anytime in **Settings → Password**. Changing it signs out every
   other device; the browser you changed it in stays signed in.
-- Wrong passwords are rate-limited per client IP (10 failures lock that IP out
-  for 15 minutes).
+- Wrong passwords are rate-limited per client IP (5 failures lock that IP out
+  for 15 minutes). For IPv6 the whole /64 network counts as one client.
 
 ### Forgot the password
 
@@ -158,7 +158,8 @@ endpoint so AI tools can list and change domains, agents and servers. It is
   `/mcp` answers 404.
 - The endpoint is `https://<your-dashboard>/mcp` (JSON-RPC 2.0 over HTTP). Every
   request needs an API key as `Authorization: Bearer <key>`; without a
-  generated key MCP stays unusable. Failed key attempts are rate-limited per IP.
+  generated key MCP stays unusable. Failed key attempts are rate-limited per
+  IP (per /64 for IPv6).
 - MCP actions are audited with source `mcp`.
 
 Example client config:
@@ -183,6 +184,10 @@ off when you don't use it.
 - Only **approve** agents you installed yourself. Approving an agent lets it
   receive proxy and DNS configuration from the orchestrator.
 - Reject anything unexpected in the pending list.
+- Registering needs no login, so until you approve it an agent can only ask for
+  its status and report its address and version. Everything else it sends is
+  refused, and nothing it does reaches the activity log or your notifications
+  apart from its registration.
 
 ## Settings and secrets
 

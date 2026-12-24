@@ -18,6 +18,10 @@ An error the backend sends itself, including its own 502, 503 or 504, is a
 normal answer and passes through unchanged. The page is sent with
 `Cache-Control: no-store`, so a browser asks again once the backend is back.
 
+Answers that are not about the backend keep their own status and never show the
+page: a missing password (`401`), a request over the body limit (`413`) or a
+blocked address (`403`).
+
 It is not shown:
 
 - for domains with a hand-written (manual or raw) config, see
@@ -52,11 +56,20 @@ while the backend is down, so it cannot load anything from it.
   you save it.
 - **1 MiB per agent** for all distinct pages it serves: the global page plus
   every domain's own page. Domains with the same HTML share one page and count
-  it once. Saving a domain page that would cross the limit on one of its agents
-  is refused with `409`, naming the agent. A domain whose page no longer fits
-  later, for example after a move to a fuller agent, shows the global page
-  instead; the orchestrator logs which domains that are. The global page is
-  always counted first, so it always fits.
+  it once. Pages made almost entirely of tags can reach a second limit earlier:
+  a push carries at most 3.5 MiB of pages as sent, 1.75 MiB for nginx and Apache
+  with the root helper, and each `<`, `>` and `&` takes six bytes there. Saving
+  a domain page that would cross the limit on one of its agents is refused with
+  `409`, naming the agent. A domain whose page no longer fits later, for example
+  after a move to a fuller agent, shows the global page instead; the
+  orchestrator logs which domains that are. The global page is always counted
+  first, so it always fits.
+
+A whole push, with routes, certificates and pages, is at most 4 MiB. An agent
+whose configuration is larger keeps what it runs but gets no changes and no
+renewed certificates. It then shows **Changes not applied** with the sizes on
+its page, and the activity log has an entry. Use fewer or smaller pages, or move
+domains to another agent.
 
 ## How each backend serves it
 

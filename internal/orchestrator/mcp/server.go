@@ -14,7 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -109,15 +108,6 @@ func (h *Handler) authorized(r *http.Request) bool {
 	return err == nil
 }
 
-// mcpClientIP returns the peer IP for rate-limiting. Like the REST side it keys
-// on RemoteAddr, not the spoofable X-Forwarded-For header.
-func mcpClientIP(r *http.Request) string {
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
-	}
-	return r.RemoteAddr
-}
-
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Disabled → behave as if the endpoint doesn't exist.
 	if !h.enabled() {
@@ -129,7 +119,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	ip := mcpClientIP(r)
+	// Like the REST side this keys on RemoteAddr, not the spoofable
+	// X-Forwarded-For header.
+	ip := ratelimit.ClientKey(r.RemoteAddr)
 	if ok, retryAfter := h.limiter.Allow(ip); !ok {
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(retryAfter.Seconds())+1))
 		http.Error(w, "too many failed attempts", http.StatusTooManyRequests)

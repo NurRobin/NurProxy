@@ -497,6 +497,9 @@ func TestAgentHeartbeat_updatesProxyDetection(t *testing.T) {
 	if w.Code != http.StatusCreated {
 		t.Fatalf("register: expected 201, got %d: %s", w.Code, w.Body.String())
 	}
+	if err := database.UpdateAgentStatus("agent-1", models.AgentStatusAdopted); err != nil {
+		t.Fatal(err)
+	}
 	if a, _ := database.GetAgent("agent-1"); a.ProxyDetection != nil {
 		t.Fatalf("ProxyDetection should be nil before any detection report, got %+v", a.ProxyDetection)
 	}
