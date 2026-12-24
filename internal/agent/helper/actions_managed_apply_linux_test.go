@@ -395,7 +395,7 @@ func TestManagedApplyPrunesOnlyRecognizedUnretainedCertificateFiles(t *testing.T
 func TestManagedApplyRefusesRawConfigurationUntilPolicyParserAdmitsIt(t *testing.T) {
 	action, intent, _ := newManagedApplyTest(t)
 	intent.Routes[0].Route.Raw = proxymodel.RawConfig{Backend: "nginx", Content: "server { listen 8443; }"}
-	if _, err := action.Plan(context.Background(), intent); err == nil {
+	if err := planOrWithheld(t, action, intent); err == nil {
 		t.Fatal("raw configuration bypassed managed custom policy")
 	}
 }
@@ -495,8 +495,8 @@ func TestManagedApplyRawNginxLogDirectivesPolicy(t *testing.T) {
 			intent.Routes[0].Route.Raw = proxymodel.RawConfig{Backend: "nginx", Content: fmt.Sprintf(base, tt.logs)}
 			if tt.wantErr {
 				// Policy-foreign raw config is only ever kept if exactly these
-				// bytes already exist on disk; with nothing there, Plan refuses.
-				if _, err := action.Plan(context.Background(), intent); err == nil {
+				// bytes already exist on disk; with nothing there, it is held back.
+				if err := planOrWithheld(t, action, intent); err == nil {
 					t.Fatal("policy-foreign log directive was admitted")
 				}
 				return
@@ -543,7 +543,7 @@ func TestManagedApplyRawNginxTuningAndRefusalReason(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			action, intent, _ := newManagedApplyTest(t)
 			intent.Routes[0].Route.Raw = proxymodel.RawConfig{Backend: "nginx", Content: fmt.Sprintf(base, tt.statement)}
-			_, err := action.Plan(context.Background(), intent)
+			err := planOrWithheld(t, action, intent)
 			if tt.wantReason == "" {
 				if err != nil {
 					t.Fatalf("raw config with tuning directives was refused: %v", err)
@@ -724,7 +724,7 @@ func TestManagedApplyRefusesPolicyForeignRawConfigurationWhenLiveBytesDiffer(t *
 	if err := os.WriteFile(available, []byte("server { listen 80; }"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := action.Plan(context.Background(), intent); err == nil {
+	if err := planOrWithheld(t, action, intent); err == nil {
 		t.Fatal("policy-foreign raw config was admitted despite different live bytes")
 	}
 }

@@ -847,7 +847,7 @@ func (c *Client) applyManagedIntentsRev(ctx context.Context, envelope helperprot
 		c.recovery.ApplySucceeded()
 		c.syncRecoveryHealth()
 	}
-	c.sendManagedAck(ctx, envelope.IntentSet, "", receipt.Envelope.Payload.ManagedArtifacts, rev)
+	c.sendManagedAckResult(ctx, envelope.IntentSet, "", receipt.Envelope.Payload.ManagedArtifacts, receipt.Envelope.Payload.SanitizedResult, rev)
 }
 
 // maxManagedRefusalBytes bounds the helper's refusal reason in an artifact
@@ -864,12 +864,23 @@ func managedApplyFailureMessage(err error) string {
 	if !errors.As(err, &refusal) {
 		return message
 	}
-	reason := strings.Map(func(r rune) rune {
+	return withRefusalReason(message, refusal.RefusalReason())
+}
+
+// managedWithheldMessage is the artifact error of a raw config the root
+// helper held back while it applied the agent's other routes.
+func managedWithheldMessage(reason string) string {
+	return withRefusalReason("this config was not applied, the host keeps its previous one", reason)
+}
+
+// withRefusalReason appends the helper's bounded refusal reason to message.
+func withRefusalReason(message, reason string) string {
+	reason = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
-	}, strings.ToValidUTF8(refusal.RefusalReason(), ""))
+	}, strings.ToValidUTF8(reason, ""))
 	if len(reason) > maxManagedRefusalBytes {
 		reason = strings.ToValidUTF8(reason[:maxManagedRefusalBytes], "")
 	}
@@ -880,10 +891,16 @@ func managedApplyFailureMessage(err error) string {
 }
 
 func (c *Client) sendManagedAck(ctx context.Context, set proxymodel.IntentSet, applyError string, attested []helperprotocol.ManagedArtifactReceipt, rev string) {
+	c.sendManagedAckResult(ctx, set, applyError, attested, "", rev)
+}
+
+// sendManagedAckResult is sendManagedAck with the receipt's result message,
+// which names the raw routes the helper held back.
+func (c *Client) sendManagedAckResult(ctx context.Context, set proxymodel.IntentSet, applyError string, attested []helperprotocol.ManagedArtifactReceipt, result, rev string) {
 	var reports []proxymodel.ArtifactReport
 	var managed map[string]managedArtifact
 	if applyError == "" {
-		reports, managed = c.managedAckReportsFromReceipt(set, attested)
+		reports, managed = c.managedAckReportsFromReceipt(set, attested, result)
 	} else {
 		reports, managed = c.managedAckReports(ctx, set, applyError)
 	}
@@ -903,11 +920,15 @@ func (c *Client) sendManagedAck(ctx context.Context, set proxymodel.IntentSet, a
 	c.sendAckRev(ctx, reports, rev)
 }
 
-func (c *Client) managedAckReportsFromReceipt(set proxymodel.IntentSet, attested []helperprotocol.ManagedArtifactReceipt) ([]proxymodel.ArtifactReport, map[string]managedArtifact) {
+// managedAckReportsFromReceipt builds one report per intent from the helper's
+// attested artifacts. A route the helper held back is reported with its
+// refusal; the others stand.
+func (c *Client) managedAckReportsFromReceipt(set proxymodel.IntentSet, attested []helperprotocol.ManagedArtifactReceipt, result string) ([]proxymodel.ArtifactReport, map[string]managedArtifact) {
 	reports := make([]proxymodel.ArtifactReport, 0, len(set.Intents))
 	managed := make(map[string]managedArtifact, len(set.Intents))
 	byID := make(map[string]helperprotocol.ManagedArtifactReceipt, len(attested))
-	invalidSet := len(attested) != len(set.Intents)
+	withheld, anyWithheld := helperprotocol.ParseManagedWithheldRoutes(result)
+	invalidSet := len(attested) > len(set.Intents) || (!anyWithheld && len(attested) != len(set.Intents))
 	for _, artifact := range attested {
 		if artifact.Validate() != nil {
 			invalidSet = true
@@ -921,6 +942,11 @@ func (c *Client) managedAckReportsFromReceipt(set proxymodel.IntentSet, attested
 	for _, intent := range set.Intents {
 		report := proxymodel.ArtifactReport{ArtifactID: intent.ArtifactID, Host: intent.Route.Host, Backend: intent.Backend}
 		artifact, found := byID[intent.ArtifactID]
+		if !invalidSet && !found && anyWithheld && intent.Route.IsRaw() {
+			report.Error = managedWithheldMessage(withheld[intent.ArtifactID])
+			reports = append(reports, report)
+			continue
+		}
 		target, targetErr := managedFileTarget(info, intent)
 		if invalidSet || !found || targetErr != nil || artifact.Backend != intent.Backend || artifact.TargetKind != string(proxy.TargetKindFile) ||
 			artifact.TargetPath != target.Path || !artifact.Enabled {

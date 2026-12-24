@@ -80,6 +80,26 @@ type managedCompilation struct {
 	// LeftoverVhosts names NurProxy-named vhost files this apply neither
 	// writes nor deletes (see leftoverManagedVhosts).
 	LeftoverVhosts []string `json:"leftover_vhosts,omitempty"`
+	// Withheld are the raw routes the local policy refused. Their files stay
+	// as they are, so one refused raw config never stops the other routes.
+	Withheld []helperprotocol.WithheldRoute `json:"withheld,omitempty"`
+	// withheldFiles are the vhost paths of the Withheld routes.
+	withheldFiles map[string]struct{}
+}
+
+// withhold leaves routeIntent out of the compilation because of err, a local
+// policy refusal of its raw config, and reports whether it did.
+func (c *managedCompilation) withhold(routeIntent proxymodel.RouteIntent, available string, err error) bool {
+	reason := localPolicyRefusalReason(err)
+	if reason == "" || !routeIntent.Route.IsRaw() {
+		return false
+	}
+	c.Withheld = append(c.Withheld, helperprotocol.WithheldRoute{ArtifactID: routeIntent.ArtifactID, Reason: reason})
+	if c.withheldFiles == nil {
+		c.withheldFiles = make(map[string]struct{})
+	}
+	c.withheldFiles[available] = struct{}{}
+	return true
 }
 
 type managedFileSnapshot struct {
@@ -400,6 +420,9 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 			content, err = a.renderRoute(route, certPath, keyPath, authPath, pagePath, maintenancePath)
 		}
 		if err != nil {
+			if compilation.withhold(routeIntent, available, err) {
+				continue
+			}
 			return managedCompilation{}, err
 		}
 		// The policy admits only the stock error log path for error_log; the
@@ -407,7 +430,11 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 		// master to open before it writes the directive.
 		if !preserve && a.target.Kind == "nginx" && nginxparse.HasErrorLog(content) {
 			if err := checkErrorLog(); err != nil {
-				return managedCompilation{}, refuseLocally("error log level for %s refused: %v; set the domain's error log level back to default", route.Host, err)
+				refusal := refuseLocally("error log level for %s refused: %v; set the domain's error log level back to default", route.Host, err)
+				if compilation.withhold(routeIntent, available, refusal) {
+					continue
+				}
+				return managedCompilation{}, refusal
 			}
 		}
 		if !preserve {
@@ -615,7 +642,8 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 // policy-foreign file. A raw config that passes the backend's managed policy
 // (nginxparse or apacheparse) is written. One that does not is only kept when
 // these exact bytes are already the protected live file at available;
-// otherwise it is refused with the policy's reason.
+// otherwise it is refused with the policy's reason, and compile holds the
+// route back.
 //
 // nginxparse never admits a raw config that carries auth_basic, so raw nginx
 // basic-auth routes are policy-foreign. Those saved from a pre-#147 artifact

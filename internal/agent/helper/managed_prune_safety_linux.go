@@ -154,7 +154,8 @@ func (c survivingConfig) referencesCertificate(base string) bool {
 // orchestrator did not send this time, and tombstoned vhosts the helper
 // refused to delete because they carry no NurProxy marker. They are reported
 // in every receipt while they exist. Auth and certificate files are never
-// listed; they live in other directories.
+// listed; they live in other directories. The file of a withheld route is not
+// one either: its domain reports why it was not updated.
 func (a *managedApplyAction) leftoverManagedVhosts(compilation managedCompilation) ([]string, error) {
 	entries, err := os.ReadDir(a.layout.AvailableDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -177,6 +178,9 @@ func (a *managedApplyAction) leftoverManagedVhosts(compilation managedCompilatio
 		if _, ok := touched[filepath.Join(a.layout.AvailableDir, name)]; ok {
 			continue
 		}
+		if _, withheld := compilation.withheldFiles[filepath.Join(a.layout.AvailableDir, name)]; withheld {
+			continue
+		}
 		leftovers = append(leftovers, name)
 	}
 	sort.Strings(leftovers)
@@ -187,7 +191,8 @@ func (a *managedApplyAction) leftoverManagedVhosts(compilation managedCompilatio
 // what the helper deliberately left in place, and why. Execute and Converged
 // both use it, so a converged receipt carries the same notes.
 func (c managedCompilation) retentionNote() string {
-	note := ""
+	// First, so the bounded message never cuts it: the agent reads it.
+	note := helperprotocol.ManagedWithheldRoutes(c.Withheld)
 	if len(c.UnscannedConfigs) > 0 {
 		note += fmt.Sprintf("; prune skipped, %d config file(s) too large to scan for references: %s",
 			len(c.UnscannedConfigs), boundedList(c.UnscannedConfigs))

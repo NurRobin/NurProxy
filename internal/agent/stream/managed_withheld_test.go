@@ -1,0 +1,44 @@
+package stream
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/NurRobin/NurProxy/internal/agent/health"
+	"github.com/NurRobin/NurProxy/internal/agent/proxy"
+	nginxproxy "github.com/NurRobin/NurProxy/internal/agent/proxy/nginx"
+	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
+	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
+)
+
+// TestManagedAckReportsWithheldRouteAlone: a raw route the helper held back
+// fails with the helper's reason while the applied route stays clean. An
+// artifact missing without that note still fails the whole report.
+func TestManagedAckReportsWithheldRouteAlone(t *testing.T) {
+	live := proxy.StampManagedArtifact("server { listen 80; }\n")
+	backend := &managedLiveFileBackend{dir: t.TempDir()}
+	client := New("http://unused", "agent-1", "token", backend, health.New())
+	set := proxymodel.IntentSet{Intents: []proxymodel.RouteIntent{
+		{ArtifactID: "dom-1", Backend: "nginx", Route: proxymodel.Route{Host: "raw.example.test", Raw: proxymodel.RawConfig{Backend: "nginx", Content: "x"}}},
+		{ArtifactID: "dom-2", Backend: "nginx", Route: proxymodel.Route{Host: "ok.example.test"}},
+	}}
+	attested := []helperprotocol.ManagedArtifactReceipt{{
+		ArtifactID: "dom-2", Backend: "nginx", TargetKind: "file", TargetPath: filepath.Join(backend.dir, nginxproxy.ManagedFileName("ok.example.test")),
+		Content: live, Checksum: checksum(live), Enabled: true,
+	}}
+
+	note := helperprotocol.ManagedWithheldRoutes([]helperprotocol.WithheldRoute{{ArtifactID: "dom-1", Reason: "error_page is not allowed"}})
+	reports, managed := client.managedAckReportsFromReceipt(set, attested, "applied"+note)
+	if len(reports) != 2 || !strings.Contains(reports[0].Error, "error_page is not allowed") || reports[1].Error != "" || reports[1].Content != live {
+		t.Fatalf("reports = %#v", reports)
+	}
+	if _, ok := managed["dom-1"]; ok || len(managed) != 1 {
+		t.Fatalf("managed state = %#v", managed)
+	}
+
+	reports, _ = client.managedAckReportsFromReceipt(set, attested, "applied")
+	if reports[0].Error == "" || reports[1].Error == "" {
+		t.Fatalf("incomplete receipt without a note was accepted: %#v", reports)
+	}
+}
