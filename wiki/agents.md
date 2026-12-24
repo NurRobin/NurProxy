@@ -181,7 +181,9 @@ A stopped built-in proxy does not stay down: the agent starts it again by
 itself, first after 10 seconds, then with a growing pause up to one minute, and
 puts the routes back once it runs. The callout shows **Retrying · attempt 3 ·
 next in 20 s**. **Restart proxy now** skips the wait (and restarts a running
-proxy); the SSH commands stay available under *Fix by hand*. The same happens
+proxy); the SSH commands stay available under *Fix by hand*. An agent that has
+not reported its [instance](agent-instances) gets a command that lists the agent
+services on the host instead of a restart command. The agent also retries
 when the Caddy process exits later, or when Caddy is installed after the agent
 was started without it.
 

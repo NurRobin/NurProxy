@@ -439,6 +439,7 @@
       "raw": "Meldung des Agents",
       "thenRestart": "Danach den Agent neu starten",
       "restart": "Agent neu starten",
+      "restartUnknown": "Der Agent hat nicht gemeldet, unter welchem Dienst er läuft. Finde ihn hiermit und starte dann diesen neu",
       "restartProxy": "Proxy jetzt neu starten",
       "restartRequested": "Neustart auf {{name}} angefordert.",
       "restartFailed": "Der Proxy konnte nicht neu gestartet werden.",

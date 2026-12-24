@@ -439,6 +439,7 @@
       "raw": "Message from the agent",
       "thenRestart": "Then restart the agent",
       "restart": "Restart the agent",
+      "restartUnknown": "The agent has not reported which service it runs as. Find it here, then restart that one",
       "restartProxy": "Restart proxy now",
       "restartRequested": "Restart requested on {{name}}.",
       "restartFailed": "The proxy could not be restarted.",

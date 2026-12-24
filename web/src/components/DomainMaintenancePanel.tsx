@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { maintenanceFieldError, type MaintenanceDraft } from '../lib/useDomainMaintenance';
+import { maintenanceFieldError } from '../lib/maintenance-draft';
+import type { MaintenanceDraft } from '../lib/useDomainMaintenance';
 import Button from './Button';
 import Callout from './Callout';
 import { Checkbox, Field, Input, Textarea } from './Field';

@@ -7,8 +7,9 @@ import { useUnsavedGuard } from '../lib/useUnsavedGuard';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Check, ExternalLink, FileText, HelpCircle, History, Lock, Pencil, Plus, RotateCw, Search, Trash2, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
-import { proxyConfigChanges, wildcardEligible, pathRouteEdit, splitTypedName, switchChanges, type DomainSwitches, type PathRouteEdit, type ProxyConfigUpdate } from '../lib/proxy-config';
-import { accessDraftFromConfig, accessPatch, accessErrors, accessDirtyTabs, accessErrorFromApi, accessErrorTab, accessPasswordFrom, copyAccessFrom, hasAccessSettings, isProtected, type AccessDraft } from '../lib/access';
+import { wildcardEligible, pathRouteEdit, splitTypedName, type DomainSwitches, type PathRouteEdit } from '../lib/proxy-config';
+import { domainUpdate, proxiedChoice, proxiedValue, type ProxiedChoice } from '../lib/domain-update';
+import { accessDraftFromConfig, accessErrors, accessDirtyTabs, accessErrorFromApi, accessErrorTab, copyAccessFrom, hasAccessSettings, isProtected, type AccessDraft } from '../lib/access';
 import LoadError from '../components/LoadError';
 import { ResetToSettingsDialog } from '../components/ResetToSettingsDialog';
 import DomainAccessPanel from '../components/DomainAccessPanel';
@@ -205,19 +206,6 @@ const defaultTab = (d: Domain): EditTab => (d.cert_only ? 'certificate' : 'gener
 // How long the inline "Saved" stays next to the Save button.
 const SAVED_NOTE_MS = 5000;
 type FormTab = 'general' | 'headers' | 'routes' | 'advanced';
-type ProxiedChoice = 'keep' | 'on' | 'off';
-
-function proxiedChoice(p: boolean | null | undefined): ProxiedChoice {
-  if (p === true) return 'on';
-  if (p === false) return 'off';
-  return 'keep';
-}
-
-function proxiedValue(c: ProxiedChoice): boolean | null {
-  if (c === 'on') return true;
-  if (c === 'off') return false;
-  return null;
-}
 
 interface EditForm {
   serverId: string;
@@ -1148,7 +1136,6 @@ export default function Domains() {
   // shows the live status.
   async function handleSaveDetail() {
     if (!detailDomain) return;
-    const certOnly = !!detailDomain.cert_only;
     if (saveBlocked) {
       // Save stays clickable: it reveals every problem and goes to the first.
       setSaveAttempted(true);
@@ -1164,6 +1151,8 @@ export default function Domains() {
       return;
     }
     const id = detailDomain.id;
+    // The dialog can be closed, and another domain opened, while this runs.
+    const stillOpen = () => openDomainId.current === id;
     const formChanged = dirtyTabs.length > 0 || accessChanged;
     const serverChanged = !!editServer && editServer !== detailDomain.server_id;
     const movedTo = serverChanged && moveTarget ? moveTarget.agentName : '';
@@ -1174,34 +1163,16 @@ export default function Domains() {
     setEditRefusal(null);
     try {
       if (formChanged) {
-        const proxiedChanged = !certOnly && zoneSupportsProxy(detailDomain.zone_id) &&
-          editProxied !== proxiedChoice(detailDomain.proxied);
-        const port = Number(editPort);
-        const portChanged = !certOnly && port !== detailDomain.port;
-        const schemeChanged = !certOnly && editScheme !== (detailDomain.proxy_config?.upstream_scheme === 'https' ? 'https' : '');
-        const copyPasswordFrom = accessChanged && accessDraft ? accessPasswordFrom(accessDraft) : undefined;
-        const switches = switchChanges(filledSwitches, { websocket: editWebsocket, force_https: editForceHttps });
-        const proxyConfig: ProxyConfigUpdate = {
-          ...proxyConfigChanges(detailDomain.proxy_config, {
-            ...switches,
-            max_body_size: editMaxBody, custom_request_headers: editHeaders,
-            access_log: editAccessLog, error_log_level: editErrorLogLevel,
-            routes: certOnly ? undefined : editRoutes,
-            tls_wildcard: editWildcard,
-          }),
-          ...(schemeChanged ? { upstream_scheme: editScheme || null } : {}),
-          ...(accessChanged && accessDraft && accessBaseline ? accessPatch(accessDraft, accessBaseline) as ProxyConfigUpdate : {}),
-        };
-        // basic_auth_from: a password copied from another domain is taken
-        // over on the server, since the browser never sees the hash.
-        const body: Parameters<typeof api.updateDomain>[1] & { basic_auth_from?: number } = {
-          ...(serverChanged ? { server_id: editServer } : {}),
-          ...(portChanged ? { port } : {}),
-          ...(proxiedChanged ? { proxied: proxiedValue(editProxied) } : {}),
-          ...switches,
-          proxy_config: Object.keys(proxyConfig).length > 0 ? proxyConfig : undefined,
-          ...(copyPasswordFrom !== undefined ? { basic_auth_from: copyPasswordFrom } : {}),
-        };
+        const body = domainUpdate(detailDomain, {
+          server_id: editServer, port: editPort, upstream_scheme: editScheme, proxied: editProxied,
+          websocket: editWebsocket, force_https: editForceHttps,
+          max_body_size: editMaxBody, custom_request_headers: editHeaders,
+          access_log: editAccessLog, error_log_level: editErrorLogLevel,
+          routes: editRoutes, tls_wildcard: editWildcard,
+        }, {
+          filledSwitches, proxySupported: zoneSupportsProxy(detailDomain.zone_id),
+          access: accessDraft && accessBaseline ? { draft: accessDraft, baseline: accessBaseline } : null,
+        });
         const saved = await api.updateDomain(id, body);
         savedWarnings = tunnelWarnings(saved);
         formSaved = true;
@@ -1209,7 +1180,7 @@ export default function Domains() {
       if (backupsDirty) await api.setDomainBackups(id, editBackups);
       if (errorPageDirty) {
         const v = await api.updateDomainErrorPage(id, editErrorPage);
-        if (openDomainId.current === id) {
+        if (stillOpen()) {
           setErrorPageView(v);
           setEditErrorPage(domainErrorPageDraft(v));
         }
@@ -1220,13 +1191,15 @@ export default function Domains() {
         maintenanceFailed = false;
       }
       const fresh = await api.getDomain(id).catch(() => null);
-      if (openDomainId.current === id && fresh) {
+      if (stillOpen() && fresh) {
         setDetailDomain(fresh);
         initForm(fresh);
       }
       setFailoverReload((n) => n + 1);
-      setEditWarnings(savedWarnings);
-      setSavedNote({ text: movedTo ? t('domains.savedMoving', { agent: movedTo }) : t('domains.savedInline'), at: Date.now() });
+      if (stillOpen()) {
+        setEditWarnings(savedWarnings);
+        setSavedNote({ text: movedTo ? t('domains.savedMoving', { agent: movedTo }) : t('domains.savedInline'), at: Date.now() });
+      }
       if (configManual && formChanged) toast.push(t('domains.updatedManual'), 'info');
       fetchData();
       followDomain(id, notPending);
@@ -1235,19 +1208,19 @@ export default function Domains() {
       // A refused access field is shown at the field, on its tab; a domain
       // the agent's tunnel cannot carry gets its reason above the form.
       const refusal = !formSaved && err instanceof ApiError ? tunnelRefusal(err.data) : null;
-      if (refusal) setEditRefusal(refusal);
+      if (refusal && stillOpen()) setEditRefusal(refusal);
       const accessErr = formSaved || maintenanceFailed ? undefined : accessErrorFromApi(err);
-      if (accessErr) {
+      if (accessErr && stillOpen()) {
         setAccessApiErrors(accessErr);
         selectTab(accessErrorTab(Object.keys(accessErr)[0]));
       }
-      if (maintenanceFailed) selectTab('general');
+      if (maintenanceFailed && stillOpen()) selectTab('general');
       toast.error(errMessage(err, maintenanceFailed ? t('maintenance.saveFailed') : backupsDirty && (formSaved || !formChanged) ? t('failover.saveFailed') : t('domains.saveFailed')));
       // The settings went through but something after them did not: take the
       // saved settings as the new baseline and keep the backup list as edited.
       if (formSaved || maintenanceFailed) {
         const fresh = await api.getDomain(id).catch(() => null);
-        if (openDomainId.current === id && fresh) {
+        if (stillOpen() && fresh) {
           setDetailDomain(fresh);
           initForm(fresh, true);
         }

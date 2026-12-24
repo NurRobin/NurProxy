@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { createElement, type ComponentType, type Context } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
-import { agentCheckCommands, agentRemovalCommand } from '../src/lib/recovery-ui.ts';
+import { agentCheckCommands, agentRemovalCommand, agentRestartCommand } from '../src/lib/recovery-ui.ts';
 
 let vite: ViteDevServer;
 before(async () => {
@@ -73,4 +73,12 @@ test('the offline check looks at the service of the agent instance', () => {
     'sudo systemctl status nurproxy-agent@work\nsudo journalctl -u nurproxy-agent@work -n 50 --no-pager');
   assert.equal(agentCheckCommands({}),
     "sudo systemctl status 'nurproxy-agent*'\nsudo journalctl -u 'nurproxy-agent*' -n 50 --no-pager");
+});
+
+test('the restart command never names the default agent for an agent that may be another one', () => {
+  assert.equal(agentRestartCommand({ instance_reported: true }), 'sudo systemctl restart nurproxy-agent');
+  assert.equal(agentRestartCommand({ instance: 'work', instance_reported: true }), 'sudo systemctl restart nurproxy-agent@work');
+  for (const agent of [{}, { instance_reported: false }, { instance: '../x', instance_reported: true }]) {
+    assert.equal(agentRestartCommand(agent), "systemctl list-units --all 'nurproxy-agent*'");
+  }
 });

@@ -41,7 +41,7 @@ import AddAgentPanel, { ApproveAgentDialog, DdnsIntervalField, DnsModeToggle, Zo
 import { isPrerelease, outdatedAgents, rolloutRunning, updateOnHost } from '../lib/upgrade';
 import { fqdnInZone, fqdnTaken, normalizeFqdn } from '../lib/install';
 import {
-  agentCheckCommands, agentErrorInfo, agentProblem, agentRef, helperHostNames, isOwnAgentLog, portCheckCommand, problemRank, proxyDown, resolveAgentRef, secondsUntil,
+  agentCheckCommands, agentErrorInfo, agentHostInstance, agentProblem, agentRef, agentRestartCommand, isOwnAgentLog, portCheckCommand, problemRank, proxyDown, resolveAgentRef, secondsUntil,
   type AgentProblem,
 } from '../lib/recovery-ui';
 
@@ -1236,10 +1236,10 @@ function ProxyProblemCallout({ agent, down, domainCount, onRestarted }: { agent:
         {(portInUse || down) && (retry || canRestart ? (
           <details className="group mt-3">
             <summary className={disclosure}>{chevron}{t('agents.proxyErr.fixByHand')}</summary>
-            <HostCommands instance={agent.instance} ports={ports} portInUse={portInUse} down={down} />
+            <HostCommands agent={agent} ports={ports} portInUse={portInUse} down={down} />
           </details>
         ) : (
-          <HostCommands instance={agent.instance} ports={ports} portInUse={portInUse} down={down} />
+          <HostCommands agent={agent} ports={ports} portInUse={portInUse} down={down} />
         ))}
         {info.kind !== 'unknown' && agent.last_error && (
           <details className="group mt-1">
@@ -1254,16 +1254,19 @@ function ProxyProblemCallout({ agent, down, domainCount, onRestarted }: { agent:
 }
 
 // HostCommands are the SSH way back: who holds the port, then restart the
-// agent. "Then" only where a step comes before it.
-function HostCommands({ instance, ports, portInUse, down }: { instance?: string; ports: number[]; portInUse: boolean; down: boolean }) {
+// agent. "Then" only where a step comes before it. An agent that did not report
+// its instance gets the list of services, not the default agent's restart.
+function HostCommands({ agent, ports, portInUse, down }: { agent: Agent; ports: number[]; portInUse: boolean; down: boolean }) {
   const { t } = useTranslation();
+  const restartLabel = agentHostInstance(agent) === undefined ? 'agents.proxyErr.restartUnknown'
+    : portInUse ? 'agents.proxyErr.thenRestart' : 'agents.proxyErr.restart';
   return (
     <>
       {portInUse && (
         <div className="mt-3"><CommandBlock text={portCheckCommand(ports)} label={t('agents.proxyErr.whoHoldsPort')} /></div>
       )}
       {down && (
-        <div className="mt-3"><CommandBlock text={`sudo systemctl restart ${helperHostNames(instance).agentUnit}`} label={t(portInUse ? 'agents.proxyErr.thenRestart' : 'agents.proxyErr.restart')} /></div>
+        <div className="mt-3"><CommandBlock text={agentRestartCommand(agent)} label={t(restartLabel)} /></div>
       )}
     </>
   );
