@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrade notes
 
 - **Take a backup before upgrading** (`nurproxy backup`). The orchestrator
-  runs migrations 42 to 55 on its first start (49 to 55 when it comes from
+  runs migrations 42 to 57 on its first start (49 to 57 when it comes from
   0.7.0-rc.2). They cannot be undone: going back to an older release needs
   the backup from before the upgrade. An orchestrator 0.7.0-rc.2 refuses to
   start on the migrated database. A 0.6.0 does not have that check and
@@ -36,6 +36,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 54: domains get their maintenance state; new table
     `domain_maintenance_pages`.
   - 55: new table `domain_apex_records` (address records of apex domains).
+  - 56: agents, domains and queued anchor deletions keep the content NurProxy
+    last wrote to their DNS record (`dns_record_content`,
+    `dns_record_content6`, `content`).
+  - 57: new table `agent_anchor_seen` (a static agent's address as last read
+    at the DNS provider).
 - **Linked subdirectories of `/var/lib/nurproxy-agent` stop the deb and rpm
   upgrade.** If `state`, `helper`, `helper-staging`, `certs`, `auth`,
   `errorpages` or `instances` in there is a symlink or not a directory, the
@@ -142,12 +147,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     upgrade restarts the instances that were running; if one fails, the
     others still start and the package script reports the error at the end.
     Removing the package stops and disables all of them.
-  - The permission commands in the dashboard and from `nurproxy-agent apply`
-    use the instance's group, directory and
-    `/etc/sudoers.d/nurproxy-agent-NAME`. The dashboard shows no commands
+  - An instance from `setup --instance` needs no permission commands: the
+    dashboard shows the root helper command instead, or both ways when it
+    cannot tell how the instance was set up. For an agent set up by hand, the
+    commands in the dashboard and from `nurproxy-agent apply` use the
+    instance's group, directory and `/etc/sudoers.d/nurproxy-agent-NAME`. The
+    dashboard shows no commands
     when the agent's user, instance and directory do not match, or when it
     cannot tell the instance, for example an older agent that runs as a user
     other than `nurproxy`.
+  - The wiki pages "Agent instances" and "Moving a hand-built agent" describe
+    the setup and the move of a second agent set up by hand.
 - Protection against two agents on the same nginx or Apache config directory:
   an agent locks the directory it manages in `/run/nurproxy-agent-locks`. The
   default directories belong to the default agent and `nurproxy-NAME`
@@ -176,10 +186,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Apex domains (the bare zone name) on DNS providers without CNAME flattening:
   on RFC 2136, Hetzner, deSEC and PowerDNS they get A and AAAA records with
   the agent's addresses instead of a CNAME. The records follow a failover and
-  the address of an agent in DDNS mode. With an agent in static mode they keep
-  the old address when the agent reports another one, and the activity log
-  says so once (`dns_address_held`); switch the agent to DDNS if its address
-  can change. Records NurProxy did not write are never replaced without a
+  the address of an agent in DDNS mode. With an agent in static mode they copy
+  the agent's own address record at the provider, also across a failover and
+  back. When the agent reports another address, they keep that one and the
+  activity log says so (`dns_address_held`); switch the agent to DDNS if its
+  address can change. If only the IPv4 or only the IPv6 address is unknown, the
+  other one still moves on a failover and the domain's DNS error names the
+  missing one. Records NurProxy did not write are never replaced without a
   DNS takeover. An apex domain on a tunnel edge is still refused, and an apex
   domain cannot have the same name as an agent (409). Domain responses and
   `nurproxy domain get` show the records (`apex_records`).
@@ -398,7 +411,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   write before they are saved. Editing a provider keeps
   secret fields that are left empty. Where a record's ID changes with its
   content (RFC 2136, Hetzner, deSEC, PowerDNS), NurProxy looks the new ID up
-  after an update, so DDNS anchors and failover CNAMEs stay managed.
+  after an update, so DDNS anchors and failover CNAMEs stay managed. There it
+  only deletes a record that still holds what it wrote itself; when it cannot
+  tell, the record stays and the activity log names it.
   Cloudflare works as before. In DNS
   dry-run a "Fake DNS (sandbox)" provider with these limits is available.
 - **RFC 2136 DNS provider** for BIND, PowerDNS, Knot, Technitium and other
