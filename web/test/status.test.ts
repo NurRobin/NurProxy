@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { agentHealth, backendApplies, backendState, cannotApply, domainBackend, domainServing, effectiveDomainStatus, domainUrgency } from '../src/lib/status.ts';
+import { agentHealth, backendApplies, backendState, cannotApply, domainBackend, domainDnsRecord, domainServing, effectiveDomainStatus, domainUrgency } from '../src/lib/status.ts';
 
 const agents = {
   up: { status: 'adopted', caddy_running: true },
@@ -104,4 +104,16 @@ test('effective status: an unreachable backend is not served, a route backend li
   assert.equal(backendApplies({ status: 'active' }, 'agent_offline', own), false, 'agent offline');
   assert.equal(backendApplies({ status: 'active' }, 'proxy_down', own), false, 'proxy stopped');
   assert.equal(backendApplies({ status: 'active' }, 'served', own), true);
+});
+
+test('the DNS record of a domain is its CNAME or its apex address records', () => {
+  const cases: [string, Parameters<typeof domainDnsRecord>[0], string][] = [
+    ['no record', {}, 'none'],
+    ['created CNAME', { dns_record_id: 'r1', dns_managed: true }, 'managed'],
+    ['adopted CNAME', { dns_record_id: 'r1', dns_managed: false }, 'adopted'],
+    ['apex A and AAAA created', { apex_records: [{ managed: true }, { managed: true }] }, 'managed'],
+    ['apex with one adopted record', { apex_records: [{ managed: true }, { managed: false }] }, 'adopted'],
+    ['apex without records yet', { apex_records: [] }, 'none'],
+  ];
+  for (const [name, d, want] of cases) assert.equal(domainDnsRecord(d), want, name);
 });

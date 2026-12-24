@@ -283,18 +283,40 @@ func fatalf(format string, args ...interface{}) {
 // dnsCell names who owns a domain's DNS record: "managed" (NurProxy created
 // or took it over and deletes it with the domain), "adopted" (an existing
 // record NurProxy uses but leaves in place), "operator" for a cert-only domain,
-// or "none" while it has no record.
+// or "none" while it has no record. An apex domain on a DNS provider without
+// CNAME flattening has A/AAAA records instead of the CNAME: managed only when
+// NurProxy created all of them, as the dashboard counts it.
 func dnsCell(d models.Domain) string {
 	switch {
 	case d.CertOnly:
 		return "operator"
-	case d.DNSRecordID == "":
-		return "none"
-	case d.DNSManaged:
-		return "managed"
-	default:
+	case d.DNSRecordID != "":
+		if d.DNSManaged {
+			return "managed"
+		}
 		return "adopted"
+	case len(d.ApexRecords) == 0:
+		return "none"
 	}
+	for _, rec := range d.ApexRecords {
+		if !rec.Managed {
+			return "adopted"
+		}
+	}
+	return "managed"
+}
+
+// dnsRecordIDCell lists the domain's record ids: the CNAME's, or an apex
+// domain's A/AAAA records as "TYPE id".
+func dnsRecordIDCell(d models.Domain) string {
+	if d.DNSRecordID != "" || len(d.ApexRecords) == 0 {
+		return dash(d.DNSRecordID)
+	}
+	parts := make([]string, len(d.ApexRecords))
+	for i, rec := range d.ApexRecords {
+		parts[i] = rec.Type + " " + rec.RecordID
+	}
+	return strings.Join(parts, ", ")
 }
 
 // takeoverText renders a DNS takeover response (or its dry run) for humans:

@@ -122,6 +122,9 @@ type Server struct {
 	// ipGone counts, per agent, the heartbeats in a row that reported an
 	// address family as gone.
 	ipGone ipGoneCounter
+	// badAddresses keeps the log of refused agent addresses quiet
+	// (reportedAddresses).
+	badAddresses badAddressLog
 
 	// tokenBackfilled guards the once-per-agent encrypted-token backfill in
 	// requireAgentAuth (see backfillAgentToken).

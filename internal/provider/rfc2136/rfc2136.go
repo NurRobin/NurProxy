@@ -89,7 +89,7 @@ func (p *Provider) Info() provider.ProviderInfo {
 				Help: "TTL in seconds for records written without one."},
 		},
 		Permissions: []string{
-			"Dynamic updates with this key for every zone NurProxy should manage: A, AAAA, CNAME and TXT below the zone apex",
+			"Dynamic updates with this key for every zone NurProxy should manage: A, AAAA, CNAME and TXT below the zone apex, A and AAAA also on it",
 			"Queries from NurProxy's address answered for those zones (no zone transfer needed)",
 			"BIND: update-policy { grant <key> zonesub ANY; }; in each zone",
 			"PowerDNS: dnsupdate=yes, the key imported with pdnsutil, TSIG-ALLOW-DNSUPDATE set to the key and ALLOW-DNSUPDATE-FROM to NurProxy's address in each zone",

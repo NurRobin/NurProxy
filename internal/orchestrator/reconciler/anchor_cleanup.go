@@ -97,6 +97,21 @@ func (r *Reconciler) reconcileAgentAnchorCleanups(ctx context.Context) error {
 			}
 		}
 
+		// An apex domain may hold the record as one of its address records
+		// (the agent was named like the zone): it is the domain's then.
+		held, hErr := r.db.ApexRecordInZone(c.RecordID, c.ZoneID, c.ZoneExternalID)
+		if hErr != nil {
+			r.failAnchorCleanup(c, hErr.Error())
+			failing = append(failing, *c)
+			continue
+		}
+		if held {
+			r.auditDNS("agent", c.AgentID, anchorAction(c.RecordType, "left_in_use"),
+				fmt.Sprintf("kept %s record %s at %s: an apex domain uses it as its address record", c.RecordType, c.RecordID, c.FQDN))
+			r.removeAnchorCleanup(c)
+			continue
+		}
+
 		dnsProvider, provConfig, rErr := r.resolveAnchorCleanupProvider(c)
 		if rErr != nil {
 			r.failAnchorCleanup(c, rErr.Error())

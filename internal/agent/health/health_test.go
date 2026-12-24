@@ -87,3 +87,21 @@ func TestStateStartupErrorSurvivesClear(t *testing.T) {
 		t.Fatalf("startup error lost after the active one cleared: %q", lastErr)
 	}
 }
+
+func TestStateProxyRefusalOutlastsSetErrorUntilCleared(t *testing.T) {
+	s := New()
+	s.SetStartupError("api port taken")
+	s.SetProxyRefusal("switch refused")
+	s.SetError("transient")
+	if _, msg := s.Snapshot(); msg != "transient" {
+		t.Fatalf("snapshot = %q, want the active error first", msg)
+	}
+	s.SetError("")
+	if _, msg := s.Snapshot(); msg != "switch refused" {
+		t.Fatalf("snapshot after SetError(\"\") = %q, want the refusal", msg)
+	}
+	s.SetProxyRefusal("")
+	if _, msg := s.Snapshot(); msg != "api port taken" {
+		t.Fatalf("snapshot after clearing the refusal = %q, want the startup error", msg)
+	}
+}

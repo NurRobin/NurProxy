@@ -42,8 +42,10 @@ written to logs.
   fast DDNS or failover, ask deSEC support for a lower minimum, or use another
   provider for that zone.
 - **No CNAME at the zone apex.** A domain on the bare zone name
-  (`example.com` itself) is refused; use a subdomain such as `www`, or a
-  cert-only domain.
+  (`example.com` itself) gets A/AAAA records with its agent's addresses
+  instead of a CNAME. They follow address changes and failover, but with the
+  minimum TTL above, so a move can take up to an hour to reach everyone. A
+  domain on a tunnel edge is refused on the apex.
 - **No proxy mode.** There is no orange cloud.
 
 ## Rate limits

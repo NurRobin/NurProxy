@@ -20,7 +20,8 @@ var (
 	ErrDomainRenamed = errors.New("domain name changed while its DNS record was being resolved")
 )
 
-// DomainDNSCleanup is a domain CNAME record released by a rename or zone move,
+// DomainDNSCleanup is a domain record (its CNAME, or one of the A/AAAA
+// records of an apex domain) released by a rename or zone move,
 // waiting for the reconciler. Owned records are deleted through the provider
 // and zone they were created in; adopted ones are never deleted.
 type DomainDNSCleanup struct {
@@ -73,11 +74,15 @@ func releaseRenamedDomainRecordTx(tx *sql.Tx, dom *models.Domain) (bool, error) 
 	if subdomain == dom.Subdomain && zoneID == dom.ZoneID {
 		return false, nil
 	}
+	oldFQDN := models.Domain{Subdomain: subdomain}.FQDN(zoneName)
+	if err := releaseApexRecordsTx(tx, dom.ID, oldFQDN, zoneID, providerID, zoneExternalID); err != nil {
+		return false, err
+	}
 	if recordID == "" {
 		return true, nil
 	}
 	err = queueDomainRecordTx(tx, DomainDNSCleanup{
-		DomainID: dom.ID, FQDN: models.Domain{Subdomain: subdomain}.FQDN(zoneName),
+		DomainID: dom.ID, FQDN: oldFQDN,
 		RecordID: recordID, Owned: managed != 0, Content: target,
 		ZoneID: zoneID, ProviderID: providerID, ZoneExternalID: zoneExternalID,
 	})

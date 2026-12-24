@@ -43,10 +43,10 @@ never written to a log.
 
 ## Limits
 
-- **No domain on the zone apex.** Every domain record NurProxy writes is a
-  CNAME, and Hetzner does not allow a CNAME at the apex (`example.com` itself)
-  and has no ALIAS record. Use a subdomain such as `www.example.com`, or a
-  cert-only domain for the apex.
+- **No CNAME on the zone apex.** Hetzner does not allow a CNAME at the apex
+  (`example.com` itself) and has no ALIAS record. A domain there gets A/AAAA
+  records with its agent's addresses instead, which follow address changes
+  and failover. A domain on a tunnel edge is refused on the apex.
 - **Rate limit.** Hetzner allows 3600 API requests per hour and project,
   shared with everything else that uses tokens of that project. When the
   limit is hit, NurProxy's error says when the next request is possible, and

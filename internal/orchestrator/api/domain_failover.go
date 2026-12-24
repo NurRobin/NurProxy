@@ -114,12 +114,15 @@ func backupsAuditDetail(before []db.DomainBackup, after []string) string {
 	return fmt.Sprintf("backup servers: [%s] -> [%s]", strings.Join(prev, ", "), strings.Join(after, ", "))
 }
 
-// fillFailover adds backup servers and the active server to domains for the
-// response. A read failure leaves the fields empty rather than failing the
-// listing.
+// fillFailover adds backup servers, the active server and the apex address
+// records to domains for the response. A read failure leaves the fields empty
+// rather than failing the listing.
 func (s *Server) fillFailover(doms []models.Domain) {
 	if err := s.db.FillDomainFailover(doms); err != nil {
 		log.Printf("domains: cannot read failover state: %v", err)
+	}
+	if err := s.db.FillDomainApexRecords(doms); err != nil {
+		log.Printf("domains: cannot read apex records: %v", err)
 	}
 }
 
