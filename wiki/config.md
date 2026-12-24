@@ -96,7 +96,7 @@ every version with it; the delete dialog says how many.
 ## Recovery from the host
 
 When the dashboard is unreachable, the same actions work from a shell on the
-orchestrator host (or anywhere that reaches its API, see [CLI](cli.md)):
+orchestrator host (or anywhere that reaches its API, see [CLI](cli)):
 
 ```bash
 export NP_API_URL=http://localhost:8080 NP_API_PASSWORD=...   # or NP_API_KEY
@@ -122,7 +122,7 @@ nurproxy settings set reconciler_interval 120
 printf '%s' "$SECRET" | nurproxy settings set webhook_secret -   # value from stdin
 ```
 
-If the orchestrator itself will not start, see [Backup and restore](backup.md)
+If the orchestrator itself will not start, see [Backup and restore](backup)
 and `nurproxy auth reset-password` for a lost password.
 
 ## API

@@ -14,7 +14,7 @@ always needs a one-time **setup token**:
   until setup is done, then the file is deleted and the token stops working.
 - The setup form in the dashboard always asks for it, also on `localhost`.
 - On the orchestrator's host, `nurproxy auth setup` reads the token file by
-  itself, so first-run setup there stays one command (see [CLI](cli.md)).
+  itself, so first-run setup there stays one command (see [CLI](cli)).
 
 ```bash
 # Package / systemd install
@@ -207,7 +207,7 @@ off when you don't use it.
   every directory above it are owned by root and not group- or world-writable.
   It writes only to its own root-owned `<data-dir>.selfupdate/` directory and treats
   everything the agent leaves in `self-update/` as hostile input. See
-  [Root/agent boundary](agent-upgrades#rootagent-boundary).
+  [Root/agent boundary](agent-upgrades#root-agent-boundary).
 
 ## Profiling endpoint
 
@@ -225,7 +225,9 @@ profile, on a host where you trust every local account. See
   Grant it the **least privilege** that works — group-write on the config dir and
   a sudoers line scoped to exactly the test + reload commands, never blanket
   `sudo`. Full setup and a copy-paste sudoers snippet:
-  [Existing-mode permissions](existing-proxy-permissions).
+  [Existing-mode permissions](existing-proxy-permissions). A named agent
+  instance set up with `setup --instance` gets neither, because its root helper
+  does the privileged steps ([Agent instances](agent-instances)).
 - With **central TLS**, certificate private keys are pushed to the agent and
   stored encrypted at rest. Prefer **per-host certs** (default) over a shared
   **wildcard**, which puts one private key on every agent that serves it. See the
@@ -249,6 +251,12 @@ exiting waits in the socket and starts the next instance, so nothing is lost.
 as `inactive (dead)` most of the time; the socket unit is the one that has to
 be `active (listening)`.
 
+A named agent instance has its own helper, `nurproxy-agent-helper@NAME.service`
+with the socket `nurproxy-agent-helper@NAME.socket`, set up with
+`helper-bootstrap --instance NAME`. It may only write into that instance's own
+directories and reload the shared proxy. See
+[Agent instances](agent-instances#the-root-helper).
+
 The idle period is set in `/etc/nurproxy-agent/root-helper.json`:
 
 ```json
@@ -260,8 +268,9 @@ Allowed values are `0` and 10 to 86400; anything else stops the helper from
 starting (the file is strict, like the rest of it). The field survives
 `helper-refresh-build` and agent upgrades, in the default configuration and in
 each named instance's `instances/NAME/root-helper.json`. The change applies at the next start
-of the helper: `sudo systemctl stop nurproxy-agent-helper.service` and it
-picks up the new value on the next request.
+of the helper: `sudo systemctl stop nurproxy-agent-helper.service` (for an
+instance `nurproxy-agent-helper@NAME.service`) and it picks up the new value
+on the next request.
 
 Remove the field before an agent goes back to 0.6.0 or older, whether you
 install the older package by hand or roll back with self-update: versions

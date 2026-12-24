@@ -63,7 +63,7 @@ off on purpose, so nothing is sent for it.
 `backend_down` is written once a backend has refused connections from its
 agent for 60 seconds without a break, `backend_recovered` once it has
 answered again for 60 seconds. A container restart or a deploy sends nothing.
-Each affected [server](servers.md#backend-outages-in-the-activity-log) gets
+Each affected [server](servers#backend-outages-in-the-activity-log) gets
 its own message.
 
 A list of events you chose yourself is never extended: after an upgrade the
