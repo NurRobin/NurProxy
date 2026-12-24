@@ -208,37 +208,18 @@ the config dir, data dir and API port for you.
 
 - **Own config dir per agent.** Point each agent at its own directory with
   `NP_PROXY_CONFIG_DIR` and include that directory from the main config:
-  for nginx `/etc/nginx/nurproxy-<name>/conf.d` (from `nginx.conf`), for
-  Apache `/etc/apache2/nurproxy-<name>` on Debian/Ubuntu or
-  `/etc/httpd/nurproxy-<name>/conf.d` on RHEL-family systems (with
-  `IncludeOptional` from `apache2.conf` or `httpd.conf`). An agent only adopts, checks
-  and removes files in its own directory. Never give two agents the same
-  directory: each would take the other's `nurproxy-*.conf` for its own and
-  remove the ones its orchestrator does not know. The packages guard against
-  this: an agent locks the directory it manages in `/run/nurproxy-agent-locks`
-  (created by tmpfiles.d as `root:nurproxy-locks`, mode 3770), and a second
-  agent that asks for the same directory, also through a symlink or another
-  name for it, is refused with a health message that names the owner of the
-  lock file. The lock reports a misconfiguration; it is not a security
-  boundary, so it never keeps an agent off its own directory. An instance's
-  directories under `/etc/nginx/nurproxy-<name>`, `/etc/apache2/nurproxy-<name>`
-  and `/etc/httpd/nurproxy-<name>` belong to that instance, and the default
-  layouts (`/etc/nginx/sites-available`, `/etc/nginx/conf.d`,
-  `/etc/apache2/sites-available`, `/etc/httpd/conf.d`) to the default agent.
-  Any other agent is always refused for those directories, lock or not. If the
-  owner finds its lock held by someone else, or created by another user, it
-  still starts and shows a warning in its health: look for the process that
-  holds the lock. The lock is released when the
-  agent switches to built-in or to another directory, or stops. The group
-  `nurproxy-locks` owns only that directory; the packaged units add it with
-  `SupplementaryGroups=nurproxy-locks`, and systemd does not start them
-  without it. The packages create it through sysusers.d
-  (`/usr/lib/sysusers.d/nurproxy-agent.conf`); if it is gone, run
-  `systemd-sysusers`. For the same reason no instance may be called `locks`.
-  Never add an instance user to the
-  group `nurproxy` instead: that group opens the default agent's root helper
-  socket and its `agent.env`. Without the directory (an `install.sh` host), or
-  when the agent may not write it, the agent only logs a warning.
+  - nginx: `/etc/nginx/nurproxy-<name>/conf.d`, from `nginx.conf`;
+  - Apache on Debian/Ubuntu: `/etc/apache2/nurproxy-<name>`, with
+    `IncludeOptional` from `apache2.conf`;
+  - Apache on RHEL-family systems: `/etc/httpd/nurproxy-<name>/conf.d`, with
+    `IncludeOptional` from `httpd.conf`.
+- **Never share a config dir.** An agent only adopts, checks and removes files
+  in its own directory. Two agents in the same one would each take the
+  other's `nurproxy-*.conf` for its own and remove the ones its orchestrator
+  does not know. The packages guard against this, see [The config dir
+  lock](#the-config-dir-lock).
+- **Never add an instance user to the group `nurproxy`.** That group opens the
+  default agent's root helper socket and its `agent.env`.
 - **Own data dir.** The data dir holds the agent's identity, token and
   `agent.yaml`. A named agent uses `/var/lib/nurproxy-agent/instances/<name>/state`
   unless `NP_DATA_DIR` (or `data_dir` in its `agent.yaml`) names another one.
@@ -265,3 +246,36 @@ the config dir, data dir and API port for you.
 - **One configuration check for all.** `nginx -t` checks the whole host
   configuration, so a broken file of one operator also stops the other's
   changes until it is fixed.
+
+### The config dir lock
+
+An agent is refused a config dir that belongs to another agent, with a health
+message that says why. Two checks decide:
+
+- **By path.** The directories under `/etc/nginx/nurproxy-<name>`,
+  `/etc/apache2/nurproxy-<name>` and `/etc/httpd/nurproxy-<name>` belong to the
+  instance `<name>`, and the default layouts (`/etc/nginx/sites-available`,
+  `/etc/nginx/conf.d`, `/etc/apache2/sites-available`, `/etc/httpd/conf.d`) to
+  the default agent. Any other agent is always refused there, lock or not.
+- **By lock.** An agent locks the directory it manages with a file in
+  `/run/nurproxy-agent-locks`. A second agent that asks for the same
+  directory, also through a symlink or another name for it, is refused; the
+  message names the owner of the lock file. The lock is released when the
+  agent stops or switches to built-in or to another directory.
+
+The lock reports a misconfiguration; it is not a security boundary, so it
+never keeps an agent off its own directory. If the owner finds its lock held
+by someone else, or created by another user, it still starts and shows a
+warning in its health: look for the process that holds the lock.
+
+The packages set up what the lock needs:
+
+- The group `nurproxy-locks` owns only the lock directory. The packaged units
+  add it with `SupplementaryGroups=nurproxy-locks`, and systemd does not start
+  them without it. If the group is gone, run `sudo systemd-sysusers`, which
+  creates it from `/usr/lib/sysusers.d/nurproxy-agent.conf`. Because of this
+  group no instance may be called `locks`.
+- systemd creates the lock directory at boot (tmpfiles.d, `root:nurproxy-locks`,
+  mode 3770: only members of the group can write in it, and only a file's
+  owner can remove it). Without the directory (an `install.sh` host), or when
+  the agent may not write it, the agent only logs a warning.

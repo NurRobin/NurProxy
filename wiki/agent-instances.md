@@ -69,7 +69,7 @@ means the existing proxy.
 
   It prints the unit with `User=nurproxy-%i`. "No files found" means the
   package is too old or the agent was not installed from a package. Install or
-  upgrade it as the [README](https://github.com/NurRobin/NurProxy#installation)
+  upgrade it as the [README](https://github.com/NurRobin/NurProxy#install)
   describes; for upgrades through `apt` or `dnf`, add the signed repository
   from [nurrobin.github.io/NurProxy](https://nurrobin.github.io/NurProxy). An
   upgrade with `apt` or `dnf` stops the running default agent and starts it
@@ -293,7 +293,7 @@ For the instance `work`:
 | `nurproxy-agent@work.service` | the agent, from the template unit `nurproxy-agent@.service` |
 | `nurproxy-agent-helper@work.socket`, `nurproxy-agent-helper@work.service` | its root helper; the socket is `/run/nurproxy-agent-helper/work.sock` |
 | user and group `nurproxy-work` | the agent runs as this user |
-| group `nurproxy-locks` | shared by all agents on the host; it may only write the lock directory `/run/nurproxy-agent-locks` (see [the config dir lock](existing-proxies#several-agents-on-one-host)) |
+| group `nurproxy-locks` | shared by all agents on the host; it may only write the lock directory `/run/nurproxy-agent-locks` (see [the config dir lock](existing-proxies#the-config-dir-lock)) |
 | `/etc/nurproxy-agent/instances/work/agent.env` | the agent's settings (root:nurproxy-work, 0640) |
 | `/etc/nurproxy-agent/instances/work/root-helper.json` | the root helper's pinned configuration (after step 3) |
 | `/var/lib/nurproxy-agent/instances/work/state/` | the agent's data dir (nurproxy-work, 0700), see below |
@@ -444,18 +444,20 @@ systemctl list-units 'nurproxy-agent@*' 'nurproxy-agent-helper@*'
 
 The AUR package runs no upgrade script. Until you re-pin them, the root
 helpers, which now start from the new binary, are still pinned to the old
-build and refuse to work, while the agents keep calling them. A helper socket
-that failed too often in that time stays failed, and restarting the agent
-does not bring it back. After the upgrade with your AUR helper:
+build and refuse to work, while the agents keep calling them. A helper that
+was running keeps the old build, and a helper socket that failed too often
+stays failed; restarting the agent fixes neither. After the upgrade with your
+AUR helper:
 
 ```bash
 sudo nurproxy-agent helper-refresh-build
+sudo systemctl stop nurproxy-agent-helper.service nurproxy-agent-helper@work.service
 sudo systemctl reset-failed 'nurproxy-agent-helper*'
 sudo systemctl start nurproxy-agent-helper.socket nurproxy-agent-helper@work.socket
 sudo systemctl restart nurproxy-agent.service nurproxy-agent@work.service
 ```
 
-Name every instance in the last two commands.
+Name every instance in the `stop`, `start` and `restart` commands.
 
 ## Moving a hand-built second agent
 
@@ -474,9 +476,9 @@ Before you start:
 - If the agent's domains use [failover](failover), they move to their backup
   about two minutes after the agent stops. The clock starts at step 4 and stops
   when the agent shows `Agent adopted` in step 9. If that will take longer,
-  raise **Agent offline timeout** under **Settings → Reconciliation** (see
-  [Failover settings](failover#settings)) before step 4.
-- Steps 1 to 3 do not touch the running agent.
+  raise **Agent offline after** under **Settings → Sync** (see [Failover
+  settings](failover#settings)) before step 4.
+- Steps 1 to 3 do not touch the running agent, with one exception in step 2.
 - The commands are for nginx. On Apache use `/etc/apache2/nurproxy-work`
   (Debian, without `conf.d`) or `/etc/httpd/nurproxy-work/conf.d` (RHEL) as
   the include directory, search `/etc/apache2` or `/etc/httpd`, put the
@@ -519,6 +521,11 @@ otherwise step 8 moves its files.
 
 The package has to ship the template unit; check with
 `systemctl cat nurproxy-agent@.service` as in [Requirements](#requirements).
+
+If the old data dir lies directly in `/var/lib/nurproxy-agent`, for example
+`/var/lib/nurproxy-agent/work`, do step 4 first and copy the directory
+somewhere else: a `.deb` or `.rpm` upgrade moves everything it does not know
+there into the default agent's `state/` and gives it to the user `nurproxy`.
 
 ### 3. Create the user
 
@@ -725,7 +732,7 @@ The paths should start with `/var/lib/nurproxy-agent/instances/work/certs/`.
 While a vhost still points into the old data dir, keep that directory: a
 missing certificate makes `nginx -t` fail for every agent on the host.
 
-If you raised **Agent offline timeout** for the move, set it back.
+If you raised **Agent offline after** for the move, set it back.
 
 Afterwards remove what the old setup left: its unit file (for example
 `/etc/systemd/system/nurproxy-agent-work.service`, then
@@ -850,7 +857,7 @@ sudo journalctl -u nurproxy-agent@work.service -n 50 --no-pager
 |---|---|
 | `status=216/GROUP` | The group `nurproxy-locks` is missing, and systemd does not start the unit without it. Run `sudo systemd-sysusers`. |
 | `status=217/USER` | The user `nurproxy-work` is missing. Run setup again; it creates it. |
-| `permission denied` on a file in the data dir, for example `cert.key` | Files in the data dir belong to another user, usually after a copy. Run `sudo chown -R nurproxy-work:nurproxy-work /var/lib/nurproxy-agent/instances/work/state`. |
+| `permission denied` on a file in the data dir, for example `agent-id` | Files in the data dir belong to another user, usually after a copy. Run `sudo chown -R nurproxy-work:nurproxy-work /var/lib/nurproxy-agent/instances/work/state`. |
 | `loading config file .../agent.yaml: ...` | `agent.yaml` in the data dir is not valid YAML or has a wrong value. Fix the line the message names. |
 | `agent instance "work" in existing mode needs its own proxy_config_dir (NP_PROXY_CONFIG_DIR)` | `NP_PROXY_CONFIG_DIR` is missing from `agent.env`. Run setup again. |
 
@@ -879,8 +886,10 @@ Health messages appear on the agent's page in its dashboard.
   `/etc/nginx/nurproxy-work/conf.d`, or run setup again.
 - **`config dir is managed by another agent`** in the agent's health: two
   agents use the same include directory. The message names the owner of the
-  lock file; see [Several agents on one
-  host](existing-proxies#several-agents-on-one-host).
+  lock file; see [The config dir lock](existing-proxies#the-config-dir-lock).
+- **`agent API cannot listen on ...`** in the agent's health: another program
+  took the instance's API port. The agent keeps working, but `nurproxy-agent
+  apply` cannot reach it. Run setup again with another `--api-port`.
 - **One operator's broken file stops the other's changes.** `nginx -t` checks
   the whole host configuration, so every agent on the host waits until it is
   fixed.
