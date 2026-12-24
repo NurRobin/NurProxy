@@ -1,6 +1,7 @@
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { addProviderWithZones, buildConfig, configChanged, initialValues, missingField, parseZoneNames, raisedFastTTL, type PendingProvider, type ProviderType } from '../src/lib/provider-form.ts';
+import { addProviderWithZones, keptZones, buildConfig, configChanged, initialValues, missingField, parseZoneNames, raisedFastTTL, type PendingProvider, type ProviderType, type ZoneResult } from '../src/lib/provider-form.ts';
 
 const rfc: ProviderType = {
   id: 'fakedns',
@@ -68,7 +69,7 @@ test('the Hetzner provider has its German permission hint and wiki page', async 
   assert.ok(TOPICS.some((topic) => topic.slug === 'hetzner-token'), 'wiki page hetzner-token is not listed');
 });
 
-function fakeCalls(opts: { zonesFail?: number; deleteFails?: boolean } = {}) {
+function fakeCalls(opts: { zonesFail?: number; deleteFails?: boolean; answer?: ZoneResult[] } = {}) {
   const providers = new Map<string, string>();
   const log: string[] = [];
   let next = 0;
@@ -86,7 +87,7 @@ function fakeCalls(opts: { zonesFail?: number; deleteFails?: boolean } = {}) {
       createZonesBatch: async (d: { provider_id: string }) => {
         log.push(`zones ${d.provider_id}`);
         if (zonesFail-- > 0) throw new Error('zone new.example: the test write failed: REFUSED');
-        return [];
+        return opts.answer ?? [];
       },
       deleteProvider: async (id: string) => {
         log.push(`delete ${id}`);
@@ -130,4 +131,40 @@ test('a retry with a changed config stores a new provider', async () => {
   await assert.rejects(addProviderWithZones(f.calls, pending, addReq));
   const p = await addProviderWithZones(f.calls, pending, { ...addReq, config: { ...addReq.config, secret: 'other' } });
   assert.equal(p.id, 'p2');
+});
+
+const own: ZoneResult = { id: 'z1', name: 'new.example' };
+const foreign: ZoneResult = { id: 'z2', name: 'old.example', existing: true, provider_id: 'p0', provider_name: 'Old' };
+
+test('zones another provider has are named with that provider, not counted as added', () => {
+  assert.deepEqual(keptZones([own, { ...own, existing: true }]), []);
+  assert.deepEqual(keptZones([own, foreign, { ...foreign, id: 'z3', name: 'b.example' }]), [{ provider: 'Old', zones: ['old.example', 'b.example'] }]);
+});
+
+test('a new provider that got only some of the zones stays and says which it did not get', async () => {
+  const f = fakeCalls({ answer: [own, foreign] });
+  const p = await addProviderWithZones(f.calls, { current: null }, { ...addReq, zones: [{ external_id: 'a', name: 'new.example' }, { external_id: 'b', name: 'old.example' }] });
+  assert.equal(p.id, 'p1');
+  assert.deepEqual(p.kept, [{ provider: 'Old', zones: ['old.example'] }]);
+  assert.equal(f.providers.size, 1);
+});
+
+test('a new provider that got none of the zones is removed again', async () => {
+  const f = fakeCalls({ answer: [foreign] });
+  const pending = { current: null as PendingProvider | null };
+  const p = await addProviderWithZones(f.calls, pending, { ...addReq, zones: [{ external_id: 'b', name: 'old.example' }] });
+  assert.equal(p.id, null);
+  assert.deepEqual(p.kept, [{ provider: 'Old', zones: ['old.example'] }]);
+  assert.equal(f.providers.size, 0);
+  assert.equal(pending.current, null);
+});
+
+// Both places that connect a new provider have to clean up after refused
+// zones; calling createProvider directly would leave the provider behind.
+test('settings and the setup wizard store a new provider only through addProviderWithZones', () => {
+  for (const page of ['Settings', 'SetupWizard']) {
+    const src = readFileSync(new URL(`../src/pages/${page}.tsx`, import.meta.url), 'utf8');
+    assert.ok(src.includes('await addProviderWithZones('), page);
+    assert.ok(!src.includes('api.createProvider('), `${page} stores a provider on its own`);
+  }
 });

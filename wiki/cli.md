@@ -133,7 +133,8 @@ for `revoke` are refused there with a message that says why.
 nurproxy provider list
 nurproxy provider add --type cloudflare --name "CF" --config '{"api_token":"..."}'
 nurproxy provider add --type cloudflare --name "CF" --config-file ./cf.json   # or - for stdin
-nurproxy provider zones <provider-id>       # zones the provider can manage
+nurproxy provider zones <provider-id>       # its zones in NurProxy
+nurproxy provider zones <provider-id> --available   # zones its credentials can manage, with their IDs
 nurproxy provider update <provider-id> --name "Home CF"                       # rename
 nurproxy provider update <provider-id> --config '{"api_token":"..."}'         # rotate the token (tested before it is saved)
 nurproxy provider delete <provider-id>      # refused while the provider still has zones; remove them first
@@ -146,6 +147,19 @@ nurproxy zone list
 nurproxy zone add --provider <provider-id> --name example.com [--external-id <id>]
 nurproxy zone delete <zone-id>
 ```
+
+`zone add` looks the zone's ID up at the provider by its name. `--external-id`
+is only needed when the provider has several zones of that name (`provider zones
+--available` lists the IDs). A zone the provider does not list is refused.
+
+Zones that were added without an ID by an older version cannot get DNS records.
+Run `zone add` with the same provider and name again: it fills the ID in and
+keeps the zone and its domains.
+
+When the same zone is already connected through another provider entry for the
+same account or server, it stays there and the command says which provider that
+is. A zone of the same name at a different account, server or DNS provider is
+added as its own zone.
 
 ### agent
 

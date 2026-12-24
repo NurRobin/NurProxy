@@ -23,6 +23,8 @@ type zoneCheckStub struct {
 
 	mu    sync.Mutex
 	zones []string
+	// listed is what ListZones answers; nil makes it fail.
+	listed []provider.Zone
 	// slow, when set, holds every write test of slow.example until it is
 	// done, so concurrent creates overlap the way a slow server makes them.
 	slow *sync.WaitGroup
@@ -84,10 +86,16 @@ func (p *zoneCheckStub) reset() {
 	defer p.mu.Unlock()
 	p.zones = nil
 	p.slow = nil
+	p.listed = nil
 }
 
 func (p *zoneCheckStub) ListZones(context.Context, json.RawMessage) ([]provider.Zone, error) {
-	return nil, errors.New("stub: no zone listing")
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.listed == nil {
+		return nil, errors.New("stub: no zone listing")
+	}
+	return p.listed, nil
 }
 func (p *zoneCheckStub) CreateRecord(context.Context, json.RawMessage, provider.Record) (string, error) {
 	return "", errors.New("stub: no records")
@@ -160,6 +168,7 @@ func TestCreateZone_manualZoneWriteTest(t *testing.T) {
 			}
 			manualStub.reset()
 			listingStub.reset()
+			listingStub.listed = []provider.Zone{{ID: "id-1", Name: "refused.example"}}
 
 			var code int
 			var body string
