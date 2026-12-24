@@ -1,12 +1,14 @@
 package caddygen
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -216,6 +218,42 @@ func routeID(host string, legacy bool) string {
 	return id
 }
 
+// replaceLegacyRouteID gives a raw route of host that still carries the
+// generated legacy @id the current one: a manual config or a restored version
+// from before routeID told colliding hosts apart would otherwise keep the @id
+// another host now uses. An @id of the operator's own and every other byte
+// stay as they are.
+func replaceLegacyRouteID(raw json.RawMessage, host string) json.RawMessage {
+	legacy, current := routeID(host, true), routeID(host, false)
+	if legacy == current {
+		return raw
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
+		return raw
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return raw
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return raw
+		}
+		if key != "@id" {
+			continue
+		}
+		var id string
+		if err := json.Unmarshal(value, &id); err != nil || id != legacy {
+			return raw
+		}
+		end := int(dec.InputOffset())
+		return slices.Concat(raw[:end-len(value)], json.RawMessage(strconv.Quote(current)), raw[end:])
+	}
+	return raw
+}
+
 // IsWildcardHost reports whether host is a catch-all such as "*.example.com".
 // Caddy serves a request with the first route that matches, unlike nginx, so
 // catch-all routes must come after the routes of single hosts.
@@ -401,6 +439,9 @@ func GenerateRouteWith(route proxymodel.Route, opts RouteOptions) (json.RawMessa
 		var raw json.RawMessage
 		if err := json.Unmarshal([]byte(route.Raw.Content), &raw); err != nil {
 			return nil, fmt.Errorf("invalid raw Caddy JSON: %w", err)
+		}
+		if !opts.LegacyRouteID {
+			raw = replaceLegacyRouteID(raw, route.Host)
 		}
 		return raw, nil
 	}

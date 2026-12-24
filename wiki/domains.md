@@ -275,6 +275,12 @@ TLS setting and certificate, and on a *Proxied* domain or a tunnel edge its
 handler is a number of bytes, such as `10485760`; a text like `"10MB"` is
 refused.
 
+NurProxy changes one thing in a manual Caddy route: the `@id` of a host with a
+wildcard, dash or underscore, if it is still the one older versions generated.
+For `*.example.com` that was `domain-example-com`, which `example.com` uses
+too, and Caddy refuses two routes with the same `@id`. The changed text is saved
+as a new version once. An `@id` you chose yourself stays.
+
 ## Advanced: raw nginx config
 
 On an nginx agent the Advanced tab holds the domain's nginx `server` block.

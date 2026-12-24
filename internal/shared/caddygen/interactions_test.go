@@ -133,6 +133,37 @@ func TestRouteID(t *testing.T) {
 	}
 }
 
+// TestGenerateRoute_rawLegacyRouteID: a raw route with the @id its host had
+// before colliding hosts got their own must not take the @id of another host.
+func TestGenerateRoute_rawLegacyRouteID(t *testing.T) {
+	const legacy = `{ "handle": [{"@id": "domain-example-com", "body": "<a>"}],  "@id" : "domain-example-com", "terminal": true }`
+	current := strings.Replace(legacy, `"@id" : "domain-example-com"`, `"@id" : "`+routeID("*.example.com", false)+`"`, 1)
+	for _, tt := range []struct {
+		name, host, content, want string
+		opts                      RouteOptions
+	}{
+		{name: "legacy ID", host: "*.example.com", content: legacy, want: current},
+		{name: "current ID", host: "*.example.com", content: current, want: current},
+		{name: "older agent", host: "*.example.com", content: legacy, want: legacy, opts: RouteOptions{LegacyRouteID: true}},
+		{name: "host that keeps its ID", host: "example.com", content: legacy, want: legacy},
+		{name: "own ID", host: "*.example.com", content: `{"@id":"mine"}`, want: `{"@id":"mine"}`},
+		{name: "no ID", host: "*.example.com", content: `{"terminal":true}`, want: `{"terminal":true}`},
+		{name: "ID is no string", host: "*.example.com", content: `{"@id":1}`, want: `{"@id":1}`},
+		{name: "no object", host: "*.example.com", content: `[]`, want: `[]`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			route := proxymodel.Route{Host: tt.host, Raw: proxymodel.RawConfig{Backend: "caddy", Content: tt.content}}
+			got, err := GenerateRouteWith(route, tt.opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tt.want {
+				t.Errorf("route = %s\nwant    %s", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestGenerateRoute_rateLimitZones(t *testing.T) {
 	zone := func(host string, perSecond float64) (name, window string, events float64) {
 		t.Helper()

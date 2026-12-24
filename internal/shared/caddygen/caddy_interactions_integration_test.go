@@ -58,10 +58,19 @@ func TestIntegration_caddyOptionsTogether(t *testing.T) {
 	secure := proxymodel.Upstream{Addr: "127.0.0.1", Port: 8443, Scheme: proxymodel.SchemeHTTPS}
 	named := func(name string) map[string]string { return map[string]string{"X-Route": name} }
 
+	// A manual config from before colliding hosts got their own @id.
+	oldManual, err := GenerateRouteWith(proxymodel.Route{Host: "*.old.example.com", Upstream: up, ResponseHeaders: named("old-wildcard"),
+		TLS: proxymodel.TLSConfig{Policy: proxymodel.TLSPolicyOff}}, RouteOptions{LegacyRouteID: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	routes := []proxymodel.Route{
 		// Catch-alls first, as the orchestrator may send them.
 		{Host: "*.example.com", Upstream: up, ResponseHeaders: named("wildcard")},
 		{Host: "example.com", Upstream: up, ResponseHeaders: named("apex")},
+		{Host: "*.old.example.com", Raw: proxymodel.RawConfig{Backend: backendCaddy, Content: string(oldManual)}},
+		{Host: "old.example.com", Upstream: up, ResponseHeaders: named("old-apex")},
 		{Host: "a-b.example.com", Upstream: up, ResponseHeaders: named("dash")},
 		{Host: "a.b.example.com", Upstream: up, ResponseHeaders: named("dot")},
 		{Host: "auth.example.com", Upstream: up, BasicAuth: auth, ErrorPage: page},
@@ -184,6 +193,8 @@ func TestIntegration_caddyOptionsTogether(t *testing.T) {
 
 		{name: "apex", host: "example.com", status: 200, header: "X-Route: apex"},
 		{name: "catch-all", host: "other.example.com", status: 200, header: "X-Route: wildcard"},
+		{name: "apex next to an old manual catch-all", host: "old.example.com", status: 200, header: "X-Route: old-apex"},
+		{name: "old manual catch-all", host: "x.old.example.com", status: 200, header: "X-Route: old-wildcard"},
 		{name: "host with a dash", host: "a-b.example.com", status: 200, header: "X-Route: dash"},
 		{name: "host with a dot", host: "a.b.example.com", status: 200, header: "X-Route: dot"},
 
