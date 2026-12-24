@@ -24,12 +24,13 @@ host-file mutator on its own; see [Why a code, not a toggle](#why-a-code-not-a-t
 
 ### In the dashboard
 
-1. Open the agent and choose **Manage existing proxy**.
+1. Open the agent and click **Set up Existing (nginx)** (or **(apache)**). The
+   dialog **Set up Existing proxy** opens.
 2. Confirm the detected proxy type and paths (config dir, test/reload commands).
    NurProxy fills these in from what it found on the host; adjust if your layout
    differs.
-3. Click **Prepare**. You get a one-time **confirmation code** (`XXXX-XXXX`, valid
-   ~15 minutes) and two ready-to-run commands.
+3. Click **Prepare & generate code**. You get a one-time **confirmation code**
+   (`XXXX-XXXX`, valid ~15 minutes) and two ready-to-run commands.
 
 ### On the host
 
@@ -91,15 +92,11 @@ sudo chgrp nurproxy /etc/nginx/sites-available /etc/nginx/sites-enabled
 sudo chmod g+ws /etc/nginx/sites-available /etc/nginx/sites-enabled
 ```
 
-This is the default agent's group. A named agent instance gets its own group
-`nurproxy-<name>` on its own include directory instead; never add an instance
-user to `nurproxy`, which also opens the default agent's root helper socket
-and `agent.env`. `nurproxy-agent apply` prints the right group for the
-instance it runs as.
-
-An instance set up with `setup --instance` needs neither this step nor the
-next: its include directory stays owned by root, and its own root helper
-writes, tests and reloads for it (see [Agent instances](agent-instances)).
+These steps are for the default agent. An instance set up with
+`setup --instance` needs neither this one nor the next, see [Agent
+instances](agent-instances#the-unit). For a named agent you set up by hand, use
+its own group `nurproxy-<name>` on its own include directory;
+`nurproxy-agent apply` prints the right one.
 
 The agent only ever writes its own `nurproxy-*.conf` files (plus the matching
 `sites-enabled` symlink on Debian). It never rewrites your hand-written vhosts
@@ -131,8 +128,8 @@ sudo visudo -cf "$f" && sudo install -m 0440 -o root -g root "$f" /etc/sudoers.d
 rm -f "$f"
 ```
 
-The dashboard's **Set up Existing** dialog prints exactly these commands with
-your agent user and detected paths filled in.
+The dashboard's **Set up Existing proxy** dialog prints exactly these commands
+with your agent user and detected paths filled in.
 
 > Pin **absolute** binary paths in both the sudoers line and the agent's
 > test/reload commands. A bare `nginx` resolved off `$PATH` won't match a sudoers
@@ -200,8 +197,9 @@ sudo nurproxy-agent setup --instance work \
   --fqdn edge-work.example.com
 ```
 
-Setup step by step, updates, moving a hand-built second agent, removal and
-error messages: [Agent instances](agent-instances).
+Setup step by step, updates, removal and error messages: [Agent
+instances](agent-instances). Second agent already set up by hand: [Moving a
+hand-built agent](agent-instances-move).
 
 Every agent on a shared host follows these rules; `setup --instance` sets up
 the config dir, data dir and API port for you.

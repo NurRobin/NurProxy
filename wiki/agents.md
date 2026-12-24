@@ -1,8 +1,8 @@
 # Agents
 
 An **agent** is the NurProxy daemon running on one of your edge servers. It runs
-Caddy locally and applies the proxy and DNS configuration you set in this
-dashboard.
+its own Caddy or manages the host's nginx or Apache, and applies the proxy and
+DNS configuration you set in this dashboard.
 
 ## Lifecycle
 
@@ -251,13 +251,14 @@ it: the number of servers and the list of domains (their DNS records and
 certificates are removed too). Type the agent's name to confirm. Afterwards
 remove the service from the host:
 
+- **Named instance** (`nurproxy-agent@<name>`): follow [Removing an
+  instance](agent-instances#removing-an-instance). Do not run `uninstall`, it
+  removes the default agent.
+- **Default agent:**
+
 ```bash
 sudo nurproxy-agent uninstall --purge
 ```
-
-`uninstall` only knows the default agent. For a named instance
-(`nurproxy-agent@<name>`) follow [Removing an
-instance](agent-instances#removing-an-instance) instead.
 
 ## Troubleshooting
 
