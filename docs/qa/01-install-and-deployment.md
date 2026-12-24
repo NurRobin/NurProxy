@@ -339,7 +339,7 @@
 - [ ] `sudo nurproxy-agent install --orchestrator … --fqdn …` writes `agent.yaml` (0640) + a unit with the proxy `ReadWritePaths` + `CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_CHOWN`; service starts and registers.
 - [ ] `sudo nurproxy-agent setup` reaches the orchestrator from the host and starts the service (configures an existing packaged unit if present).
 - [ ] `sudo nurproxy-agent apply <CODE>` (after a pending `set_proxy_mode`) persists to `agent.yaml` (owned by the agent's user), hot-applies, and acks; the agent still starts after a restart; bad code → exit 1.
-- [ ] `test/freshinstall/run.sh` passes (README command and `setup` on empty Debian and Alpine).
+- [ ] `test/freshinstall/run.sh` passes (README command and `setup` on empty Debian and Alpine; CI runs it as the job "Fresh install").
 - [ ] `sudo nurproxy-agent uninstall --purge` on a host with a named instance names it before asking and leaves its data in place.
 - [ ] Backup/restore round-trip against the **real** production DB, verified by booting **dry** on the restored copy (never a second live orchestrator on the tailnet).
 - [ ] Built-in Caddy serving needs a real `caddy` in PATH (package install ships it; dev build does not) — see the built-in-Caddy QA section.
