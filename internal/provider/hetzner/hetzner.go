@@ -629,10 +629,20 @@ func (p *Provider) DeleteRecord(ctx context.Context, raw json.RawMessage, record
 		return fmt.Errorf("hetzner: delete %s %s: %w", t.typ, t.fqdn(), err)
 	}
 	value := toAPI(t.typ, id.Content)
-	if set == nil || !hasValue(set, value) {
+	var remove []apiRecord
+	if set != nil {
+		for _, r := range set.Records {
+			// Compared by meaning: a TXT value NurProxy did not write may be
+			// split into other strings than toAPI makes.
+			if r.Value == value || fromAPI(t.typ, r.Value) == fromAPI(t.typ, value) {
+				remove = append(remove, apiRecord{Value: r.Value})
+			}
+		}
+	}
+	if len(remove) == 0 {
 		return fmt.Errorf("hetzner: delete %s %s %q: %w", t.typ, t.fqdn(), id.Content, provider.ErrRecordNotFound)
 	}
-	err = p.action(ctx, t.cfg, t.path()+"/actions/remove_records", map[string]any{"records": []apiRecord{{Value: value}}})
+	err = p.action(ctx, t.cfg, t.path()+"/actions/remove_records", map[string]any{"records": remove})
 	var ae *APIError
 	if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
 		return fmt.Errorf("hetzner: delete %s %s: %w", t.typ, t.fqdn(), provider.ErrRecordNotFound)

@@ -72,6 +72,40 @@ func TestContract(t *testing.T) {
 	})
 }
 
+// TestForeignRecordsCanBeListedAndDeleted: a takeover has to see and remove
+// what the operator wrote, also a TXT value split differently.
+func TestForeignRecordsCanBeListedAndDeleted(t *testing.T) {
+	f := newFake()
+	p, _ := newTestProvider(t, f)
+	ctx := context.Background()
+	c, err := parseZoneConfig(cfg("example.test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for typ, value := range map[string]string{"MX": "10 mx.example.test.", "CAA": `0 issue "ca.example.net"`, "TXT": `"v=DKIM1; " "p=abc"`} {
+		tg, err := target("example.test", typ, "mail.example.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.write(ctx, c.APIToken, tg, request{method: http.MethodPost, path: tg.listPath(),
+			body: apiRRset{Subname: tg.sub, Type: typ, Records: []string{value}, TTL: 3600}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recs, err := p.ListRecords(ctx, cfg("example.test"), "mail.example.test", "")
+	if err != nil || len(recs) != 3 {
+		t.Fatalf("ListRecords = %+v, %v, want 3 records", recs, err)
+	}
+	for _, rec := range recs {
+		if err := p.DeleteRecord(ctx, cfg("example.test"), rec.ID); err != nil {
+			t.Errorf("DeleteRecord %s: %v", rec.Type, err)
+		}
+	}
+	if left := f.RRsets("example.test"); len(left) != 0 {
+		t.Errorf("left at the server: %+v", left)
+	}
+}
+
 func TestInfo(t *testing.T) {
 	info := (&Provider{}).Info()
 	if info.ID != "desec" || !info.ListsZones || info.ApexCNAME || info.SupportsProxied {

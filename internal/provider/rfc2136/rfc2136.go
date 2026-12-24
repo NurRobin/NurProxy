@@ -3,7 +3,10 @@
 // signed updates: BIND, PowerDNS, Knot, Technitium and others.
 //
 // Records are read with direct, non-recursive queries to the configured
-// server, one query per record type. No zone transfer is needed. A record has
+// server, one query per record type. No zone transfer is needed. A server
+// answers for a name covered by a wildcard as if the name had records, so an
+// answer only counts after an UPDATE message with nothing but a prerequisite
+// (RFC 2136 section 2.4) confirmed that the name exists. A record has
 // no ID of its own on such a server, so record IDs are rrset IDs (type, name,
 // value) and every write adds or removes exactly one value.
 package rfc2136
@@ -234,8 +237,7 @@ func (c *config) inZone(name string) (string, error) {
 
 // ValidateConfig checks the settings and asks the server. Without a zone it
 // sends a signed query, which catches an unreachable server and, on servers
-// that check signatures on queries (BIND, Knot, the test server), a wrong
-// key. With a zone it writes and removes a TXT record, because only a real
+// that check signatures on queries (BIND, the test server), a wrong key. With a zone it writes and removes a TXT record, because only a real
 // update proves the key may write; an empty UPDATE message checks nothing.
 func (p *Provider) ValidateConfig(ctx context.Context, raw json.RawMessage) error {
 	c, err := parseConfig(raw)
@@ -316,7 +318,7 @@ func (p *Provider) UpdateRecord(ctx context.Context, raw json.RawMessage, record
 	if err != nil {
 		return err
 	}
-	oldRRs, _, err := c.toRRs(old)
+	oldRRs, err := p.storedRRs(ctx, c, old)
 	if err != nil {
 		return err
 	}
@@ -347,7 +349,7 @@ func (p *Provider) DeleteRecord(ctx context.Context, raw json.RawMessage, record
 	if err != nil {
 		return err
 	}
-	rrs, _, err := c.toRRs(rec)
+	rrs, err := p.storedRRs(ctx, c, rec)
 	if err != nil {
 		return err
 	}
@@ -378,10 +380,29 @@ func (p *Provider) GetRecord(ctx context.Context, raw json.RawMessage, recordID 
 	return nil, fmt.Errorf("rfc2136: %s %s %q: %w", want.Type, want.Name, want.Content, provider.ErrRecordNotFound)
 }
 
-// queryTypes are the types ListRecords asks for when no type is given. ANY
-// is not used: servers may answer it with a minimal reply (RFC 8482).
-var queryTypes = []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeTXT}
+// queryTypes are the types NurProxy writes itself. ANY is not used: servers
+// may answer it with a minimal reply (RFC 8482). CNAME comes first: with one
+// at the name there is nothing else to ask for, and asking would make the
+// server follow it.
+var queryTypes = []uint16{dns.TypeCNAME, dns.TypeA, dns.TypeAAAA, dns.TypeTXT}
 
+// otherTypes are the remaining types that keep a CNAME off a name. DNSSEC
+// types are left out: they may stand next to one.
+var otherTypes = []uint16{
+	dns.TypeMX, dns.TypeSRV, dns.TypeCAA, dns.TypeNS, dns.TypeHTTPS, dns.TypeSVCB,
+	dns.TypeTLSA, dns.TypeSSHFP, dns.TypePTR, dns.TypeDNAME, dns.TypeDS, dns.TypeNAPTR,
+	dns.TypeURI, dns.TypeLOC, dns.TypeSMIMEA, dns.TypeOPENPGPKEY, dns.TypeCERT,
+	dns.TypeHINFO, dns.TypeRP, dns.TypeSPF, dns.TypeAFSDB, dns.TypeKX, dns.TypeAPL,
+	dns.TypeHIP, dns.TypeDHCID, dns.TypeEUI48, dns.TypeEUI64,
+	65280, 65282, // Technitium's ANAME and APP
+	65401, 65402, // PowerDNS's ALIAS and LUA
+}
+
+// ListRecords returns the records at name. Without a type it covers every
+// type that keeps a CNAME off the name, because a takeover deletes what is
+// listed here before it creates one; a record it can detect but not read is
+// an error. At the zone apex, where no CNAME can go, only the types NurProxy
+// writes are listed.
 func (p *Provider) ListRecords(ctx context.Context, raw json.RawMessage, name, recordType string) ([]provider.Record, error) {
 	c, err := withZone(raw)
 	if err != nil {
@@ -391,39 +412,125 @@ func (p *Provider) ListRecords(ctx context.Context, raw json.RawMessage, name, r
 	if err != nil {
 		return nil, err
 	}
-	types := queryTypes
 	if recordType != "" {
 		t, ok := dns.StringToType[strings.ToUpper(recordType)]
 		if !ok {
 			return nil, fmt.Errorf("rfc2136: unknown record type %q", recordType)
 		}
-		types = []uint16{t}
+		rrs, err := p.query(ctx, c, fqdn, t)
+		if err != nil || len(rrs) == 0 {
+			return nil, err
+		}
+		if exists, err := p.nameExists(ctx, c, fqdn); err != nil || !exists {
+			return nil, err
+		}
+		return toRecords(rrs), nil
 	}
-	var out []provider.Record
-	for _, t := range types {
-		m := new(dns.Msg)
-		m.SetQuestion(fqdn, t)
-		m.RecursionDesired = false
-		r, err := p.exchange(ctx, c, m, kindQuery)
+
+	if exists, err := p.nameExists(ctx, c, fqdn); err != nil || !exists {
+		return nil, err
+	}
+	var rrs []dns.RR
+	for _, t := range queryTypes {
+		found, err := p.query(ctx, c, fqdn, t)
 		if err != nil {
 			return nil, err
 		}
-		for _, rr := range r.Answer {
-			h := rr.Header()
-			// A query for A at a CNAME answers with the CNAME (and maybe its
-			// target); only the asked type at the asked name counts.
-			if h.Rrtype != t || !strings.EqualFold(h.Name, fqdn) {
-				continue
-			}
-			rec, ok := fromRR(rr)
-			if !ok {
-				continue
-			}
-			rec.ID = recordID(rec.Type, rec.Name, rec.Content)
-			out = append(out, rec)
+		if t == dns.TypeCNAME && len(found) > 0 {
+			return toRecords(found), nil
+		}
+		rrs = append(rrs, found...)
+	}
+	if fqdn != c.zone {
+		others, err := p.queryOthers(ctx, c, fqdn)
+		if err != nil {
+			return nil, err
+		}
+		rrs = append(rrs, others...)
+	}
+	return toRecords(rrs), nil
+}
+
+// query returns the records of type t the server answers with for fqdn,
+// synthesized ones included.
+func (p *Provider) query(ctx context.Context, c *config, fqdn string, t uint16) ([]dns.RR, error) {
+	m := new(dns.Msg)
+	m.SetQuestion(fqdn, t)
+	m.RecursionDesired = false
+	r, err := p.exchange(ctx, c, m, kindQuery)
+	if err != nil {
+		return nil, err
+	}
+	answer := r.Answer
+	if t == dns.TypeNS {
+		// The NS records of a delegated name come as a referral.
+		answer = append(answer, r.Ns...)
+	}
+	var out []dns.RR
+	for _, rr := range answer {
+		// A query for A at a CNAME answers with the CNAME (and maybe its
+		// target); only the asked type at the asked name counts.
+		if h := rr.Header(); h.Rrtype == t && strings.EqualFold(h.Name, fqdn) {
+			out = append(out, rr)
 		}
 	}
 	return out, nil
+}
+
+// queryOthers returns the records of otherTypes at fqdn. One message asks
+// whether there are any, so the usual name without them costs one request.
+func (p *Provider) queryOthers(ctx context.Context, c *config, fqdn string) ([]dns.RR, error) {
+	used, err := p.anyTypeExists(ctx, c, fqdn, otherTypes)
+	if err != nil || !used {
+		return nil, err
+	}
+	var out []dns.RR
+	var unread []uint16
+	for _, t := range otherTypes {
+		// Some servers refuse queries for types of their own, so an error
+		// only matters when the check below finds records left unread.
+		found, err := p.query(ctx, c, fqdn, t)
+		if err != nil || len(found) == 0 {
+			unread = append(unread, t)
+		}
+		out = append(out, found...)
+	}
+	used, err = p.anyTypeExists(ctx, c, fqdn, unread)
+	if err != nil {
+		return nil, err
+	}
+	if used {
+		return nil, fmt.Errorf("rfc2136: %s has records of a type that %s does not return to queries: check the name on the server", strings.TrimSuffix(fqdn, "."), c.server)
+	}
+	return out, nil
+}
+
+// nameExists reports whether fqdn itself has records, as opposed to being
+// answered from a wildcard. The message changes nothing.
+func (p *Provider) nameExists(ctx context.Context, c *config, fqdn string) (bool, error) {
+	if fqdn == c.zone {
+		return true, nil
+	}
+	m := c.update()
+	m.NameUsed([]dns.RR{&dns.ANY{Hdr: dns.RR_Header{Name: fqdn}}})
+	r, err := p.exchange(ctx, c, m, kindCheck)
+	if err != nil {
+		return false, err
+	}
+	return r.Rcode == dns.RcodeSuccess, nil
+}
+
+// anyTypeExists reports whether fqdn itself has records of any of types.
+func (p *Provider) anyTypeExists(ctx context.Context, c *config, fqdn string, types []uint16) (bool, error) {
+	m := c.update()
+	for _, t := range types {
+		m.RRsetNotUsed([]dns.RR{&dns.ANY{Hdr: dns.RR_Header{Name: fqdn, Rrtype: t}}})
+	}
+	r, err := p.exchange(ctx, c, m, kindCheck)
+	if err != nil {
+		return false, err
+	}
+	return r.Rcode != dns.RcodeSuccess, nil
 }
 
 // update starts an UPDATE message for the config's zone.
@@ -439,6 +546,46 @@ func (c *config) parseID(id string) (provider.Record, error) {
 		return provider.Record{}, fmt.Errorf("rfc2136: %w", err)
 	}
 	return provider.Record{Type: parsed.Type, Name: parsed.Name, Content: parsed.Content}, nil
+}
+
+// storedRRs returns the resource records an ID stands for, as the server
+// holds them, so removing them matches. A TXT value is looked up because the
+// server may hold it split into other strings than toRRs would make.
+func (p *Provider) storedRRs(ctx context.Context, c *config, rec provider.Record) ([]dns.RR, error) {
+	switch rec.Type {
+	case "A", "AAAA", "CNAME":
+		rrs, _, err := c.toRRs(rec)
+		return rrs, err
+	case "TXT":
+		rrs, fqdn, err := c.toRRs(rec)
+		if err != nil {
+			return nil, err
+		}
+		found, err := p.query(ctx, c, fqdn, dns.TypeTXT)
+		if err != nil {
+			return nil, err
+		}
+		want := recordID(rec.Type, rec.Name, rec.Content)
+		var stored []dns.RR
+		for _, rr := range found {
+			if fromRR(rr).ID == want {
+				stored = append(stored, rr)
+			}
+		}
+		if len(stored) > 0 {
+			return stored, nil
+		}
+		return rrs, nil
+	}
+	fqdn, err := c.inZone(rec.Name)
+	if err != nil {
+		return nil, err
+	}
+	rr, err := dns.NewRR(fmt.Sprintf("%s 0 IN %s %s", fqdn, rec.Type, rec.Content))
+	if err != nil || rr == nil {
+		return nil, fmt.Errorf("rfc2136: cannot read the %s record %q at %s", rec.Type, rec.Content, rec.Name)
+	}
+	return []dns.RR{rr}, nil
 }
 
 // toRRs turns a record into the resource records that carry it (TXT values
@@ -482,9 +629,18 @@ func (c *config) toRRs(rec provider.Record) ([]dns.RR, string, error) {
 	return nil, "", fmt.Errorf("rfc2136: record type %q is not supported", rec.Type)
 }
 
+func toRecords(rrs []dns.RR) []provider.Record {
+	out := make([]provider.Record, 0, len(rrs))
+	for _, rr := range rrs {
+		out = append(out, fromRR(rr))
+	}
+	return out
+}
+
 // fromRR turns an answer record into a provider record with the content in
-// the form toRRs reads, so IDs from ListRecords and CreateRecord agree.
-func fromRR(rr dns.RR) (provider.Record, bool) {
+// the form toRRs reads, so IDs from ListRecords and CreateRecord agree. Types
+// NurProxy does not write keep their presentation form.
+func fromRR(rr dns.RR) provider.Record {
 	h := rr.Header()
 	rec := provider.Record{Name: strings.TrimSuffix(strings.ToLower(h.Name), "."), TTL: int(h.Ttl)}
 	switch v := rr.(type) {
@@ -497,9 +653,12 @@ func fromRR(rr dns.RR) (provider.Record, bool) {
 	case *dns.TXT:
 		rec.Type, rec.Content = "TXT", strings.Join(v.Txt, "")
 	default:
-		return provider.Record{}, false
+		// name, TTL, class, type, data
+		fields := strings.SplitN(rr.String(), "\t", 5)
+		rec.Type, rec.Content = dns.Type(h.Rrtype).String(), fields[len(fields)-1]
 	}
-	return rec, true
+	rec.ID = recordID(rec.Type, rec.Name, rec.Content)
+	return rec
 }
 
 // recordID builds the rrset ID with the content normalised the way fromRR
