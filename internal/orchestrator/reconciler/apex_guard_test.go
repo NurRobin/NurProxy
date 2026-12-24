@@ -179,7 +179,7 @@ func apexWithAnchorOnA(t *testing.T, d *db.DB) (*Reconciler, *fakedns.Provider, 
 	r.reconcileDomainDNSByID(context.Background(), dom.ID)
 	id := storedApex(t, d, dom.ID)["A"].RecordID
 	other := addApexAgent(t, d, "agent-2", "agent2."+apexZone, apexIP4)
-	if _, err := d.SetAgentAnchorRecord(other.ID, other.FQDN, "A", id, "zone-apex", true); err != nil {
+	if _, err := d.SetAgentAnchorRecord(other.ID, other.FQDN, "A", id, "zone-apex", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	return r, fake, dom, other, id

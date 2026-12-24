@@ -40,6 +40,7 @@ func (d *DB) CreateAgent(a *models.Agent) error {
 		INSERT INTO agents (id, name, fqdn, api_url, token_hash, dns_mode,
 			ddns_interval, anchor_families, public_ip, public_ip6, dns_record_id, dns_record_id6,
 			dns_record_owned, dns_record_owned6, dns_record_zone_id, dns_record_zone_id6,
+			dns_record_content, dns_record_content6,
 			status, last_seen, version,
 			caddy_running, last_error, dns_error,
 			detected_proxy_kind, detected_proxy_version, detected_binary_path,
@@ -48,10 +49,11 @@ func (d *DB) CreateAgent(a *models.Agent) error {
 			detected_installed, detected_at, detected_capabilities,
 			auto_reconcile_config, safe_auto_repair_override, recovery_capability,
 			created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		a.ID, a.Name, a.FQDN, a.APIURL, a.TokenHash,
 		string(a.DNSMode), a.DDNSInterval, string(anchorFamiliesOrDefault(a.AnchorFamilies)), a.PublicIP, a.PublicIP6, a.DNSRecordID, a.DNSRecordID6,
 		boolToInt(a.DNSRecordOwned), boolToInt(a.DNSRecordOwned6), a.DNSRecordZoneID, a.DNSRecordZoneID6,
+		CanonicalRecordContent(a.DNSRecordContent), CanonicalRecordContent(a.DNSRecordContent6),
 		string(a.Status), lastSeen, a.Version,
 		boolToInt(a.CaddyRunning), a.LastError, a.DNSError,
 		det.kind, det.version, det.binaryPath, det.configDir,
@@ -281,6 +283,7 @@ func scanAgent(sc interface {
 		&a.ID, &a.Name, &a.FQDN, &a.APIURL, &a.TokenHash,
 		&a.DNSMode, &a.DDNSInterval, &a.AnchorFamilies, &a.PublicIP, &a.PublicIP6, &a.DNSRecordID, &a.DNSRecordID6,
 		&owned, &owned6, &a.DNSRecordZoneID, &a.DNSRecordZoneID6,
+		&a.DNSRecordContent, &a.DNSRecordContent6,
 		&a.Status, &lastSeen, &a.Version, &caddyRunning, &a.LastError,
 		&a.DNSError,
 		&det.kind, &det.version, &det.binaryPath, &det.configDir,
@@ -328,6 +331,7 @@ func scanAgent(sc interface {
 const agentColumns = `id, name, fqdn, api_url, token_hash, dns_mode,
 	ddns_interval, anchor_families, public_ip, public_ip6, dns_record_id, dns_record_id6,
 	dns_record_owned, dns_record_owned6, dns_record_zone_id, dns_record_zone_id6,
+	dns_record_content, dns_record_content6,
 	status, last_seen, version,
 	caddy_running, last_error, dns_error,
 	detected_proxy_kind, detected_proxy_version, detected_binary_path,
@@ -430,6 +434,7 @@ func (d *DB) listAgents(columns string) ([]models.Agent, error) {
 const agentColumnsBrief = `id, name, fqdn, api_url, token_hash, dns_mode,
 	ddns_interval, anchor_families, public_ip, public_ip6, dns_record_id, dns_record_id6,
 	dns_record_owned, dns_record_owned6, dns_record_zone_id, dns_record_zone_id6,
+	dns_record_content, dns_record_content6,
 	status, last_seen, version,
 	caddy_running, last_error, dns_error,
 	detected_proxy_kind, detected_proxy_version, detected_binary_path,
@@ -541,6 +546,7 @@ func (d *DB) UpdateAgent(a *models.Agent) error {
 		a.DNSRecordID, a.DNSRecordID6 = "", ""
 		a.DNSRecordOwned, a.DNSRecordOwned6 = false, false
 		a.DNSRecordZoneID, a.DNSRecordZoneID6 = "", ""
+		a.DNSRecordContent, a.DNSRecordContent6 = "", ""
 	}
 	return nil
 }

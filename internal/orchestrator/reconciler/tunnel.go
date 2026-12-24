@@ -626,10 +626,7 @@ func withProxied(dom *models.Domain) *models.Domain {
 // Callers hold the agent's DNS lock.
 func (r *Reconciler) releaseAnchorsForTunnel(a *models.Agent) {
 	for _, recordType := range []string{"A", "AAAA"} {
-		recordID := a.DNSRecordID
-		if recordType == "AAAA" {
-			recordID = a.DNSRecordID6
-		}
+		recordID := anchorOf(a, recordType).id
 		if recordID == "" {
 			continue
 		}
@@ -641,11 +638,7 @@ func (r *Reconciler) releaseAnchorsForTunnel(a *models.Agent) {
 		if !ok {
 			continue
 		}
-		if recordType == "AAAA" {
-			a.DNSRecordID6, a.DNSRecordOwned6, a.DNSRecordZoneID6 = "", false, ""
-		} else {
-			a.DNSRecordID, a.DNSRecordOwned, a.DNSRecordZoneID = "", false, ""
-		}
+		putAnchor(a, recordType, storedAnchor{})
 		r.auditDNS("agent", a.ID, anchorAction(recordType, "released"),
 			fmt.Sprintf("%s record %s at %s released: the agent is a tunnel edge", recordType, recordID, a.FQDN))
 	}

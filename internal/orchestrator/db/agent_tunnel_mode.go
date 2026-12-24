@@ -147,20 +147,20 @@ func (d *DB) RestoreTunnelAnchors(agentID string) (int, error) {
 		return 0, fmt.Errorf("reading agent %s: %w", agentID, qErr)
 	}
 	rows, err := tx.Query(`
-		SELECT id, record_type, record_id, owned, zone_id FROM agent_anchor_cleanups
+		SELECT id, record_type, record_id, owned, zone_id, content FROM agent_anchor_cleanups
 		WHERE agent_id = ? AND fqdn = ? AND reason = ? ORDER BY id DESC`, agentID, fqdn, AnchorReleaseTunnel)
 	if err != nil {
 		return 0, fmt.Errorf("listing tunnel anchor cleanups: %w", err)
 	}
 	type queued struct {
-		id                         int64
-		recordType, recordID, zone string
-		owned                      int
+		id                                  int64
+		recordType, recordID, zone, content string
+		owned                               int
 	}
 	var found []queued
 	for rows.Next() {
 		var q queued
-		if err := rows.Scan(&q.id, &q.recordType, &q.recordID, &q.owned, &q.zone); err != nil {
+		if err := rows.Scan(&q.id, &q.recordType, &q.recordID, &q.owned, &q.zone, &q.content); err != nil {
 			_ = rows.Close()
 			return 0, fmt.Errorf("scanning tunnel anchor cleanup: %w", err)
 		}
@@ -177,12 +177,12 @@ func (d *DB) RestoreTunnelAnchors(agentID string) (int, error) {
 		if taken[q.recordType] {
 			continue
 		}
-		idCol, ownedCol, zoneCol, err := anchorColumns(q.recordType)
+		idCol, ownedCol, zoneCol, contentCol, err := anchorColumns(q.recordType)
 		if err != nil {
 			continue
 		}
-		if _, err := tx.Exec(`UPDATE agents SET `+idCol+` = ?, `+ownedCol+` = ?, `+zoneCol+` = ?, updated_at = ? WHERE id = ?`,
-			q.recordID, q.owned, q.zone, now, agentID); err != nil {
+		if _, err := tx.Exec(`UPDATE agents SET `+idCol+` = ?, `+ownedCol+` = ?, `+zoneCol+` = ?, `+contentCol+` = ?, updated_at = ? WHERE id = ?`,
+			q.recordID, q.owned, q.zone, q.content, now, agentID); err != nil {
 			return 0, fmt.Errorf("restoring %s anchor of agent %s: %w", q.recordType, agentID, err)
 		}
 		if _, err := tx.Exec(`DELETE FROM agent_anchor_cleanups WHERE id = ?`, q.id); err != nil {

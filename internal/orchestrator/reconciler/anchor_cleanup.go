@@ -14,26 +14,70 @@ import (
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
+// storedAnchor is an agent's stored anchor record of one family.
+type storedAnchor struct {
+	id      string // "" when there is none
+	owned   bool
+	zoneID  string // "" when not known
+	content string // "" when not known
+}
+
+func anchorOf(a *models.Agent, recordType string) storedAnchor {
+	if recordType == "AAAA" {
+		return storedAnchor{a.DNSRecordID6, a.DNSRecordOwned6, a.DNSRecordZoneID6, a.DNSRecordContent6}
+	}
+	return storedAnchor{a.DNSRecordID, a.DNSRecordOwned, a.DNSRecordZoneID, a.DNSRecordContent}
+}
+
+func putAnchor(a *models.Agent, recordType string, s storedAnchor) {
+	if recordType == "AAAA" {
+		a.DNSRecordID6, a.DNSRecordOwned6, a.DNSRecordZoneID6, a.DNSRecordContent6 = s.id, s.owned, s.zoneID, s.content
+		return
+	}
+	a.DNSRecordID, a.DNSRecordOwned, a.DNSRecordZoneID, a.DNSRecordContent = s.id, s.owned, s.zoneID, s.content
+}
+
 // persistAgentAnchor stores a created/adopted anchor record on the agent row.
-// It returns the ownership actually stored (adopting a record that was still
-// queued for cleanup keeps its original ownership) and whether the agent row
-// was updated. When the agent was renamed or deleted meanwhile, the DB layer
-// queues an owned record for cleanup instead and ok is false.
-func (r *Reconciler) persistAgentAnchor(a *models.Agent, recordType, recordID, zoneID string, owned bool) (stored, ok bool) {
-	stored, err := r.db.SetAgentAnchorRecord(a.ID, a.FQDN, recordType, recordID, zoneID, owned)
+// content is the address it holds. a gets the ownership actually stored:
+// adopting a record that was still queued for cleanup keeps its original one.
+// It reports whether the agent row was updated: when the agent was renamed or
+// deleted meanwhile, the DB layer queues an owned record for cleanup instead.
+func (r *Reconciler) persistAgentAnchor(a *models.Agent, recordType, recordID, zoneID string, owned bool, content string) bool {
+	stored, err := r.db.SetAgentAnchorRecord(a.ID, a.FQDN, recordType, recordID, zoneID, owned, content)
+	if err == nil {
+		putAnchor(a, recordType, storedAnchor{recordID, stored, zoneID, content})
+		return true
+	}
+	r.anchorNotStored(a, recordType, recordID, stored, err)
+	return false
+}
+
+// updateAgentAnchor stores a new id or content of the agent's stored anchor
+// record, keeping its ownership, and reports whether the agent still has it.
+func (r *Reconciler) updateAgentAnchor(a *models.Agent, recordType, recordID, zoneID, content string) bool {
+	cur := anchorOf(a, recordType)
+	next := storedAnchor{recordID, cur.owned, zoneID, content}
+	err := r.db.UpdateAgentAnchorRecord(a.ID, a.FQDN, cur.id, db.AnchorRecord{
+		RecordType: recordType, RecordID: recordID, Owned: cur.owned, ZoneID: zoneID, Content: content,
+	})
+	if err == nil {
+		putAnchor(a, recordType, next)
+		return true
+	}
+	r.anchorNotStored(a, recordType, recordID, cur.owned, err)
+	return false
+}
+
+func (r *Reconciler) anchorNotStored(a *models.Agent, recordType, recordID string, owned bool, err error) {
 	switch {
-	case err == nil:
-		return stored, true
 	case errors.Is(err, db.ErrAnchorStale):
 		log.Printf("reconciler: agent %s changed FQDN or was deleted while resolving its %s record %s; not storing it", a.ID, recordType, recordID)
-		if stored {
+		if owned {
 			r.auditDNS("agent", a.ID, anchorAction(recordType, "cleanup_queued"),
 				fmt.Sprintf("%s record %s at %s queued for deletion: agent anchor moved", recordType, recordID, a.FQDN))
 		}
-		return stored, false
 	default:
 		log.Printf("reconciler: failed to persist %s record id for agent %s: %v", recordType, a.ID, err)
-		return false, false
 	}
 }
 
@@ -118,8 +162,19 @@ func (r *Reconciler) reconcileAgentAnchorCleanups(ctx context.Context) error {
 			failing = append(failing, *c)
 			continue
 		}
-		dErr := dnsProvider.DeleteRecord(ctx, provConfig, c.RecordID)
+		// The queue may know the record only by a stale id, and the same value
+		// at the same name may belong to someone else by now.
+		usedID, dErr := deleteOwnRecord(ctx, dnsProvider, provConfig, ownRef{c.RecordID, c.FQDN, c.RecordType, c.Content}, func(id string) (string, error) {
+			return r.db.RecordHolder(id, c.FQDN, c.Content, c.ZoneID, c.ZoneExternalID)
+		})
+		c.RecordID = usedID
+		var heldBy *recordHeldError
 		switch {
+		case errors.As(dErr, &heldBy):
+			r.auditDNS("agent", c.AgentID, anchorAction(c.RecordType, "left_in_use"),
+				fmt.Sprintf("kept %s record %s at %s: %s", c.RecordType, c.RecordID, c.FQDN, heldBy.why))
+		case errors.Is(dErr, errContentUnknown):
+			r.auditDNS("agent", c.AgentID, anchorAction(c.RecordType, "left_unknown"), leftUnknownDetail(c.RecordType, c.RecordID, c.FQDN))
 		case dErr == nil:
 			r.auditDNS("agent", c.AgentID, anchorAction(c.RecordType, "deleted"),
 				fmt.Sprintf("deleted %s record %s at %s (agent %s)", c.RecordType, c.RecordID, c.FQDN, c.Reason))
@@ -186,12 +241,22 @@ func (r *Reconciler) domainRecordsTargeting(ctx context.Context, agentID, oldFQD
 		if !ok {
 			return fmt.Sprintf("cannot resolve DNS provider for domain %d", dom.ID)
 		}
-		rec, gErr := dnsProvider.GetRecord(ctx, mergeZoneIDIntoConfig(prov.Config, zone.ExternalID), dom.DNSRecordID)
+		cfg := mergeZoneIDIntoConfig(prov.Config, zone.ExternalID)
+		rec, gErr := dnsProvider.GetRecord(ctx, cfg, dom.DNSRecordID)
 		if gErr != nil {
-			if errors.Is(gErr, provider.ErrRecordNotFound) {
+			if !errors.Is(gErr, provider.ErrRecordNotFound) {
+				return fmt.Sprintf("cannot read DNS record of domain %d: %v", dom.ID, gErr)
+			}
+			// The stored id may be stale after an update: look
+			// for a CNAME at the domain's name that still has the old one.
+			recs, lErr := lookupRecordsByName(ctx, dnsProvider, cfg, dom.FQDN(zone.Name))
+			if lErr != nil {
+				return fmt.Sprintf("cannot read DNS records of domain %d: %v", dom.ID, lErr)
+			}
+			if matchingRecord(recs, "CNAME", oldFQDN) == nil {
 				continue
 			}
-			return fmt.Sprintf("cannot read DNS record of domain %d: %v", dom.ID, gErr)
+			rec = &provider.Record{Content: oldFQDN}
 		}
 		if sameRecordContent(rec.Content, oldFQDN) {
 			return fmt.Sprintf("domain %d (%s) still points at %s", dom.ID, dom.FQDN(zone.Name), oldFQDN)
@@ -267,9 +332,9 @@ func (r *Reconciler) removeAnchorCleanup(c *db.AgentAnchorCleanup) {
 // the record in DDNS mode; a static anchor is never changed by itself.
 // Callers hold the agent's DNS lock.
 func (r *Reconciler) releaseAnchorFamily(a *models.Agent, recordType string) {
-	recordID, ip := a.DNSRecordID, a.PublicIP
+	recordID, ip := anchorOf(a, recordType).id, a.PublicIP
 	if recordType == "AAAA" {
-		recordID, ip = a.DNSRecordID6, a.PublicIP6
+		ip = a.PublicIP6
 	}
 	if recordID == "" {
 		return
@@ -289,11 +354,7 @@ func (r *Reconciler) releaseAnchorFamily(a *models.Agent, recordType string) {
 	if !ok {
 		return
 	}
-	if recordType == "AAAA" {
-		a.DNSRecordID6, a.DNSRecordOwned6, a.DNSRecordZoneID6 = "", false, ""
-	} else {
-		a.DNSRecordID, a.DNSRecordOwned, a.DNSRecordZoneID = "", false, ""
-	}
+	putAnchor(a, recordType, storedAnchor{})
 	r.auditDNS("agent", a.ID, anchorAction(recordType, "released"),
 		fmt.Sprintf("%s record %s at %s released: %s", recordType, recordID, a.FQDN, why))
 }

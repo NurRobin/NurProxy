@@ -63,28 +63,35 @@ func (d *DB) FillDomainApexRecords(doms []models.Domain) error {
 // the domain still has the subdomain and zone it was resolved for. Otherwise
 // nothing is written and ErrDomainRenamed is returned.
 func (d *DB) SetDomainApexRecordIfNamed(domainID int64, subdomain, zoneID, recordType, recordID string, managed bool, agentID, content string) error {
-	return setApexRecordTx(d.sql, domainID, subdomain, zoneID, recordType, recordID, managed, agentID, content)
-}
-
-// SetDomainApexRecordAddress notes that the domain's record of one family
-// now holds content, the address of agentID, after NurProxy wrote it there.
-func (d *DB) SetDomainApexRecordAddress(domainID int64, recordType, agentID, content string) error {
-	if _, err := d.sql.Exec(`UPDATE domain_apex_records SET agent_id = ?, content = ? WHERE domain_id = ? AND type = ?`, agentID, content, domainID, recordType); err != nil {
-		return fmt.Errorf("storing the address of the %s apex record of domain %d: %w", recordType, domainID, err)
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return fmt.Errorf("beginning apex record update: %w", err)
+	}
+	defer tx.Rollback()
+	if err := setApexRecordTx(tx, domainID, subdomain, zoneID, recordType, recordID, managed, agentID, content); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("committing apex record: %w", err)
 	}
 	return nil
 }
 
-type execer interface {
-	Exec(query string, args ...any) (sql.Result, error)
-}
-
-func setApexRecordTx(x execer, domainID int64, subdomain, zoneID, recordType, recordID string, managed bool, agentID, content string) error {
-	res, err := x.Exec(`
+func setApexRecordTx(tx *sql.Tx, domainID int64, subdomain, zoneID, recordType, recordID string, managed bool, agentID, content string) error {
+	if !managed {
+		fqdn, err := domainFQDNTx(tx, zoneID, subdomain)
+		if err != nil {
+			return err
+		}
+		if err := disownQueuedTx(tx, zoneID, fqdn, recordID, content); err != nil {
+			return err
+		}
+	}
+	res, err := tx.Exec(`
 		INSERT INTO domain_apex_records (domain_id, type, record_id, managed, agent_id, content)
 		SELECT id, ?, ?, ?, ?, ? FROM domains WHERE id = ? AND subdomain = ? AND zone_id = ?
 		ON CONFLICT(domain_id, type) DO UPDATE SET record_id = excluded.record_id, managed = excluded.managed, agent_id = excluded.agent_id, content = excluded.content`,
-		recordType, recordID, boolToInt(managed), agentID, content, domainID, subdomain, zoneID)
+		recordType, recordID, boolToInt(managed), agentID, CanonicalRecordContent(content), domainID, subdomain, zoneID)
 	if err != nil {
 		return fmt.Errorf("storing %s apex record of domain %d: %w", recordType, domainID, err)
 	}
@@ -106,7 +113,7 @@ func (d *DB) AdoptDomainApexRecord(domainID int64, subdomain, zoneID, recordType
 		return false, fmt.Errorf("beginning apex record adopt: %w", err)
 	}
 	defer tx.Rollback()
-	queuedID, owned, queued, err := queuedDomainRecord(tx, recordID, zoneID)
+	queuedID, owned, queued, err := queuedDomainRecord(tx, recordID, zoneID, content)
 	if err != nil {
 		return false, err
 	}
@@ -138,20 +145,20 @@ func (d *DB) DeleteDomainApexRecord(domainID int64, recordType string) error {
 // apex or its zone, like releaseRenamedDomainRecordTx does for the CNAME, and
 // drops them from the domain.
 func releaseApexRecordsTx(tx *sql.Tx, domainID int64, oldFQDN, zoneID, providerID, zoneExternalID string) error {
-	rows, err := tx.Query(`SELECT record_id, managed FROM domain_apex_records WHERE domain_id = ?`, domainID)
+	rows, err := tx.Query(`SELECT record_id, managed, content FROM domain_apex_records WHERE domain_id = ?`, domainID)
 	if err != nil {
 		return fmt.Errorf("reading apex records of domain %d: %w", domainID, err)
 	}
 	var queue []DomainDNSCleanup
 	for rows.Next() {
-		var recordID string
+		var recordID, content string
 		var managed int
-		if err := rows.Scan(&recordID, &managed); err != nil {
+		if err := rows.Scan(&recordID, &managed, &content); err != nil {
 			_ = rows.Close()
 			return fmt.Errorf("scanning apex record: %w", err)
 		}
 		queue = append(queue, DomainDNSCleanup{
-			DomainID: domainID, FQDN: oldFQDN, RecordID: recordID, Owned: managed != 0,
+			DomainID: domainID, FQDN: oldFQDN, RecordID: recordID, Owned: managed != 0, Content: content,
 			ZoneID: zoneID, ProviderID: providerID, ZoneExternalID: zoneExternalID,
 		})
 	}

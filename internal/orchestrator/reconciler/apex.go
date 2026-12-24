@@ -171,19 +171,11 @@ func apexReleaseReason(agent *models.Agent, rec *models.DomainApexRecord) (strin
 func (r *Reconciler) releaseApexRecord(ctx context.Context, dom *models.Domain, fqdn string, rec models.DomainApexRecord, why string, p provider.Provider, cfg json.RawMessage) bool {
 	ref := fmt.Sprintf("%d", dom.ID)
 	if rec.Managed {
-		dErr := p.DeleteRecord(ctx, cfg, rec.RecordID)
-		if errors.Is(dErr, provider.ErrRecordNotFound) {
-			id, lErr := r.unreadApexRecordID(ctx, dom, fqdn, rec.Type, p, cfg)
-			if lErr != nil {
-				r.failDomainDNS(dom, fmt.Sprintf("cannot read the DNS records at %s to delete the %s record, retrying next cycle: %v", fqdn, rec.Type, lErr), "")
-				return false
-			}
-			if id != "" {
-				rec.RecordID = id
-				dErr = p.DeleteRecord(ctx, cfg, id)
-			}
-		}
+		id, dErr := deleteOwnRecord(ctx, p, cfg, ownRef{rec.RecordID, fqdn, rec.Type, rec.Content}, nil)
+		rec.RecordID = id
 		switch {
+		case errors.Is(dErr, errContentUnknown):
+			r.auditDNS("domain", ref, "dns_left_unknown", leftUnknownDetail(rec.Type, rec.RecordID, fqdn))
 		case dErr == nil:
 			r.auditDNS("domain", ref, "dns_deleted", fmt.Sprintf("deleted %s record %s at %s: %s", rec.Type, rec.RecordID, fqdn, why))
 		case errors.Is(dErr, provider.ErrRecordNotFound):
@@ -198,7 +190,6 @@ func (r *Reconciler) releaseApexRecord(ctx context.Context, dom *models.Domain, 
 		log.Printf("reconciler: %v", err)
 		return false
 	}
-	r.apexUnread.Delete(apexKey{dom.ID, rec.Type})
 	r.apexHeld.Delete(apexKey{dom.ID, rec.Type})
 	return true
 }
@@ -216,25 +207,26 @@ func (r *Reconciler) ensureApexAddress(ctx context.Context, dom *models.Domain, 
 	}
 
 	if mine != nil {
-		i := slices.IndexFunc(ofType, func(rec provider.Record) bool { return rec.ID == mine.RecordID })
-		if i < 0 {
-			var ok bool
-			if i, mine, ok = r.unreadApexRecord(dom, fqdn, w, mine, ofType); !ok {
+		if rec := ownRecord(ofType, ownRef{mine.RecordID, fqdn, w.recordType, mine.Content}); rec != nil {
+			if rec.ID != mine.RecordID {
+				// The id was not read back after the last update.
+				if !r.storeApexAddress(dom, fqdn, apexAddress{w.recordType, mine.Content}, rec.ID, mine.Managed, false, mine.AgentID) {
+					return false
+				}
+				healed := *mine
+				healed.RecordID = rec.ID
+				mine = &healed
+			}
+			if len(ofType) > 1 {
+				r.apexConflict(dom, fqdn, w, slices.DeleteFunc(ofType, func(o provider.Record) bool { return o.ID == mine.RecordID }))
 				return false
 			}
+			return r.updateApexAddress(ctx, dom, fqdn, agent, w, ttl, mine, rec, p, cfg)
 		}
-		if i >= 0 {
-			if others := without(ofType, i); len(others) > 0 {
-				r.apexConflict(dom, fqdn, w, others)
-				return false
-			}
-			return r.updateApexAddress(ctx, dom, fqdn, agent, w, ttl, mine, &ofType[i], p, cfg)
-		}
-		// The stored record is gone, or its id changed: providers that keep
-		// record sets put the value into the id. Resolve by name below; a
-		// record with the address takes the stored ownership over. A static
-		// agent's record is looked for, or created again, with the address it
-		// holds, not a newly reported one (updateApexAddress).
+		// The stored record is gone. Resolve by name below; a record someone
+		// else put there is adopted at most. A static agent's record is looked
+		// for, or created again, with the address it holds, not a newly
+		// reported one (updateApexAddress).
 		if ip, held := heldApexAddress(agent, w, mine); held {
 			w.ip = ip
 		}
@@ -244,8 +236,12 @@ func (r *Reconciler) ensureApexAddress(ctx context.Context, dom *models.Domain, 
 	// A record NurProxy created for this domain and released when it left the
 	// apex is taken back whatever its address; the next pass corrects it
 	// (stored without an agent, so it follows the current one).
+	if qErr := r.refreshQueuedDomainRecords(dom, fqdn, w.recordType, existing); qErr != nil {
+		r.failDomainDNS(dom, fmt.Sprintf("%s record for %s not created: cannot check the DNS cleanup queue, retrying next cycle: %v", w.recordType, fqdn, qErr), "")
+		return false
+	}
 	for i := range ofType {
-		owned, queued, qErr := r.db.QueuedDomainDNSRecord(ofType[i].ID, dom.ZoneID)
+		owned, queued, qErr := r.db.QueuedDomainDNSRecord(ofType[i].ID, dom.ZoneID, ofType[i].Content)
 		if qErr != nil {
 			r.failDomainDNS(dom, fmt.Sprintf("%s record for %s not created: cannot check the DNS cleanup queue, retrying next cycle: %v", w.recordType, fqdn, qErr), "")
 			return false
@@ -278,14 +274,10 @@ func (r *Reconciler) ensureApexAddress(ctx context.Context, dom *models.Domain, 
 		return false
 	}
 	if match != nil {
-		managed := mine != nil && mine.Managed
-		if !r.storeApexAddress(dom, fqdn, w, match.ID, managed, true, agent.ID) {
+		if !r.storeApexAddress(dom, fqdn, w, match.ID, false, true, agent.ID) {
 			return false
 		}
-		r.apexUnread.Delete(apexKey{dom.ID, w.recordType})
-		if mine == nil {
-			r.auditDNS("domain", ref, "dns_adopted", fmt.Sprintf("adopted existing %s %s -> %s", w.recordType, fqdn, w.ip))
-		}
+		r.auditDNS("domain", ref, "dns_adopted", fmt.Sprintf("adopted existing %s %s -> %s", w.recordType, fqdn, w.ip))
 		return true
 	}
 
@@ -364,28 +356,23 @@ func (r *Reconciler) updateApexAddress(ctx context.Context, dom *models.Domain, 
 			r.auditDNS("domain", ref, "dns_ttl_updated", fmt.Sprintf("%s %s: TTL %s -> %d s", w.recordType, fqdn, ttlWord(rec.TTL), ttl))
 		}
 	}
-	// The record holds target, the agent's address, now.
-	if mine.AgentID != agent.ID || mine.Content != target {
-		if err := r.db.SetDomainApexRecordAddress(dom.ID, w.recordType, agent.ID, target); err != nil {
-			r.failDomainDNS(dom, fmt.Sprintf("could not store the address of the %s record at %s, retrying next cycle: %v", w.recordType, fqdn, err), "")
+	// The record holds target, the agent's address, now. Stored before the id
+	// is read back, so the record is found by it if that fails (ownRecord).
+	if mine.AgentID != agent.ID || !sameRecordContent(mine.Content, target) {
+		if !r.storeApexAddress(dom, fqdn, apexAddress{w.recordType, target}, mine.RecordID, mine.Managed, false, agent.ID) {
 			return false
 		}
 	}
 	if !contentDrift {
 		return true
 	}
-	after, err := lookupRecordsByName(ctx, p, cfg, fqdn)
+	id, err := rereadRecordID(ctx, p, cfg, mine.RecordID, fqdn, w.recordType, target)
 	if err != nil {
-		// The stored id may be stale now. Remember the address written, so
-		// the next pass or the teardown can still tell the record is the
-		// domain's, even if the agent's address moved on meanwhile.
-		r.apexUnread.Store(key, target)
 		log.Printf("reconciler: cannot read back the %s record at %s after the update, resolving it next cycle: %v", w.recordType, fqdn, err)
 		return false
 	}
-	r.apexUnread.Delete(key)
-	if m := matchingRecord(after, w.recordType, target); m != nil && m.ID != mine.RecordID {
-		return r.storeApexAddress(dom, fqdn, apexAddress{w.recordType, target}, m.ID, mine.Managed, false, agent.ID)
+	if id != "" && id != mine.RecordID {
+		return r.storeApexAddress(dom, fqdn, apexAddress{w.recordType, target}, id, mine.Managed, false, agent.ID)
 	}
 	return true
 }
@@ -407,65 +394,11 @@ type apexKey struct {
 	recordType string
 }
 
-// unreadApexRecord resolves the domain's record of a family whose stored id
-// is not at the apex, after an update whose id could not be read back
-// (apexUnread): the record holding the address written then is the
-// domain's, with the stored ownership, and its id is stored. It returns the
-// record's index in ofType (-1 when there is none) and the stored record,
-// and false when storing failed.
-func (r *Reconciler) unreadApexRecord(dom *models.Domain, fqdn string, w apexAddress, mine *models.DomainApexRecord, ofType []provider.Record) (int, *models.DomainApexRecord, bool) {
-	key := apexKey{dom.ID, w.recordType}
-	v, ok := r.apexUnread.Load(key)
-	if !ok {
-		return -1, mine, true
-	}
-	written, _ := v.(string)
-	i := slices.IndexFunc(ofType, func(rec provider.Record) bool { return sameRecordContent(rec.Content, written) })
-	if i < 0 {
-		return -1, mine, true
-	}
-	if !r.storeApexAddress(dom, fqdn, apexAddress{w.recordType, written}, ofType[i].ID, mine.Managed, true, mine.AgentID) {
-		return -1, mine, false
-	}
-	r.apexUnread.Delete(key)
-	log.Printf("reconciler: %s record of domain %d at %s resolved to %s by the address last written", w.recordType, dom.ID, fqdn, ofType[i].ID)
-	resolved := *mine
-	resolved.RecordID = ofType[i].ID
-	resolved.Content = written
-	return i, &resolved, true
-}
-
-// unreadApexRecordID returns the id of the managed record whose stored id
-// went stale after an unread update (apexUnread), looked up at the apex by
-// the address written. It returns "" when there is none.
-func (r *Reconciler) unreadApexRecordID(ctx context.Context, dom *models.Domain, fqdn, recordType string, p provider.Provider, cfg json.RawMessage) (string, error) {
-	v, ok := r.apexUnread.Load(apexKey{dom.ID, recordType})
-	if !ok {
-		return "", nil
-	}
-	recs, err := lookupRecordsByName(ctx, p, cfg, fqdn)
-	if err != nil {
-		return "", err
-	}
-	written, _ := v.(string)
-	if m := matchingRecord(recs, recordType, written); m != nil {
-		return m.ID, nil
-	}
-	return "", nil
-}
-
 // apexConflict reports records at the apex that stand in the way of the
 // domain's address record. NurProxy never replaces them by itself.
 func (r *Reconciler) apexConflict(dom *models.Domain, fqdn string, w apexAddress, recs []provider.Record) {
 	msg := fmt.Sprintf("a DNS record at %s stands in the way of the %s record → %s. Current: %s. Take the DNS over from the domain's page, or change it at your DNS provider; NurProxy won't overwrite a record it didn't create.", fqdn, w.recordType, w.ip, describeRecords(recs))
 	r.failDomainDNS(dom, msg, "dns_conflict")
-}
-
-// without returns recs without the element at i.
-func without(recs []provider.Record, i int) []provider.Record {
-	out := make([]provider.Record, 0, len(recs)-1)
-	out = append(out, recs[:i]...)
-	return append(out, recs[i+1:]...)
 }
 
 // deleteApexRecords deletes the domain's apex address records at teardown:
@@ -515,21 +448,11 @@ func (r *Reconciler) deleteApexRecords(ctx context.Context, dom *models.Domain) 
 				p, cfg = dnsProvider, mergeZoneIDIntoConfig(prov.Config, zone.ExternalID)
 				fqdn = dom.FQDN(zone.Name)
 			}
-			dErr := p.DeleteRecord(ctx, cfg, rec.RecordID)
-			if errors.Is(dErr, provider.ErrRecordNotFound) {
-				// An update whose new id was never read back left a stale
-				// id; the record is found by the address written.
-				id, lErr := r.unreadApexRecordID(ctx, dom, fqdn, rec.Type, p, cfg)
-				if lErr != nil {
-					log.Printf("reconciler: cannot read the records at %s to find the %s record of domain %d, retrying next cycle: %v", fqdn, rec.Type, dom.ID, lErr)
-					return false
-				}
-				if id != "" {
-					rec.RecordID = id
-					dErr = p.DeleteRecord(ctx, cfg, id)
-				}
-			}
+			id, dErr := deleteOwnRecord(ctx, p, cfg, ownRef{rec.RecordID, fqdn, rec.Type, rec.Content}, nil)
+			rec.RecordID = id
 			switch {
+			case errors.Is(dErr, errContentUnknown):
+				r.auditDNS("domain", ref, "dns_left_unknown", leftUnknownDetail(rec.Type, rec.RecordID, fqdn))
 			case dErr == nil:
 				r.auditDNS("domain", ref, "dns_deleted", fmt.Sprintf("deleted %s record %s", rec.Type, rec.RecordID))
 			case errors.Is(dErr, provider.ErrRecordNotFound):
@@ -544,7 +467,6 @@ func (r *Reconciler) deleteApexRecords(ctx context.Context, dom *models.Domain) 
 			log.Printf("reconciler: %v", err)
 			return false
 		}
-		r.apexUnread.Delete(apexKey{dom.ID, rec.Type})
 	}
 	return true
 }

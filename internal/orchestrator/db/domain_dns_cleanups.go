@@ -30,8 +30,8 @@ type DomainDNSCleanup struct {
 	FQDN     string // the name the record was made for
 	RecordID string
 	Owned    bool
-	// Content is the target the record had when it was released ("" when
-	// unknown); a record whose content changed since is left alone.
+	// Content is what NurProxy last wrote to the record or adopted it with (""
+	// when unknown); a record that holds something else is left alone.
 	Content string
 	// Proxied is the record's Cloudflare proxy state, read once from the
 	// provider; nil until read.
@@ -53,10 +53,10 @@ type DomainDNSCleanup struct {
 // the reconciler creates or adopts one for the new name. A missing row returns
 // false; the caller's UPDATE reports it.
 func releaseRenamedDomainRecordTx(tx *sql.Tx, dom *models.Domain) (bool, error) {
-	var subdomain, zoneID, recordID, zoneName, providerID, zoneExternalID, target string
+	var subdomain, zoneID, recordID, zoneName, providerID, zoneExternalID, content, target string
 	var managed int
 	err := tx.QueryRow(`
-		SELECT d.subdomain, d.zone_id, d.dns_record_id, d.dns_managed,
+		SELECT d.subdomain, d.zone_id, d.dns_record_id, d.dns_managed, d.dns_record_content,
 			COALESCE(z.name, ''), COALESCE(z.provider_id, ''), COALESCE(z.external_id, ''),
 			COALESCE(a.fqdn, '')
 		FROM domains d
@@ -64,7 +64,7 @@ func releaseRenamedDomainRecordTx(tx *sql.Tx, dom *models.Domain) (bool, error) 
 		LEFT JOIN servers s ON s.id = d.server_id
 		LEFT JOIN agents a ON a.id = s.agent_id
 		WHERE d.id = ?`, dom.ID).
-		Scan(&subdomain, &zoneID, &recordID, &managed, &zoneName, &providerID, &zoneExternalID, &target)
+		Scan(&subdomain, &zoneID, &recordID, &managed, &content, &zoneName, &providerID, &zoneExternalID, &target)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -81,9 +81,14 @@ func releaseRenamedDomainRecordTx(tx *sql.Tx, dom *models.Domain) (bool, error) 
 	if recordID == "" {
 		return true, nil
 	}
+	// A record with a stable id written before its content was stored points at
+	// the agent. A record set value is only deleted by its stored content.
+	if content == "" && !IsRecordSetID(recordID) {
+		content = target
+	}
 	err = queueDomainRecordTx(tx, DomainDNSCleanup{
 		DomainID: dom.ID, FQDN: oldFQDN,
-		RecordID: recordID, Owned: managed != 0, Content: target,
+		RecordID: recordID, Owned: managed != 0, Content: content,
 		ZoneID: zoneID, ProviderID: providerID, ZoneExternalID: zoneExternalID,
 	})
 	return err == nil, err
@@ -102,7 +107,7 @@ func queueDomainRecordTx(tx *sql.Tx, c DomainDNSCleanup) error {
 			content = excluded.content, proxied = excluded.proxied, deleted = 0,
 			provider_id = excluded.provider_id, zone_external_id = excluded.zone_external_id,
 			attempts = 0, last_error = ''`,
-		c.DomainID, c.FQDN, c.RecordID, boolToInt(c.Owned), c.Content, nullableBool(c.Proxied),
+		c.DomainID, c.FQDN, c.RecordID, boolToInt(c.Owned), CanonicalRecordContent(c.Content), nullableBool(c.Proxied),
 		c.ZoneID, c.ProviderID, c.ZoneExternalID,
 	); err != nil {
 		return fmt.Errorf("queueing DNS cleanup for domain %d: %w", c.DomainID, err)
@@ -133,15 +138,39 @@ func (d *DB) QueueDomainDNSRecord(c DomainDNSCleanup) error {
 }
 
 // SetDomainDNSRecordIfNamed stores the record the reconciler created or found
-// for the domain, but only while the domain still has the subdomain and zone
+// for the domain, with its ownership and content, but only while the domain still has the subdomain and zone
 // the record was resolved for. Otherwise nothing is written and
 // ErrDomainRenamed is returned.
-func (d *DB) SetDomainDNSRecordIfNamed(domainID int64, subdomain, zoneID, recordID string, managed bool) error {
+func (d *DB) SetDomainDNSRecordIfNamed(domainID int64, subdomain, zoneID, recordID string, managed bool, content string) error {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return fmt.Errorf("beginning domain DNS record update: %w", err)
+	}
+	defer tx.Rollback()
+	if err := setDomainRecordTx(tx, domainID, subdomain, zoneID, recordID, managed, content); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("committing domain DNS record: %w", err)
+	}
+	return nil
+}
+
+func setDomainRecordTx(tx *sql.Tx, domainID int64, subdomain, zoneID, recordID string, managed bool, content string) error {
+	if !managed {
+		fqdn, err := domainFQDNTx(tx, zoneID, subdomain)
+		if err != nil {
+			return err
+		}
+		if err := disownQueuedTx(tx, zoneID, fqdn, recordID, content); err != nil {
+			return err
+		}
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := d.sql.Exec(`
-		UPDATE domains SET dns_record_id = ?, dns_managed = ?, updated_at = ?
+	res, err := tx.Exec(`
+		UPDATE domains SET dns_record_id = ?, dns_managed = ?, dns_record_content = ?, updated_at = ?
 		WHERE id = ? AND subdomain = ? AND zone_id = ?`,
-		recordID, boolToInt(managed), now, domainID, subdomain, zoneID)
+		recordID, boolToInt(managed), CanonicalRecordContent(content), now, domainID, subdomain, zoneID)
 	if err != nil {
 		return fmt.Errorf("updating domain DNS record: %w", err)
 	}
@@ -157,16 +186,16 @@ func (d *DB) SetDomainDNSRecordIfNamed(domainID int64, subdomain, zoneID, record
 // record was deleted, or moved between two zone rows for the same provider
 // zone), it is taken back out of the queue and keeps its original ownership,
 // so NurProxy never deletes a record it is using and does not forget that it
-// created it. It returns the ownership stored, or ErrDomainRenamed (with
+// created it. content is what the record holds. It returns the ownership stored, or ErrDomainRenamed (with
 // nothing changed) when the domain's name changed meanwhile.
-func (d *DB) AdoptDomainDNSRecord(domainID int64, subdomain, recordID, zoneID string) (bool, error) {
+func (d *DB) AdoptDomainDNSRecord(domainID int64, subdomain, recordID, zoneID, content string) (bool, error) {
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return false, fmt.Errorf("beginning DNS adopt: %w", err)
 	}
 	defer tx.Rollback()
 
-	queuedID, owned, queued, err := queuedDomainRecord(tx, recordID, zoneID)
+	queuedID, owned, queued, err := queuedDomainRecord(tx, recordID, zoneID, content)
 	if err != nil {
 		return false, err
 	}
@@ -176,16 +205,8 @@ func (d *DB) AdoptDomainDNSRecord(domainID int64, subdomain, recordID, zoneID st
 		}
 	}
 
-	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := tx.Exec(`
-		UPDATE domains SET dns_record_id = ?, dns_managed = ?, updated_at = ?
-		WHERE id = ? AND subdomain = ? AND zone_id = ?`,
-		recordID, boolToInt(owned), now, domainID, subdomain, zoneID)
-	if err != nil {
-		return false, fmt.Errorf("updating domain DNS record: %w", err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return false, ErrDomainRenamed
+	if err := setDomainRecordTx(tx, domainID, subdomain, zoneID, recordID, owned, content); err != nil {
+		return false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("committing DNS adopt: %w", err)
@@ -193,10 +214,10 @@ func (d *DB) AdoptDomainDNSRecord(domainID int64, subdomain, recordID, zoneID st
 	return owned, nil
 }
 
-// QueuedDomainDNSRecord reports whether recordID, found in zoneID, is queued for
-// cleanup and whether NurProxy created it.
-func (d *DB) QueuedDomainDNSRecord(recordID, zoneID string) (owned, queued bool, err error) {
-	_, owned, queued, err = queuedDomainRecord(d.read, recordID, zoneID)
+// QueuedDomainDNSRecord reports whether recordID, found in zoneID holding
+// content, is queued for cleanup and whether NurProxy created it.
+func (d *DB) QueuedDomainDNSRecord(recordID, zoneID, content string) (owned, queued bool, err error) {
+	_, owned, queued, err = queuedDomainRecord(d.read, recordID, zoneID, content)
 	return owned, queued, err
 }
 
@@ -207,22 +228,24 @@ type queryRower interface {
 // queuedDomainRecord finds the cleanup row for a record seen in zoneID. Record
 // ids belong to the provider zone, not to NurProxy's zone row, so a row queued
 // under another zone row (even of another provider row) for the same external
-// zone matches too.
-func queuedDomainRecord(q queryRower, recordID, zoneID string) (id int64, owned, queued bool, err error) {
+// zone matches too. content is what the record holds (queueMatch).
+func queuedDomainRecord(q queryRower, recordID, zoneID, content string) (id int64, owned, queued bool, err error) {
 	var zoneExternalID string
 	zErr := q.QueryRow(`SELECT external_id FROM zones WHERE id = ?`, zoneID).Scan(&zoneExternalID)
 	if zErr != nil && !errors.Is(zErr, sql.ErrNoRows) {
 		return 0, false, false, fmt.Errorf("reading zone %s: %w", zoneID, zErr)
 	}
 	var ownedInt int
+	var rowContent string
+	match, args := queueMatch(recordID, content)
 	qErr := q.QueryRow(`
-		SELECT id, owned FROM domain_dns_cleanups
-		WHERE deleted = 0 AND record_id = ? AND (zone_id = ? OR (zone_external_id != '' AND zone_external_id = ?))
+		SELECT id, owned, content FROM domain_dns_cleanups
+		WHERE deleted = 0 AND `+match+` AND (zone_id = ? OR (zone_external_id != '' AND zone_external_id = ?))
 		ORDER BY id LIMIT 1`,
-		recordID, zoneID, zoneExternalID).Scan(&id, &ownedInt)
+		append(args, zoneID, zoneExternalID)...).Scan(&id, &ownedInt, &rowContent)
 	switch {
 	case qErr == nil:
-		return id, ownedInt != 0, true, nil
+		return id, queuedOwnership(recordID, ownedInt, rowContent), true, nil
 	case errors.Is(qErr, sql.ErrNoRows):
 		return 0, false, false, nil
 	default:
@@ -320,6 +343,16 @@ func (d *DB) RecordDomainDNSCleanupFailure(id int64, msg string) error {
 		UPDATE domain_dns_cleanups SET attempts = attempts + 1, last_error = ? WHERE id = ?`,
 		msg, id); err != nil {
 		return fmt.Errorf("recording domain DNS cleanup failure %d: %w", id, err)
+	}
+	return nil
+}
+
+// SetDomainDNSCleanupRecordID stores the current id of a queued record whose id
+// changed with its content. An id already queued by another row is left to that
+// row.
+func (d *DB) SetDomainDNSCleanupRecordID(id int64, recordID string) error {
+	if _, err := d.sql.Exec(`UPDATE OR IGNORE domain_dns_cleanups SET record_id = ? WHERE id = ?`, recordID, id); err != nil {
+		return fmt.Errorf("updating the record id of DNS cleanup %d: %w", id, err)
 	}
 	return nil
 }

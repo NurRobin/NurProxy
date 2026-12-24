@@ -31,7 +31,7 @@ func TestHealth_agentDNSCleanup(t *testing.T) {
 				if err := database.CreateAgent(a); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := database.SetAgentAnchorRecord(a.ID, a.FQDN, "A", "rec-1", "", true); err != nil {
+				if _, err := database.SetAgentAnchorRecord(a.ID, a.FQDN, "A", "rec-1", "", true, ""); err != nil {
 					t.Fatal(err)
 				}
 				if err := database.DeleteAgent(a.ID); err != nil {

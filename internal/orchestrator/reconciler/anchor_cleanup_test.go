@@ -369,7 +369,7 @@ func TestAgentAnchorCleanup_RenameWaitsUntilUnused(t *testing.T) {
 			newFQDN: "edge9.example.com",
 			block: func(t *testing.T, s *anchorScenario) {
 				id := s.mp.seedRecord(provider.Record{Type: "CNAME", Name: "app.example.com", Content: "agent1.example.com"})
-				if err := s.d.UpdateDomainDNSRecord(s.dom.ID, id, true); err != nil {
+				if err := s.d.UpdateDomainDNSRecord(s.dom.ID, id, true, ""); err != nil {
 					t.Fatal(err)
 				}
 			},
@@ -385,7 +385,7 @@ func TestAgentAnchorCleanup_RenameWaitsUntilUnused(t *testing.T) {
 			newFQDN: "edge9.example.com",
 			block: func(t *testing.T, s *anchorScenario) {
 				id := s.mp.seedRecord(provider.Record{Type: "CNAME", Name: "app.example.com", Content: "edge9.example.com"})
-				if err := s.d.UpdateDomainDNSRecord(s.dom.ID, id, true); err != nil {
+				if err := s.d.UpdateDomainDNSRecord(s.dom.ID, id, true, ""); err != nil {
 					t.Fatal(err)
 				}
 				s.setGetErr(errors.New("dial tcp: i/o timeout"))
