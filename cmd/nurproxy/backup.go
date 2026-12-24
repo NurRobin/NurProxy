@@ -21,11 +21,17 @@ import (
 // private key in the DB is encrypted with encryption.key, and acme-account.key
 // identifies the ACME account so issued certs can keep renewing. A DB without
 // its keys restores to an install that cannot decrypt its own secrets.
+// recovery-authority.key signs what the root helpers on the agents carry out:
+// each helper pins its public key at bootstrap and refuses any other.
 const (
-	dbFileName         = "nurproxy.db"
-	encryptionKeyName  = "encryption.key"
-	acmeAccountKeyName = "acme-account.key"
+	dbFileName            = "nurproxy.db"
+	encryptionKeyName     = "encryption.key"
+	acmeAccountKeyName    = "acme-account.key"
+	recoveryAuthorityName = "recovery-authority.key"
 )
+
+// backupKeyNames are the key files next to the database in an archive.
+var backupKeyNames = []string{encryptionKeyName, acmeAccountKeyName, recoveryAuthorityName}
 
 // resolveDataDir returns the data dir from the flag, falling back to NP_DATA_DIR
 // then the ./data default — matching the server's own resolution order.
@@ -40,7 +46,7 @@ func resolveDataDir(flagVal string) string {
 }
 
 // cmdBackup writes a gzipped tar of the orchestrator's data dir (a consistent DB
-// snapshot plus the encryption + ACME account keys) to an output file. It is
+// snapshot plus the keys in backupKeyNames) to an output file. It is
 // safe to run while the orchestrator is live.
 //
 //	nurproxy backup [--data-dir DIR] [-o OUTFILE]
@@ -62,7 +68,7 @@ func cmdBackup(args []string) {
 		fatalf("backup: %v", err)
 	}
 	fmt.Printf("Backup written to %s\n", outPath)
-	fmt.Fprintf(os.Stderr, "backup: WARNING: %s contains the plaintext %s — store it as a secret (anyone with it can decrypt every provider config and TLS key in the DB)\n", outPath, encryptionKeyName)
+	fmt.Fprintf(os.Stderr, "backup: WARNING: %s contains the plaintext %s and %s — store it as a secret (anyone with it can decrypt every provider config and TLS key in the DB, and sign changes the agents' root helpers accept)\n", outPath, encryptionKeyName, recoveryAuthorityName)
 }
 
 // backupDataDir writes a gzipped tar of a consistent DB snapshot plus the key
@@ -87,7 +93,7 @@ func backupDataDir(dataDir, outPath string) error {
 			_ = f.Close()
 		}
 	}()
-	for _, name := range []string{encryptionKeyName, acmeAccountKeyName} {
+	for _, name := range backupKeyNames {
 		f, openErr := source.OpenRegular(name)
 		if errors.Is(openErr, os.ErrNotExist) {
 			fmt.Fprintf(os.Stderr, "backup: warning: %s not found, omitting from archive\n", name)
@@ -154,7 +160,7 @@ func backupDataDir(dataDir, outPath string) error {
 	if err := addFileToTar(tw, snapPath, dbFileName); err != nil {
 		return fmt.Errorf("archiving database: %w", err)
 	}
-	for _, name := range []string{encryptionKeyName, acmeAccountKeyName} {
+	for _, name := range backupKeyNames {
 		in, ok := keys[name]
 		if !ok {
 			continue
@@ -252,7 +258,10 @@ func restoreArchive(archivePath, dataDir string, force bool) (int, error) {
 		return 0, fmt.Errorf("%s already has a %s — refusing to overwrite (pass --force to replace it)", dataDir, dbFileName)
 	}
 
-	allowed := map[string]bool{dbFileName: true, encryptionKeyName: true, acmeAccountKeyName: true}
+	allowed := map[string]bool{dbFileName: true}
+	for _, name := range backupKeyNames {
+		allowed[name] = true
+	}
 
 	// staged maps the final filename to the temp file it has been extracted to.
 	// Until the whole archive verifies we touch nothing in dataDir but these
@@ -315,6 +324,9 @@ func restoreArchive(archivePath, dataDir string, force bool) (int, error) {
 		}
 	}
 
+	_, bringsDB := staged[dbFileName]
+	_, bringsAuthority := staged[recoveryAuthorityName]
+
 	// Commit: rename each staged temp over its destination. The DB is installed
 	// first; once it lands we clear any stale -wal/-shm so SQLite can't replay a
 	// journal that belonged to the previous database.
@@ -347,7 +359,64 @@ func restoreArchive(archivePath, dataDir string, force bool) (int, error) {
 	if _, err := dir.Harden(); err != nil {
 		return restored, fmt.Errorf("restricting restored files: %w", err)
 	}
+	if bringsDB && !bringsAuthority {
+		if warning := missingAuthorityWarning(dir); warning != "" {
+			fmt.Fprintln(os.Stderr, "restore: WARNING: "+warning)
+		}
+	}
 	return restored, nil
+}
+
+// missingAuthorityWarning says what an archive without recovery-authority.key
+// means for the agents in the database just restored into dir. It is empty
+// when none of them uses a root helper.
+func missingAuthorityWarning(dir *dataperms.Dir) string {
+	helpers, err := restoredRecoveryHelpers(dir)
+	if err == nil && helpers == 0 {
+		return ""
+	}
+	affected := fmt.Sprintf("%d agent(s) in it use a root helper, which accepts", helpers)
+	if err != nil {
+		affected = fmt.Sprintf("whether agents in it use a root helper could not be checked (%v); such a helper accepts", err)
+	}
+	warning := fmt.Sprintf("the archive has no %s (backups made before 0.8.0 lack it). %s only changes signed with the key it was set up with. ", recoveryAuthorityName, affected)
+	if exists, err := dir.Exists(recoveryAuthorityName); err == nil && exists {
+		return warning + "The key already in this data directory was kept; it fits only if it comes from the installation the backup was made from. If it does not, " + authorityRepairHint
+	}
+	return warning + "Before you start the orchestrator, " + authorityRepairHint
+}
+
+// authorityRepairHint finishes a sentence about a root helper authority that
+// does not match the agents.
+const authorityRepairHint = "copy " + recoveryAuthorityName + " from the old data directory into this one. If it is lost, every root helper has to be pointed at the new key by hand: see \"Backup without the recovery key\" on the Backup & restore wiki page."
+
+func restoredRecoveryHelpers(dir *dataperms.Dir) (int, error) {
+	file, err := dir.OpenRegular(dbFileName)
+	if err != nil {
+		return 0, err
+	}
+	defer file.Close()
+	path, err := dataperms.BoundFilePath(file)
+	if err != nil {
+		return 0, err
+	}
+	return db.CountRecoveryHelpersInFile(path)
+}
+
+// newAuthorityWarning is logged when the orchestrator had to create
+// recovery-authority.key although agents already trust another one.
+func newAuthorityWarning(created bool, countHelpers func() (int, error)) string {
+	if !created {
+		return ""
+	}
+	helpers, err := countHelpers()
+	if err != nil {
+		return fmt.Sprintf("created a new %s, but could not check whether agents trust an older one: %v", recoveryAuthorityName, err)
+	}
+	if helpers == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s was missing and a new one was created, but %d agent(s) use a root helper that trusts the old key and will refuse every change. Stop the orchestrator and %s", recoveryAuthorityName, helpers, authorityRepairHint)
 }
 
 // extractToTemp writes the current tar entry to a temp file in dataDir (same

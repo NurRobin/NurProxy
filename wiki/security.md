@@ -279,4 +279,6 @@ on the next request.
 
 Remove the field before an agent goes back to 0.6.0 or older, whether you
 install the older package by hand or roll back with self-update: versions
-without it reject the file and the helper does not start.
+without it reject the file and the helper does not start. An agent package
+before 0.8.0 needs one more step, see
+[Going back to an older agent package](nightly-builds#going-back-to-an-older-agent-package).
