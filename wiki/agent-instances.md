@@ -208,8 +208,8 @@ orchestrator's signing key and **pins** it. From then on the helper accepts only
 requests signed with that key.
 
 It prints one line of JSON, the helper's **Hello**, with its ID, build and
-public key. The orchestrator uses them to check the helper's answers from then
-on. Enter the line in the dashboard:
+public key. The orchestrator uses the public key to check the helper's answers
+from then on. Enter the line in the dashboard:
 
 1. Open the agent and go to **Diagnosis & recovery**.
 2. Click **Enroll helper…** and paste the whole JSON line.
