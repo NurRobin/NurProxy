@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 
 	"github.com/NurRobin/NurProxy/internal/provider"
@@ -17,8 +18,10 @@ import (
 // zone when they have the same external id and the same provider: the same
 // row, or rows whose type and configuration differ in secrets at most, as
 // after a key was replaced. The external id alone proves nothing, since name
-// servers of different providers may both serve a zone of that name. Whatever
-// cannot be told, because a row is gone, is not the same zone.
+// servers of different providers may both serve a zone of that name. Where the
+// secret is the whole configuration (Hetzner, deSEC), another one may belong to
+// another account, so it has to be equal too. Whatever cannot be told, because
+// a row is gone, is not the same zone.
 func (d *DB) SameProviderZone(zoneID, otherZoneID, otherProviderID, otherExternalID string) (bool, error) {
 	return d.sameProviderZone(d.read, zoneID, otherZoneID, otherProviderID, otherExternalID)
 }
@@ -67,7 +70,7 @@ func zoneSnapshot(q queryRower, zoneID string) (providerID, externalID string, e
 }
 
 // endpoint is what a provider row talks to: its type and its configuration
-// without secrets and empty values.
+// without empty values, and without secrets unless there is nothing else.
 type endpoint struct {
 	providerType string
 	config       map[string]any
@@ -91,17 +94,17 @@ func (d *DB) providerEndpoint(q queryRower, id string) (e endpoint, ok bool, err
 	if json.Unmarshal([]byte(config), &e.config) != nil {
 		return e, false, nil
 	}
+	maps.DeleteFunc(e.config, func(_ string, v any) bool { return v == nil || v == "" })
 	// An unregistered type has no known secrets, so everything is compared.
 	if p, pErr := provider.Get(e.providerType); pErr == nil {
+		public := maps.Clone(e.config)
 		for _, f := range p.Info().ConfigFields {
 			if f.Secret {
-				delete(e.config, f.Key)
+				delete(public, f.Key)
 			}
 		}
-	}
-	for k, v := range e.config {
-		if v == nil || v == "" {
-			delete(e.config, k)
+		if len(public) > 0 {
+			e.config = public
 		}
 	}
 	return e, true, nil

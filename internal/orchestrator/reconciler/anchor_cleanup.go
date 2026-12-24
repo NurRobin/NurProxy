@@ -237,10 +237,16 @@ func (r *Reconciler) renamedAnchorStillNeeded(ctx context.Context, c *db.AgentAn
 		return "agent has no " + c.RecordType + " record at " + agent.FQDN + " yet"
 	}
 
-	if c.Reason == db.AnchorReleaseZone && sameRecordContent(agent.FQDN, c.FQDN) {
-		// The name stayed, so domains keep pointing at it; the record in the
-		// new zone answers for it.
-		return ""
+	if sameRecordContent(agent.FQDN, c.FQDN) {
+		// The agent has the name, still or again, so its domains keep
+		// pointing at it and would hold the row for good. A record in another
+		// zone, or another value of the record set, answers for the name; or
+		// the operator deselected the family.
+		answered := agent.DNSMode != models.DNSModeTunnel &&
+			(current.id != "" || !agent.AnchorFamilies.Publishes(c.RecordType))
+		if c.Reason == db.AnchorReleaseZone || db.IsRecordSetID(c.RecordID) && answered {
+			return ""
+		}
 	}
 
 	key := c.AgentID + "|" + c.FQDN
