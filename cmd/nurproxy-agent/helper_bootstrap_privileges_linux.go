@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -22,7 +23,9 @@ type helperBootstrapPrivilegeOps struct {
 
 func dropHelperBootstrapPrivileges(uid, gid uint32) error {
 	return dropHelperBootstrapPrivilegesWith(uid, gid, helperBootstrapPrivilegeOps{
-		setGroups: unix.Setgroups,
+		// Not unix.Setgroups: that changes the calling thread only, and the
+		// process's other threads would keep root's groups.
+		setGroups: syscall.Setgroups,
 		setResGID: unix.Setresgid,
 		setResUID: unix.Setresuid,
 		getUID:    os.Getuid,

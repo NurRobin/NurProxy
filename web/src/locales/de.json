@@ -904,6 +904,7 @@
     "permsUnsafeDir": "Für dieses Konfigurationsverzeichnis gibt es keinen Rechte-Block: NurProxy vergibt Gruppenschreibrechte nur unterhalb von /etc. Richte die Rechte auf dem Host selbst ein.",
     "prepareFailed": "Die Änderung konnte nicht vorbereitet werden.",
     "cmdBinary": "Binärdatei / systemd",
+    "binaryHint": "Läuft der Agent-Dienst mit einem eigenen --data-dir, hänge dieselbe Option an diesen Befehl an.",
     "cmdDocker": "Docker",
     "dockerHint": "Passe den Container-Namen an, falls deiner abweicht.",
     "permsTitle": "Damit der Agent den Proxy schreiben + neu laden darf",
