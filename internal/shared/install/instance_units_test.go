@@ -149,6 +149,7 @@ func TestPackagedInstanceTemplateUnitsShipInEveryPackage(t *testing.T) {
 //   - show -p ActiveState --value UNIT: active when UNIT is in STUB_ACTIVE,
 //     activating when in STUB_RESTARTING, inactive once it was stopped, and
 //     deactivating for good when in STUB_STUCK;
+//   - show -p ExecStart --value UNIT: STUB_EXEC_START;
 //   - start UNIT: 1 when UNIT is in STUB_FAIL_START;
 //   - everything else: 0.
 //
@@ -179,6 +180,7 @@ case "$1" in
     done
     ;;
   show)
+    if [ "$3" = ExecStart ]; then echo "$STUB_EXEC_START"; exit 0; fi
     state=inactive
     if in_list "$5" "$STUB_ACTIVE"; then state=active; fi
     if in_list "$5" "$STUB_RESTARTING"; then state=activating; fi
@@ -272,7 +274,13 @@ func assertNoCall(t *testing.T, calls []string, unwanted string) {
 	}
 }
 
+var agentUnitFunctions = []string{
+	"is_instance_unit", "loaded_instance_units", "unit_up", "in_list", "save_pending_units",
+	"stop_agent_units", "start_unit", "refresh_and_start_units",
+}
+
 const postinstallUnitsDriver = `agent_binary=$STUB_BIN/nurproxy-agent
+pending_units_file=$STUB_BIN/pending
 stop_agent_units
 echo "between"
 refresh_and_start_units
@@ -284,7 +292,7 @@ const stubInstanceUnits = "nurproxy-agent.service nurproxy-agent-helper.service 
 	"nurproxy-agent-helper@work.socket nurproxy-agent-helper@work.service nurproxy-agent-helper@idle.socket"
 
 func TestAgentPostinstallRestartsRememberedInstanceUnits(t *testing.T) {
-	defs := shellFunctions(t, "postinstall-agent.sh", "loaded_instance_units", "unit_up", "stop_agent_units", "refresh_and_start_units")
+	defs := shellFunctions(t, "postinstall-agent.sh", agentUnitFunctions...)
 	code, out, calls := runStubbed(t, defs+postinstallUnitsDriver, stubRun{
 		units:  stubInstanceUnits,
 		active: "nurproxy-agent.service nurproxy-agent-helper.socket nurproxy-agent@work.service nurproxy-agent@edge-2.service nurproxy-agent-helper@work.socket nurproxy-agent-helper@work.service",
@@ -317,7 +325,7 @@ func TestAgentPostinstallRestartsRememberedInstanceUnits(t *testing.T) {
 // An agent that waits for its automatic restart is not "active", but would
 // come back in the middle of the upgrade: it is stopped and started again.
 func TestAgentPostinstallStopsRestartingUnits(t *testing.T) {
-	defs := shellFunctions(t, "postinstall-agent.sh", "loaded_instance_units", "unit_up", "stop_agent_units", "refresh_and_start_units")
+	defs := shellFunctions(t, "postinstall-agent.sh", agentUnitFunctions...)
 	code, out, calls := runStubbed(t, defs+postinstallUnitsDriver, stubRun{
 		units:      stubInstanceUnits,
 		restarting: "nurproxy-agent.service nurproxy-agent@work.service",
@@ -331,7 +339,7 @@ func TestAgentPostinstallStopsRestartingUnits(t *testing.T) {
 }
 
 func TestAgentPostinstallEndsWhenAUnitStaysUp(t *testing.T) {
-	defs := shellFunctions(t, "postinstall-agent.sh", "loaded_instance_units", "unit_up", "stop_agent_units", "refresh_and_start_units")
+	defs := shellFunctions(t, "postinstall-agent.sh", agentUnitFunctions...)
 	code, out, calls := runStubbed(t, defs+postinstallUnitsDriver, stubRun{
 		units: stubInstanceUnits, active: "nurproxy-agent.service", stuck: "nurproxy-agent@work.service",
 	})
@@ -345,7 +353,7 @@ func TestAgentPostinstallEndsWhenAUnitStaysUp(t *testing.T) {
 // broken instance makes helper-refresh-build exit non-zero, which must not
 // leave the default agent or the other instances stopped.
 func TestAgentPostinstallRefreshFailureStillStartsUnits(t *testing.T) {
-	defs := shellFunctions(t, "postinstall-agent.sh", "loaded_instance_units", "unit_up", "stop_agent_units", "refresh_and_start_units")
+	defs := shellFunctions(t, "postinstall-agent.sh", agentUnitFunctions...)
 	code, out, calls := runStubbed(t, defs+postinstallUnitsDriver, stubRun{
 		units:     stubInstanceUnits,
 		active:    "nurproxy-agent.service nurproxy-agent@work.service nurproxy-agent@edge-2.service",
@@ -366,7 +374,7 @@ func TestAgentPostinstallRefreshFailureStillStartsUnits(t *testing.T) {
 }
 
 func TestAgentPostinstallIgnoresForeignUnitNames(t *testing.T) {
-	defs := shellFunctions(t, "postinstall-agent.sh", "loaded_instance_units")
+	defs := shellFunctions(t, "postinstall-agent.sh", "is_instance_unit", "loaded_instance_units")
 	_, out, _ := runStubbed(t, defs+`loaded_instance_units 'nurproxy-agent@*.service'`, stubRun{
 		units:  "nurproxy-agent@good.service nurproxy-agent@Bad.service nurproxy-agent@a.b.service nurproxy-agent@.service",
 		active: "nurproxy-agent@good.service nurproxy-agent@Bad.service nurproxy-agent@a.b.service nurproxy-agent@.service",

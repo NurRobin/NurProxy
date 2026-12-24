@@ -1,21 +1,28 @@
 #!/bin/sh
 set -e
 
+# is_instance_unit UNIT is true for the agent, root helper and helper socket
+# units of a named instance. Only names an instance can have match.
+is_instance_unit() {
+  case "$1" in
+    nurproxy-agent@*.service | nurproxy-agent-helper@*.service | nurproxy-agent-helper@*.socket) ;;
+    *) return 1 ;;
+  esac
+  instance_name=${1#*@}
+  instance_name=${instance_name%.*}
+  case "$instance_name" in
+    '' | *[!a-z0-9-]*) return 1 ;;
+  esac
+}
+
 # loaded_instance_units PATTERN prints the loaded units of named instances that
 # match PATTERN (for example 'nurproxy-agent@*.service'), one per line and in
-# any state. Only names an instance can have are printed.
+# any state.
 loaded_instance_units() {
   systemctl list-units --all --plain --no-legend "$1" 2>/dev/null | awk '{print $1}' | while read -r unit; do
-    case "$unit" in
-      nurproxy-agent@*.service | nurproxy-agent-helper@*.service | nurproxy-agent-helper@*.socket)
-        instance_name=${unit#*@}
-        instance_name=${instance_name%.*}
-        case "$instance_name" in
-          '' | *[!a-z0-9-]*) ;;
-          *) printf '%s\n' "$unit" ;;
-        esac
-        ;;
-    esac
+    if is_instance_unit "$unit"; then
+      printf '%s\n' "$unit"
+    fi
   done
 }
 
@@ -27,15 +34,36 @@ unit_up() {
   esac
 }
 
+# in_list WORD LIST is true when WORD is one of the words in LIST.
+in_list() {
+  case " $2 " in
+    *" $1 "*) return 0 ;;
+  esac
+  return 1
+}
+
+# save_pending_units UNITS records the units an unfinished upgrade still has to
+# start, so the next run starts them although they are not running by then.
+# The file is below /run on purpose: a reboot starts every enabled unit anyway.
+save_pending_units() {
+  if [ -z "$1" ]; then
+    rm -f "$pending_units_file"
+  elif ! printf '%s\n' "$1" >"$pending_units_file"; then
+    echo "warning: could not write $pending_units_file; if this upgrade fails, start these units by hand:$1" >&2
+  fi
+}
+
 # stop_agent_units stops the default agent and every named instance's agent
 # and root helper before the upgrade touches their configuration. It remembers
 # which agents and helper sockets were up in agent_was_active,
-# active_instance_agents and active_instance_sockets, so
-# refresh_and_start_units brings exactly those back. Units are stopped in any
+# helper_socket_was_active, active_instance_agents and active_instance_sockets,
+# so refresh_and_start_units (or restart_after_abort) brings exactly those back.
+# Units an earlier, failed run left stopped count as up. Units are stopped in any
 # state, because "is-active" misses one that systemd is about to restart, and
 # the upgrade ends if one is still up afterwards.
 stop_agent_units() {
   agent_was_active=0
+  helper_socket_was_active=0
   active_instance_agents=
   active_instance_sockets=
   instance_agents=$(loaded_instance_units 'nurproxy-agent@*.service')
@@ -43,6 +71,9 @@ stop_agent_units() {
   instance_helpers=$(loaded_instance_units 'nurproxy-agent-helper@*.service')
   if unit_up nurproxy-agent.service; then
     agent_was_active=1
+  fi
+  if unit_up nurproxy-agent-helper.socket; then
+    helper_socket_was_active=1
   fi
   for unit in $instance_agents; do
     if unit_up "$unit"; then
@@ -54,6 +85,37 @@ stop_agent_units() {
       active_instance_sockets="$active_instance_sockets $unit"
     fi
   done
+
+  earlier_units=
+  if [ -f "$pending_units_file" ] && [ ! -L "$pending_units_file" ]; then
+    earlier_units=$(cat "$pending_units_file")
+  fi
+  for unit in $earlier_units; do
+    case "$unit" in
+      nurproxy-agent.service) agent_was_active=1 ;;
+      nurproxy-agent-helper.socket) helper_socket_was_active=1 ;;
+      *)
+        if ! is_instance_unit "$unit" || in_list "$unit" "$active_instance_agents $active_instance_sockets"; then
+          continue
+        fi
+        case "$unit" in
+          *.socket) active_instance_sockets="$active_instance_sockets $unit" ;;
+          nurproxy-agent@*) active_instance_agents="$active_instance_agents $unit" ;;
+        esac
+        ;;
+    esac
+  done
+
+  stopped_units="$active_instance_sockets"
+  if [ "$helper_socket_was_active" -eq 1 ]; then
+    stopped_units=" nurproxy-agent-helper.socket$stopped_units"
+  fi
+  if [ "$agent_was_active" -eq 1 ]; then
+    stopped_units="$stopped_units nurproxy-agent.service"
+  fi
+  stopped_units="$stopped_units$active_instance_agents"
+  save_pending_units "$stopped_units"
+  units_stopped=1
 
   # Agents first, then the sockets, so nothing can start a helper again.
   agent_units="nurproxy-agent.service $instance_agents nurproxy-agent-helper.socket $instance_sockets nurproxy-agent-helper.service $instance_helpers"
@@ -108,12 +170,155 @@ secure_instance_roots() {
   done
 }
 
+# exists PATH is true for anything at PATH, including a dangling symlink.
+exists() {
+  [ -e "$1" ] || [ -L "$1" ]
+}
+
+# foreign_dir_reason PATH DIR prints why the directory PATH, directly in DIR,
+# is not the default agent's, and fails when nothing speaks against it. Known
+# owners are root, nurproxy and whoever owns the default agent's identity
+# files: `nurproxy-agent install --user` let the old agent run as any user.
+foreign_dir_reason() {
+  if [ -L "$1" ] || [ ! -d "$1" ]; then
+    return 1
+  fi
+  for file in agent-id token cert.key agent.yaml runtime.json; do
+    if exists "$1/$file"; then
+      echo "it looks like another agent's data directory"
+      return 0
+    fi
+  done
+  dir_owner=$(stat -c %u "$1")
+  if [ "$dir_owner" = 0 ] || [ "$dir_owner" = "$(id -u nurproxy)" ]; then
+    return 1
+  fi
+  for file in "$2/agent-id" "$2/token" "$2/state/agent-id" "$2/state/token"; do
+    if [ -f "$file" ] && [ ! -L "$file" ] && [ "$dir_owner" = "$(stat -c %u "$file")" ]; then
+      return 1
+    fi
+  done
+  echo "it belongs to another user ($(stat -c %U "$1"))"
+}
+
+# migrate_legacy_state DIR moves the default agent's data from DIR, where
+# agents up to v0.4 and those from install.sh keep it, into DIR/state. Only
+# the names those agents use are moved. All of them are checked first, so a
+# collision ends the upgrade with nothing moved.
+migrate_legacy_state() {
+  to_move=
+  for name in $legacy_state_names; do
+    if ! exists "$1/$name" || foreign_dir_reason "$1/$name" "$1" >/dev/null; then
+      continue
+    fi
+    if exists "$1/state/$name"; then
+      echo "NurProxy agent state migration collision: $name" >&2
+      exit 1
+    fi
+    to_move="$to_move $name"
+  done
+  for name in $to_move; do
+    state_migration=moving
+    mv -- "$1/$name" "$1/state/"
+  done
+}
+
+# report_foreign_entries DIR names everything directly in DIR that the default
+# agent does not use. It stays where it is, with its owner and mode: it can be
+# the data directory of an agent set up by hand, with proxy files that name
+# certificates in it. state.selfupdate is the self-update's root-owned side.
+report_foreign_entries() {
+  for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    if ! exists "$entry"; then
+      continue
+    fi
+    name=${entry##*/}
+    case "$name" in
+      state|state.selfupdate|helper|helper-staging|certs|auth|errorpages|instances) continue ;;
+    esac
+    reason=$(foreign_dir_reason "$entry" "$1") || reason="it is not part of the default agent's data"
+    printf 'NurProxy leaves %s alone: %s.\n' "$entry" "$reason" >&2
+  done
+}
+
+# default_agent_startable DIR is true when the default agent would find its
+# data after an aborted upgrade. Started without its token and agent-id it
+# would register as a new agent and write a second identity.
+default_agent_startable() {
+  case "$state_migration" in
+    moving) return 1 ;;
+    done) return 0 ;;
+  esac
+  # Nothing moved: the unit systemd has loaded is normally still the old one,
+  # which reads DIR. Only the new one reads DIR/state.
+  for name in agent-id token; do
+    if exists "$1/$name" && ! exists "$1/state/$name"; then
+      case "$(systemctl show -p ExecStart --value nurproxy-agent.service 2>/dev/null)" in
+        *"$1/state"*) return 1 ;;
+      esac
+    fi
+  done
+}
+
+# start_unit UNIT starts UNIT. A failure is recorded in units_failed and
+# pending_units and does not keep the other units down. A unit that is still
+# stopping is only queued, because waiting for it could take forever.
+start_unit() {
+  if unit_up "$1"; then
+    systemctl start --no-block "$1" && return 0
+  else
+    systemctl start "$1" && return 0
+  fi
+  units_failed=1
+  pending_units="$pending_units $1"
+}
+
+# restart_after_abort brings back what stop_agent_units stopped when the
+# upgrade ends early. The new binary is in place already, so the root helpers
+# are re-pinned to it. systemd reloads its units only once the data matches
+# them; before that the units loaded before the upgrade fit.
+restart_after_abort() {
+  echo "NurProxy agent upgrade failed; starting the units that were running before." >&2
+  pending_units=
+  if ! "$agent_binary" helper-refresh-build; then
+    echo "NurProxy root helper build refresh failed; the lines above name the instance." >&2
+  fi
+  if [ "$state_migration" = "done" ]; then
+    systemctl daemon-reload
+  fi
+  for unit in $stopped_units; do
+    systemctl reset-failed "$unit" 2>/dev/null || true
+    if [ "$unit" = nurproxy-agent.service ] && ! default_agent_startable /var/lib/nurproxy-agent; then
+      echo "NurProxy keeps nurproxy-agent.service stopped: its data is not completely in /var/lib/nurproxy-agent/state yet." >&2
+      pending_units="$pending_units $unit"
+      continue
+    fi
+    start_unit "$unit"
+  done
+  save_pending_units "$pending_units"
+  if [ -n "$pending_units" ]; then
+    echo "NurProxy did not start:$pending_units. Fix the error above and run the upgrade again; it starts them." >&2
+  fi
+}
+
+# on_exit runs whenever the script ends and keeps its exit code.
+on_exit() {
+  status=$?
+  trap - EXIT HUP INT TERM
+  set +e
+  if [ "$units_stopped" -eq 1 ] && [ -n "$stopped_units" ]; then
+    restart_after_abort
+  fi
+  exit "$status"
+}
+
 # refresh_and_start_units re-pins every root helper to the new build, then
 # starts the units stop_agent_units stopped. A failed refresh (one broken
 # instance is enough) or a failed start does not keep the other units down;
 # it sets units_failed, and the script exits non-zero at the end.
 refresh_and_start_units() {
   units_failed=0
+  pending_units=
   if ! "$agent_binary" helper-refresh-build; then
     echo "NurProxy root helper build refresh failed; the lines above name the instance." >&2
     units_failed=1
@@ -125,24 +330,51 @@ refresh_and_start_units() {
   systemctl reset-failed 'nurproxy-agent-helper@*.service' 'nurproxy-agent-helper@*.socket' 'nurproxy-agent@*.service' 2>/dev/null || true
   systemctl enable --now nurproxy-agent-helper.socket
   for unit in $active_instance_sockets; do
-    systemctl start "$unit" || units_failed=1
+    start_unit "$unit"
   done
   if [ "$agent_was_active" -eq 1 ]; then
-    systemctl start nurproxy-agent.service || units_failed=1
+    start_unit nurproxy-agent.service
   fi
   for unit in $active_instance_agents; do
-    systemctl start "$unit" || units_failed=1
+    start_unit "$unit"
   done
+  units_stopped=0
+  save_pending_units "$pending_units"
 }
 
 agent_binary=/usr/bin/nurproxy-agent
+pending_units_file=/run/nurproxy-agent-upgrade.pending
 agent_was_active=0
 units_failed=0
+# 1 while units this script stopped wait to be started again.
+units_stopped=0
+# none, then moving from the first moved entry on, then done.
+state_migration=none
+# Everything an agent keeps directly in its data directory, except certs/ and
+# state/, which are the root helper's and the new data directory here.
+legacy_state_names="agent-id token cert.key agent.yaml runtime.json logs recovery self-update errorpages-caddy dryrun-disk-certs nurproxy-agent.log nurproxy-agent.err.log"
+
+trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Checked before any unit is stopped, so a refused upgrade leaves the agent
 # running.
 install -d -o root -g root -m 0755 /var/lib/nurproxy-agent
 refuse_linked_dirs /var/lib/nurproxy-agent
+
+# The config dir lock dir has its own group, never nurproxy: an instance user
+# in nurproxy could reach the default agent's root helper and secrets. The
+# agent units add nurproxy-locks as a supplementary group, so it must exist
+# before any of them starts. tmpfiles.d recreates the dir on every boot.
+if ! getent group nurproxy-locks >/dev/null 2>&1; then
+  groupadd --system nurproxy-locks
+fi
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+  systemd-tmpfiles --create /usr/lib/tmpfiles.d/nurproxy-agent.conf ||
+    echo "warning: could not create /run/nurproxy-agent-locks; it is created on next boot" >&2
+fi
 
 if command -v systemctl >/dev/null 2>&1; then
   stop_agent_units
@@ -159,18 +391,6 @@ if ! id -u nurproxy >/dev/null 2>&1; then
   nologin_shell=$(command -v nologin || printf '%s' /usr/sbin/nologin)
   useradd --system --gid nurproxy --home-dir /var/lib/nurproxy-agent/state --shell "$nologin_shell" nurproxy
 fi
-# The config dir lock dir has its own group, never nurproxy: an instance user
-# in nurproxy could reach the default agent's root helper and secrets. The
-# agent units add nurproxy-locks as a supplementary group, so it must exist
-# before any of them starts. tmpfiles.d recreates the dir on every boot.
-if ! getent group nurproxy-locks >/dev/null 2>&1; then
-  groupadd --system nurproxy-locks
-fi
-if command -v systemd-tmpfiles >/dev/null 2>&1; then
-  systemd-tmpfiles --create /usr/lib/tmpfiles.d/nurproxy-agent.conf ||
-    echo "warning: could not create /run/nurproxy-agent-locks; it is created on next boot" >&2
-fi
-
 legacy_dropin_backup=/var/backups/nurproxy-agent/legacy-dropins
 install -d -o root -g root -m 0700 "$legacy_dropin_backup"
 disable_legacy_dropin() {
@@ -202,21 +422,7 @@ disable_legacy_dropin /etc/systemd/system/nurproxy-agent.service.d/20-nurproxy-c
 
 install -d -o nurproxy -g nurproxy -m 0700 /var/lib/nurproxy-agent/state
 
-for entry in /var/lib/nurproxy-agent/* /var/lib/nurproxy-agent/.[!.]* /var/lib/nurproxy-agent/..?*; do
-  if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
-    continue
-  fi
-  name=${entry##*/}
-  case "$name" in
-    state|helper|helper-staging|certs|auth|errorpages|instances) continue ;;
-  esac
-  if [ -e "/var/lib/nurproxy-agent/state/$name" ] || [ -L "/var/lib/nurproxy-agent/state/$name" ]; then
-    echo "NurProxy agent state migration collision: $name" >&2
-    exit 1
-  fi
-  mv -- "$entry" /var/lib/nurproxy-agent/state/
-done
-
+migrate_legacy_state /var/lib/nurproxy-agent
 find /var/lib/nurproxy-agent/state -xdev -exec chown -h nurproxy:nurproxy {} +
 chmod 0700 /var/lib/nurproxy-agent/state
 
@@ -224,6 +430,8 @@ install -d -o root -g nurproxy -m 0770 /var/lib/nurproxy-agent/helper-staging
 install -d -o root -g root -m 0700 /var/lib/nurproxy-agent/helper
 install -d -o root -g root -m 0700 /var/lib/nurproxy-agent/certs
 find /var/lib/nurproxy-agent/helper /var/lib/nurproxy-agent/certs -xdev -exec chown -h root:root {} +
+state_migration="done"
+report_foreign_entries /var/lib/nurproxy-agent
 
 install -d -o root -g root -m 0755 /var/lib/nurproxy-agent/instances
 secure_instance_roots /var/lib/nurproxy-agent/instances

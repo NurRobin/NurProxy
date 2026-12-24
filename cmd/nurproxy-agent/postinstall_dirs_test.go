@@ -12,12 +12,16 @@ import (
 	"testing"
 
 	"github.com/NurRobin/NurProxy/internal/agent/instance"
+	"github.com/NurRobin/NurProxy/internal/agent/logtail"
+	"github.com/NurRobin/NurProxy/internal/agent/proxy"
 	"github.com/NurRobin/NurProxy/internal/agent/recoverycontrol"
+	"github.com/NurRobin/NurProxy/internal/agent/selfupdate"
 )
 
-// postinstallKeptNames returns the names the package postinstall leaves in
-// place under /var/lib/nurproxy-agent; every other entry there is moved into
-// state/. The case line is parsed so the test follows the script.
+// postinstallKeptNames returns the names the package postinstall knows as the
+// default agent's own under /var/lib/nurproxy-agent; every other entry it does
+// not move into state/ is reported as foreign. The case line is parsed so the
+// test follows the script.
 func postinstallKeptNames(t *testing.T) map[string]bool {
 	t.Helper()
 	payload, err := os.ReadFile(filepath.Join("..", "..", "deploy", "packaging", "postinstall-agent.sh"))
@@ -26,7 +30,7 @@ func postinstallKeptNames(t *testing.T) map[string]bool {
 	}
 	match := regexp.MustCompile(`case "\$name" in\s*\n\s*([^)\n]+)\)\s*continue\s*;;`).FindSubmatch(payload)
 	if match == nil {
-		t.Fatal("postinstall-agent.sh: no `case \"$name\" in ... ) continue ;;` line in the state migration loop")
+		t.Fatal("postinstall-agent.sh: no `case \"$name\" in ... ) continue ;;` line in report_foreign_entries")
 	}
 	kept := map[string]bool{}
 	for _, name := range strings.Split(string(match[1]), "|") {
@@ -35,12 +39,10 @@ func postinstallKeptNames(t *testing.T) map[string]bool {
 	return kept
 }
 
-// TestPostinstallKeepsEveryRootHelperDirectory guards the state migration in
-// postinstall-agent.sh: an upgrade moves everything directly under
-// /var/lib/nurproxy-agent into state/ except the listed names. A directory
-// the root helper or the instance layout owns there must be listed, or the
-// first upgrade moves it away and the next one aborts with a migration
-// collision, leaving agent and helper stopped.
+// TestPostinstallKeepsEveryRootHelperDirectory: a directory the root helper,
+// the self-update or the instance layout owns directly under
+// /var/lib/nurproxy-agent must be known to postinstall-agent.sh, or every
+// upgrade reports it as foreign. None of them may be migrated into state/.
 //
 // The built-in Caddy's error pages (proxy.BuiltinErrorPageDirName) are not
 // part of this: they live under cfg.DataDir, which on a packaged install is
@@ -77,15 +79,59 @@ func TestPostinstallKeepsEveryRootHelperDirectory(t *testing.T) {
 		paths.HelperStagingDir,
 		paths.CertDir,
 		filepath.Dir(instance.For("edge").Root),
+		string(selfupdate.RootStateDir(paths.DataDir)),
 	}
 
-	kept := postinstallKeptNames(t)
+	kept, migrated := postinstallKeptNames(t), postinstallMigratedNames(t)
 	for _, dir := range dirs {
 		if filepath.Dir(dir) != root {
 			continue
 		}
 		if name := filepath.Base(dir); !kept[name] {
-			t.Errorf("postinstall would move %s into state/: add %q to the case line", dir, name)
+			t.Errorf("postinstall would report %s as foreign: add %q to the case line", dir, name)
+		} else if migrated[name] {
+			t.Errorf("postinstall would move %s into state/", dir)
+		}
+	}
+}
+
+// postinstallMigratedNames returns the names postinstall moves into state/.
+func postinstallMigratedNames(t *testing.T) map[string]bool {
+	t.Helper()
+	payload, err := os.ReadFile(filepath.Join("..", "..", "deploy", "packaging", "postinstall-agent.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	match := regexp.MustCompile(`(?m)^legacy_state_names="([^"]+)"$`).FindSubmatch(payload)
+	if match == nil {
+		t.Fatal("postinstall-agent.sh: no legacy_state_names line")
+	}
+	names := map[string]bool{}
+	for _, name := range strings.Fields(string(match[1])) {
+		names[name] = true
+	}
+	return names
+}
+
+// TestPostinstallMigratesEverythingInTheOldDataDir: an agent from install.sh
+// still keeps its data directly in /var/lib/nurproxy-agent, so whatever the
+// agent writes into its data dir must be on the package's migration list.
+func TestPostinstallMigratesEverythingInTheOldDataDir(t *testing.T) {
+	const dataDir = "/var/lib/nurproxy-agent"
+	agentLog, _, err := logtail.OwnLogPaths(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrated := postinstallMigratedNames(t)
+	for _, name := range []string{
+		"agent-id", "token", "cert.key", "agent.yaml", "runtime.json", "recovery", "dryrun-disk-certs",
+		"nurproxy-agent.log", "nurproxy-agent.err.log",
+		filepath.Base(filepath.Dir(agentLog)),
+		filepath.Base(string(selfupdate.StateDir(dataDir))),
+		proxy.BuiltinErrorPageDirName,
+	} {
+		if !migrated[name] {
+			t.Errorf("postinstall does not migrate %s/%s: add it to legacy_state_names", dataDir, name)
 		}
 	}
 }
