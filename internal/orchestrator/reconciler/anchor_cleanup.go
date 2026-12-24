@@ -135,6 +135,20 @@ func (r *Reconciler) reconcileAgentAnchorCleanups(ctx context.Context) error {
 			r.removeAnchorCleanup(c)
 			continue
 		}
+		if c.Reason == db.AnchorReleaseZone {
+			gone, gErr := r.cleanupProviderGone(c)
+			if gErr != nil {
+				r.failAnchorCleanup(c, gErr.Error())
+				failing = append(failing, *c)
+				continue
+			}
+			if gone {
+				r.auditDNS("agent", c.AgentID, anchorAction(c.RecordType, "left_unknown"),
+					fmt.Sprintf("kept %s record %s at %s: its zone or DNS provider was removed from NurProxy; delete it at the provider if it is no longer needed", c.RecordType, c.RecordID, c.FQDN))
+				r.removeAnchorCleanup(c)
+				continue
+			}
+		}
 		switch c.Reason {
 		case "delete", db.AnchorReleaseFamily, db.AnchorReleaseAddressGone, db.AnchorReleaseReplaced:
 		default:
@@ -223,7 +237,7 @@ func (r *Reconciler) renamedAnchorStillNeeded(ctx context.Context, c *db.AgentAn
 		return "agent has no " + c.RecordType + " record at " + agent.FQDN + " yet"
 	}
 
-	if c.Reason == db.AnchorReleaseZone {
+	if c.Reason == db.AnchorReleaseZone && sameRecordContent(agent.FQDN, c.FQDN) {
 		// The name stayed, so domains keep pointing at it; the record in the
 		// new zone answers for it.
 		return ""
@@ -291,6 +305,24 @@ func (r *Reconciler) warnFailingAnchorCleanups(failing []db.AgentAnchorCleanup, 
 	log.Printf("reconciler: WARN %d agent anchor record deletion(s) failing; oldest: %s record %s at %s (agent %s, queued %s, %d attempt(s)): %s",
 		len(failing), oldest.RecordType, oldest.RecordID, oldest.FQDN, oldest.AgentID,
 		oldest.CreatedAt.Format(time.RFC3339), oldest.Attempts, oldest.LastError)
+}
+
+// cleanupProviderGone reports whether the provider zone of c can never be
+// reached again: its provider row, or a zone row whose provider was not stored
+// with c, is deleted.
+func (r *Reconciler) cleanupProviderGone(c *db.AgentAnchorCleanup) (bool, error) {
+	if c.ProviderID != "" {
+		_, err := r.db.GetProvider(c.ProviderID)
+		if errors.Is(err, db.ErrProviderNotFound) {
+			return true, nil
+		}
+		return false, err
+	}
+	_, err := r.db.GetZone(c.ZoneID)
+	if errors.Is(err, db.ErrZoneNotFound) {
+		return true, nil
+	}
+	return false, err
 }
 
 // resolveAnchorCleanupProvider returns the DNS provider and zone config the
@@ -383,41 +415,14 @@ func (r *Reconciler) releaseAnchor(a *models.Agent, recordType, reason, why stri
 }
 
 // anchorZoneMoved reports whether the zone storedID, which holds the agent's
-// record, is another provider zone than zoneID. Two zone rows for the same
-// external zone are one zone when they use the same provider: the same row, or
-// one with the same type and configuration (name servers of different
-// providers may both serve a zone of that name). A zone row that is gone
-// proves nothing and counts as another zone.
+// record, is another provider zone than zoneID (db.SameProviderZone). A zone
+// row that is gone proves nothing and counts as another zone.
 func (r *Reconciler) anchorZoneMoved(storedID, zoneID string) (bool, error) {
-	if storedID == "" || storedID == zoneID {
+	if storedID == "" {
 		return false, nil
 	}
-	stored, err := r.db.GetZone(storedID)
-	if errors.Is(err, db.ErrZoneNotFound) {
-		return true, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	zone, err := r.db.GetZone(zoneID)
-	if err != nil {
-		return false, err
-	}
-	if stored.ExternalID != zone.ExternalID {
-		return true, nil
-	}
-	if stored.ProviderID == zone.ProviderID {
-		return false, nil
-	}
-	sp, err := r.db.GetProvider(stored.ProviderID)
-	if err != nil {
-		return false, err
-	}
-	zp, err := r.db.GetProvider(zone.ProviderID)
-	if err != nil {
-		return false, err
-	}
-	return sp.Type != zp.Type || sp.Config != zp.Config, nil
+	same, err := r.db.SameProviderZone(zoneID, storedID, "", "")
+	return !same && err == nil, err
 }
 
 // familyWord names the address family of an anchor record type.

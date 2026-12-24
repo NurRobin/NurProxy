@@ -50,6 +50,48 @@ func queuedOwnership(recordID string, owned int, rowContent string) bool {
 	return owned != 0 && (rowContent != "" || !IsRecordSetID(recordID))
 }
 
+// queuedRecord is a row of either cleanup queue that may stand for a record.
+type queuedRecord struct {
+	id                                        int64
+	owned                                     int
+	content, zoneID, providerID, zoneExternal string
+}
+
+// scanQueuedRecords reads and closes rows of id, owned, content, zone_id,
+// provider_id and zone_external_id.
+func scanQueuedRecords(rows *sql.Rows) ([]queuedRecord, error) {
+	defer rows.Close()
+	var out []queuedRecord
+	for rows.Next() {
+		var c queuedRecord
+		if err := rows.Scan(&c.id, &c.owned, &c.content, &c.zoneID, &c.providerID, &c.zoneExternal); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// firstInZone returns the first of rows whose record recordID is the one in
+// zoneID, or nil. An id that is not a record set id is unique by itself, so
+// the caller's query decides.
+func (d *DB) firstInZone(q queryRower, rows []queuedRecord, recordID, zoneID string) (*queuedRecord, error) {
+	for i := range rows {
+		c := &rows[i]
+		if !IsRecordSetID(recordID) {
+			return c, nil
+		}
+		same, err := d.sameProviderZone(q, zoneID, c.zoneID, c.providerID, c.zoneExternal)
+		if err != nil {
+			return nil, err
+		}
+		if same {
+			return c, nil
+		}
+	}
+	return nil, nil
+}
+
 // disownQueuedTx marks cleanup rows for the record at fqdn holding content as
 // not created by NurProxy, because that record is being stored as adopted. A
 // record set holds a value only once, so a row that still claims the value

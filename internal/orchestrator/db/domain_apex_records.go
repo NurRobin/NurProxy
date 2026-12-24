@@ -113,7 +113,7 @@ func (d *DB) AdoptDomainApexRecord(domainID int64, subdomain, zoneID, recordType
 		return false, fmt.Errorf("beginning apex record adopt: %w", err)
 	}
 	defer tx.Rollback()
-	queuedID, owned, queued, err := queuedDomainRecord(tx, recordID, zoneID, content)
+	queuedID, owned, queued, err := d.queuedDomainRecord(tx, recordID, zoneID, content)
 	if err != nil {
 		return false, err
 	}

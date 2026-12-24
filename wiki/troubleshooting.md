@@ -50,7 +50,7 @@ When an agent or a domain is renamed or deleted, the DNS record of the old name 
       "queued_at": "2026-11-29T22:10:00Z" } ] }
 ```
 
-`kind` is `agent` (an A or AAAA record) or `domain` (a CNAME), `reason` is `rename`, `delete` or `stale`. `owner` is the agent's name or the domain's host name today, empty when it no longer exists; `zone` and `provider` are empty when they were deleted. Records that keep failing come first. `/api/v1/health` only carries the two numbers (`agent_dns_cleanup`, `domain_dns_cleanup`), because it needs no login.
+`kind` is `agent` (an A or AAAA record) or `domain` (a CNAME), `reason` says why the record was released, for example `rename`, `delete`, `stale`, `zone` (the zone was removed or the name is in another one now) or `retry` (NurProxy took the record back but could not update it yet). `owner` is the agent's name or the domain's host name today, empty when it no longer exists; `zone` and `provider` are empty when they were deleted. Records that keep failing come first. `/api/v1/health` only carries the two numbers (`agent_dns_cleanup`, `domain_dns_cleanup`), because it needs no login.
 
 ## A domain ignores its settings ("Manual")
 

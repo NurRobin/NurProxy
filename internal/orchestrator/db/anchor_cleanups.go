@@ -48,7 +48,7 @@ type AnchorRecord struct {
 
 // Reasons for releasing a single anchor family (ReleaseAgentAnchorRecord).
 // The agent keeps its name, so nothing has to move first and all but
-// AnchorReleaseZone are deleted at once.
+// AnchorReleaseZone and AnchorReleaseRetry are deleted at once.
 const (
 	// AnchorReleaseFamily: the operator deselected the family.
 	AnchorReleaseFamily = "family"
@@ -58,9 +58,13 @@ const (
 	// AnchorReleaseReplaced: a record someone else created already holds the
 	// agent's new address and took the place of its own record.
 	AnchorReleaseReplaced = "replaced"
-	// AnchorReleaseZone: the agent's name is now in another provider zone. The
-	// old record goes once the agent has one in the new zone.
+	// AnchorReleaseZone: the agent's name is now in another provider zone, or
+	// the zone row was deleted. The old record goes once the agent has one in
+	// another zone.
 	AnchorReleaseZone = "zone"
+	// AnchorReleaseRetry: the agent took the record back, but its address could
+	// not be corrected. It waits here for the next pass to try again.
+	AnchorReleaseRetry = "retry"
 )
 
 // anchorColumns maps an address record type to its agent columns.
@@ -103,22 +107,15 @@ func (d *DB) SetAgentAnchorRecord(agentID, fqdn, recordType, recordID, zoneID st
 	defer tx.Rollback()
 
 	if !owned {
-		var queuedID int64
-		var queuedOwned int
-		var queuedContent string
-		match, args := queueMatch(recordID, content)
-		qErr := tx.QueryRow(`
-			SELECT id, owned, content FROM agent_anchor_cleanups
-			WHERE `+match+` AND zone_id = ? AND record_type = ?`,
-			append(args, zoneID, recordType)...).Scan(&queuedID, &queuedOwned, &queuedContent)
-		switch {
-		case qErr == nil:
-			if _, err := tx.Exec(`DELETE FROM agent_anchor_cleanups WHERE id = ?`, queuedID); err != nil {
+		queued, err := d.queuedAnchorRecord(tx, recordType, recordID, zoneID, content)
+		if err != nil {
+			return false, err
+		}
+		if queued != nil {
+			if _, err := tx.Exec(`DELETE FROM agent_anchor_cleanups WHERE id = ?`, queued.id); err != nil {
 				return false, fmt.Errorf("reclaiming queued anchor record: %w", err)
 			}
-			owned = queuedOwnership(recordID, queuedOwned, queuedContent)
-		case !errors.Is(qErr, sql.ErrNoRows):
-			return false, fmt.Errorf("checking anchor cleanup queue: %w", qErr)
+			owned = queuedOwnership(recordID, queued.owned, queued.content)
 		}
 		if !owned {
 			if err := disownQueuedTx(tx, zoneID, fqdn, recordID, content); err != nil {
@@ -158,6 +155,71 @@ func (d *DB) SetAgentAnchorRecord(agentID, fqdn, recordType, recordID, zoneID st
 		return false, fmt.Errorf("committing anchor update: %w", err)
 	}
 	return owned, nil
+}
+
+// queuedAnchorRecord returns the anchor cleanup row for a record seen in
+// zoneID, or nil. A record set id is also looked for under other zone rows of
+// the same provider zone (SameProviderZone), the zone row itself first.
+func (d *DB) queuedAnchorRecord(q queryRower, recordType, recordID, zoneID, content string) (*queuedRecord, error) {
+	match, args := queueMatch(recordID, content)
+	rows, err := q.Query(`
+		SELECT id, owned, content, zone_id, provider_id, zone_external_id FROM agent_anchor_cleanups
+		WHERE `+match+` AND record_type = ? AND (zone_id = ? OR ?)
+		ORDER BY zone_id != ?, id`,
+		append(args, recordType, zoneID, IsRecordSetID(recordID), zoneID)...)
+	if err != nil {
+		return nil, fmt.Errorf("checking anchor cleanup queue: %w", err)
+	}
+	found, err := scanQueuedRecords(rows)
+	if err != nil {
+		return nil, fmt.Errorf("checking anchor cleanup queue: %w", err)
+	}
+	return d.firstInZone(q, found, recordID, zoneID)
+}
+
+// releaseZoneAnchorsTx queues the anchor records NurProxy created in the zone
+// row zoneID, which is about to be deleted, while the provider and external
+// zone can still be stored with them. An agent whose name is covered by a new
+// row for the same provider zone then takes its record back. Only record set
+// ids need this; any other id finds its record again without the zone row.
+func releaseZoneAnchorsTx(tx *sql.Tx, zoneID string) error {
+	for _, recordType := range []string{"A", "AAAA"} {
+		idCol, ownedCol, zoneCol, contentCol, err := anchorColumns(recordType)
+		if err != nil {
+			return err
+		}
+		rows, err := tx.Query(`SELECT id, fqdn, `+idCol+`, `+contentCol+` FROM agents
+			WHERE `+zoneCol+` = ? AND `+ownedCol+` = 1 AND `+idCol+` != ''`, zoneID)
+		if err != nil {
+			return fmt.Errorf("reading the anchors in zone %s: %w", zoneID, err)
+		}
+		var found []AgentAnchorCleanup
+		for rows.Next() {
+			c := AgentAnchorCleanup{RecordType: recordType, Owned: true, ZoneID: zoneID, Reason: AnchorReleaseZone}
+			if err := rows.Scan(&c.AgentID, &c.FQDN, &c.RecordID, &c.Content); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scanning an anchor in zone %s: %w", zoneID, err)
+			}
+			found = append(found, c)
+		}
+		_ = rows.Close()
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("reading the anchors in zone %s: %w", zoneID, err)
+		}
+		for _, c := range found {
+			if !IsRecordSetID(c.RecordID) {
+				continue
+			}
+			if err := queueAnchorCleanupTx(tx, c); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE agents SET `+idCol+` = '', `+ownedCol+` = 0, `+zoneCol+` = '', `+contentCol+` = '', updated_at = ? WHERE id = ?`,
+				time.Now().UTC().Format(time.RFC3339), c.AgentID); err != nil {
+				return fmt.Errorf("clearing agent %s record: %w", recordType, err)
+			}
+		}
+	}
+	return nil
 }
 
 // UpdateAgentAnchorRecord stores rec, the new state of the agent's stored

@@ -12,6 +12,7 @@ import (
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/provider"
+	"github.com/NurRobin/NurProxy/internal/provider/fakedns"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
@@ -755,6 +756,14 @@ func (f *recordSetFixture) assignZone(t *testing.T, z models.Zone) {
 	}
 }
 
+func (f *recordSetFixture) addProvider(t *testing.T, id, server, secret string) {
+	t.Helper()
+	if err := f.d.CreateProvider(&models.Provider{ID: id, Type: f.dns.Info().ID, Name: id,
+		Config: fmt.Sprintf(`{"secret":%q,"key_name":"nurproxy.","server":"%s.apex.test:53"}`, secret, server)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestRecordSetAnchorZoneMoved: when the agent's name moves to a delegated
 // zone, the operator's copy of the record there, which has the same id, is
 // adopted at most and never deleted. The agent's own record in the old zone is
@@ -846,18 +855,16 @@ func TestRecordSetAnchorZoneMovedConflict(t *testing.T) {
 // of the same configuration. Another server with a zone of that name is not.
 func TestRecordSetAnchorSameExternalZone(t *testing.T) {
 	f := newRecordSetFixture(t)
-	for id, server := range map[string]string{"prov-same": "ns1", "prov-other": "ns2"} {
-		if err := f.d.CreateProvider(&models.Provider{ID: id, Type: f.dns.Info().ID, Name: id,
-			Config: `{"server":"` + server + `.apex.test:53","key_name":"nurproxy.","secret":"s"}`}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	f.addProvider(t, "prov-same", "ns1", "s")
+	f.addProvider(t, "prov-rotated", "ns1", "another secret")
+	f.addProvider(t, "prov-other", "ns2", "s")
 	for _, tc := range []struct {
 		id, provider, external string
 		moved                  bool
 	}{
 		{"same-provider", "prov-fake", apexZone, false},
 		{"same-config", "prov-same", apexZone, false},
+		{"rotated-secret", "prov-rotated", apexZone, false},
 		{"other-server", "prov-other", apexZone, true},
 		{"other-external", "prov-fake", setAnchor, true},
 	} {
@@ -1077,5 +1084,221 @@ func TestStableIDAnchorRenameBack(t *testing.T) {
 	rec, ok := mp.getRecord(first.DNSRecordID)
 	if a.DNSRecordID != first.DNSRecordID || !a.DNSRecordOwned || a.DNSError != "" || !ok || rec.Content != "203.0.113.11" {
 		t.Fatalf("stored (%q, owned %v, error %q), record %+v", a.DNSRecordID, a.DNSRecordOwned, a.DNSError, rec)
+	}
+}
+
+// TestRecordSetAnchorZoneRecreated: when the zone row is deleted and created
+// again, also below a new provider row with another key, the agent takes its
+// record back as NurProxy's own and corrects the address. With the old
+// provider row gone nothing proves whose record it is: it is adopted at most,
+// and no cleanup keeps failing.
+func TestRecordSetAnchorZoneRecreated(t *testing.T) {
+	const next = "203.0.113.11"
+	for _, mode := range []models.DNSMode{models.DNSModeDDNS, models.DNSModeStatic} {
+		for _, address := range []string{apexIP4, next} {
+			for _, prov := range []string{"same", "rotated", "replaced"} {
+				t.Run(fmt.Sprintf("%s %s provider %s", mode, address, prov), func(t *testing.T) {
+					f := newRecordSetFixture(t)
+					updateAgent(t, f.d, f.agent, func(a *models.Agent) { a.DNSMode = mode })
+					f.setAddress(t, apexIP4, "")
+					f.runAnchors(t)
+					doms, err := f.d.ListDomains(db.DomainFilter{ZoneID: "zone-apex"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, dom := range doms {
+						if err := f.d.DeleteDomain(dom.ID); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := f.d.DeleteZone("zone-apex"); err != nil {
+						t.Fatal(err)
+					}
+					f.runAnchors(t) // no zone covers the name now
+					provID := "prov-fake"
+					if prov != "same" {
+						provID = "prov-new"
+						f.addProvider(t, provID, "ns1", "another secret")
+					}
+					if prov == "replaced" {
+						if err := f.d.DeleteProvider("prov-fake"); err != nil {
+							t.Fatal(err)
+						}
+					}
+					f.assignZone(t, models.Zone{ID: "zone-new", ProviderID: provID, ExternalID: apexZone, Name: apexZone})
+					f.setAddress(t, address, "")
+					f.runAnchors(t)
+					f.runAnchors(t)
+
+					if rows, err := f.d.ListAgentAnchorCleanups(); err != nil || len(rows) != 0 {
+						t.Fatalf("queue = %+v (%v), want it empty", rows, err)
+					}
+					a := f.getAgent(t)
+					if prov == "replaced" && address == next {
+						if got := f.contents(t, string(apexFakeConfig), setAnchor, "A"); got != apexIP4 || !strings.Contains(a.DNSError, "already exists") {
+							t.Fatalf("A = %q, dns_error = %q, want an untouched record and a conflict", got, a.DNSError)
+						}
+						if auditCount(t, f.d, "a_record_left_unknown") != 1 {
+							t.Fatal("the record left behind is not in the audit log")
+						}
+						return
+					}
+					f.wantRecord(t, setAnchor, "A", address, a.DNSRecordID)
+					if a.DNSRecordOwned != (prov != "replaced") || a.DNSError != "" || a.DNSRecordZoneID != "zone-new" {
+						t.Fatalf("owned = %v, zone %q, dns_error = %q", a.DNSRecordOwned, a.DNSRecordZoneID, a.DNSError)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestReclaimedAnchorCorrectionRetried: when the address of a record taken
+// back cannot be corrected at once, the next pass does it, also for a static
+// agent, and the failure shows as dns_error until then.
+func TestReclaimedAnchorCorrectionRetried(t *testing.T) {
+	const next = "203.0.113.11"
+	for _, mode := range []models.DNSMode{models.DNSModeDDNS, models.DNSModeStatic} {
+		t.Run(string(mode), func(t *testing.T) {
+			f := newRecordSetFixture(t)
+			updateAgent(t, f.d, f.agent, func(a *models.Agent) { a.DNSMode = mode })
+			f.setAddress(t, apexIP4, "")
+			f.r.anchorRenameGrace = time.Hour
+			f.runAnchors(t)
+			updateAgent(t, f.d, f.agent, func(a *models.Agent) { a.FQDN = "edge2." + apexZone })
+			f.runAnchors(t)
+			f.r.anchorRenameGrace = 0
+			updateAgent(t, f.d, f.agent, func(a *models.Agent) { a.FQDN, a.PublicIP = setAnchor, next })
+			f.dns.refuseUpdates = 2
+			for range 2 {
+				f.runAnchors(t)
+				if got := f.contents(t, string(apexFakeConfig), setAnchor, "A"); got != apexIP4 {
+					t.Fatalf("A after the refused update = %q", got)
+				}
+				if a := f.getAgent(t); mode == models.DNSModeStatic && !strings.Contains(a.DNSError, "could not update") {
+					t.Fatalf("dns_error = %q, want the failed update", a.DNSError)
+				}
+			}
+			f.runAnchors(t)
+			a := f.getAgent(t)
+			f.wantRecord(t, setAnchor, "A", next, a.DNSRecordID)
+			if !a.DNSRecordOwned || a.DNSError != "" {
+				t.Fatalf("owned = %v, dns_error = %q", a.DNSRecordOwned, a.DNSError)
+			}
+			if n := auditCount(t, f.d, "a_record_reclaimed"); n != 1 {
+				t.Fatalf("a_record_reclaimed audited %d times, want 1", n)
+			}
+		})
+	}
+}
+
+// twoServersDNS is two name servers with their own copy of the same zones,
+// told apart by the server in the configuration.
+type twoServersDNS struct {
+	*fakedns.Provider // ns1
+	ns2               *fakedns.Provider
+}
+
+func (p twoServersDNS) at(raw json.RawMessage) *fakedns.Provider {
+	if strings.Contains(string(raw), "ns2.") {
+		return p.ns2
+	}
+	return p.Provider
+}
+
+func (p twoServersDNS) CreateRecord(ctx context.Context, raw json.RawMessage, rec provider.Record) (string, error) {
+	return p.at(raw).CreateRecord(ctx, raw, rec)
+}
+
+func (p twoServersDNS) UpdateRecord(ctx context.Context, raw json.RawMessage, id string, rec provider.Record) error {
+	return p.at(raw).UpdateRecord(ctx, raw, id, rec)
+}
+
+func (p twoServersDNS) DeleteRecord(ctx context.Context, raw json.RawMessage, id string) error {
+	return p.at(raw).DeleteRecord(ctx, raw, id)
+}
+
+func (p twoServersDNS) GetRecord(ctx context.Context, raw json.RawMessage, id string) (*provider.Record, error) {
+	return p.at(raw).GetRecord(ctx, raw, id)
+}
+
+func (p twoServersDNS) ListRecords(ctx context.Context, raw json.RawMessage, name, typ string) ([]provider.Record, error) {
+	return p.at(raw).ListRecords(ctx, raw, name, typ)
+}
+
+// TestDomainMovesToOtherServerOfSameZone: the copy of the zone an operator put
+// on another name server has the same record ids and external id, but its
+// records are not NurProxy's: they are adopted and survive the domain. A zone
+// row for the same server keeps the ownership.
+func TestDomainMovesToOtherServerOfSameZone(t *testing.T) {
+	for _, tc := range []struct {
+		server  string
+		managed bool
+	}{{"ns1", true}, {"ns2", false}} {
+		for _, subdomain := range []string{"app", "@"} {
+			t.Run(tc.server+" "+subdomain, func(t *testing.T) {
+				f := newRecordSetFixture(t)
+				f.setAddress(t, apexIP4, "")
+				dns := twoServersDNS{f.dns.Provider, fakedns.New()}
+				provider.Register(dns)
+				dom := f.getDomain(t)
+				name, typ, content := setApp, "CNAME", setAnchor
+				if subdomain == "@" {
+					name, typ, content = apexZone, "A", apexIP4
+					doms, err := f.d.ListDomains(db.DomainFilter{ZoneID: "zone-apex"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					for i := range doms {
+						if doms[i].Subdomain == "@" {
+							dom = &doms[i]
+						}
+					}
+				}
+				f.r.reconcileDomainDNSByID(context.Background(), dom.ID)
+
+				f.addProvider(t, "prov-2", tc.server, "another secret")
+				if err := f.d.CreateZone(&models.Zone{ID: "zone-2", ProviderID: "prov-2", ExternalID: apexZone, Name: apexZone}); err != nil {
+					t.Fatal(err)
+				}
+				cfg := []byte(`{"server":"` + tc.server + `.apex.test:53","zone_id":"` + apexZone + `"}`)
+				if _, err := dns.CreateRecord(context.Background(), cfg, provider.Record{Type: typ, Name: name, Content: content}); err != nil && !tc.managed {
+					t.Fatal(err)
+				}
+				dom, err := f.d.GetDomain(dom.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dom.ZoneID = "zone-2"
+				if err := f.d.UpdateDomain(dom); err != nil {
+					t.Fatal(err)
+				}
+				f.r.runDomainDNSPhases(context.Background())
+				dom, err = f.d.GetDomain(dom.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				id, managed := dom.DNSRecordID, dom.DNSManaged
+				if subdomain == "@" {
+					st := storedApex(t, f.d, dom.ID)["A"]
+					id, managed = st.RecordID, st.Managed
+				}
+				if id == "" || managed != tc.managed {
+					t.Fatalf("stored record %q, managed = %v, want %v (dns_error %q)", id, managed, tc.managed, dom.DNSError)
+				}
+
+				if err := f.d.UpdateDomainStatus(dom.ID, models.DomainStatusDeleting, ""); err != nil {
+					t.Fatal(err)
+				}
+				f.r.TeardownDomainNow(dom.ID)
+				recs, err := dns.ListRecords(context.Background(), cfg, name, typ)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if left := len(recs) == 1; left == tc.managed {
+					t.Fatalf("records after the domain was deleted = %+v, managed %v", recs, tc.managed)
+				}
+			})
+		}
 	}
 }

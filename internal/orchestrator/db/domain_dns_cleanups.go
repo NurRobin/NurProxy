@@ -195,7 +195,7 @@ func (d *DB) AdoptDomainDNSRecord(domainID int64, subdomain, recordID, zoneID, c
 	}
 	defer tx.Rollback()
 
-	queuedID, owned, queued, err := queuedDomainRecord(tx, recordID, zoneID, content)
+	queuedID, owned, queued, err := d.queuedDomainRecord(tx, recordID, zoneID, content)
 	if err != nil {
 		return false, err
 	}
@@ -217,40 +217,44 @@ func (d *DB) AdoptDomainDNSRecord(domainID int64, subdomain, recordID, zoneID, c
 // QueuedDomainDNSRecord reports whether recordID, found in zoneID holding
 // content, is queued for cleanup and whether NurProxy created it.
 func (d *DB) QueuedDomainDNSRecord(recordID, zoneID, content string) (owned, queued bool, err error) {
-	_, owned, queued, err = queuedDomainRecord(d.read, recordID, zoneID, content)
+	_, owned, queued, err = d.queuedDomainRecord(d.read, recordID, zoneID, content)
 	return owned, queued, err
 }
 
 type queryRower interface {
 	QueryRow(query string, args ...any) *sql.Row
+	Query(query string, args ...any) (*sql.Rows, error)
 }
 
 // queuedDomainRecord finds the cleanup row for a record seen in zoneID. Record
 // ids belong to the provider zone, not to NurProxy's zone row, so a row queued
 // under another zone row (even of another provider row) for the same external
-// zone matches too. content is what the record holds (queueMatch).
-func queuedDomainRecord(q queryRower, recordID, zoneID, content string) (id int64, owned, queued bool, err error) {
-	var zoneExternalID string
-	zErr := q.QueryRow(`SELECT external_id FROM zones WHERE id = ?`, zoneID).Scan(&zoneExternalID)
-	if zErr != nil && !errors.Is(zErr, sql.ErrNoRows) {
-		return 0, false, false, fmt.Errorf("reading zone %s: %w", zoneID, zErr)
+// zone matches too. A record set id is the same on every server that has the
+// record, so there the provider has to be the same as well (SameProviderZone).
+// content is what the record holds (queueMatch).
+func (d *DB) queuedDomainRecord(q queryRower, recordID, zoneID, content string) (id int64, owned, queued bool, err error) {
+	_, zoneExternalID, err := zoneSnapshot(q, zoneID)
+	if err != nil {
+		return 0, false, false, err
 	}
-	var ownedInt int
-	var rowContent string
 	match, args := queueMatch(recordID, content)
-	qErr := q.QueryRow(`
-		SELECT id, owned, content FROM domain_dns_cleanups
+	rows, err := q.Query(`
+		SELECT id, owned, content, zone_id, provider_id, zone_external_id FROM domain_dns_cleanups
 		WHERE deleted = 0 AND `+match+` AND (zone_id = ? OR (zone_external_id != '' AND zone_external_id = ?))
-		ORDER BY id LIMIT 1`,
-		append(args, zoneID, zoneExternalID)...).Scan(&id, &ownedInt, &rowContent)
-	switch {
-	case qErr == nil:
-		return id, queuedOwnership(recordID, ownedInt, rowContent), true, nil
-	case errors.Is(qErr, sql.ErrNoRows):
-		return 0, false, false, nil
-	default:
-		return 0, false, false, fmt.Errorf("checking DNS cleanup queue: %w", qErr)
+		ORDER BY id`,
+		append(args, zoneID, zoneExternalID)...)
+	if err != nil {
+		return 0, false, false, fmt.Errorf("checking DNS cleanup queue: %w", err)
 	}
+	found, err := scanQueuedRecords(rows)
+	if err != nil {
+		return 0, false, false, fmt.Errorf("checking DNS cleanup queue: %w", err)
+	}
+	row, err := d.firstInZone(q, found, recordID, zoneID)
+	if err != nil || row == nil {
+		return 0, false, false, err
+	}
+	return row.id, queuedOwnership(recordID, row.owned, row.content), true, nil
 }
 
 // MarkDomainDNSCleanupDeleted records that the queued record is gone at the

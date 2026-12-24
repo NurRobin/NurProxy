@@ -403,6 +403,8 @@ type readbackFailDNS struct {
 	silentDelete bool
 	// updateErr is returned by updates that were carried out all the same.
 	updateErr error
+	// refuseUpdates is how many of the next updates fail without a change.
+	refuseUpdates int
 }
 
 func (p *readbackFailDNS) DeleteRecord(ctx context.Context, raw json.RawMessage, id string) error {
@@ -414,6 +416,10 @@ func (p *readbackFailDNS) DeleteRecord(ctx context.Context, raw json.RawMessage,
 }
 
 func (p *readbackFailDNS) UpdateRecord(ctx context.Context, raw json.RawMessage, id string, rec provider.Record) error {
+	if p.refuseUpdates > 0 {
+		p.refuseUpdates--
+		return errors.New("fakedns: too many requests")
+	}
 	if err := p.Provider.UpdateRecord(ctx, raw, id, rec); err != nil {
 		return err
 	}

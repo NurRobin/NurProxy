@@ -179,11 +179,16 @@ func (r *Reconciler) queuedOwnAnchor(a *models.Agent, zoneID, recordType string,
 	var own *provider.Record
 	for i := range cleanups {
 		c := &cleanups[i]
-		if !c.Owned || c.AgentID != a.ID || c.ZoneID != zoneID || c.RecordType != recordType || !sameRecordContent(c.FQDN, a.FQDN) {
+		if !c.Owned || c.AgentID != a.ID || c.RecordType != recordType || !sameRecordContent(c.FQDN, a.FQDN) {
 			continue
 		}
 		if db.IsRecordSetID(c.RecordID) && c.Content == "" {
 			continue // nothing proves that the value is NurProxy's
+		}
+		if same, err := r.queuedInZone(zoneID, c.RecordID, c.ZoneID, c.ProviderID, c.ZoneExternalID); err != nil {
+			return nil, err
+		} else if !same {
+			continue
 		}
 		rec := ownRecord(recs, ownRef{c.RecordID, c.FQDN, c.RecordType, c.Content})
 		if rec == nil {
@@ -199,22 +204,33 @@ func (r *Reconciler) queuedOwnAnchor(a *models.Agent, zoneID, recordType string,
 	return own, nil
 }
 
+// queuedInZone reports whether a cleanup row for recordID lies in zoneID: in
+// that zone row, or, for a record set id, in another row that certainly is the
+// same provider zone.
+func (r *Reconciler) queuedInZone(zoneID, recordID, rowZoneID, rowProviderID, rowExternalID string) (bool, error) {
+	if zoneID == rowZoneID || !db.IsRecordSetID(recordID) {
+		return zoneID == rowZoneID, nil
+	}
+	return r.db.SameProviderZone(zoneID, rowZoneID, rowProviderID, rowExternalID)
+}
+
 // refreshQueuedDomainRecords brings the queued ids of the records dom released
-// by a rename or zone move up to date (queuedOwnAnchor does so for anchors). Rows of another provider zone, where the
-// same name is another record, are left alone.
+// by a rename or zone move up to date (queuedOwnAnchor does so for anchors).
+// Only record set ids change. Rows of another provider zone, where the same
+// name is another record, are left alone.
 func (r *Reconciler) refreshQueuedDomainRecords(dom *models.Domain, fqdn, recordType string, recs []provider.Record) error {
 	cleanups, err := r.db.ListDomainDNSCleanups()
-	if err != nil || len(cleanups) == 0 {
-		return err
-	}
-	zone, err := r.db.GetZone(dom.ZoneID)
 	if err != nil {
 		return err
 	}
 	for i := range cleanups {
 		c := &cleanups[i]
-		sameZone := c.ZoneID == zone.ID || (c.ZoneExternalID != "" && c.ZoneExternalID == zone.ExternalID)
-		if !sameZone || !c.Owned || c.Deleted || c.DomainID != dom.ID || !sameRecordContent(c.FQDN, fqdn) {
+		if !c.Owned || c.Deleted || c.DomainID != dom.ID || !sameRecordContent(c.FQDN, fqdn) {
+			continue
+		}
+		if same, err := r.queuedInZone(dom.ZoneID, c.RecordID, c.ZoneID, c.ProviderID, c.ZoneExternalID); err != nil {
+			return err
+		} else if !same {
 			continue
 		}
 		if rec := ownRecord(recs, ownRef{c.RecordID, c.FQDN, recordType, c.Content}); rec != nil && rec.ID != c.RecordID {
