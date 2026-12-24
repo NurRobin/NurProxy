@@ -243,6 +243,31 @@ migrate_legacy_state() {
   done
 }
 
+# set_aside_downgrade_leftovers DIR clears what a downgrade left in DIR/state.
+# The scripts before 0.8.0 move every entry of DIR they do not know into state/
+# and give it to nurproxy. Left there, it makes the next downgrade end
+# with a "state migration collision" and the agent stopped. Empty directories
+# are removed. The rest is never put back by itself, because the default agent
+# could write to it: it goes, root-owned, into a new directory only root can
+# enter. That directory is outside DIR, or the next downgrade would move it too.
+set_aside_downgrade_leftovers() {
+  set_aside=
+  for name in $downgrade_names; do
+    if ! exists "$1/state/$name" || rmdir "$1/state/$name" 2>/dev/null; then
+      continue
+    fi
+    if [ -z "$set_aside" ]; then
+      set_aside=$(mktemp -d "$downgrade_backup/downgrade.XXXXXX")
+    fi
+    mv -- "$1/state/$name" "$set_aside/"
+    find "$set_aside/$name" -xdev -exec chown -h root:root {} +
+    printf 'NurProxy moved %s to %s: an earlier downgrade had put it into state/.\n' "$1/state/$name" "$set_aside/$name" >&2
+    if [ "$name" = instances ]; then
+      echo "It holds the data of named instances, and the default agent could read their tokens. See \"Going back to an older agent package\" on the Nightly builds wiki page." >&2
+    fi
+  done
+}
+
 # report_foreign_entries DIR names everything directly in DIR that the default
 # agent does not use. It stays where it is, with its owner and mode: it can be
 # the data directory of an agent set up by hand, with proxy files that name
@@ -391,6 +416,9 @@ state_migration=none
 # Everything an agent keeps directly in its data directory, except certs/ and
 # state/, which are the root helper's and the new data directory here.
 legacy_state_names="agent-id token cert.key agent.yaml runtime.json logs recovery self-update errorpages-caddy dryrun-disk-certs nurproxy-agent.log nurproxy-agent.err.log"
+# What agents since 0.8.0 keep next to state/ and older scripts do not know.
+downgrade_names="instances errorpages state.selfupdate"
+downgrade_backup=/var/backups/nurproxy-agent
 
 trap on_exit EXIT
 trap 'exit 129' HUP
@@ -460,6 +488,8 @@ disable_legacy_dropin /etc/systemd/system/nurproxy-agent.service.d/20-nurproxy-c
 
 install -d -o nurproxy -g nurproxy -m 0700 /var/lib/nurproxy-agent/state
 
+# Before the migration: an upgrade that ends here has not split the data yet.
+set_aside_downgrade_leftovers /var/lib/nurproxy-agent
 migrate_legacy_state /var/lib/nurproxy-agent
 find /var/lib/nurproxy-agent/state -xdev -exec chown -h nurproxy:nurproxy {} +
 chmod 0700 /var/lib/nurproxy-agent/state
@@ -471,8 +501,12 @@ find /var/lib/nurproxy-agent/helper /var/lib/nurproxy-agent/certs -xdev -exec ch
 state_migration="done"
 report_foreign_entries /var/lib/nurproxy-agent
 
-install -d -o root -g root -m 0755 /var/lib/nurproxy-agent/instances
-secure_instance_roots /var/lib/nurproxy-agent/instances
+# "nurproxy-agent setup --instance" creates it. Without named instances it stays
+# away, so a downgrade finds nothing to move.
+if exists /var/lib/nurproxy-agent/instances; then
+  install -d -o root -g root -m 0755 /var/lib/nurproxy-agent/instances
+  secure_instance_roots /var/lib/nurproxy-agent/instances
+fi
 
 install -d -o root -g root -m 0755 /etc/nurproxy-agent
 if [ -e /etc/nurproxy-agent/agent.env ]; then

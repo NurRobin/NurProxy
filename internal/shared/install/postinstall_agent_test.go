@@ -182,7 +182,7 @@ func TestAgentPostinstallMigratesOldDefaultLayout(t *testing.T) {
 		if got := h.entries("state"); got != oldAgentData {
 			t.Errorf("run %d: state/ holds\n%s\nwant\n%s", i+1, got, oldAgentData)
 		}
-		if got, want := h.entries("."), "certs helper helper-staging instances state"; got != want {
+		if got, want := h.entries("."), "certs helper helper-staging state"; got != want {
 			t.Errorf("run %d: data dir holds %q, want %q", i+1, got, want)
 		}
 		assertCallOrder(t, calls, "stop nurproxy-agent.service", "agent helper-refresh-build", "daemon-reload", "start nurproxy-agent.service")
@@ -204,7 +204,7 @@ func TestAgentPostinstallKeepsCurrentLayout(t *testing.T) {
 	if got := h.entries("state"); got != before {
 		t.Errorf("state/ changed from %q to %q", before, got)
 	}
-	if got, want := h.entries("."), "auth certs errorpages helper helper-staging instances state state.selfupdate"; got != want {
+	if got, want := h.entries("."), "auth certs errorpages helper helper-staging state state.selfupdate"; got != want {
 		t.Errorf("data dir holds %q, want %q", got, want)
 	}
 }
@@ -493,4 +493,174 @@ func TestAgentPostinstallReloadsUnitsWhenAbortedAfterMigration(t *testing.T) {
 		t.Fatalf("exit %d, output:\n%s", code, out)
 	}
 	assertCallOrder(t, calls, "stop nurproxy-agent.service", "daemon-reload", "start nurproxy-agent.service")
+}
+
+// oldPostinstallMove is the part of the v0.6.0 and v0.7.0-rc.2 postinstall
+// that moves the data directory's entries, unchanged except for DATA.
+const oldPostinstallMove = `
+mkdir -p DATA/state
+for entry in DATA/* DATA/.[!.]* DATA/..?*; do
+  if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
+    continue
+  fi
+  name=${entry##*/}
+  case "$name" in
+    state|helper|helper-staging|certs|auth) continue ;;
+  esac
+  if [ -e "DATA/state/$name" ] || [ -L "DATA/state/$name" ]; then
+    echo "NurProxy agent state migration collision: $name" >&2
+    exit 1
+  fi
+  mv -- "$entry" DATA/state/
+done
+`
+
+func (h *postinstallHost) downgrade() {
+	h.t.Helper()
+	if code, out, _ := runStubbed(h.t, h.exec(oldPostinstallMove), stubRun{}); code != 0 {
+		h.t.Fatalf("downgrade: exit %d, output:\n%s", code, out)
+	}
+}
+
+// setAside returns every file below the directories downgrade leftovers go to.
+func (h *postinstallHost) setAside() []string {
+	h.t.Helper()
+	base := filepath.Join(h.root, "var/backups/nurproxy-agent")
+	dirs, err := filepath.Glob(filepath.Join(base, "downgrade.*"))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var files []string
+	for _, dir := range dirs {
+		if info, err := os.Lstat(dir); err != nil || info.Mode().Perm() != 0o700 {
+			h.t.Errorf("%s must be open only to root: %v %v", dir, info, err)
+		}
+		err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+			if err == nil && !entry.IsDir() {
+				rel, _ := filepath.Rel(dir, path)
+				files = append(files, rel)
+			}
+			return err
+		})
+		if err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	sort.Strings(files)
+	return files
+}
+
+// Without named instances a tester can go back and forth between the old and
+// the new package. The second downgrade used to end with a collision, and the
+// agent stayed stopped.
+func TestAgentPostinstallSurvivesRepeatedDowngrades(t *testing.T) {
+	for name, setup := range map[string][]string{
+		"no instance":                   nil,
+		"empty instances of a nightly":  {"instances/"},
+		"error pages of the new helper": {"errorpages/a.html"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newPostinstallHost(t)
+			h.write("state/agent-id", "state/token")
+			for i := range 3 {
+				h.write(setup...)
+				if code, out, _ := h.run(postinstallRun{}); code != 0 {
+					t.Fatalf("upgrade %d: exit %d, output:\n%s", i+1, code, out)
+				}
+				if got, want := h.entries("state"), "agent-id token"; got != want {
+					t.Fatalf("upgrade %d: state/ holds %q, want %q", i+1, got, want)
+				}
+				h.downgrade()
+			}
+		})
+	}
+}
+
+// A downgrade gives a named instance's identity to the default agent's user.
+// The next upgrade takes it out of state/ and says where it is. It must not
+// put it back: the default agent could have changed the root helper's files.
+func TestAgentPostinstallSetsDowngradedInstancesAside(t *testing.T) {
+	h := newPostinstallHost(t)
+	h.write("state/agent-id", "state/token", "instances/work/state/token", "instances/work/helper/journal", "errorpages/a.html", "state.selfupdate/result.json")
+	h.downgrade()
+	if got, want := h.entries("state"), "agent-id errorpages instances state.selfupdate token"; got != want {
+		t.Fatalf("after the downgrade state/ holds %q, want %q", got, want)
+	}
+	code, out, calls := h.run(postinstallRun{stubRun: stubRun{active: "nurproxy-agent.service"}})
+	if code != 0 {
+		t.Fatalf("exit %d, output:\n%s", code, out)
+	}
+	assertCallOrder(t, calls, "stop nurproxy-agent.service", "start nurproxy-agent.service")
+	if got, want := h.entries("state"), "agent-id token"; got != want {
+		t.Errorf("state/ holds %q, want %q", got, want)
+	}
+	if got, want := h.entries("."), "certs helper helper-staging state"; got != want {
+		t.Errorf("data dir holds %q, want %q", got, want)
+	}
+	want := "errorpages/a.html instances/work/helper/journal instances/work/state/token state.selfupdate/result.json"
+	if got := strings.Join(h.setAside(), " "); got != want {
+		t.Errorf("set aside %q, want %q", got, want)
+	}
+	for _, text := range []string{"moved " + filepath.Join(h.data, "state/instances") + " to ", "could read their tokens"} {
+		if !strings.Contains(out, text) {
+			t.Errorf("output lacks %q:\n%s", text, out)
+		}
+	}
+	// A second round must not collide with the first one's directory.
+	h.write("instances/work/state/token")
+	h.downgrade()
+	if code, out, _ := h.run(postinstallRun{}); code != 0 || len(h.setAside()) != 5 {
+		t.Errorf("second round: exit %d, set aside %v, output:\n%s", code, h.setAside(), out)
+	}
+}
+
+// state/ belongs to the agent, so an entry in it can be a link. The link
+// itself is moved; nothing behind it changes owner or place.
+func TestAgentPostinstallSetsAsideLinkNotItsTarget(t *testing.T) {
+	h := newPostinstallHost(t)
+	h.write("state/agent-id")
+	target := t.TempDir()
+	if err := os.WriteFile(filepath.Join(target, "keep"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(h.data, "state/instances")); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, _ := h.run(postinstallRun{failOn: target}); code != 0 {
+		t.Fatalf("exit %d, output:\n%s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(target, "keep")); err != nil {
+		t.Error(err)
+	}
+	if got := strings.Join(h.setAside(), " "); got != "instances" {
+		t.Errorf("set aside %q, want the link", got)
+	}
+}
+
+// When the leftovers cannot be moved, the upgrade ends before it splits the
+// default agent's data, so that agent comes back.
+func TestAgentPostinstallRestartsAgentWhenLeftoversStay(t *testing.T) {
+	h := newPostinstallHost(t)
+	h.writeOldAgent()
+	h.write("state/instances/work/state/token")
+	code, out, calls := h.run(postinstallRun{failOn: "/state/instances", execStart: h.exec(oldExecStart), stubRun: stubRun{active: "nurproxy-agent.service"}})
+	if code == 0 {
+		t.Fatalf("upgrade hid the failed move:\n%s", out)
+	}
+	assertCallOrder(t, calls, "stop nurproxy-agent.service", "start nurproxy-agent.service")
+	if _, err := os.Stat(filepath.Join(h.data, "token")); err != nil {
+		t.Errorf("identity moved although the upgrade ended: %v", err)
+	}
+}
+
+// Existing instances stay where they are.
+func TestAgentPostinstallKeepsInstances(t *testing.T) {
+	h := newPostinstallHost(t)
+	h.write("state/agent-id", "instances/work/state/token")
+	if code, out, _ := h.run(postinstallRun{}); code != 0 {
+		t.Fatalf("exit %d, output:\n%s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(h.data, "instances/work/state/token")); err != nil {
+		t.Error(err)
+	}
 }

@@ -46,7 +46,9 @@ sudo apt upgrade        # or: sudo apt install nurproxy / nurproxy-agent
 
 Back to stable: change `nightly` back to `stable`. apt does not downgrade on its
 own; you stay on the nightly until the next release is newer, or install a
-release explicitly with `sudo apt install nurproxy-agent=<version>`.
+release explicitly with `sudo apt install nurproxy-agent=<version>`. Before you
+do that for the agent, read
+[Going back to an older agent package](#going-back-to-an-older-agent-package).
 
 There is no nightly yum/dnf repository. On RPM systems, download the `.rpm` from
 the [nightly pre-release](https://github.com/NurRobin/NurProxy/releases) and
@@ -54,6 +56,60 @@ install it with `sudo dnf install ./nurproxy-agent-*.rpm`.
 
 Package installs never self-update (see [Agent upgrades](agent-upgrades#hosts-that-refuse)),
 so on a `.deb` host apt is the way to follow nightlies.
+
+### Going back to an older agent package
+
+Agent packages before 0.8.0 do not know the directories `instances/` and
+`errorpages/` in `/var/lib/nurproxy-agent`. Their install script moves both into
+the default agent's data directory `state/` and gives them to the user
+`nurproxy`. The default agent can then read the token of every
+[named instance](agent-instances), and the instances no longer find their data.
+Move the directories out first:
+
+```bash
+# For each named instance (older packages cannot run them):
+sudo systemctl disable --now nurproxy-agent@NAME.service nurproxy-agent-helper@NAME.socket
+sudo systemctl stop nurproxy-agent-helper@NAME.service
+
+sudo install -d -m 0700 /root/nurproxy-agent-0.8
+for d in instances errorpages; do
+  sudo test ! -e "/var/lib/nurproxy-agent/$d" || sudo mv "/var/lib/nurproxy-agent/$d" /root/nurproxy-agent-0.8/
+done
+sudo apt install nurproxy-agent=<version>
+```
+
+After you upgrade to 0.8.0 or newer again, move them back and enable the
+instances with `sudo systemctl enable --now`. Also remove `idle_exit_seconds`
+from the root helper's file before you go back to 0.6.0 or older
+([Security](security#root-helper)).
+
+**You already went back without this step.** The next upgrade to 0.8.0 or newer
+moves what it finds in `state/` to a new directory
+`/var/backups/nurproxy-agent/downgrade.XXXXXX`, which only root can open, and
+prints where. Empty directories are removed. It does not put instance data back
+by itself, because the default agent could have changed it. For each instance:
+
+1. Take over only its identity and settings, not `helper/` or `certs/`
+   (as root; replace `NAME` and `XXXXXX`):
+
+   ```bash
+   install -d -m 0755 /var/lib/nurproxy-agent/instances /var/lib/nurproxy-agent/instances/NAME
+   cp -a /var/backups/nurproxy-agent/downgrade.XXXXXX/instances/NAME/state /var/lib/nurproxy-agent/instances/NAME/
+   chown -R -h nurproxy-NAME:nurproxy-NAME /var/lib/nurproxy-agent/instances/NAME/state
+   chmod 0700 /var/lib/nurproxy-agent/instances/NAME/state
+   ```
+
+2. Its root helper's own key is in `helper/`. If you trust everybody who can
+   act as the user `nurproxy` on this host, copy `helper/` and `certs/` the same
+   way, but owned by `root:root` with mode 0700. Otherwise set the instance up
+   again as a new agent.
+3. Run `nurproxy-agent setup --instance NAME` again with the same answers. It
+   creates what is missing and starts the agent.
+
+If an older package ends with `NurProxy agent state migration collision:
+instances` and leaves the agent stopped, the same leftovers are the cause. Move
+`/var/lib/nurproxy-agent/state/instances` and `state/errorpages` to a directory
+only root can open, then run `sudo dpkg --configure -a`.
 
 ## Binary installs: `install.sh --channel nightly`
 
