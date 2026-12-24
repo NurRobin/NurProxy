@@ -53,14 +53,25 @@ save_pending_units() {
   fi
 }
 
+# still_wanted UNIT is true when a unit an earlier run left stopped should
+# still run. An operator can disable it or remove its instance between the runs.
+still_wanted() {
+  if ! systemctl is-enabled --quiet "$1" 2>/dev/null; then
+    return 1
+  fi
+  if is_instance_unit "$1"; then
+    [ -f "/etc/nurproxy-agent/instances/$instance_name/agent.env" ]
+  fi
+}
+
 # stop_agent_units stops the default agent and every named instance's agent
 # and root helper before the upgrade touches their configuration. It remembers
 # which agents and helper sockets were up in agent_was_active,
 # helper_socket_was_active, active_instance_agents and active_instance_sockets,
 # so refresh_and_start_units (or restart_after_abort) brings exactly those back.
-# Units an earlier, failed run left stopped count as up. Units are stopped in any
-# state, because "is-active" misses one that systemd is about to restart, and
-# the upgrade ends if one is still up afterwards.
+# Units an earlier, failed run left stopped count as up while they are still
+# wanted. Units are stopped in any state, because "is-active" misses one that
+# systemd is about to restart, and the upgrade ends if one is still up afterwards.
 stop_agent_units() {
   agent_was_active=0
   helper_socket_was_active=0
@@ -91,6 +102,10 @@ stop_agent_units() {
     earlier_units=$(cat "$pending_units_file")
   fi
   for unit in $earlier_units; do
+    if ! unit_up "$unit" && ! still_wanted "$unit"; then
+      printf 'NurProxy no longer starts %s, which an earlier upgrade left stopped: it is disabled or its instance is gone.\n' "$unit" >&2
+      continue
+    fi
     case "$unit" in
       nurproxy-agent.service) agent_was_active=1 ;;
       nurproxy-agent-helper.socket) helper_socket_was_active=1 ;;
@@ -201,6 +216,11 @@ foreign_dir_reason() {
   echo "it belongs to another user ($(stat -c %U "$1"))"
 }
 
+# legacy_entry NAME DIR is true when DIR/NAME is the default agent's own.
+legacy_entry() {
+  exists "$2/$1" && ! foreign_dir_reason "$2/$1" "$2" >/dev/null
+}
+
 # migrate_legacy_state DIR moves the default agent's data from DIR, where
 # agents up to v0.4 and those from install.sh keep it, into DIR/state. Only
 # the names those agents use are moved. All of them are checked first, so a
@@ -208,7 +228,7 @@ foreign_dir_reason() {
 migrate_legacy_state() {
   to_move=
   for name in $legacy_state_names; do
-    if ! exists "$1/$name" || foreign_dir_reason "$1/$name" "$1" >/dev/null; then
+    if ! legacy_entry "$name" "$1"; then
       continue
     fi
     if exists "$1/state/$name"; then
@@ -242,20 +262,38 @@ report_foreign_entries() {
 }
 
 # default_agent_startable DIR is true when the default agent would find its
-# data after an aborted upgrade. Started without its token and agent-id it
-# would register as a new agent and write a second identity.
+# data after an aborted upgrade. Without its identity it would register as a new
+# agent, and without cert.key it would write a second key; both collide with the
+# old files in every later upgrade.
 default_agent_startable() {
   case "$state_migration" in
     moving) return 1 ;;
     done) return 0 ;;
   esac
-  # Nothing moved: the unit systemd has loaded is normally still the old one,
-  # which reads DIR. Only the new one reads DIR/state.
-  for name in agent-id token; do
-    if exists "$1/$name" && ! exists "$1/state/$name"; then
-      case "$(systemctl show -p ExecStart --value nurproxy-agent.service 2>/dev/null)" in
-        *"$1/state"*) return 1 ;;
-      esac
+  # This run moved nothing, but an earlier one may have stopped halfway. What
+  # counts is the directory the unit systemd has loaded reads: the new unit
+  # DIR/state, older ones DIR, which is also the agent's default.
+  case "$(systemctl show -p ExecStart --value nurproxy-agent.service 2>/dev/null)" in
+    *"$1/state"*)
+      for name in $legacy_state_names; do
+        if legacy_entry "$name" "$1"; then
+          return 1
+        fi
+      done
+      ;;
+    *"data-dir $1 "* | *"data-dir=$1 "* | *"data-dir $1/ "* | *"data-dir=$1/ "*)
+      identity_in "$1"
+      ;;
+    *data-dir*) ;; # an operator's own directory, which no upgrade touches
+    *) identity_in "$1" ;;
+  esac
+}
+
+# identity_in DIR fails when an identity file was moved from DIR to DIR/state.
+identity_in() {
+  for name in agent-id token cert.key; do
+    if exists "$1/state/$name" && ! exists "$1/$name"; then
+      return 1
     fi
   done
 }
@@ -289,7 +327,7 @@ restart_after_abort() {
   for unit in $stopped_units; do
     systemctl reset-failed "$unit" 2>/dev/null || true
     if [ "$unit" = nurproxy-agent.service ] && ! default_agent_startable /var/lib/nurproxy-agent; then
-      echo "NurProxy keeps nurproxy-agent.service stopped: its data is not completely in /var/lib/nurproxy-agent/state yet." >&2
+      echo "NurProxy keeps nurproxy-agent.service stopped: the move of its data to /var/lib/nurproxy-agent/state is not finished." >&2
       pending_units="$pending_units $unit"
       continue
     fi

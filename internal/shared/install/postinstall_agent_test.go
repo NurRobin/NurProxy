@@ -28,7 +28,30 @@ func newPostinstallHost(t *testing.T) *postinstallHost {
 			t.Fatal(err)
 		}
 	}
+	for _, name := range []string{"work", "edge-2"} {
+		dir := filepath.Dir(h.instanceEnv(name))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(h.instanceEnv(name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return h
+}
+
+func (h *postinstallHost) instanceEnv(name string) string {
+	return filepath.Join(h.root, "etc/nurproxy-agent/instances", name, "agent.env")
+}
+
+// pending returns the units recorded for the next run.
+func (h *postinstallHost) pending() string {
+	h.t.Helper()
+	payload, err := os.ReadFile(filepath.Join(h.root, "run/nurproxy-agent-upgrade.pending"))
+	if err != nil && !os.IsNotExist(err) {
+		h.t.Fatal(err)
+	}
+	return strings.TrimSpace(string(payload))
 }
 
 // write creates files (name ending in "/" for a directory) below the data
@@ -259,7 +282,7 @@ func TestAgentPostinstallRestartsUnitsWhenOneDoesNotStop(t *testing.T) {
 func TestAgentPostinstallNextRunStartsUnitsLeftStopped(t *testing.T) {
 	h := newPostinstallHost(t)
 	h.write("state/agent-id", "state/token")
-	code, out, _ := h.run(postinstallRun{failOn: "/helper-staging", stubRun: stubRun{
+	code, out, _ := h.run(postinstallRun{failOn: "/helper-staging", execStart: h.exec(newExecStart), stubRun: stubRun{
 		units:     stubInstanceUnits,
 		active:    "nurproxy-agent.service nurproxy-agent@work.service nurproxy-agent-helper@work.socket",
 		failStart: "nurproxy-agent.service nurproxy-agent@work.service nurproxy-agent-helper@work.socket",
@@ -301,6 +324,135 @@ func TestAgentPostinstallKeepsAgentStoppedWithHalfMovedState(t *testing.T) {
 		t.Errorf("state/ holds\n%s\nwant\n%s", got, oldAgentData)
 	}
 	assertCallOrder(t, calls, "start nurproxy-agent.service", "start nurproxy-agent@work.service")
+}
+
+// The first run stops in the middle of the move, the second one before it moves
+// anything. The second must not take the split data for an untouched layout.
+func TestAgentPostinstallKeepsAgentStoppedWhenNextRunAlsoAborts(t *testing.T) {
+	for _, first := range []struct {
+		failOn    string
+		collision bool // the failed move left a partial copy behind
+	}{{"/cert.key", false}, {"/logs", true}} {
+		for unit, execStart := range map[string]string{"old": oldExecStart, "new": newExecStart} {
+			t.Run(first.failOn[1:]+", "+unit+" unit loaded", func(t *testing.T) {
+				h := newPostinstallHost(t)
+				h.writeOldAgent()
+				code, out, _ := h.run(postinstallRun{failOn: first.failOn, execStart: h.exec(oldExecStart), stubRun: stubRun{active: "nurproxy-agent.service"}})
+				if code != 1 || h.pending() != "nurproxy-agent.service" {
+					t.Fatalf("first run: exit %d, pending %q, output:\n%s", code, h.pending(), out)
+				}
+
+				second := postinstallRun{execStart: h.exec(execStart), stubRun: stubRun{units: stubInstanceUnits, active: "nurproxy-agent@work.service"}}
+				want := "migration collision: logs"
+				if first.collision {
+					h.write("state/logs/partial")
+				} else {
+					second.stuck = "nurproxy-agent@work.service"
+					want = "cannot stop nurproxy-agent@work.service"
+				}
+				code, out, calls := h.run(second)
+				if code != 1 || !strings.Contains(out, want) || !strings.Contains(out, "keeps nurproxy-agent.service stopped") {
+					t.Fatalf("second run: exit %d, output:\n%s", code, out)
+				}
+				assertNoCall(t, calls, "start nurproxy-agent.service")
+				if got := h.pending(); got != "nurproxy-agent.service" {
+					t.Errorf("pending units %q, want nurproxy-agent.service", got)
+				}
+
+				if first.collision {
+					if err := os.RemoveAll(filepath.Join(h.data, "state/logs")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				code, out, calls = h.run(postinstallRun{execStart: h.exec(execStart)})
+				if code != 0 || h.pending() != "" {
+					t.Fatalf("third run: exit %d, pending %q, output:\n%s", code, h.pending(), out)
+				}
+				if got := h.entries("state"); got != oldAgentData {
+					t.Errorf("state/ holds\n%s\nwant\n%s", got, oldAgentData)
+				}
+				assertCallOrder(t, calls, "start nurproxy-agent.service")
+			})
+		}
+	}
+}
+
+// An aborted upgrade must not keep an agent down whose data is where its unit
+// reads it, whatever else is on the disk.
+func TestAgentPostinstallAbortRestartsAgentWithCompleteData(t *testing.T) {
+	for name, tt := range map[string]struct {
+		execStart string
+		files     []string
+	}{
+		"old unit, nothing moved":     {oldExecStart, []string{"agent-id", "token", "cert.key"}},
+		"new unit, all moved":         {newExecStart, []string{"state/agent-id", "state/token", "state/cert.key"}},
+		"new unit, foreign directory": {newExecStart, []string{"state/agent-id", "state/token", "recovery/token"}},
+		"operator's own directory":    {"{ argv[]=/usr/bin/nurproxy-agent --data-dir /srv/agent ; }", []string{"state/agent-id", "state/token"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newPostinstallHost(t)
+			h.write(tt.files...)
+			code, out, calls := h.run(postinstallRun{execStart: h.exec(tt.execStart), stubRun: stubRun{
+				units: stubInstanceUnits, active: "nurproxy-agent.service", stuck: "nurproxy-agent@work.service",
+			}})
+			if code != 1 {
+				t.Fatalf("exit %d, output:\n%s", code, out)
+			}
+			assertCallOrder(t, calls, "stop nurproxy-agent.service", "start nurproxy-agent.service")
+		})
+	}
+}
+
+// A unit left stopped by a failed upgrade is dropped once the operator has
+// disabled it or removed its instance; otherwise every later upgrade would
+// fail on it or start it unasked.
+func TestAgentPostinstallDropsPendingUnitsNoLongerWanted(t *testing.T) {
+	const agent, socket = "nurproxy-agent@work.service", "nurproxy-agent-helper@work.socket"
+	for name, tt := range map[string]struct {
+		removeEnv bool
+		disabled  string
+		dropped   []string
+		started   []string
+	}{
+		"still wanted":         {started: []string{socket, "nurproxy-agent.service", agent}},
+		"instance disabled":    {disabled: agent + " " + socket, dropped: []string{agent, socket}, started: []string{"nurproxy-agent.service"}},
+		"instance removed":     {removeEnv: true, dropped: []string{agent, socket}, started: []string{"nurproxy-agent.service"}},
+		"default one disabled": {disabled: "nurproxy-agent.service", dropped: []string{"nurproxy-agent.service"}, started: []string{socket, agent}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newPostinstallHost(t)
+			h.write("state/agent-id", "state/token")
+			all := agent + " " + socket + " nurproxy-agent.service"
+			code, out, _ := h.run(postinstallRun{execStart: h.exec(newExecStart), stubRun: stubRun{units: stubInstanceUnits, active: all, failStart: all}})
+			if code != 1 || h.pending() == "" {
+				t.Fatalf("first run: exit %d, pending %q, output:\n%s", code, h.pending(), out)
+			}
+			if tt.removeEnv {
+				if err := os.RemoveAll(filepath.Dir(h.instanceEnv("work"))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			code, out, calls := h.run(postinstallRun{execStart: h.exec(newExecStart), stubRun: stubRun{disabled: tt.disabled, failStart: strings.Join(tt.dropped, " ")}})
+			if code != 0 || h.pending() != "" {
+				t.Fatalf("second run: exit %d, pending %q, output:\n%s", code, h.pending(), out)
+			}
+			assertCallOrder(t, calls, append([]string{"daemon-reload"}, prefixed("start ", tt.started)...)...)
+			for _, unit := range tt.dropped {
+				assertNoCall(t, calls, "start "+unit)
+				if !strings.Contains(out, "no longer starts "+unit) {
+					t.Errorf("output does not name %s:\n%s", unit, out)
+				}
+			}
+		})
+	}
+}
+
+func prefixed(prefix string, words []string) []string {
+	var out []string
+	for _, word := range words {
+		out = append(out, prefix+word)
+	}
+	return out
 }
 
 // A collision is found before anything moves. The old unit then still finds

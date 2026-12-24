@@ -150,6 +150,7 @@ func TestPackagedInstanceTemplateUnitsShipInEveryPackage(t *testing.T) {
 //     activating when in STUB_RESTARTING, inactive once it was stopped, and
 //     deactivating for good when in STUB_STUCK;
 //   - show -p ExecStart --value UNIT: STUB_EXEC_START;
+//   - is-enabled --quiet UNIT: 1 when UNIT is in STUB_DISABLED;
 //   - start UNIT: 1 when UNIT is in STUB_FAIL_START;
 //   - everything else: 0.
 //
@@ -188,6 +189,9 @@ case "$1" in
     if in_list "$5" "$STUB_STUCK"; then state=deactivating; fi
     echo "$state"
     ;;
+  is-enabled)
+    if in_list "$3" "$STUB_DISABLED"; then exit 1; fi
+    ;;
   start)
     if in_list "$2" "$STUB_FAIL_START"; then exit 1; fi
     ;;
@@ -207,6 +211,7 @@ exit 0
 type stubRun struct {
 	units, active, failStart string
 	restarting, stuck        string
+	disabled                 string
 	refreshRC                string
 }
 
@@ -228,6 +233,7 @@ func runStubbed(t *testing.T, script string, stub stubRun, args ...string) (int,
 		"STUB_FAIL_START="+stub.failStart,
 		"STUB_RESTARTING="+stub.restarting,
 		"STUB_STUCK="+stub.stuck,
+		"STUB_DISABLED="+stub.disabled,
 		"STUB_REFRESH_RC="+stub.refreshRC,
 		"STUB_BIN="+bin,
 	)
@@ -275,7 +281,7 @@ func assertNoCall(t *testing.T, calls []string, unwanted string) {
 }
 
 var agentUnitFunctions = []string{
-	"is_instance_unit", "loaded_instance_units", "unit_up", "in_list", "save_pending_units",
+	"is_instance_unit", "loaded_instance_units", "unit_up", "in_list", "save_pending_units", "still_wanted",
 	"stop_agent_units", "start_unit", "refresh_and_start_units",
 }
 
