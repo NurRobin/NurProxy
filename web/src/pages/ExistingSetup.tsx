@@ -437,8 +437,10 @@ const NOOP = () => {};
 // panel when there is one, otherwise the help page.
 const PERMS_HELP_PAGE = 'existing-proxy-permissions';
 
-// The section on named instances of that page.
-const INSTANCE_HELP = `${PERMS_HELP_PAGE}#named-agent-instances`;
+// The section of that page on a named agent built by hand, and the step that
+// sets up the root helper of an instance from `setup --instance`.
+const INSTANCE_BY_HAND_HELP = `${PERMS_HELP_PAGE}#named-agent-instances`;
+const INSTANCE_HELPER_HELP = 'agent-instances#3-set-up-its-root-helper';
 
 function PermsGuideLink({ page = PERMS_HELP_PAGE, children }: { page?: string; children: React.ReactNode }) {
   const help = useContext(HelpContext);
@@ -512,7 +514,7 @@ function ResultPanel({
             <>
               <Callout tone="info">
                 {t(permRoute === 'helper' ? 'existing.permsHelperOnly' : 'existing.permsHelperOrGrants', { instance: permInstance })}{' '}
-                <PermsGuideLink page={INSTANCE_HELP}>{t('existing.permsInstanceGuide')}</PermsGuideLink>
+                <PermsGuideLink page={INSTANCE_HELPER_HELP}>{t('existing.permsInstanceGuide')}</PermsGuideLink>
               </Callout>
               <CommandBlock
                 text={helperCmd}
@@ -527,6 +529,11 @@ function ResultPanel({
               label={t(permRoute === 'either' ? 'existing.permsTitleByHand' : 'existing.permsTitle')}
               explanation={t('existing.permsExplain', { group: permGroup })}
             />
+          )}
+          {permRoute === 'either' && (
+            <p className="text-xs">
+              <PermsGuideLink page={INSTANCE_BY_HAND_HELP}>{t('existing.permsManualGuide')}</PermsGuideLink>
+            </p>
           )}
         </div>
       ) : permFix?.unreported ? (
