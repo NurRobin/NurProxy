@@ -207,8 +207,11 @@ func ensureServiceDataDir(s Service, mode os.FileMode) (err error) {
 	}
 	// Another user could have moved one of root's directories here.
 	if !info.Created && info.UID == 0 && (!info.RootOnlyPath || !parentSafe) {
-		return fmt.Errorf("refusing to hand %s to %s: it belongs to root, but lies in a directory another user can change; "+
-			"if it is the agent's own, run chown %s %s and try again", s.DataDir, s.User, s.User, s.DataDir)
+		// The advice must not end in a chown that user can redirect: take the
+		// parent back first, and never follow a link.
+		return fmt.Errorf("refusing to hand %[1]s to %[2]s: it belongs to root, but lies in a directory another user can change. "+
+			"First give that directory back to root and take write access from group and others (chown -h root, chmod go-w), "+
+			"then look at what is in %[1]s. If it is the agent's own, run chown -h %[2]s %[1]s and try again", s.DataDir, s.User)
 	}
 	if err := dir.SetOwner(uid, gid); err != nil {
 		return fmt.Errorf("chowning %s to %s: %w", s.DataDir, s.User, err)
