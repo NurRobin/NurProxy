@@ -24,6 +24,10 @@ the connector version and, when it fails, why. A tunnel that stays down for a
 minute is written to the activity log as **tunnel down** and sent as a
 notification; **tunnel recovered** follows when it is back.
 
+While the tunnel is down, visitors reach none of the agent's domains. The
+Overview, the badge at **Agents**, the browser tab and the wallboard count it as
+**tunnel down**, and the domains show **Not served** with that reason.
+
 ## The token
 
 The tunnel access needs its own token, not the DNS provider's: it can create

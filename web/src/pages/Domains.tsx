@@ -566,6 +566,8 @@ export default function Domains() {
     if (status === 'not_served' && servingAgent) {
       reason = serving === 'proxy_down'
         ? t('domains.reasonProxyDown', { agent: servingAgent.name })
+        : serving === 'tunnel_down'
+        ? t('domains.reasonTunnelDown', { agent: servingAgent.name })
         : t('domains.reasonAgentOffline', { agent: servingAgent.name });
     }
     if (backend) {

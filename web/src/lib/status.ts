@@ -53,9 +53,12 @@ export function isDegraded(agent: {
   status?: string;
   last_error?: string;
   proxy_permissions?: { checked?: boolean; ok?: boolean };
+  tunnel?: { status: string };
 }): boolean {
   if (agent.status === 'offline' || agent.status === 'error') return false; // own state
   if (agent.last_error) return true;
+  // Its provider refuses changes; one that carries no traffic is tunnelDown.
+  if (agent.status === 'adopted' && agent.tunnel?.status === 'error') return true;
   const p = agent.proxy_permissions;
   return !!(p?.checked && !p.ok);
 }
@@ -71,6 +74,7 @@ type AgentLike = Parameters<typeof isDegraded>[0] & {
   caddy_running?: boolean;
   proxy_mode?: string;
   proxy_permissions?: { checked?: boolean; ok?: boolean; can_reload?: boolean };
+  tunnel?: { status: string; down?: boolean };
 };
 
 /**
@@ -80,6 +84,14 @@ type AgentLike = Parameters<typeof isDegraded>[0] & {
  */
 export function proxyDown(agent: AgentLike): boolean {
   return agent.status === 'adopted' && agent.proxy_mode !== 'existing' && agent.caddy_running === false;
+}
+
+/**
+ * A connected tunnel edge whose tunnel carries no traffic: visitors reach none
+ * of its domains, although the agent and its proxy run.
+ */
+export function tunnelDown(agent: Pick<AgentLike, 'status' | 'tunnel'>): boolean {
+  return agent.status === 'adopted' && !!agent.tunnel?.down;
 }
 
 /**
@@ -97,11 +109,11 @@ export function agentHealth(agent: AgentLike): AgentHealth {
     case 'offline': return 'offline';
     case 'pending': return 'pending';
   }
-  if (proxyDown(agent)) return 'error';
+  if (proxyDown(agent) || tunnelDown(agent)) return 'error';
   return isDegraded(agent) ? 'degraded' : 'online';
 }
 
-export type DomainServing = 'served' | 'agent_offline' | 'proxy_down' | 'not_applied';
+export type DomainServing = 'served' | 'agent_offline' | 'proxy_down' | 'tunnel_down' | 'not_applied';
 
 /**
  * Whether the agent behind a domain can serve it right now. Follows a
@@ -109,13 +121,15 @@ export type DomainServing = 'served' | 'agent_offline' | 'proxy_down' | 'not_app
  * this only reports what is known to be down.
  */
 export function domainServing(
-  d: { server_id: string; active_server_id?: string },
+  d: { server_id: string; active_server_id?: string; cert_only?: boolean },
   agentOfServer: (serverId: string) => AgentLike | undefined,
 ): DomainServing {
   const agent = agentOfServer(d.active_server_id || d.server_id);
   if (!agent) return 'served';
   if (agent.status === 'offline') return 'agent_offline';
   if (proxyDown(agent)) return 'proxy_down';
+  // A cert-only domain has no visitors to lose.
+  if (tunnelDown(agent) && !d.cert_only) return 'tunnel_down';
   if (cannotApply(agent)) return 'not_applied';
   return 'served';
 }
@@ -166,8 +180,8 @@ export function domainBackend(
  *
  * With `backend` (see domainBackend) an unreachable upstream shows as well:
  * the domain's own makes it 'not_served' (visitors get 502), a path route's
- * 'degraded'. An offline agent or a stopped proxy stays the reason, and so do
- * error, pending and deleting.
+ * 'degraded'. An offline agent, a stopped proxy or a dead tunnel stays the reason,
+ * and so do error, pending and deleting.
  */
 export function effectiveDomainStatus(d: { status: string }, serving: DomainServing, backend?: BackendProblem): string {
   if (backendApplies(d, serving, backend)) return backend!.path === undefined ? 'not_served' : 'degraded';
@@ -178,7 +192,7 @@ export function effectiveDomainStatus(d: { status: string }, serving: DomainServ
 
 /** Whether an unreachable upstream is what the domain's status shows (see effectiveDomainStatus). */
 export function backendApplies(d: { status: string }, serving: DomainServing, backend?: BackendProblem): boolean {
-  if (!backend || serving === 'agent_offline' || serving === 'proxy_down') return false;
+  if (!backend || serving === 'agent_offline' || serving === 'proxy_down' || serving === 'tunnel_down') return false;
   return d.status === 'active' || d.status === 'degraded';
 }
 

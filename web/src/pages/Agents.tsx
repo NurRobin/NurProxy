@@ -10,7 +10,7 @@ import { refreshAttention } from '../lib/attention';
 import type { Agent, Zone, Server, Domain, ProxyPermissions, RuntimeEnv, RemediationStep, UpgradeRollout } from '../lib/types';
 import { CommandBlock } from '../components/CommandBlock';
 import { domainFqdn, formatDateTime, formatRelativeTime } from '../lib/utils';
-import { cannotApply, domainBackend, effectiveDomainStatus } from '../lib/status';
+import { cannotApply, domainBackend, effectiveDomainStatus, tunnelDown } from '../lib/status';
 import { copyText } from '../lib/clipboard';
 import { cn } from '../lib/cn';
 import { activityLink, FLAP_THRESHOLD, offlineCount, sinceFor } from '../lib/activity';
@@ -618,7 +618,7 @@ export default function Agents() {
                       {/* Hostnames are set in the sans face: the display face's "1" reads like an "l". */}
                       <h2 className="truncate font-sans text-xl font-semibold text-fg">{selected.name}</h2>
                       {/* With only open findings the clickable "N issues" chip is the state. */}
-                      {!(agentProblem(selected) === 'error' && selected.status !== 'error' && !selectedProxyDown) && <AgentStateBadge agent={selected} />}
+                      {!(agentProblem(selected) === 'error' && selected.status !== 'error' && !selectedProxyDown && !tunnelDown(selected)) && <AgentStateBadge agent={selected} />}
                       {(selected.open_issues ?? 0) > 0 && (
                         <button
                           type="button"
@@ -797,9 +797,9 @@ export default function Agents() {
                       {(() => {
                         const list = agentDomains(selected);
                         if (list.length === 0) return null;
-                        // Offline or the local proxy down: the stored domain status is
+                        // Offline, the local proxy or the tunnel down: the stored domain status is
                         // stale, nothing is served unless failover moved it to a backup.
-                        const notServing = selected.status === 'offline' || selectedProxyDown;
+                        const notServing = selected.status === 'offline' || selectedProxyDown || tunnelDown(selected);
                         return (
                           <div className="mt-5">
                             <div className="flex items-center justify-between gap-3">
@@ -1024,7 +1024,7 @@ function ListRow({ agent, active, onClick }: { agent: Agent; active: boolean; on
         {p === 'offline' && <StatusBadge status="offline" />}
         {p === 'error' && (
           <Chip tone="danger" dot>
-            {proxyDown(agent) ? t('agents.state.proxyDown') : issues > 0 ? t('agents.issues', { count: issues }) : t('status.error')}
+            {proxyDown(agent) ? t('agents.state.proxyDown') : tunnelDown(agent) ? t('attention.tunnelDownShort') : issues > 0 ? t('agents.issues', { count: issues }) : t('status.error')}
           </Chip>
         )}
         {p === 'degraded' && <Chip dot>{cannotApply(agent) ? t('attention.cantApplyShort') : t('status.degraded')}</Chip>}

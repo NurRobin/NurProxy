@@ -74,7 +74,10 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		// list can color an agent that is online but has something broken.
 		OpenIssues int              `json:"open_issues"`
 		Connection *agentConnection `json:"connection,omitempty"`
+		// Tunnel is set for a tunnel edge.
+		Tunnel *agentTunnelState `json:"tunnel,omitempty"`
 	}
+	tunnels := s.tunnelStates()
 	resp := make([]agentResponse, len(agents))
 	for i, a := range agents {
 		zones, err := s.db.ListAgentZones(a.ID)
@@ -90,6 +93,7 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 			Zones:      zones,
 			OpenIssues: s.openIssueCount(a.ID),
 			Connection: s.connectionOf(a),
+			Tunnel:     tunnels[a.ID],
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)

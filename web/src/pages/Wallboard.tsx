@@ -3,7 +3,7 @@ import { CloudOff } from 'lucide-react';
 import { formatRelativeTime } from '../lib/utils';
 import { useTick } from '../lib/usePolling';
 import { useAttention, servingServer } from '../lib/attention';
-import { agentHealth, cannotApply, domainBackend, domainServing, effectiveDomainStatus, healthMeta, type AgentHealth } from '../lib/status';
+import { agentHealth, cannotApply, proxyDown, tunnelDown, domainBackend, domainServing, effectiveDomainStatus, healthMeta, type AgentHealth } from '../lib/status';
 import { approveLink, pendingName } from '../lib/recovery-ui';
 import { cn } from '../lib/cn';
 import { AttentionChips } from '../components/StatusBadge';
@@ -113,7 +113,6 @@ export default function Wallboard() {
         {sorted.map(({ agent, h }) => {
           const m = healthMeta(h);
           const down = h === 'offline' || h === 'error' ? (serving.get(agent.id) ?? 0) : 0;
-          const proxyStopped = h === 'error' && agent.status === 'adopted';
           return (
             <div key={agent.id} className={cn('rounded-2xl border bg-surface p-5 shadow-card', h === 'online' ? 'border-border' : h === 'error' || h === 'offline' ? 'border-danger-border' : 'border-warning-border')}>
               <div className="flex items-center gap-2.5">
@@ -121,7 +120,7 @@ export default function Wallboard() {
                 <p className="min-w-0 truncate text-lg font-semibold text-fg">{agent.name}</p>
               </div>
               <p className="mt-0.5 truncate pl-5.5 font-mono text-xs text-fg-muted">{agent.fqdn}</p>
-              <p className={cn('mt-4 font-display text-3xl font-bold tracking-tight', m.text)}>{proxyStopped ? t('wallboard.proxyDown') : cannotApply(agent) ? t('attention.cantApplyShort') : t(`wallboard.health.${h}`)}</p>
+              <p className={cn('mt-4 font-display text-3xl font-bold tracking-tight', m.text)}>{proxyDown(agent) ? t('wallboard.proxyDown') : tunnelDown(agent) ? t('attention.tunnelDownShort') : cannotApply(agent) ? t('attention.cantApplyShort') : t(`wallboard.health.${h}`)}</p>
               {down > 0 && <p className="mt-1 text-sm font-medium text-danger-fg">{t('attention.affected', { count: down })}</p>}
               <p className="mt-1 text-sm text-fg-muted">
                 {t('wallboard.lastSeen', { time: agent.last_seen ? formatRelativeTime(agent.last_seen) : t('time.neverLower') })}
