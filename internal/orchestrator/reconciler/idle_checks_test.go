@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -397,7 +398,8 @@ func (p brokenDesec) ListRecords(ctx context.Context, cfg json.RawMessage, name,
 }
 
 // A change that waits while the provider is down or its write limit reached is
-// written by the first cycle after that, however long it took.
+// written by the first cycle after that, however long it took. When only writes
+// fail, the wait for the next try is a tenth of the outage so far.
 func TestPendingChangeIsWrittenRightAfterOutage(t *testing.T) {
 	const minutes = 35
 	isWrite := func(op string) bool { return op != "get" && op != "list" }
@@ -406,24 +408,25 @@ func TestPendingChangeIsWrittenRightAfterOutage(t *testing.T) {
 		// fail is the answer to op while left remains of the outage.
 		fail        func(op string, left time.Duration) error
 		maxRequests int // at deSEC during the outage
+		cycles      int // after it until everything is written
 	}{
-		{"server error", func(string, time.Duration) error { return &desec.APIError{Status: 503} }, 0},
+		{"server error", func(string, time.Duration) error { return &desec.APIError{Status: 503} }, 0, 1},
 		{"unreachable", func(string, time.Duration) error {
 			return fmt.Errorf("desec: %w", &provider.UnavailableError{Err: errors.New("EOF")})
-		}, 0},
+		}, 0, 1},
 		{"server error on writes", func(op string, _ time.Duration) error {
 			if isWrite(op) {
 				return &desec.APIError{Status: 500}
 			}
 			return nil
-		}, 1000},
+		}, 100, 4},
 		// The records are not read again and again while they cannot be written.
 		{"write limit", func(op string, left time.Duration) error {
 			if isWrite(op) {
 				return &desec.APIError{Status: 429, RetryAfter: left}
 			}
 			return nil
-		}, 20},
+		}, 20, 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -445,14 +448,117 @@ func TestPendingChangeIsWrittenRightAfterOutage(t *testing.T) {
 			if got := f.records(t, "d0", "CNAME"); !slices.Equal(got, []string{"edge." + desecZone + "."}) {
 				t.Fatalf("d0 during the outage = %v", got)
 			}
-			f.cycles(t, 1)
+			f.cycles(t, tc.cycles)
 			for _, sub := range []string{"d0", "d1", "d2"} {
 				if got := f.records(t, sub, "CNAME"); !slices.Equal(got, []string{"moved." + desecZone + "."}) {
-					t.Errorf("%s in the first cycle after the outage = %v", sub, got)
+					t.Errorf("%s %d cycles after the outage = %v", sub, tc.cycles, got)
 				}
 			}
 			if got := f.records(t, "edge", "A"); !slices.Equal(got, []string{"203.0.113.20"}) {
-				t.Errorf("anchor in the first cycle after the outage = %v", got)
+				t.Errorf("anchor %d cycles after the outage = %v", tc.cycles, got)
+			}
+		})
+	}
+}
+
+// Two hours of server errors use up no more of the daily limits (2000 requests,
+// 300 writes, 100 of them per hour) than their share, and what changed during
+// them is written soon after.
+func TestLongOutageStaysWithinLimits(t *testing.T) {
+	const minutes = 120
+	t.Run("reads, nothing pending", func(t *testing.T) {
+		f := newDesecFixture(t, 10)
+		f.cycles(t, 3)
+		f.fake.Fail(1<<30, 500)
+		n := f.cycles(t, minutes)
+		// One a minute, the first with the client's own retries, and one more
+		// for each of the 11 records.
+		if n > 140 || n < 60 {
+			t.Fatalf("%d requests in 2 hours, want 60 to 140", n)
+		}
+		f.fake.Fail(0, 0)
+		moveDomainsTo(t, f, "agent-moved", "moved."+desecZone)
+		f.cycles(t, 1)
+		for i := range f.doms {
+			if got := f.records(t, fmt.Sprintf("d%d", i), "CNAME"); !slices.Equal(got, []string{"moved." + desecZone + "."}) {
+				t.Errorf("d%d in the first cycle after the outage = %v", i, got)
+			}
+		}
+	})
+	t.Run("writes, changes pending", func(t *testing.T) {
+		f := newDesecFixture(t, 10)
+		down, calls, writes := false, 0, 0
+		provider.Register(brokenDesec{Provider: &desec.Provider{}, fail: func(op, _ string) error {
+			calls++
+			if op == "get" || op == "list" {
+				return nil
+			}
+			writes++
+			if down {
+				return &desec.APIError{Status: 500}
+			}
+			return nil
+		}})
+		f.cycles(t, 3)
+		moveDomainsTo(t, f, "agent-moved", "moved."+desecZone)
+		down, calls, writes = true, 0, 0
+		f.cycles(t, minutes)
+		if writes > 60 || writes < 20 || calls > 250 {
+			t.Fatalf("%d calls in 2 hours, %d of them writes, want at most 250 and 20 to 60", calls, writes)
+		}
+		// The operator does not have to wait for the next try.
+		before := writes
+		f.r.ReconcileDomainDNSNow(f.doms[7].ID)
+		if writes != before+1 {
+			t.Fatalf("%d writes on the operator's retry, want 1", writes-before)
+		}
+		down = false
+		f.cycles(t, 11)
+		for i := range f.doms {
+			if got := f.records(t, fmt.Sprintf("d%d", i), "CNAME"); !slices.Equal(got, []string{"moved." + desecZone + "."}) {
+				t.Errorf("d%d after the outage = %v", i, got)
+			}
+		}
+	})
+}
+
+// Records that alone answer with a server error neither hold up the others nor
+// use up the daily limit.
+func TestBrokenRecordHoldsUpNoOther(t *testing.T) {
+	for _, broken := range []string{"get", "patch"} {
+		t.Run(broken, func(t *testing.T) {
+			f := newDesecFixture(t, 5)
+			down, failed := false, 0
+			provider.Register(brokenDesec{Provider: &desec.Provider{}, fail: func(op, id string) error {
+				if down && op == broken && (strings.Contains(id, "d0."+desecZone) || strings.Contains(id, "d1."+desecZone)) {
+					failed++
+					return &desec.APIError{Status: 500}
+				}
+				return nil
+			}})
+			f.cycles(t, 3)
+			moveDomainsTo(t, f, "agent-moved", "moved."+desecZone)
+			down = true
+			f.cycles(t, 4)
+			for _, sub := range []string{"d2", "d3", "d4"} {
+				if got := f.records(t, sub, "CNAME"); !slices.Equal(got, []string{"moved." + desecZone + "."}) {
+					t.Errorf("%s = %v", sub, got)
+				}
+			}
+			if failed == 0 {
+				t.Fatal("setup: nothing failed")
+			}
+			failed = 0
+			// Four hours: 2000 a day are 333.
+			if n := f.cycles(t, 240) + failed; n > 333 {
+				t.Errorf("%d requests in 4 hours, %d of them failed, want at most 333", n, failed)
+			}
+			down = false
+			f.cycles(t, 15)
+			for _, sub := range []string{"d0", "d1"} {
+				if got := f.records(t, sub, "CNAME"); !slices.Equal(got, []string{"moved." + desecZone + "."}) {
+					t.Errorf("%s after it works again = %v", sub, got)
+				}
 			}
 		})
 	}

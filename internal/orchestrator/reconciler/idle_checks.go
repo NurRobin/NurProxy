@@ -23,8 +23,9 @@ import (
 // A pass that keeps failing with the same wanted state because the provider
 // rejects it, such as a create or a delete its token may not make, is repeated
 // after a growing wait, up to the check interval. One that failed because the
-// provider was out of order or its request limit reached is not held back: its
-// change is written by the first cycle after that is over.
+// provider was out of order or its request limit reached does not wait for
+// that: it runs again as soon as another request shows that the provider works
+// (outageOver), or as one of the few that find out (providerOutage).
 //
 // It lives in memory: after a restart every record is read once.
 type idleChecks struct {
@@ -56,6 +57,13 @@ type idleCheck struct {
 	// of the zone's writes it met ends; reading the records before is no use.
 	down      bool
 	heldUntil time.Time
+	// outage is the account or zone (providerPauses.outages) whose outage the
+	// last pass met, "" for none, and denied says that it was only held back
+	// by it and did not fail itself.
+	outage string
+	denied bool
+	// insist: the running pass was forced, so an outage does not hold it back.
+	insist bool
 	// forced: the next pass goes to the provider whatever the last one found
 	// (forget).
 	forced bool
@@ -117,6 +125,7 @@ func (c *idleChecks) due(key, wanted, dnsError string, loads []readLoad, now tim
 	}
 	state := wanted + "|" + dnsError
 	e.loads, e.next = loads, state
+	insist := e.forced
 	if e.forced {
 		e.forced, e.state, e.tried, e.open, e.failures = false, "", "", false, 0
 	}
@@ -144,6 +153,7 @@ func (c *idleChecks) due(key, wanted, dnsError string, loads []readLoad, now tim
 	e.state, e.tried, e.triedAt, e.open = "", wanted, now, true
 	e.counted, e.conflicts = map[string]int{}, 0
 	e.down, e.heldUntil = false, time.Time{}
+	e.outage, e.denied, e.insist = "", false, insist
 	return true
 }
 
@@ -162,6 +172,83 @@ func (c *idleChecks) unavailable(ctx context.Context, until time.Time) {
 		if until.After(e.heldUntil) {
 			e.heldUntil = until
 		}
+	}
+}
+
+// outagePass returns the pass ctx belongs to. The same domain or agent with
+// another wanted state is another pass.
+func (c *idleChecks) outagePass(ctx context.Context) outagePass {
+	key, ok := ctx.Value(idleCheckKey{}).(string)
+	if !ok {
+		return outagePass{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entries[key]
+	if e == nil {
+		return outagePass{}
+	}
+	return outagePass{id: key + "|" + e.tried, insist: e.insist}
+}
+
+// heldByOutage is unavailable for a pass that was not let through to outage.
+func (c *idleChecks) heldByOutage(ctx context.Context, outage string, until time.Time) {
+	c.unavailable(ctx, until)
+	c.metOutage(ctx, outage, true)
+}
+
+// failedByOutage is unavailable for a pass whose own request met outage. When
+// that put off the next probe (renewed), the other passes the outage stopped
+// wait as well instead of reading their records for nothing. One that was only
+// held back so far does not: it may find that the provider works for it.
+func (c *idleChecks) failedByOutage(ctx context.Context, outage string, until time.Time, renewed bool) {
+	c.unavailable(ctx, until)
+	c.metOutage(ctx, outage, false)
+	if !renewed || until.IsZero() {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	spared := false
+	for _, e := range c.entries {
+		if e.outage != outage {
+			continue
+		}
+		if e.denied && !spared {
+			spared = true
+			continue
+		}
+		e.heldUntil = until
+	}
+}
+
+func (c *idleChecks) metOutage(ctx context.Context, outage string, denied bool) {
+	key, _ := ctx.Value(idleCheckKey{}).(string)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entries[key]
+	if e == nil || denied && e.outage == outage {
+		return // the pass's own failure outweighs that its next call was held back
+	}
+	e.outage, e.denied = outage, denied
+}
+
+// outageOver lets the passes outage stopped run again, after the pass ctx
+// belongs to got an answer. One that failed itself counts as a failure of its
+// own from here on: when only its record cannot be read or written, the wait
+// between its attempts has to grow.
+func (c *idleChecks) outageOver(ctx context.Context, outage string) {
+	key, _ := ctx.Value(idleCheckKey{}).(string)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, e := range c.entries {
+		if k == key || e.outage != outage {
+			continue
+		}
+		if !e.denied {
+			e.down = false
+		}
+		e.outage, e.denied, e.heldUntil = "", false, time.Time{}
 	}
 }
 
@@ -241,6 +328,7 @@ func (c *idleChecks) settledByConflicts(key string, failures int, now time.Time)
 
 func (e *idleCheck) settle(now time.Time) {
 	e.state, e.at, e.open, e.failures = e.next, now, false, 0
+	e.outage, e.denied, e.heldUntil = "", false, time.Time{}
 }
 
 // forget makes the next pass of key go to the provider. A pass that is running

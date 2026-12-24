@@ -68,7 +68,14 @@ A change deSEC keeps rejecting, for example because the token may not write or
 delete that record, is repeated less and less often, down to the same interval;
 after you changed the token's rights at deSEC, use **Retry** on the domain, or
 wait for the interval for an agent's own records. A change that waits because
-deSEC is down or a limit is reached is written on the first sync after that.
+a limit is reached is written on the first sync after that.
+
+While deSEC is down (server errors, no connection), NurProxy asks it about once a
+minute instead of once per record, and writes what is waiting on the first sync
+after it answers again. If deSEC still answers reads and only fails to write,
+every try costs a write, so the time between tries grows to a tenth of the
+outage so far, at most 10 minutes. **Retry** on a domain tries at once.
+
 Two DNS providers in NurProxy with
 different tokens of the same deSEC account count as two accounts, so use one.
 

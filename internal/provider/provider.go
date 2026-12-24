@@ -130,6 +130,20 @@ func IsUnavailable(err error) bool {
 	return errors.As(err, &ne) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 }
 
+// singleAttemptKey is the context key of WithSingleAttempt.
+type singleAttemptKey struct{}
+
+// WithSingleAttempt returns a context for a request during a known outage: the
+// provider should not repeat it on a server error, the caller asks again later.
+func WithSingleAttempt(ctx context.Context) context.Context {
+	return context.WithValue(ctx, singleAttemptKey{}, true)
+}
+
+// SingleAttempt reports whether ctx comes from WithSingleAttempt.
+func SingleAttempt(ctx context.Context) bool {
+	return ctx.Value(singleAttemptKey{}) != nil
+}
+
 // ConfigField is one setting of a provider's config object.
 type ConfigField struct {
 	// Key is the JSON key in the provider config.

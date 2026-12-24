@@ -311,6 +311,11 @@ func TestServerErrorRetriedOnlyForReads(t *testing.T) {
 		t.Errorf("read was not retried: waits %v", s.list())
 	}
 
+	f.Fail(1, http.StatusServiceUnavailable)
+	if _, err := p.ListRecords(provider.WithSingleAttempt(ctx), cfg("example.test"), "x.example.test", "A"); err == nil {
+		t.Error("a read with a single attempt was retried")
+	}
+
 	// Warm the min-TTL cache and the set read, so the next failure hits the write.
 	if _, err := p.CreateRecord(ctx, cfg("example.test"), provider.Record{Type: "A", Name: "w.example.test", Content: "192.0.2.1"}); err != nil {
 		t.Fatal(err)

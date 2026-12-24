@@ -88,7 +88,7 @@ type response struct {
 }
 
 // do sends req with the token, waits and retries when deSEC throttles (429)
-// or, for reads, fails with a 5xx, and returns the response of a 2xx. Every
+// or, for reads, fails with a 5xx (once with provider.SingleAttempt), and returns the response of a 2xx. Every
 // other status becomes an *APIError.
 func (p *Provider) do(ctx context.Context, token string, req request) (*response, error) {
 	var payload []byte
@@ -124,7 +124,7 @@ func (p *Provider) do(ctx context.Context, token string, req request) (*response
 		case resp.status == http.StatusTooManyRequests:
 			apiErr.RetryAfter = retryAfter(resp.header, apiErr.Detail)
 			wait = apiErr.RetryAfter
-		case resp.status >= 500 && req.method == http.MethodGet:
+		case resp.status >= 500 && req.method == http.MethodGet && !provider.SingleAttempt(ctx):
 			wait = time.Duration(attempt) * time.Second
 		default:
 			return nil, apiErr

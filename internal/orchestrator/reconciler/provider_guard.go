@@ -25,6 +25,12 @@ const (
 	// alone after a 429.
 	rateLimitPauseMin = time.Second
 	rateLimitPauseMax = 24 * time.Hour
+	// outageProbeMin and outageProbeMax bound the time between two probes of an
+	// account with a small request limit that answers with server errors or
+	// cannot be reached. The first is a bit less than a minute, so a cycle every
+	// minute always finds the wait over.
+	outageProbeMin = 54 * time.Second
+	outageProbeMax = 10 * time.Minute
 )
 
 // providerPauses remembers which DNS accounts are not asked for a while: one
@@ -33,6 +39,89 @@ const (
 type providerPauses struct {
 	mu     sync.Mutex
 	paused map[string]providerPause
+	// outages are the accounts whose reads, and the zones whose writes, fail
+	// although nothing refuses them. Only accounts with a small request limit
+	// (provider.ProviderInfo.IdleReadsPerDay) are entered.
+	outages map[string]*providerOutage
+}
+
+// providerOutage limits the requests that find out whether an outage is over.
+// Until until only one pass that has not failed in this outage yet is let
+// through (extra), so a record that alone cannot be read or written does not
+// keep the others from proving that the provider works.
+type providerOutage struct {
+	since, until time.Time
+	failed       map[string]bool // the passes (outagePass.id) that failed
+	extra        bool
+	err          *providerPausedError
+}
+
+// outagePass is a DNS pass as far as outages are concerned; the zero value is
+// a call outside of any, which somebody asked for.
+type outagePass struct {
+	id     string
+	insist bool // asked for by the operator or a changed address
+}
+
+// inOutage reports whether an outage is known for key.
+func (p *providerPauses) inOutage(key string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.outages[key] != nil
+}
+
+// checkOutage returns why pass may not ask key at now, nil when it may.
+func (p *providerPauses) checkOutage(key string, pass outagePass, now time.Time) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	o := p.outages[key]
+	if o == nil || pass.id == "" || pass.insist || !now.Before(o.until) {
+		return nil
+	}
+	if !o.extra && !o.failed[pass.id] {
+		o.extra = true
+		return nil
+	}
+	return o.err
+}
+
+// failOutage notes that pass, started at now, met an outage of key. It returns
+// when key is asked again and whether that was put off by this failure. Reads
+// are repeated every minute. Writes have limits of their own, far below that
+// for a whole day, so their wait grows to a tenth of the outage so far.
+func (p *providerPauses) failOutage(key string, pass outagePass, write bool, now time.Time, msg string, cause error) (until time.Time, renewed bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	o := p.outages[key]
+	if o == nil || now.Sub(o.until) > outageProbeMax { // nobody asked for long
+		o = &providerOutage{since: now, failed: map[string]bool{}}
+		if p.outages == nil {
+			p.outages = map[string]*providerOutage{}
+		}
+		p.outages[key] = o
+	}
+	o.failed[pass.id] = true
+	if now.Before(o.until) {
+		return o.until, false
+	}
+	wait := outageProbeMin
+	if write {
+		wait = min(max(wait, now.Sub(o.since)/10), outageProbeMax)
+	}
+	o.until, o.extra = now.Add(wait), false
+	o.err = &providerPausedError{msg: msg, cause: cause, until: o.until}
+	return o.until, true
+}
+
+// endOutage forgets the outage of key and reports whether there was one.
+func (p *providerPauses) endOutage(key string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.outages[key] == nil {
+		return false
+	}
+	delete(p.outages, key)
+	return true
 }
 
 type providerPause struct {
@@ -141,8 +230,10 @@ func (r *Reconciler) guardProvider(p provider.Provider) provider.Provider {
 // call runs fn unless the account of cfg is paused, and pauses it when fn ran
 // into a timeout or a request limit. A limit hit by a write only stops writes
 // to that zone: providers limit writes per zone, and if the whole account is
-// meant, the next read finds out.
-func (g guardedProvider) call(ctx context.Context, cfg json.RawMessage, write bool, fn func() error) error {
+// meant, the next read finds out. On an account with a small request limit an
+// outage is only probed from time to time (providerOutage), reads and writes
+// apart: writes can fail while reads work.
+func (g guardedProvider) call(ctx context.Context, cfg json.RawMessage, write bool, fn func(context.Context) error) error {
 	account := providerAccount(g.Info().ID, cfg)
 	zoneWrites := ""
 	now := g.r.clock()
@@ -162,14 +253,37 @@ func (g guardedProvider) call(ctx context.Context, cfg json.RawMessage, write bo
 			return err
 		}
 	}
+	limited := g.Info().IdleReadsPerDay > 0
+	outageKey := account
+	if write {
+		outageKey = zoneWrites
+	}
+	pass := g.r.idle.outagePass(ctx)
+	if limited && !follow {
+		if err := g.r.pauses.checkOutage(outageKey, pass, now); err != nil {
+			var until time.Time
+			var paused *providerPausedError
+			if write && errors.As(err, &paused) {
+				until = paused.until
+			}
+			g.r.idle.heldByOutage(ctx, outageKey, until)
+			return err
+		}
+	}
+	if limited && (g.r.pauses.inOutage(outageKey) || g.r.pauses.inOutage(account)) {
+		ctx = provider.WithSingleAttempt(ctx)
+	}
 	g.r.idle.request(ctx, account)
-	started := time.Now()
-	err := fn()
+	asked, started := now, time.Now()
+	err := fn(ctx)
+	if (err == nil || !provider.IsUnavailable(err)) && g.r.pauses.endOutage(outageKey) {
+		g.r.idle.outageOver(ctx, outageKey)
+	}
 	if err == nil {
 		return nil
 	}
 	now = g.r.clock()
-	if wait, limited := provider.RetryIn(err); limited {
+	if wait, reached := provider.RetryIn(err); reached {
 		until := now.Add(min(max(wait, rateLimitPauseMin), rateLimitPauseMax))
 		key := account
 		if write {
@@ -188,7 +302,16 @@ func (g guardedProvider) call(ctx context.Context, cfg json.RawMessage, write bo
 	if provider.IsUnavailable(err) {
 		g.r.idle.unavailable(ctx, time.Time{})
 	}
-	if isTimeout(err) && (ctx.Err() == nil || time.Since(started) >= providerSlowCall) {
+	unresponsive := isTimeout(err) && (ctx.Err() == nil || time.Since(started) >= providerSlowCall)
+	if limited && pass.id != "" && provider.IsUnavailable(err) && (unresponsive || ctx.Err() == nil) {
+		until, renewed := g.r.pauses.failOutage(outageKey, pass, write, asked,
+			fmt.Sprintf("the DNS provider %s is not working at the moment, asking it again shortly: %v", g.Info().Name, err), err)
+		if !write {
+			until = time.Time{}
+		}
+		g.r.idle.failedByOutage(ctx, outageKey, until, renewed)
+	}
+	if unresponsive {
 		g.r.pauses.pause(account, now.Add(g.r.providerPause()), true, &providerPausedError{
 			msg:   fmt.Sprintf("the DNS provider %s did not answer in time, asking it again shortly: %v", g.Info().Name, err),
 			cause: err,
@@ -209,7 +332,7 @@ func isTimeout(err error) bool {
 }
 
 func (g guardedProvider) CreateRecord(ctx context.Context, cfg json.RawMessage, rec provider.Record) (id string, err error) {
-	err = g.call(ctx, cfg, true, func() error {
+	err = g.call(ctx, cfg, true, func(ctx context.Context) error {
 		id, err = g.Provider.CreateRecord(ctx, cfg, rec)
 		return err
 	})
@@ -217,15 +340,15 @@ func (g guardedProvider) CreateRecord(ctx context.Context, cfg json.RawMessage, 
 }
 
 func (g guardedProvider) UpdateRecord(ctx context.Context, cfg json.RawMessage, id string, rec provider.Record) error {
-	return g.call(ctx, cfg, true, func() error { return g.Provider.UpdateRecord(ctx, cfg, id, rec) })
+	return g.call(ctx, cfg, true, func(ctx context.Context) error { return g.Provider.UpdateRecord(ctx, cfg, id, rec) })
 }
 
 func (g guardedProvider) DeleteRecord(ctx context.Context, cfg json.RawMessage, id string) error {
-	return g.call(ctx, cfg, true, func() error { return g.Provider.DeleteRecord(ctx, cfg, id) })
+	return g.call(ctx, cfg, true, func(ctx context.Context) error { return g.Provider.DeleteRecord(ctx, cfg, id) })
 }
 
 func (g guardedProvider) GetRecord(ctx context.Context, cfg json.RawMessage, id string) (rec *provider.Record, err error) {
-	err = g.call(ctx, cfg, false, func() error {
+	err = g.call(ctx, cfg, false, func(ctx context.Context) error {
 		rec, err = g.Provider.GetRecord(ctx, cfg, id)
 		return err
 	})
@@ -233,7 +356,7 @@ func (g guardedProvider) GetRecord(ctx context.Context, cfg json.RawMessage, id 
 }
 
 func (g guardedProvider) ListRecords(ctx context.Context, cfg json.RawMessage, name, recordType string) (recs []provider.Record, err error) {
-	err = g.call(ctx, cfg, false, func() error {
+	err = g.call(ctx, cfg, false, func(ctx context.Context) error {
 		recs, err = g.Provider.ListRecords(ctx, cfg, name, recordType)
 		return err
 	})
@@ -241,5 +364,5 @@ func (g guardedProvider) ListRecords(ctx context.Context, cfg json.RawMessage, n
 }
 
 func (g guardedPatcher) PatchRecord(ctx context.Context, cfg json.RawMessage, id string, patch provider.RecordPatch) error {
-	return g.call(ctx, cfg, true, func() error { return g.patcher.PatchRecord(ctx, cfg, id, patch) })
+	return g.call(ctx, cfg, true, func(ctx context.Context) error { return g.patcher.PatchRecord(ctx, cfg, id, patch) })
 }
