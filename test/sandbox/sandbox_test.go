@@ -34,6 +34,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -1310,14 +1311,27 @@ func (p *process) logTail(n int) string {
 	return string(b)
 }
 
+// handedOutPorts holds every port freePort returned in this test binary.
+var handedOutPorts sync.Map
+
+// freePort returns a free loopback port. The kernel may offer a port again as
+// soon as its listener is closed, so ports handed out before are skipped: a
+// test asking for several must never get the same one twice.
 func freePort(t *testing.T) int {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("free port: %v", err)
+	for range 100 {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("free port: %v", err)
+		}
+		port := l.Addr().(*net.TCPAddr).Port
+		_ = l.Close()
+		if _, dup := handedOutPorts.LoadOrStore(port, true); !dup {
+			return port
+		}
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+	t.Fatal("free port: only got ports that were handed out before")
+	return 0
 }
 
 func waitFor(t *testing.T, d time.Duration, cond func() bool) {
