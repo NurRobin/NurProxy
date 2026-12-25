@@ -76,7 +76,7 @@ func cmdSetup(args []string) {
 			Root: "/", Name: opts.instance, Orchestrator: orch, FQDN: fq,
 			ProxyType: strings.ToLower(strings.TrimSpace(opts.proxyType)), APIPort: opts.apiPort, ProxyEnv: proxyEnv,
 			Out: os.Stdout, Run: hostCommand(os.Stdout), Accounts: hostAccounts{}, Owners: hostOwners{},
-			PortFree: tcpPortFree, Nologin: nologinShell(),
+			PortFree: tcpPortFree, Active: unitActive, Nologin: nologinShell(),
 		}
 		if err := setup.apply(); err != nil {
 			log.Fatalf("setup failed: %v", err)

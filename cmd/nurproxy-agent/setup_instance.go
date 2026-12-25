@@ -98,6 +98,8 @@ type instanceSetup struct {
 	RootUID, RootGID int
 	// PortFree reports whether a TCP port is free on this host.
 	PortFree func(port int) bool
+	// Active reports whether a systemd unit is running.
+	Active func(unit string) bool
 	// Nologin is the login shell of the instance user.
 	Nologin string
 }
@@ -119,6 +121,10 @@ type proxyLayout struct {
 }
 
 func (l proxyLayout) includeDir() string { return l.includeDirs[len(l.includeDirs)-1] }
+
+// backup is the host path of the copy setup makes of mainConfig before it adds
+// the include of instance name.
+func (l proxyLayout) backup(name string) string { return l.mainConfig + ".nurproxy-" + name + ".bak" }
 
 // path maps an absolute host path below s.Root.
 func (s *instanceSetup) path(p string) string { return filepath.Join(s.Root, p) }
@@ -243,13 +249,16 @@ func (s *instanceSetup) restartPending(unit string) error {
 	} else if err != nil {
 		return err
 	}
+	active := s.Active(unit)
 	if err := s.Run("systemctl", "try-restart", unit); err != nil {
 		return fmt.Errorf("restarting %s after its groups changed: %w (the next setup run retries it)", unit, err)
 	}
 	if err := os.Remove(s.restartMarker()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	s.printf("• restarted %s so its group change takes effect\n", unit)
+	if active {
+		s.printf("• restarted %s so its group change takes effect\n", unit)
+	}
 	return nil
 }
 
@@ -630,14 +639,14 @@ func (s *instanceSetup) ensureInclude(layout proxyLayout) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	backup := main + ".nurproxy-" + s.Name + ".bak"
+	backup := s.path(layout.backup(s.Name))
 	if err := s.writeFileAtomic(backup, original, info.Mode().Perm(), uid, gid); err != nil {
 		return false, fmt.Errorf("backing up %s: %w", layout.mainConfig, err)
 	}
 	if err := s.writeFileAtomic(main, updated, info.Mode().Perm(), uid, gid); err != nil {
 		return false, fmt.Errorf("updating %s: %w", layout.mainConfig, err)
 	}
-	s.printf("• %s includes %s (backup %s)\n", layout.mainConfig, layout.includeDir(), strings.TrimPrefix(backup, filepath.Clean(s.Root)))
+	s.printf("• %s includes %s (backup %s)\n", layout.mainConfig, layout.includeDir(), layout.backup(s.Name))
 	if testErr := s.Run(layout.test[0], layout.test[1:]...); testErr != nil {
 		if err := s.writeFileAtomic(main, original, info.Mode().Perm(), uid, gid); err != nil {
 			return false, fmt.Errorf("%s rejected the new include (%v) and restoring %s failed: %w; the original is in %s",
@@ -925,6 +934,11 @@ func tcpPortFree(port int) bool {
 	}
 	_ = l.Close()
 	return true
+}
+
+// unitActive reports whether systemd runs unit.
+func unitActive(unit string) bool {
+	return exec.Command("systemctl", "is-active", "--quiet", unit).Run() == nil
 }
 
 // nologinShell is the login shell of system users setup creates.

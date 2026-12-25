@@ -186,6 +186,7 @@ value:
 | `NP_DATA_DIR` | drop, the unit sets it |
 | `NP_PROXY_TEST_CMD`, `NP_PROXY_RELOAD_CMD` with `sudo` | drop, the root helper does this |
 | `NO_PROXY` with more than `localhost,127.0.0.1,::1` | `extra.env` |
+| `NP_PROXY_BINARY`, `NP_PROXY_SERVICE` | drop if they name the usual nginx or Apache (for example `/usr/sbin/nginx` and `nginx`), otherwise `extra.env` |
 | Everything else, for example `NP_LOG_LEVEL=debug` | `extra.env` |
 
 If lines are left for `extra.env`, create that file and the drop-in that reads
