@@ -310,6 +310,8 @@ type instanceHost struct {
 	owners   fakeOwners
 	calls    []string
 	testErr  error
+	// stopped says the instance's unit is not running.
+	stopped bool
 	// restartErr fails systemctl try-restart.
 	restartErr error
 	busy       map[int]bool
@@ -392,7 +394,7 @@ func (h *instanceHost) setup(name string) *instanceSetup {
 	return &instanceSetup{
 		Root: h.root, Name: name, Orchestrator: "https://np.example.com", FQDN: "edge-" + name + ".example.com",
 		Out: io.Discard, Run: h.run, Accounts: h.accounts, Owners: h.owners,
-		PortFree: func(port int) bool { return !h.busy[port] }, Nologin: "/usr/sbin/nologin",
+		PortFree: func(port int) bool { return !h.busy[port] }, Active: func(string) bool { return !h.stopped }, Nologin: "/usr/sbin/nologin",
 	}
 }
 
@@ -482,6 +484,34 @@ func TestInstanceSetupFirstRunCreatesInstance(t *testing.T) {
 	}
 	if got := h.read("etc/nginx/nginx.conf.nurproxy-dwl.bak"); got != testNginxConf {
 		t.Errorf("backup = %q, want the original nginx.conf", got)
+	}
+}
+
+// TestInstanceSetupOutput checks what setup reports: the backup by its host
+// path, which must not depend on Root (on a real host Root is "/"), and a
+// restart only when the unit was running.
+func TestInstanceSetupOutput(t *testing.T) {
+	const restarted = "restarted nurproxy-agent@dwl.service"
+	for _, stopped := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stopped=%v", stopped), func(t *testing.T) {
+			h := newInstanceHost(t)
+			h.stopped = stopped
+			// A user prepared by hand that still lacks the lock group.
+			h.accounts.groups["nurproxy-dwl"] = 984
+			h.accounts.users["nurproxy-dwl"] = fakeUser{uid: 985, gid: 984}
+			var out strings.Builder
+			s := h.setup("dwl")
+			s.Out = &out
+			if err := s.apply(); err != nil {
+				t.Fatal(err)
+			}
+			if want := "(backup /etc/nginx/nginx.conf.nurproxy-dwl.bak)"; !strings.Contains(out.String(), want) {
+				t.Errorf("output lacks %q:\n%s", want, out.String())
+			}
+			if got := strings.Contains(out.String(), restarted); got == stopped {
+				t.Errorf("restart reported = %v with stopped = %v:\n%s", got, stopped, out.String())
+			}
+		})
 	}
 }
 
