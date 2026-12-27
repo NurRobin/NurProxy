@@ -677,8 +677,11 @@ func (a *managedApplyAction) compile(intent helperprotocol.ApplyIntent) (managed
 	}
 	compilation.LeftoverVhosts = leftovers
 	sort.Slice(compilation.Files, func(i, j int) bool {
-		if compilation.Files[i].Class != compilation.Files[j].Class {
-			return managedClassOrder(compilation.Files[i].Class) < managedClassOrder(compilation.Files[j].Class)
+		// Classes can share a rank, so the ranks are compared, not the classes.
+		// The plan hash covers this order: with an ambiguous one, compiling the
+		// same intent again refuses the plan as stale.
+		if x, y := managedClassOrder(compilation.Files[i].Class), managedClassOrder(compilation.Files[j].Class); x != y {
+			return x < y
 		}
 		return compilation.Files[i].Path < compilation.Files[j].Path
 	})
