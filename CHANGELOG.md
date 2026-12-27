@@ -790,6 +790,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Agents with the root helper: a domain with basic auth together with a custom
+  error or maintenance page made the regular sync fail at random with
+  "local managed proxy facts changed after planning". The domains of that agent
+  then showed an error until a later sync succeeded, while traffic kept
+  flowing.
 - Agent package upgrades (`.deb`, `.rpm`) start the agent again after a
   failure and leave other data alone. When the upgrade script stopped early,
   what it had already stopped stayed down, and the next run skipped it. The
