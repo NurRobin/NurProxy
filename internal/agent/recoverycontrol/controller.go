@@ -40,6 +40,17 @@ type Controller struct {
 	remote  Orchestrator
 	now     func() time.Time
 	pending map[string]helperprotocol.Signed[helperprotocol.HelperPlan]
+	// awaiting is set by Reconcile while a plan waits for the operator's
+	// confirmation or for a resubmit.
+	awaiting bool
+}
+
+// AwaitingConfirmation reports whether the last Reconcile left a plan the
+// operator has not confirmed yet, or one that still has to be submitted.
+func (c *Controller) AwaitingConfirmation() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.awaiting
 }
 
 func New(helper Helper, remote Orchestrator) *Controller {
@@ -54,9 +65,12 @@ func (c *Controller) Reconcile(ctx context.Context, diagnostics []recoverymodel.
 	defer c.mu.Unlock()
 	records, err := c.remote.ListPlans(ctx)
 	if err != nil {
+		c.awaiting = len(c.pending) > 0
 		return err
 	}
 	now := c.now().UTC()
+	submitted := false
+	defer func() { c.awaiting = submitted || len(c.pending) > 0 || unconfirmedRecord(records, now) }()
 	var failures []error
 	for _, record := range records {
 		if record.SignedGrant == nil || record.SignedReceipt != nil {
@@ -104,6 +118,7 @@ func (c *Controller) Reconcile(ctx context.Context, diagnostics []recoverymodel.
 					failures = append(failures, fmt.Errorf("resubmit helper plan %s: %w", payload.HelperPlanID, err))
 				} else {
 					delete(c.pending, diagnostic.ID)
+					submitted = true
 				}
 				continue
 			}
@@ -123,6 +138,8 @@ func (c *Controller) Reconcile(ctx context.Context, diagnostics []recoverymodel.
 		if err := c.remote.SubmitPlan(ctx, plan); err != nil {
 			c.pending[diagnostic.ID] = plan
 			failures = append(failures, fmt.Errorf("submit helper plan %s: %w", payload.HelperPlanID, err))
+		} else {
+			submitted = true
 		}
 	}
 	return errors.Join(failures...)
@@ -132,6 +149,16 @@ func activeRecord(records []ExecutionRecord, diagnostic recoverymodel.Diagnostic
 	for _, record := range records {
 		if record.DiagnosticID == diagnostic.ID && record.ResourceFingerprint == diagnostic.ResourceFingerprint &&
 			record.SignedReceipt == nil && now.Before(record.ExpiresAt) {
+			return true
+		}
+	}
+	return false
+}
+
+// unconfirmedRecord reports whether a live plan still lacks its grant.
+func unconfirmedRecord(records []ExecutionRecord, now time.Time) bool {
+	for _, record := range records {
+		if record.SignedGrant == nil && record.SignedReceipt == nil && now.Before(record.ExpiresAt) {
 			return true
 		}
 	}

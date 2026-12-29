@@ -37,12 +37,19 @@ const (
 	DomainStatusDegraded DomainStatus = "degraded"
 )
 
-// DNSMode indicates whether DNS records are static or use dynamic DNS.
+// DNSMode is how an agent is anchored in DNS: an A/AAAA record that stays as
+// created (static) or follows the agent's address (ddns), or no anchor at all
+// because the agent's domains point at its tunnel (tunnel, REQ-766).
 type DNSMode string
 
 const (
 	DNSModeStatic DNSMode = "static"
 	DNSModeDDNS   DNSMode = "ddns"
+	// DNSModeTunnel: the agent is a tunnel edge. It has no anchor records;
+	// its domains are CNAMEs on the tunnel's target (models.AgentTunnel).
+	// Only set through the agent tunnel endpoints, which create the
+	// agent_tunnels row in the same step.
+	DNSModeTunnel DNSMode = "tunnel"
 )
 
 // SSLMode controls how TLS certificates are managed.
@@ -112,6 +119,25 @@ type ProxyCapabilities struct {
 	// values with an environment variable or Define value when it loads the
 	// config (Apache), so such values are refused.
 	HeaderConfigVars bool `json:"header_config_vars"`
+	// ErrorPage reports that the agent serves a custom error page file for
+	// the 502, 503 and 504 its proxy answers itself. The orchestrator sends
+	// Route.ErrorPage and IntentSet.ErrorPages only to such an agent: a
+	// helper that predates them decodes strictly and would refuse the apply.
+	ErrorPage bool `json:"error_page"`
+	// ClientIPHeader reports that the agent renders Route.ClientIP (the
+	// visitor address from CF-Connecting-IP for trusted proxies only). The
+	// orchestrator sends Route.ClientIP only to such an agent, for the same
+	// strict-helper reason as ErrorPage.
+	ClientIPHeader bool `json:"client_ip_header"`
+	// Maintenance reports that the agent renders Route.Maintenance (503 with
+	// the maintenance page, Retry-After and an allow list). The orchestrator
+	// sends Route.Maintenance and its page only to such an agent, for the same
+	// strict-helper reason as ErrorPage.
+	Maintenance bool `json:"maintenance"`
+	// EngineVersion is the version of the proxy the agent drives (the
+	// built-in Caddy, or the host's nginx/Apache when the backend reports it).
+	// Empty when unknown or from an older agent.
+	EngineVersion string `json:"engine_version,omitempty"`
 }
 
 // ProxyDetection is the agent's read-only Phase-0 detection result (§13.0, §2.1,
@@ -256,8 +282,10 @@ type RuntimeEnv struct {
 type Remediation struct {
 	// Steps are the ordered fix steps (group/ownership, then scoped sudoers).
 	Steps []RemediationStep `json:"steps,omitempty"`
-	// SudoersLine is the exact /etc/sudoers.d/nurproxy-agent content, or empty.
+	// SudoersLine is the exact sudoers drop-in content, or empty.
 	SudoersLine string `json:"sudoers_line,omitempty"`
+	// SudoersFile is the drop-in SudoersLine belongs in (per agent instance).
+	SudoersFile string `json:"sudoers_file,omitempty"`
 }
 
 // RemediationStep is one ordered fix step: a human title plus copy-paste commands.
@@ -277,7 +305,9 @@ type Agent struct {
 	TokenHash    string  `json:"-"`
 	DNSMode      DNSMode `json:"dns_mode"`
 	DDNSInterval int     `json:"ddns_interval"`
-	PublicIP     string  `json:"public_ip,omitempty"`
+	// AnchorFamilies chooses which of A and AAAA the anchor gets.
+	AnchorFamilies AnchorFamilies `json:"anchor_families"`
+	PublicIP       string         `json:"public_ip,omitempty"`
 	// PublicIP6 is the agent's detected public IPv6 address, used to publish an
 	// AAAA record for its anchor FQDN alongside the A record. Empty when the agent
 	// has no routable IPv6 (IPv4-only host); in that case no AAAA record is made.
@@ -293,13 +323,18 @@ type Agent struct {
 	// DNSRecordZoneID / DNSRecordZoneID6 name the zone each record lives in.
 	// These are owned by the DB layer: UpdateAgent never writes them from the
 	// struct (see db.SetAgentAnchorRecord).
-	DNSRecordOwned   bool        `json:"dns_record_owned"`
-	DNSRecordOwned6  bool        `json:"dns_record_owned6"`
-	DNSRecordZoneID  string      `json:"dns_record_zone_id,omitempty"`
-	DNSRecordZoneID6 string      `json:"dns_record_zone_id6,omitempty"`
-	Status           AgentStatus `json:"status"`
-	LastSeen         *time.Time  `json:"last_seen,omitempty"`
-	Version          string      `json:"version,omitempty"`
+	DNSRecordOwned   bool   `json:"dns_record_owned"`
+	DNSRecordOwned6  bool   `json:"dns_record_owned6"`
+	DNSRecordZoneID  string `json:"dns_record_zone_id,omitempty"`
+	DNSRecordZoneID6 string `json:"dns_record_zone_id6,omitempty"`
+	// DNSRecordContent / DNSRecordContent6 are the addresses NurProxy last
+	// wrote to or adopted at these records, "" when unknown. A record whose id
+	// changed with its content is found again by them.
+	DNSRecordContent  string      `json:"-"`
+	DNSRecordContent6 string      `json:"-"`
+	Status            AgentStatus `json:"status"`
+	LastSeen          *time.Time  `json:"last_seen,omitempty"`
+	Version           string      `json:"version,omitempty"`
 	// VersionStatus is a COMPUTED, non-persisted comparison of the agent's version
 	// against the orchestrator's, set by the API when listing/showing an agent so
 	// the dashboard can flag skew: "current" | "outdated" | "ahead" | "unknown"
@@ -316,6 +351,20 @@ type Agent struct {
 	// reality after a hot-switch (or a restart honoring a persisted existing mode)
 	// instead of assuming built-in. Defaults to "built-in".
 	ProxyMode string `json:"proxy_mode"`
+	// CertDir is the directory the agent's proxy loads pushed certificates
+	// from, as the agent last reported it (clean and absolute). Empty for an
+	// agent that predates the report; callers then assume the default
+	// /var/lib/nurproxy-agent/certs. For display only, never a write target.
+	CertDir string `json:"cert_dir,omitempty"`
+	// Instance is the agent's instance name as last reported, "" for the
+	// default instance. Only a name that passes instance validation is stored.
+	Instance string `json:"instance,omitempty"`
+	// InstanceReported is true when the agent's latest heartbeat announced
+	// AgentFeatureInstance with a valid instance name, so an empty Instance
+	// is the default instance. False means an empty Instance is unknown: an
+	// older agent, an invalid name, or no beat since the orchestrator
+	// started. Kept in memory only, like Features.
+	InstanceReported bool `json:"instance_reported,omitempty"`
 	// LastError is the most recent operational error the agent reported about
 	// itself (e.g. a Caddy bind failure). Owned by the agent via heartbeat.
 	LastError string `json:"last_error,omitempty"`
@@ -360,9 +409,20 @@ type Agent struct {
 	// SelfUpdate is the agent's last report on whether it can self-update.
 	SelfUpdate *SelfUpdateStatus `json:"self_update,omitempty"`
 	// Upgrade is the latest upgrade attempt for this agent.
-	Upgrade   *AgentUpgrade `json:"upgrade,omitempty"`
-	CreatedAt time.Time     `json:"created_at"`
-	UpdatedAt time.Time     `json:"updated_at"`
+	Upgrade *AgentUpgrade `json:"upgrade,omitempty"`
+	// ProxyRetry and Features come from the agent's latest heartbeat and are
+	// kept in memory only: ProxyRetry while the built-in proxy is down and
+	// being restarted, Features as the list of AgentFeature* it announced.
+	// Both are absent for an agent that predates them or has not reported
+	// since the orchestrator started.
+	ProxyRetry *ProxyRetry `json:"proxy_retry,omitempty"`
+	Features   []string    `json:"features,omitempty"`
+	// OfflineStart is set for some days after the agent reported that it
+	// served its stored state without reaching the orchestrator (memory only,
+	// like ProxyRetry; the audit log keeps the event).
+	OfflineStart *OfflineStartNotice `json:"offline_start,omitempty"`
+	CreatedAt    time.Time           `json:"created_at"`
+	UpdatedAt    time.Time           `json:"updated_at"`
 }
 
 // Server represents a backend server managed by an agent.
@@ -393,6 +453,9 @@ type DiscoverySource struct {
 	// demand.
 	SyncInterval int        `json:"sync_interval"`
 	LastRunAt    *time.Time `json:"last_run_at,omitempty"`
+	// LastResultAt is the last successful run: the age of the stored result.
+	// LastRunAt also moves when a run fails.
+	LastResultAt *time.Time `json:"last_result_at,omitempty"`
 	LastError    string     `json:"last_error,omitempty"`
 	CreatedAt    time.Time  `json:"created_at"`
 }
@@ -400,7 +463,22 @@ type DiscoverySource struct {
 // BasicAuthConfig holds credentials for HTTP basic authentication.
 type BasicAuthConfig struct {
 	Username string `json:"username"`
-	Password string `json:"password"` // bcrypt hash
+	// Password is the bcrypt hash once stored. A request may carry the
+	// plaintext, which the API hashes; responses never carry it.
+	Password string `json:"password,omitempty"`
+	// PasswordSet is set in API responses instead of the hash. It is never
+	// stored.
+	PasswordSet bool `json:"password_set,omitempty"`
+}
+
+// Redacted returns the domain as every outward surface (REST, MCP) shows it:
+// the basic-auth hash is replaced by password_set. The receiver is a copy and
+// the stored domain is not changed.
+func (d Domain) Redacted() Domain {
+	if ba := d.ProxyConfig.BasicAuth; ba != nil {
+		d.ProxyConfig.BasicAuth = &BasicAuthConfig{Username: ba.Username, PasswordSet: ba.Password != ""}
+	}
+	return d
 }
 
 // RawConfig is the per-backend escape hatch for a domain's proxy config (§6).
@@ -594,6 +672,24 @@ type DNSRecordInfo struct {
 	Proxied bool   `json:"proxied"`
 }
 
+// DomainApexRecord is one address record NurProxy keeps at the zone apex for
+// a domain there whose provider cannot hold a CNAME at the apex.
+type DomainApexRecord struct {
+	// Type is "A" or "AAAA".
+	Type     string `json:"type"`
+	RecordID string `json:"record_id"`
+	// Managed: NurProxy created the record (true) or adopted one that already
+	// had the address (false). Only managed records are deleted.
+	Managed bool `json:"managed"`
+	// AgentID is the agent whose address NurProxy last wrote or adopted
+	// there, "" when that is unknown. A new address an agent outside DDNS
+	// mode reports does not move a record written for it.
+	AgentID string `json:"agent_id,omitempty"`
+	// Content is the address NurProxy last wrote or adopted there, "" when
+	// unknown. A record that holds another one was changed at the provider.
+	Content string `json:"content,omitempty"`
+}
+
 // DNSTakeoverPlan describes what a DNS takeover of one domain does: the
 // records it deletes and the CNAME it leaves in place. The preview returns it
 // without changing anything; the takeover returns what it carried out.
@@ -602,8 +698,13 @@ type DNSTakeoverPlan struct {
 	FQDN     string            `json:"fqdn"`
 	Target   string            `json:"target"`
 	Action   DNSTakeoverAction `json:"action"`
+	// Address is set for an apex domain on a provider without CNAME
+	// flattening: the takeover leaves A/AAAA records with the agent's
+	// addresses (listed in Target) instead of a CNAME.
+	Address bool `json:"address,omitempty"`
 	// Delete lists every record at the name the takeover deletes, of any
-	// type (MX, TXT and so on included): a CNAME cannot share its name.
+	// type (MX, TXT and so on included): a CNAME cannot share its name. With
+	// Address only the A, AAAA and CNAME records that differ are deleted.
 	Delete []DNSRecordInfo `json:"delete"`
 	// Proxied is the Cloudflare proxy state the CNAME gets (or keeps).
 	Proxied bool `json:"proxied"`
@@ -618,15 +719,23 @@ type Domain struct {
 	Port         int         `json:"port"`
 	ProxyConfig  ProxyConfig `json:"proxy_config"`
 	ManualConfig bool        `json:"manual_config"`
-	WebSocket    bool        `json:"websocket"`
-	ForceHTTPS   bool        `json:"force_https"`
-	SSLMode      SSLMode     `json:"ssl_mode"`
-	DNSRecordID  string      `json:"dns_record_id,omitempty"`
+	// ManualArtifact is filled in by the domain list API, never stored: the
+	// domain's config artifact is pinned manual (raw edit, kept host change,
+	// pinned rollback), so like ManualConfig its settings do not take effect.
+	ManualArtifact bool    `json:"manual_artifact,omitempty"`
+	WebSocket      bool    `json:"websocket"`
+	ForceHTTPS     bool    `json:"force_https"`
+	SSLMode        SSLMode `json:"ssl_mode"`
+	DNSRecordID    string  `json:"dns_record_id,omitempty"`
 	// DNSManaged reports whether NurProxy created this domain's DNS record (true)
 	// or adopted a matching pre-existing one (false). On delete, only created
 	// records are removed from the provider — an adopted record predates NurProxy
 	// and must not be destroyed.
 	DNSManaged bool `json:"dns_managed"`
+	// DNSRecordContent is the target NurProxy last wrote to or adopted at the
+	// record, "" when unknown. Like the id and DNSManaged it is written by the
+	// reconciler only.
+	DNSRecordContent string `json:"-"`
 	// CertOnly marks a domain NurProxy issues + renews a TLS certificate for and
 	// installs on the agent's cert store, WITHOUT rendering or serving a vhost
 	// (§7). The operator hand-writes the engine config and points it at the stable
@@ -644,10 +753,23 @@ type Domain struct {
 	// domain's CNAME points at: the primary (ServerID) unless the reconciler
 	// failed over. Both live outside the domains row and are filled in by the
 	// API (db.FillDomainFailover); a bare row read leaves them empty.
-	BackupServerIDs []string     `json:"backup_server_ids,omitempty"`
-	ActiveServerID  string       `json:"active_server_id,omitempty"`
-	Status          DomainStatus `json:"status"`
-	ErrorMsg        string       `json:"error_msg,omitempty"`
+	BackupServerIDs []string `json:"backup_server_ids,omitempty"`
+	ActiveServerID  string   `json:"active_server_id,omitempty"`
+	// ApexRecords are the A/AAAA records of an apex domain on a provider
+	// without CNAME flattening, which gets the active agent's addresses
+	// instead of a CNAME (DNSRecordID stays empty). They live outside the
+	// domains row and are filled in by the API (db.FillDomainApexRecords).
+	ApexRecords []DomainApexRecord `json:"apex_records,omitempty"`
+	// ErrorPage describes the domain's own custom error page (size and
+	// digest, never the HTML), nil when it has none. It lives outside the
+	// domains row and is filled in by the API.
+	ErrorPage *DomainErrorPageInfo `json:"error_page,omitempty"`
+	// Maintenance is the domain's maintenance mode (REQ-775). Only
+	// SetDomainMaintenance and the reconciler's end-time switch-off write it;
+	// CreateDomain and UpdateDomain leave it alone.
+	Maintenance DomainMaintenance `json:"maintenance"`
+	Status      DomainStatus      `json:"status"`
+	ErrorMsg    string            `json:"error_msg,omitempty"`
 	// DNSError is why the domain's public DNS record could not be created,
 	// adopted or corrected in the last DNS pass. While it is set the domain
 	// stays in error with this reason, whatever the route apply reports.
@@ -655,6 +777,14 @@ type Domain struct {
 	LastSynced *time.Time `json:"last_synced,omitempty"`
 	CreatedAt  time.Time  `json:"created_at"`
 	UpdatedAt  time.Time  `json:"updated_at"`
+}
+
+// DomainErrorPageInfo describes a domain's own custom error page without its
+// content.
+type DomainErrorPageInfo struct {
+	Digest    string    `json:"digest"`
+	Size      int       `json:"size"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // DomainFailoverState is the reconciler's stored failover decision for a domain
@@ -775,6 +905,14 @@ type AuditLogEntry struct {
 	Source    string    `json:"source,omitempty"`
 	Details   string    `json:"details,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+	// Severity is derived from the action when listing: info, warn or error.
+	Severity string `json:"severity,omitempty"`
+	// EntityName is the subject's readable name (FQDN, agent or server name),
+	// resolved when listing; empty when it cannot be resolved.
+	EntityName string `json:"entity_name,omitempty"`
+	// EntityGone reports that the subject no longer exists, so the dashboard
+	// shows the name without a link.
+	EntityGone bool `json:"entity_gone,omitempty"`
 }
 
 // ArtifactSource records whether a managed config artifact is model-backed
@@ -804,6 +942,10 @@ const (
 	// ArtifactStateDrifted means the on-disk content diverged from the accepted
 	// state and is awaiting operator review (§11).
 	ArtifactStateDrifted ArtifactApplyState = "drifted"
+	// ArtifactStateApplying means an operator change (edit, rollback, reject,
+	// reset) is stored but the agent has not confirmed applying it yet. The
+	// next apply-ACK moves it to live or apply_failed.
+	ArtifactStateApplying ArtifactApplyState = "applying"
 )
 
 // TargetKind names where an artifact lives on the host (§4).
@@ -856,7 +998,7 @@ type ConfigArtifact struct {
 	// Drifted is true when on-disk content diverges from the accepted state and
 	// the artifact awaits review (§11). Mirrors ApplyState == drifted.
 	Drifted bool `json:"drifted"`
-	// ApplyState is the lifecycle status (live | apply_failed | drifted).
+	// ApplyState is the lifecycle status (live | applying | apply_failed | drifted).
 	ApplyState ArtifactApplyState `json:"apply_state"`
 	// LastError is the most recent apply/validate/reload error, if any.
 	LastError string `json:"last_error,omitempty"`
@@ -896,17 +1038,6 @@ type Setting struct {
 	Key       string    `json:"key"`
 	Value     string    `json:"value"`
 	UpdatedAt time.Time `json:"updated_at"`
-}
-
-// Notifier represents a configured notification channel.
-type Notifier struct {
-	ID        string    `json:"id"`
-	Type      string    `json:"type"`
-	Name      string    `json:"name"`
-	Config    string    `json:"-"`
-	Events    []string  `json:"events"`
-	Enabled   bool      `json:"enabled"`
-	CreatedAt time.Time `json:"created_at"`
 }
 
 // Certificate is a TLS certificate issued centrally by the orchestrator via

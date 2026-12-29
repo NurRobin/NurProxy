@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 // CreateProvider inserts a new provider. The Config field is encrypted before
 // being stored.
 func (d *DB) CreateProvider(p *models.Provider) error {
+	defer d.flushCritical("provider")
 	enc, err := crypto.EncryptString(d.cryptoKey, p.Config)
 	if err != nil {
 		return fmt.Errorf("encrypting provider config: %w", err)
@@ -48,7 +50,7 @@ func (d *DB) GetProvider(id string) (*models.Provider, error) {
 		FROM providers WHERE id = ?`, id,
 	).Scan(&p.ID, &p.Type, &p.Name, &encConfig, &isDefault, &createdAt)
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("provider not found: %s", id)
+		return nil, fmt.Errorf("%w: %s", ErrProviderNotFound, id)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("querying provider: %w", err)
@@ -102,6 +104,7 @@ func (d *DB) ListProviders() ([]models.Provider, error) {
 
 // UpdateProvider updates an existing provider. The Config field is re-encrypted.
 func (d *DB) UpdateProvider(p *models.Provider) error {
+	defer d.flushCritical("provider")
 	enc, err := crypto.EncryptString(d.cryptoKey, p.Config)
 	if err != nil {
 		return fmt.Errorf("encrypting provider config: %w", err)
@@ -129,8 +132,13 @@ func (d *DB) UpdateProvider(p *models.Provider) error {
 	return nil
 }
 
-// DeleteProvider removes a provider by ID.
+// ErrProviderNotFound is returned when no provider has the given ID.
+var ErrProviderNotFound = errors.New("provider not found")
+
+// DeleteProvider removes a provider by ID. It fails while zones still belong
+// to the provider (foreign key); callers check that first to explain it.
 func (d *DB) DeleteProvider(id string) error {
+	defer d.flushCritical("provider deletion")
 	res, err := d.sql.Exec("DELETE FROM providers WHERE id = ?", id)
 	if err != nil {
 		return fmt.Errorf("deleting provider: %w", err)
@@ -138,7 +146,7 @@ func (d *DB) DeleteProvider(id string) error {
 
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return fmt.Errorf("provider not found: %s", id)
+		return fmt.Errorf("%w: %s", ErrProviderNotFound, id)
 	}
 	return nil
 }

@@ -17,8 +17,18 @@ type Match struct {
 type Handler struct {
 	Handler string  `json:"handler"`
 	Routes  []Route `json:"routes,omitempty"`
-	// For request_body handler
-	MaxSize string `json:"max_size,omitempty"`
+	// MaxSize is the request_body handler's limit in bytes. Caddy refuses a
+	// route with any other JSON type here.
+	MaxSize int64 `json:"max_size,omitempty"`
+	// Errors handles errors returned by Routes (subroute handler only).
+	Errors *ErrorRoutes `json:"errors,omitempty"`
+}
+
+// ErrorRoutes is a subroute's error handling: Routes run when a handler in
+// the subroute returns an error, such as reverse_proxy failing to reach its
+// upstream.
+type ErrorRoutes struct {
+	Routes []Route `json:"routes"`
 }
 
 // Route is an inner route inside a subroute handler. Match and Terminal are

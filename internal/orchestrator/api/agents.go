@@ -1,13 +1,19 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/NurRobin/NurProxy/internal/agent/instance"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/agenthub"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/shared/auth"
 	"github.com/NurRobin/NurProxy/internal/shared/dnsname"
@@ -47,6 +53,18 @@ func detectionTooLarge(d *models.ProxyDetection) bool {
 		len(d.DiscoveredCerts) > maxProxyDetectionEntries
 }
 
+// maxRegisterBody bounds a registration: the endpoint is open, and what it
+// takes is stored until an operator rejects the agent.
+const maxRegisterBody = 1 << 20
+
+// maxAgentVersion and maxAgentText bound, in characters, the version and the
+// error and warning texts an agent reports. They are stored, audited and sent
+// with every agent or domain list.
+const (
+	maxAgentVersion = 128
+	maxAgentText    = 4096
+)
+
 // GET /api/v1/agents
 func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	agents, err := s.db.ListAgents()
@@ -58,12 +76,24 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		agents = []models.Agent{}
 	}
 	s.attachUpgradeInfo(agents)
+	s.attachLive(agents)
+	s.offlineStarts.attach(agents, time.Now())
 
 	// Build response with zones included
 	type agentResponse struct {
 		models.Agent
 		Zones []models.Zone `json:"zones"`
+		// OpenIssues counts unresolved error/critical recovery diagnostics, so the
+		// list can color an agent that is online but has something broken.
+		OpenIssues int              `json:"open_issues"`
+		Connection *agentConnection `json:"connection,omitempty"`
+		// Tunnel is set for a tunnel edge.
+		Tunnel *agentTunnelState `json:"tunnel,omitempty"`
+		// ConfigTooLarge is set while the agent's desired state is longer than
+		// it reads: it keeps what it runs and gets no change.
+		ConfigTooLarge *agenthub.Oversize `json:"config_too_large,omitempty"`
 	}
+	tunnels := s.tunnelStates()
 	resp := make([]agentResponse, len(agents))
 	for i, a := range agents {
 		zones, err := s.db.ListAgentZones(a.ID)
@@ -75,11 +105,36 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		}
 		a.VersionStatus = s.agentVersionStatus(a.Version)
 		resp[i] = agentResponse{
-			Agent: a,
-			Zones: zones,
+			Agent:      a,
+			Zones:      zones,
+			OpenIssues: s.openIssueCount(a.ID),
+			Connection: s.connectionOf(a),
+			Tunnel:     tunnels[a.ID],
+		}
+		if s.hub != nil {
+			if o, over := s.hub.Oversized(a.ID); over {
+				resp[i].ConfigTooLarge = &o
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// openIssueCount returns how many unresolved diagnostics of an agent are
+// error or critical. Warnings and info do not count: they never mean that
+// something is not served. A lookup failure counts as zero.
+func (s *Server) openIssueCount(agentID string) int {
+	diags, err := s.db.ListDiagnostics(agentID, false)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, d := range diags {
+		if d.Severity == recoverymodel.SeverityError || d.Severity == recoverymodel.SeverityCritical {
+			n++
+		}
+	}
+	return n
 }
 
 // POST /api/v1/agents/register — called BY the agent during adoption.
@@ -89,7 +144,7 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 	// call (a uniqueness scan + a pending-row insert), so cap how fast one peer
 	// can hit it. Each attempt consumes budget (there is no credential to verify
 	// and clear on), so N attempts from one IP trip the lockout.
-	ip := clientIP(r)
+	ip := limiterKey(r)
 	if ok, retryAfter := registerLimiter.Allow(ip); !ok {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
 		writeError(w, http.StatusTooManyRequests, "too many registration attempts; try again later")
@@ -108,10 +163,11 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 		ProxyDetection    *models.ProxyDetection    `json:"proxy_detection"`
 		ProxyCapabilities *models.ProxyCapabilities `json:"proxy_capabilities"`
 	}
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSONLimit(r, &req, maxRegisterBody); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	req.Version = truncateRunes(req.Version, maxAgentVersion)
 
 	if req.ID == "" || req.FQDN == "" || req.Token == "" {
 		writeError(w, http.StatusBadRequest, "id, fqdn, and token are required")
@@ -133,6 +189,9 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "proxy_detection has too many entries")
 			return
 		}
+		if dropped := scrubDetectionPaths(d); len(dropped) > 0 {
+			log.Printf("agent %s reported implausible detection paths; dropped %s", req.FQDN, strings.Join(dropped, ", "))
+		}
 	}
 
 	// Check for duplicate FQDN
@@ -140,6 +199,11 @@ func (s *Server) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "agent with this FQDN already registered")
 		return
 	}
+	if ferr := s.anchorNameTaken(req.FQDN); ferr != nil {
+		writeError(w, ferr.code, ferr.msg)
+		return
+	}
+	req.PublicIP, req.PublicIP6 = s.reportedAddresses(req.FQDN, false, req.PublicIP, req.PublicIP6)
 
 	// Hash the token before storing
 	tokenHash := auth.HashToken(req.Token)
@@ -215,6 +279,9 @@ func (s *Server) handleAdoptAgent(w http.ResponseWriter, r *http.Request) {
 		ZoneIDs      []string       `json:"zone_ids"`
 		DNSMode      models.DNSMode `json:"dns_mode"`
 		DDNSInterval int            `json:"ddns_interval"`
+		// AnchorFamilies is optional; an older client leaves it out and the
+		// agent keeps "both".
+		AnchorFamilies models.AnchorFamilies `json:"anchor_families"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -228,11 +295,26 @@ func (s *Server) handleAdoptAgent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err.code, err.msg)
 		return
 	}
+	// The name it registered with may have become an apex domain's since.
+	if err := s.anchorNameTaken(agent.FQDN); err != nil {
+		writeError(w, err.code, err.msg)
+		return
+	}
 	if req.DNSMode != "" {
+		if refuseTunnelModeChange(w, agent.DNSMode, req.DNSMode) {
+			return
+		}
 		agent.DNSMode = req.DNSMode
 	}
 	if req.DDNSInterval > 0 {
 		agent.DDNSInterval = req.DDNSInterval
+	}
+	if req.AnchorFamilies != "" {
+		if !req.AnchorFamilies.Valid() {
+			writeError(w, http.StatusBadRequest, errAnchorFamilies)
+			return
+		}
+		agent.AnchorFamilies = req.AnchorFamilies
 	}
 	agent.Status = models.AgentStatusAdopted
 
@@ -248,7 +330,9 @@ func (s *Server) handleAdoptAgent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	s.adoptionWaits.wake(id)
 	s.audit(r, "agent", id, "adopt", agent.Name)
+	s.requestReachCheck(id, 10*time.Second)
 
 	writeJSON(w, http.StatusOK, agent)
 }
@@ -273,6 +357,8 @@ func (s *Server) handleRejectAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.badAddresses.forget(id)
+	s.adoptionWaits.wake(id)
 	s.audit(r, "agent", id, "reject", agent.FQDN)
 
 	writeJSON(w, http.StatusOK, map[string]string{"message": "agent rejected"})
@@ -289,11 +375,12 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Name         *string         `json:"name"`
-		FQDN         *string         `json:"fqdn"`
-		ZoneIDs      *[]string       `json:"zone_ids"`
-		DNSMode      *models.DNSMode `json:"dns_mode"`
-		DDNSInterval *int            `json:"ddns_interval"`
+		Name           *string                `json:"name"`
+		FQDN           *string                `json:"fqdn"`
+		ZoneIDs        *[]string              `json:"zone_ids"`
+		DNSMode        *models.DNSMode        `json:"dns_mode"`
+		DDNSInterval   *int                   `json:"ddns_interval"`
+		AnchorFamilies *models.AnchorFamilies `json:"anchor_families"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -310,15 +397,31 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.DNSMode != nil {
+		if refuseTunnelModeChange(w, agent.DNSMode, *req.DNSMode) {
+			return
+		}
 		agent.DNSMode = *req.DNSMode
 	}
 	if req.DDNSInterval != nil {
 		agent.DDNSInterval = *req.DDNSInterval
 	}
+	familiesChanged := false
+	if req.AnchorFamilies != nil {
+		if !req.AnchorFamilies.Valid() {
+			writeError(w, http.StatusBadRequest, errAnchorFamilies)
+			return
+		}
+		familiesChanged = *req.AnchorFamilies != agent.AnchorFamilies
+		agent.AnchorFamilies = *req.AnchorFamilies
+	}
 
 	if err := s.db.UpdateAgent(agent); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update agent")
 		return
+	}
+	if familiesChanged {
+		s.audit(r, "agent", id, "anchor_families", "anchor_families="+string(agent.AnchorFamilies))
+		s.triggerAgentDNS(id)
 	}
 
 	if req.ZoneIDs != nil {
@@ -346,23 +449,60 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 	if s.guardChildDomains(w, "agent", db.DomainFilter{AgentID: id}) {
 		return
 	}
+	// The tunnel goes first: its row restricts the agent delete, and a
+	// tunnel left at the provider keeps its connector token working.
+	if !s.removeTunnelBeforeAgentDelete(w, id) {
+		return
+	}
 
 	if err := s.db.DeleteAgent(id); err != nil {
 		writeParentDeleteError(w, "agent", err)
 		return
 	}
 
+	s.live.forget(id)
+	s.tunnelWatch.forget(id)
+	if s.tunnels != nil {
+		s.tunnels.ForgetTunnelAgent(id)
+	}
+	s.backends.forget(id)
+	s.ipGone.forget(id)
+	s.badAddresses.forget(id)
+	s.offlineStarts.forget(id)
+	s.adoptionWaits.wake(id)
 	s.audit(r, "agent", id, "delete", "")
 
 	writeJSON(w, http.StatusOK, map[string]string{"message": "agent deleted"})
 }
 
 // GET /api/v1/agents/{id}/status
+//
+// With ?wait=<s> (at most 25) a pending agent's request is held until the
+// operator adopts, rejects or deletes it, or the wait runs out, and then
+// answers with the state at that moment. An orchestrator without this answers
+// right away; the agent notices that and falls back to polling.
 func (s *Server) handleAgentStatus(w http.ResponseWriter, r *http.Request) {
 	id := pathParam(r, "id")
 	if callerID, _ := r.Context().Value(ctxAgentID).(string); callerID != id {
 		writeError(w, http.StatusForbidden, "agent can only read its own status")
 		return
+	}
+
+	// Subscribe before reading, so an adoption between the read and the wait
+	// still wakes this request.
+	if wait := statusWait(r); wait > 0 {
+		woken, release := s.adoptionWaits.subscribe(id)
+		defer release()
+		agent, err := s.db.GetAgent(id)
+		if err == nil && agent.Status == models.AgentStatusPending {
+			timer := time.NewTimer(wait)
+			select {
+			case <-woken:
+			case <-timer.C:
+			case <-r.Context().Done():
+			}
+			timer.Stop()
+		}
 	}
 
 	agent, err := s.db.GetAgent(id)
@@ -413,6 +553,9 @@ func (s *Server) applyFQDNChange(agent *models.Agent, fqdn string) *fqdnError {
 	if existing, err := s.db.GetAgentByFQDN(fqdn); err == nil && existing != nil && existing.ID != agent.ID {
 		return &fqdnError{http.StatusConflict, "another agent already uses this FQDN"}
 	}
+	if err := s.anchorNameTaken(fqdn); err != nil {
+		return err
+	}
 	agent.FQDN = fqdn
 	agent.DNSRecordID = ""  // anchor moved — recreate the A record at the new name
 	agent.DNSRecordID6 = "" // and the AAAA record
@@ -447,6 +590,40 @@ func validFQDN(s string) bool {
 		}
 	}
 	return true
+}
+
+// maxAgentCertDirLen bounds the reported cert dir; real ones are far shorter.
+const maxAgentCertDirLen = 512
+
+// reportedCertDir returns the cert dir an agent reported, cleaned, or "" when
+// it is not a plausible absolute path. It is only ever shown (cert-only paths,
+// the config preview), never used to write anything, but it lands in rendered
+// config text, so anything beyond a plain path is refused.
+func reportedCertDir(dir string) string {
+	if dir == "" || len(dir) > maxAgentCertDirLen || !strings.HasPrefix(dir, "/") {
+		return ""
+	}
+	for i := 0; i < len(dir); i++ {
+		c := dir[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '/', c == '.', c == '_', c == '-', c == '+', c == '@', c == ':', c == '~':
+		default:
+			return ""
+		}
+	}
+	return path.Clean(dir)
+}
+
+// reportedInstance returns the instance name an agent reported, or "" for
+// the default instance and for any name instance.Validate refuses. Code later
+// builds unit names and commands from the stored name, so nothing else may
+// reach the database.
+func reportedInstance(name string) string {
+	if instance.IsDefault(name) || instance.Validate(name) != nil {
+		return ""
+	}
+	return name
 }
 
 // POST /api/v1/agents/{id}/heartbeat — called BY the agent.
@@ -492,11 +669,47 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		// SelfUpdate is the agent's verdict on whether it can self-update (#73).
 		// Nil (older agent) leaves the stored report as it is.
 		SelfUpdate *models.SelfUpdateStatus `json:"self_update"`
+		// BackendProbes are the agent's checks of the backends named in the
+		// last heartbeat answer. Nil (older agent, or not asked yet) means
+		// unknown; an empty list means there was nothing to check.
+		BackendProbes *[]models.BackendProbe `json:"backend_probes"`
+		// ProxyRetry is set while the built-in proxy is down and the agent
+		// keeps trying to start it.
+		ProxyRetry *models.ProxyRetry `json:"proxy_retry"`
+		// Features are the models.AgentFeature* the agent supports.
+		Features []string `json:"features"`
+		// AppliedRevision, Resync and ResyncReason report which desired state
+		// the agent applied last and whether it asks for a full push
+		// (models.AgentFeatureDesiredRevision). An older agent sends none.
+		AppliedRevision string `json:"applied_revision"`
+		Resync          bool   `json:"resync"`
+		ResyncReason    string `json:"resync_reason"`
+		// Stream is the agent's view of its event stream. An older agent
+		// sends none and its streams are left as they are.
+		Stream *models.AgentStreamReport `json:"stream"`
+		// IPState is the outcome of the agent's address lookups. An older
+		// agent sends none and its stored addresses are never forgotten.
+		IPState *models.PublicIPState `json:"ip_state"`
+		// OfflineStart: the agent started from its stored state while this
+		// orchestrator was unreachable. Sent until a beat carrying it is
+		// accepted; an older agent never sends it.
+		OfflineStart *models.OfflineStart `json:"offline_start"`
+		// Tunnel is the agent's tunnel connector report; absent when no
+		// connector runs (models.TunnelReport).
+		Tunnel *models.TunnelReport `json:"tunnel"`
+		// CertDir is where the agent's proxy loads pushed certificates from;
+		// Instance is its instance name ("" = default). An older agent sends
+		// neither and the defaults apply.
+		CertDir  string `json:"cert_dir"`
+		Instance string `json:"instance"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+
+	req.Version = truncateRunes(req.Version, maxAgentVersion)
+	req.LastError = truncateRunes(req.LastError, maxAgentText)
 
 	// Snapshot the prior state so we can detect and audit transitions.
 	prev, err := s.db.GetAgent(id)
@@ -504,65 +717,83 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "agent not found")
 		return
 	}
+	if prev.Status == models.AgentStatusPending {
+		s.pendingHeartbeat(w, prev, req.PublicIP, req.PublicIP6, req.Version)
+		return
+	}
+	s.logUnknownRecoveryActions(id, req.RecoveryCapability)
 
 	caddyRunning := prev.CaddyRunning
 	if req.CaddyRunning != nil {
 		caddyRunning = *req.CaddyRunning
 	}
 
-	if err := s.db.UpdateAgentHealth(id, req.PublicIP, req.PublicIP6, req.LastError, caddyRunning, req.ProxyMode); err != nil {
+	// The beat's self-report, detection (§13.0), capability matrix (§8),
+	// permission self-test (§12) and recovery capability are stored together in
+	// one transaction, each only when it changed. Detection and capabilities
+	// left out (nil) keep the stored copy, so a transient probe failure doesn't
+	// erase a known-good value; permissions are stored as reported (nil clears
+	// them: built-in mode has no permission state). A heartbeat is proof of
+	// life: an agent marked offline is back. Adoption itself is owned by the
+	// operator, so only the offline<->adopted axis flips here.
+	// A refused address counts as not reported: the stored one stays.
+	req.PublicIP, req.PublicIP6 = s.reportedAddresses(id, true, req.PublicIP, req.PublicIP6)
+	update := db.HeartbeatUpdate{
+		PublicIP: req.PublicIP, PublicIP6: req.PublicIP6,
+		CaddyRunning: caddyRunning, LastError: req.LastError, ProxyMode: req.ProxyMode,
+		Capabilities: req.ProxyCapabilities, Permissions: req.ProxyPermissions,
+		RecoveryCapability: req.RecoveryCapability, Version: req.Version, SelfUpdate: req.SelfUpdate,
+		CertDir: reportedCertDir(req.CertDir), Instance: reportedInstance(req.Instance),
+	}
+	if req.CertDir != "" && update.CertDir == "" && prev.CertDir != "" {
+		log.Printf("agent %s reported an implausible cert dir; showing the default again", id)
+	}
+	if req.Instance != "" && update.Instance == "" && prev.Instance != "" {
+		log.Printf("agent %s reported an invalid instance name; dropping it", id)
+	}
+	update.ClearPublicIP, update.ClearPublicIP6 = s.ipGone.observe(id, req.IPState)
+	if req.ProxyDetection != nil && detectionTooLarge(req.ProxyDetection) {
+		log.Printf("agent %s reported a detection with too many entries; ignoring it", id)
+	} else {
+		if dropped := scrubDetectionPaths(req.ProxyDetection); len(dropped) > 0 {
+			log.Printf("agent %s reported implausible detection paths; dropped %s", id, strings.Join(dropped, ", "))
+		}
+		update.Detection = req.ProxyDetection
+	}
+	agent, err := s.db.ApplyHeartbeat(prev, update)
+	if errors.Is(err, db.ErrInvalidRecoveryCapability) {
+		writeError(w, http.StatusBadRequest, "invalid recovery capability")
+		return
+	}
+	if err != nil {
+		log.Printf("heartbeat: agent %s: %v", id, err)
 		writeError(w, http.StatusNotFound, "agent not found")
 		return
 	}
-
-	// Persist the agent's read-only proxy detection (§13.0). It's a narrow update
-	// so it doesn't clobber operator-owned fields or the health self-report just
-	// written above. Only update when the agent actually reported detection.
-	if req.ProxyDetection != nil && detectionTooLarge(req.ProxyDetection) {
-		log.Printf("agent %s reported a detection with too many entries; ignoring it", id)
-	} else if req.ProxyDetection != nil {
-		if uerr := s.db.UpdateAgentDetection(id, req.ProxyDetection); uerr != nil {
-			log.Printf("failed to update agent %s detection: %v", id, uerr)
-		}
-	}
-
-	// Persist the agent's reported capability matrix (§8). Like detection, it's a
-	// narrow update that doesn't clobber the health self-report; only update when
-	// the agent actually reported capabilities (nil leaves the stored copy as-is).
-	if req.ProxyCapabilities != nil {
-		if uerr := s.db.UpdateAgentCapabilities(id, req.ProxyCapabilities); uerr != nil {
-			log.Printf("failed to update agent %s capabilities: %v", id, uerr)
-		}
-	}
-
-	// Persist the §12 permission self-test reported this beat. Unlike detection, we
-	// store it unconditionally (including nil → SQL NULL): an existing-mode agent
-	// always reports a result, and built-in mode reporting nil is the correct
-	// "no permission state" — so the stored value always tracks the agent's truth,
-	// and a granted permission clears the dashboard warning on the next beat.
-	if uerr := s.db.UpdateAgentPermissions(id, req.ProxyPermissions); uerr != nil {
-		log.Printf("failed to update agent %s permissions: %v", id, uerr)
-	}
-	if req.RecoveryCapability != nil {
-		if uerr := s.db.UpdateAgentRecoveryCapability(id, req.RecoveryCapability); uerr != nil {
-			writeError(w, http.StatusBadRequest, "invalid recovery capability")
-			return
-		}
-	}
-
-	// A heartbeat is proof of life: an agent the orchestrator had marked offline
-	// is back. Adoption state itself is owned by the operator, so we only flip
-	// the offline<->adopted axis here, never pending->adopted.
 	if prev.Status == models.AgentStatusOffline {
-		if uerr := s.db.UpdateAgentStatus(id, models.AgentStatusAdopted); uerr != nil {
-			log.Printf("failed to mark agent %s back online: %v", id, uerr)
-		} else {
-			s.audit(r, "agent", id, "status_change", "agent came back online (heartbeat)")
+		s.audit(r, "agent", id, "status_change", "agent came back online (heartbeat)")
+	}
+	s.noteReachPeer(id, r)
+	s.noteOfflineStart(r, id, req.OfflineStart, time.Now())
+	if agent.PublicIP != prev.PublicIP || agent.PublicIP6 != prev.PublicIP6 {
+		s.triggerAgentDNS(id)
+		// An external check was about the old address.
+		if err := s.db.DeleteExternalReachability(id); err != nil {
+			log.Printf("heartbeat: agent %s: %v", id, err)
 		}
+		// A few seconds' delay: the beat that carries the new address is
+		// followed by the agent's stream (re)connect.
+		s.requestReachCheck(id, 5*time.Second)
 	}
 
-	// Audit health-state changes so operators can see, e.g., Caddy going down.
-	if req.CaddyRunning != nil && prev.CaddyRunning != caddyRunning {
+	// Audit the built-in proxy stopping and starting. An agent that runs an
+	// existing proxy has its built-in one off on purpose (and reports that
+	// when it switches over), so there the flag is not a health state.
+	proxyMode := req.ProxyMode
+	if proxyMode == "" {
+		proxyMode = prev.ProxyMode
+	}
+	if req.CaddyRunning != nil && prev.CaddyRunning != caddyRunning && proxyMode != "existing" {
 		s.audit(r, "agent", id, "caddy_state", fmt.Sprintf("caddy_running=%t", caddyRunning))
 	}
 	// NOTE: a recurring agent health error (e.g. an existing-mode reload-permission
@@ -578,28 +809,6 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		s.audit(r, "agent", id, "proxy_mode", fmt.Sprintf("proxy_mode=%s", req.ProxyMode))
 	}
 
-	// Re-read the fresh row (UpdateAgentHealth + the offline->adopted flip both
-	// wrote to it) before any further mutation, so we don't clobber them.
-	agent, err := s.db.GetAgent(id)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to get agent status")
-		return
-	}
-
-	// Update version if it changed. A narrow write: a full-row UpdateAgent from
-	// this snapshot could revert a rename made concurrently through the API.
-	if req.Version != "" && agent.Version != req.Version {
-		agent.Version = req.Version
-		if uerr := s.db.UpdateAgentVersion(id, req.Version); uerr != nil {
-			log.Printf("failed to update agent version: %v", uerr)
-		}
-	}
-
-	if req.SelfUpdate != nil {
-		if uerr := s.db.SetAgentSelfUpdateCapability(id, req.SelfUpdate); uerr != nil {
-			log.Printf("failed to store agent %s self-update capability: %v", id, uerr)
-		}
-	}
 	// An unfinished upgrade is complete once the agent runs the target version.
 	s.upgrades.observeVersion(id, req.Version, func(action, details string) {
 		s.audit(r, "agent", id, action, details)
@@ -610,10 +819,74 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// overwriting the stored/accepted content); a match clears any prior drift.
 	s.reconcileArtifactChecksums(r, id, req.ArtifactChecksums)
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	// Backend checks and the proxy's restart state are kept in memory: they
+	// describe the last minute and mean nothing after a restart.
+	s.live.record(id, time.Now(), req.BackendProbes, req.ProxyRetry, req.Features)
+	// Only an agent that announces the instance report and sent a valid name
+	// tells the default instance apart from "not reported": the dashboard
+	// hands the default agent's group only to the former.
+	s.live.noteInstance(id, slices.Contains(req.Features, models.AgentFeatureInstance) && instance.Validate(req.Instance) == nil)
+	if t, ok := s.pusher.(routeSyncTracker); ok {
+		t.NoteAgentSync(id, models.AgentSyncReport{
+			Features: req.Features, AppliedRevision: req.AppliedRevision,
+			Resync: req.Resync, ResyncReason: truncateRunes(req.ResyncReason, 512),
+		})
+	}
+
+	// The backends this agent should check from its host, and what its
+	// checks of them say about outages.
+	pairs, err := s.backendPairs(id)
+	if err != nil {
+		log.Printf("heartbeat: backend checks for agent %s: %v", id, err)
+	} else {
+		if prev.Status == models.AgentStatusOffline {
+			s.backends.forget(id)
+		}
+		s.watchBackends(r, agent, pairs, req.BackendProbes)
+	}
+	s.noteTunnelReport(r, agent, req.Features, req.Tunnel)
+
+	resp := map[string]interface{}{
 		"status":                     agent.Status,
 		"last_seen":                  agent.LastSeen,
 		"safe_auto_repair_effective": agent.SafeAutoRepairEffective,
+		// An agent that predates backend checks ignores the field.
+		"probe_targets": probeTargets(pairs),
+		// Stream events this orchestrator sends; an older agent ignores it.
+		"features": models.OrchestratorFeatures(),
+	}
+	if secs := s.ddnsAddressCheck(r, agent, req.Features); secs > 0 {
+		// An older agent ignores it.
+		resp["ip_refresh_seconds"] = secs
+	}
+	if s.checkStreamReport(id, req.Stream) {
+		// Only sent when set; an older agent ignores it anyway.
+		resp["stream_reconnect"] = true
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// pendingHeartbeat takes the heartbeat of an agent nobody approved yet. Anyone
+// can register one, so it keeps only the addresses and the version (an agent
+// whose lookup outlasts the registration reports them this way) and writes
+// nothing to the activity log, which also feeds the notifications.
+func (s *Server) pendingHeartbeat(w http.ResponseWriter, prev *models.Agent, ip4, ip6, version string) {
+	ip4, ip6 = s.reportedAddresses(prev.ID, false, ip4, ip6)
+	agent, err := s.db.ApplyHeartbeat(prev, db.HeartbeatUpdate{
+		PublicIP: ip4, PublicIP6: ip6, Version: version,
+		CaddyRunning: prev.CaddyRunning, LastError: prev.LastError, Permissions: prev.ProxyPermissions,
+		CertDir: prev.CertDir, Instance: prev.Instance,
+	})
+	if err != nil {
+		log.Printf("heartbeat: agent %s: %v", prev.ID, err)
+		writeError(w, http.StatusNotFound, "agent not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":                     agent.Status,
+		"last_seen":                  agent.LastSeen,
+		"safe_auto_repair_effective": agent.SafeAutoRepairEffective,
+		"features":                   models.OrchestratorFeatures(),
 	})
 }
 
@@ -663,8 +936,27 @@ func (s *Server) handleSetSafeAutoRepair(w http.ResponseWriter, r *http.Request)
 // manual/adopted artifact the orchestrator hasn't created yet) is skipped, not
 // fatal to the heartbeat.
 func (s *Server) reconcileArtifactChecksums(r *http.Request, agentID string, checksums []proxymodel.ArtifactChecksum) {
+	if len(checksums) == 0 {
+		return
+	}
+	// One read for all artifacts; only a report that would change the stored
+	// state goes through the per-artifact transaction.
+	states, err := s.db.ArtifactDriftStates(agentID)
+	if err != nil {
+		log.Printf("heartbeat: drift check for agent %s: %v", agentID, err)
+		return
+	}
 	for _, c := range checksums {
 		if c.ArtifactID == "" {
+			continue
+		}
+		st, known := states[c.ArtifactID]
+		if !known {
+			// Expected before the artifact's first apply-ACK lands.
+			log.Printf("heartbeat: drift check for artifact %s on agent %s: config artifact not found: %s", c.ArtifactID, agentID, c.ArtifactID)
+			continue
+		}
+		if !st.NeedsReconcile(c.Checksum, c.Content) {
 			continue
 		}
 		drifted, changed, err := s.db.ReconcileArtifactChecksum(c.ArtifactID, agentID, c.Checksum, c.Content)
@@ -677,6 +969,12 @@ func (s *Server) reconcileArtifactChecksums(r *http.Request, agentID string, che
 		if !changed {
 			continue
 		}
+		// The next cycle pushes the agent: with auto-reconcile on, that
+		// overwrites the change; otherwise the push keeps the file and holds
+		// the route back until the operator decides.
+		if t, ok := s.pusher.(routeSyncTracker); ok {
+			t.MarkAgentDirty(agentID)
+		}
 		if drifted {
 			s.auditAs(r, models.AuditSourceAgent, "config_artifact", c.ArtifactID, "drifted",
 				fmt.Sprintf("on-disk content diverged from accepted state (agent %s)", agentID))
@@ -685,4 +983,12 @@ func (s *Server) reconcileArtifactChecksums(r *http.Request, agentID string, che
 				fmt.Sprintf("on-disk content back in agreement (agent %s)", agentID))
 		}
 	}
+}
+
+// truncateRunes cuts s to at most n runes.
+func truncateRunes(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n])
 }

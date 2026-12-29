@@ -31,15 +31,15 @@
 - **Must:** one cycle runs phases in this fixed order (`reconciler.go:305-343`): `reconcileAgents` (online/offline) → `reconcileDeletions` (tear down `deleting` domains first so they aren't re-created) → per-adopted-agent `reconcileRoutes` → `reconcileDNS` (domain CNAMEs) → `reconcileAgentDNS` (agent A/AAAA + DDNS). A failure in any phase is logged and the remaining phases still run (`reconciler.go:308-339`). The loop runs once immediately on start, then on the timer (`reconciler.go:267-271`).
 - **Access:**
   - Env/flag: started automatically by the orchestrator (`cmd/nurproxy/main.go:123-126`); no separate flag to enable it.
-  - Observe: orchestrator log lines `reconciler: starting cycle` / `reconciler: cycle complete` and per-phase audit entries; the dashboard Audit Log; REST `GET /api/v1/audit-log`.
+  - Observe: per-phase audit entries; the dashboard Audit Log; REST `GET /api/v1/audit-log`. A clean cycle writes no log line of its own; a cycle with failed phases logs each failure and a closing `reconciler: cycle finished with N failed phase(s)`.
 - **Prerequisites:** sandbox stack up (seeds provider/zone/agent/server/domain).
 - **Steps:**
   ```bash
   make dev-sandbox                 # leaves stack running; note the orchestrator log path it prints
-  # In the orchestrator log you will see "reconciler: starting cycle" ... "reconciler: cycle complete".
+  # A clean cycle is silent in the orchestrator log; failures end in "reconciler: cycle finished with N failed phase(s)".
   curl -s http://localhost:8099/api/v1/audit-log | jq '.entries[] | {actor,action,source}' | head -40
   ```
-- **Pass:** the log shows a complete cycle on boot and again after the interval; audit entries with `actor=reconciler` appear for the seeded domain (e.g. `route_pushed`/`dns_created`).
+- **Pass:** no `cycle finished with … failed phase(s)` line on boot or after the interval; audit entries with `actor=reconciler` appear for the seeded domain (e.g. `route_pushed`/`dns_created`).
 - **Coverage:** D.
 - **Pitfalls:** the reconcile cycle is also the convergence engine for everything else — if a domain is stuck `pending`, check the log for the per-phase failure line before blaming the feature under test.
 
@@ -213,7 +213,7 @@
 ## Acceptance checklist
 
 **Dry (every RC):**
-- [ ] `make dev-sandbox` boots; orchestrator log shows a full `reconciler: starting cycle … cycle complete` on boot and again on interval.
+- [ ] `make dev-sandbox` boots; reconciler audit entries appear on boot and again on interval, and the orchestrator log has no `reconciler: cycle finished with … failed phase(s)` line.
 - [ ] `reconciler_interval` change via `PUT /api/v1/settings/reconciler_interval` takes effect live; sub-5 value rejected.
 - [ ] Agent flips `offline` after `agent_offline_timeout` of no heartbeat and back to `adopted` on restart; floor 15s respected.
 - [ ] Domain add converges faster than one interval (instant push); domain delete prunes promptly and leaves adopted DNS records in place.

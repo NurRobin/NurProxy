@@ -118,10 +118,14 @@ func (d *DB) CheckDomainBackendOptions(dom *models.Domain) error {
 // domain's server: that agent proxies every path of the domain, so a server
 // of another agent would be dialed from the wrong host.
 func (d *DB) PathRouteAddrs(dom models.Domain) (map[string]string, error) {
+	return pathRouteAddrs(dom, d.GetServer)
+}
+
+func pathRouteAddrs(dom models.Domain, getServer func(id string) (*models.Server, error)) (map[string]string, error) {
 	if len(dom.ProxyConfig.Routes) == 0 {
 		return nil, nil
 	}
-	srv, err := d.GetServer(dom.ServerID)
+	srv, err := getServer(dom.ServerID)
 	if err != nil {
 		return nil, fmt.Errorf("path routes need the domain's server %q, which was not found", dom.ServerID)
 	}
@@ -133,7 +137,7 @@ func (d *DB) PathRouteAddrs(dom models.Domain) (map[string]string, error) {
 		if p.ServerID == "" {
 			return nil, fmt.Errorf("path route %q has no server_id", p.Path)
 		}
-		rs, err := d.GetServer(p.ServerID)
+		rs, err := getServer(p.ServerID)
 		if err != nil {
 			return nil, fmt.Errorf("path route %q: server %q not found", p.Path, p.ServerID)
 		}
@@ -265,4 +269,22 @@ func (d *DB) DeleteServer(id string) error {
 		return fmt.Errorf("server not found: %s", id)
 	}
 	return nil
+}
+
+// ServerAgentIDs maps every server's id to its agent's id.
+func (d *DB) ServerAgentIDs() (map[string]string, error) {
+	rows, err := d.read.Query(`SELECT id, agent_id FROM servers`)
+	if err != nil {
+		return nil, fmt.Errorf("listing server agents: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var id, agentID string
+		if err := rows.Scan(&id, &agentID); err != nil {
+			return nil, fmt.Errorf("scanning server agent: %w", err)
+		}
+		out[id] = agentID
+	}
+	return out, rows.Err()
 }

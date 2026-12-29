@@ -76,12 +76,55 @@ so a stored secret is never sent to another host or over a weaker TLS check.
 On **Servers**, each agent has **Discover from Proxmox VE**. The dialog shows
 the last result of the source; **Discover now** asks the cluster again. Tick
 the machines this agent should proxy to, adjust names and addresses, and
-import. Machines that are already imported (under any agent) are greyed out,
-so a VM is never imported twice. A selected machine without an address blocks
-the import until you enter one or untick it.
+import. A machine already imported for this agent is greyed out, so it is
+never imported twice there; one imported for another agent stays selectable
+("also on edge3") and becomes a second server, for example for
+[failover](failover). A selected machine without an address, or with an address
+that carries a port or URL (the row turns red), blocks the import until you fix
+it or untick it. `GET /api/v1/discovery/sources/{id}/candidates` lists every
+import of a machine in `imports` (`server_id`, `server_name`, `agent_id`).
 
 Imported servers carry a small badge with the source name. You can edit or
 delete them like any other server; a re-sync never overwrites your edits.
+
+## What an imported server shows
+
+The Servers page compares each imported server with the machine in the
+source's last successful run. Nothing is shown while they agree:
+
+- **VM stopped** / **Container stopped**: the machine is not running. Shown
+  only when a domain uses the server.
+- **in Proxmox: 192.168.10.30 · Apply**: the machine runs, but none of its
+  addresses is the one the server has (it got a new IP). **Apply** changes
+  the server's address; the toast offers Undo. A server whose address is a
+  host name gets no such hint.
+- The age of that information is in the tooltip, and shown ("as of 3 days
+  ago") once it is older than an hour.
+
+This reads the stored result; Proxmox is not contacted when you open the
+page. In the API, `GET /api/v1/agents/{id}/servers` carries it per server:
+
+```json
+"discovery": { "status": "running", "addresses": ["192.168.10.30"],
+               "suggested_address": "192.168.10.30", "seen_at": "2026-11-30T12:00:00Z" }
+```
+
+`status` is the source's word (`running`, `stopped`, `paused`, empty when
+unknown). `addresses` holds only addresses a backend can be reached on
+(private, shared, public), best first, and is empty for a stopped guest.
+`seen_at` is the last **successful** run (`last_result_at` of the source); a
+failed run does not move it. The field is missing for servers that were not
+imported and for machines the source no longer reports (those have
+`discovery_missing_since`).
+
+## Warnings of a run
+
+A run can succeed and still have something to say, for example
+`node pve2 is offline; its guests were skipped`. **Settings → Server
+discovery** shows the number next to the source ("· 1 note"); click it for
+the text. `GET /api/v1/discovery/sources` and `/sources/{id}` return them as
+`warnings` (always a list, empty when there are none), next to
+`last_result_at`.
 
 ## Re-sync and gone machines
 

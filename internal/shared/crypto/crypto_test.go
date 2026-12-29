@@ -76,67 +76,107 @@ func TestLoadKey_NotFound(t *testing.T) {
 	}
 }
 
-func TestLoadOrGenerateKeyFileFreshAndExisting(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "key")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
-	if err != nil {
-		t.Fatal(err)
+func TestLoadKeyFile(t *testing.T) {
+	valid := bytes.Repeat([]byte{7}, keySize)
+	tests := []struct {
+		name    string
+		content []byte
+		wantErr bool
+	}{
+		{"valid key", valid, false},
+		{"empty file", nil, true},
+		{"short key", valid[:16], true},
+		{"long key", append(append([]byte(nil), valid...), 1), true},
 	}
-	key, err := LoadOrGenerateKeyFile(f, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(key) != 32 {
-		t.Fatalf("key length = %d", len(key))
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-	f, err = os.OpenFile(path, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	loaded, err := LoadOrGenerateKeyFile(f, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(key, loaded) {
-		t.Fatal("existing descriptor key changed")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "key")
+			if err := os.WriteFile(path, tt.content, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			key, err := LoadKeyFile(f)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("LoadKeyFile accepted an invalid key")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(key, valid) {
+				t.Fatal("loaded key differs from the file")
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0o600 {
+				t.Fatalf("mode = %o, want 600", info.Mode().Perm())
+			}
+		})
 	}
 }
 
-func TestLoadOrGenerateKeyFileDoesNotFollowFinalNameSwap(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "key")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
-	if err != nil {
-		t.Fatal(err)
+func TestSaveKeyAtomic(t *testing.T) {
+	old := bytes.Repeat([]byte{1}, keySize)
+	replacement := bytes.Repeat([]byte{2}, keySize)
+	tests := []struct {
+		name     string
+		readOnly bool // the directory refuses the staging file
+		wantErr  bool
+		want     []byte
+	}{
+		{"replaces existing key", false, false, replacement},
+		{"keeps existing key when the write fails", true, true, old},
 	}
-	defer f.Close()
-	held := path + ".held"
-	if err := os.Rename(path, held); err != nil {
-		t.Fatal(err)
-	}
-	external := filepath.Join(t.TempDir(), "external")
-	if err := os.WriteFile(external, []byte("external"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(external, path); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := LoadOrGenerateKeyFile(f, true); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := os.ReadFile(external); string(got) != "external" {
-		t.Fatalf("external changed: %q", got)
-	}
-	info, err := os.Stat(held)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Size() != 32 {
-		t.Fatalf("held key size=%v", info.Size())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.readOnly && os.Geteuid() == 0 {
+				t.Skip("root ignores directory permissions")
+			}
+			dir := t.TempDir()
+			path := filepath.Join(dir, "key")
+			if err := os.WriteFile(path, old, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tt.readOnly {
+				if err := os.Chmod(dir, 0o500); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+			}
+			err := SaveKey(replacement, path)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("SaveKey error = %v, wantErr %v", err, tt.wantErr)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, tt.want) {
+				t.Fatalf("key file = %x, want %x", got, tt.want)
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0o600 {
+				t.Fatalf("mode = %o, want 600", info.Mode().Perm())
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 {
+				t.Fatalf("staging files left behind: %v", entries)
+			}
+		})
 	}
 }
 

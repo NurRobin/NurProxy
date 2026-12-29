@@ -1,15 +1,18 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"gopkg.in/yaml.v3"
 )
 
-// Save writes cfg to <dataDir>/agent.yaml as YAML (0600). It creates the data
-// dir if needed. This is the persisted source of truth the agent reloads on
+// Save replaces <dataDir>/agent.yaml with cfg as YAML (0600). It creates the
+// data dir if needed. A symlink at agent.yaml is replaced, never written
+// through. This is the persisted source of truth the agent reloads on
 // startup (Load reads the same file), so a CLI-driven change survives restarts.
 func Save(cfg *Config, dataDir string) error {
 	if dataDir == "" {
@@ -23,10 +26,38 @@ func Save(cfg *Config, dataDir string) error {
 		return fmt.Errorf("marshaling agent.yaml: %w", err)
 	}
 	path := filepath.Join(dataDir, "agent.yaml")
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	if err := replaceFile(path, data); err != nil {
 		return fmt.Errorf("writing %s: %w", path, err)
 	}
 	return nil
+}
+
+// replaceFile writes data to a new file (0600) and renames it to path. A path
+// that is a mount point of its own (a single file mounted into a container)
+// cannot be renamed over and is rewritten in place.
+func replaceFile(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }() // gone already after the rename
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if err := errors.Join(err, tmp.Close()); err != nil {
+		return err
+	}
+	err = os.Rename(tmp.Name(), path)
+	if !errors.Is(err, syscall.EBUSY) {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return errors.Join(err, f.Close())
 }
 
 // LoadRaw reads <dataDir>/agent.yaml into a Config WITHOUT applying defaults,

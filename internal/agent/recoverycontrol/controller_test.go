@@ -151,3 +151,34 @@ func TestControllerRetriesTheSameUnsubmittedHelperPlan(t *testing.T) {
 		t.Fatalf("plan calls=%d submissions=%#v", helper.planCalls, remote.submittedPlans)
 	}
 }
+
+func TestControllerAwaitingConfirmation(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	granted := &helperprotocol.Signed[helperprotocol.ExecutionGrant]{}
+	receipt := &helperprotocol.Signed[helperprotocol.HelperReceipt]{}
+	tests := []struct {
+		name        string
+		records     []ExecutionRecord
+		diagnostics []recoverymodel.Diagnostic
+		submitErr   error
+		want        bool
+	}{
+		{name: "nothing open", want: false},
+		{name: "unconfirmed plan", records: []ExecutionRecord{{HelperPlanID: "p", ExpiresAt: now.Add(time.Minute)}}, want: true},
+		{name: "expired plan", records: []ExecutionRecord{{HelperPlanID: "p", ExpiresAt: now.Add(-time.Minute)}}, want: false},
+		{name: "granted plan", records: []ExecutionRecord{{HelperPlanID: "p", ExpiresAt: now.Add(time.Minute), SignedGrant: granted}}, want: false},
+		{name: "finished plan", records: []ExecutionRecord{{HelperPlanID: "p", ExpiresAt: now.Add(time.Minute), SignedReceipt: receipt}}, want: false},
+		{name: "plan just submitted", diagnostics: []recoverymodel.Diagnostic{hardDiagnostic()}, want: true},
+		{name: "submit failed, resubmit pending", diagnostics: []recoverymodel.Diagnostic{hardDiagnostic()}, submitErr: errors.New("down"), want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller := New(&fakeHelper{plan: helperPlan()}, &fakeRemote{records: tt.records, submitPlanErr: tt.submitErr})
+			controller.now = func() time.Time { return now }
+			_ = controller.Reconcile(context.Background(), tt.diagnostics)
+			if got := controller.AwaitingConfirmation(); got != tt.want {
+				t.Fatalf("AwaitingConfirmation = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}

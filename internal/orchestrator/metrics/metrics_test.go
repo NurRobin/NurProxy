@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -103,6 +104,50 @@ func TestHandler_authAndContent(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("scrape output missing %q\n%s", want, body)
 		}
+	}
+}
+
+// Go runtime and process metrics are part of every authenticated scrape and
+// stay behind the same admin-key gate as the fleet metrics.
+func TestHandler_runtimeMetrics(t *testing.T) {
+	d := testDB(t)
+	h := Handler(d)
+	key := "np_ak_" + "runtimetest"
+	if err := d.SetSetting("admin_api_key", auth.HashToken(key)); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name   string
+		metric string
+		linux  bool
+	}{
+		{"goroutines", "go_goroutines ", false},
+		{"heap", "go_memstats_heap_alloc_bytes ", false},
+		{"gc", "go_gc_duration_seconds", false},
+		{"build info", "go_info{", false},
+		{"rss", "process_resident_memory_bytes ", true},
+		{"cpu", "process_cpu_seconds_total ", true},
+		{"fds", "process_open_fds ", true},
+	}
+
+	code, body := scrape(t, h, key)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+	_, unauth := scrape(t, h, "np_ak_wrong")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.linux && runtime.GOOS != "linux" {
+				t.Skip("process collector reports /proc values on Linux only")
+			}
+			if !strings.Contains(body, tt.metric) {
+				t.Errorf("scrape output missing %q", tt.metric)
+			}
+			if strings.Contains(unauth, tt.metric) {
+				t.Errorf("unauthenticated response leaks %q", tt.metric)
+			}
+		})
 	}
 }
 

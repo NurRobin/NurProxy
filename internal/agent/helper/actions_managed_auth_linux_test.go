@@ -317,7 +317,7 @@ func TestManagedApplyMovesRawNginxRouteOffLegacyAuthPath(t *testing.T) {
 			route.BasicAuth = &proxymodel.BasicAuth{Username: "operator", PasswordHash: testAuthHash}
 			legacy := filepath.Join(action.layout.CertificateDir, "auth-app.example.com.htpasswd")
 			authFile := filepath.Join(action.layout.AuthDir(), "auth-app.example.com.htpasswd")
-			raw, err := action.renderRoute(*route, "", "", legacy)
+			raw, err := action.renderRoute(*route, "", "", legacy, "", "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -330,7 +330,7 @@ func TestManagedApplyMovesRawNginxRouteOffLegacyAuthPath(t *testing.T) {
 			route.Raw = proxymodel.RawConfig{Backend: "nginx", Content: raw}
 			writeTestFile(t, legacy)
 			if tt.foreign {
-				_, err := action.compile(intent)
+				err := planOrWithheld(t, action, intent)
 				if err == nil || !strings.Contains(err.Error(), legacy) || !strings.Contains(err.Error(), authFile) {
 					t.Fatalf("compile error = %v, want one naming %s and %s", err, legacy, authFile)
 				}

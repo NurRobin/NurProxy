@@ -1,8 +1,10 @@
 package db
 
 import (
+	"database/sql"
 	"encoding/base64"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -109,5 +111,33 @@ func TestRecoveryHelperAttestationKeyCannotBeRebound(t *testing.T) {
 	hello.HelperInstanceID = "helper-2"
 	if err := d.EnrollRecoveryHelper(second.ID, hello, strings.Repeat("b", 64), time.Now().UTC()); !errors.Is(err, ErrRecoveryHelperEnrollmentConflict) {
 		t.Fatalf("cross-agent attestation-key error = %v", err)
+	}
+}
+
+func TestCountRecoveryHelpers(t *testing.T) {
+	d := testDB(t)
+	agent := createTestAgent(t, d)
+	if err := d.EnrollRecoveryHelper(agent.ID, helperHello(), strings.Repeat("a", 64), time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := d.CountRecoveryHelpers(); err != nil || n != 1 {
+		t.Fatalf("CountRecoveryHelpers = %d, %v", n, err)
+	}
+
+	// A database from before root helpers existed has no such table.
+	old := filepath.Join(t.TempDir(), "old.db")
+	conn, err := sql.Open("sqlite", old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec("CREATE TABLE agents (id TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if n, err := CountRecoveryHelpersInFile(old); err != nil || n != 0 {
+		t.Errorf("old database: %d, %v", n, err)
+	}
+	if _, err := CountRecoveryHelpersInFile(filepath.Join(t.TempDir(), "missing.db")); err == nil {
+		t.Error("a missing database counted as one without helpers")
 	}
 }

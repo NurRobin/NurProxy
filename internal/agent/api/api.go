@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -13,6 +15,8 @@ import (
 
 	"github.com/NurRobin/NurProxy/internal/agent/health"
 	"github.com/NurRobin/NurProxy/internal/agent/proxy"
+	"github.com/NurRobin/NurProxy/internal/shared/caddygen"
+	"github.com/NurRobin/NurProxy/internal/shared/proxyenv"
 )
 
 // version is set at build time via ldflags.
@@ -31,6 +35,7 @@ type caddyBackend interface {
 	EnsureServer(ctx context.Context) error
 	ClearRoutes(ctx context.Context) error
 	AddRoute(ctx context.Context, route json.RawMessage) error
+	InsertRouteFirst(ctx context.Context, route json.RawMessage) error
 	RemoveRoute(ctx context.Context, routeID string) error
 	GetConfig(ctx context.Context) (json.RawMessage, error)
 }
@@ -112,7 +117,17 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("/caddy/config", s.authMiddleware(s.handleCaddyConfig))
 	mux.HandleFunc("/admin/reconfigure", s.authMiddleware(s.handleReconfigure))
 
-	addr := fmt.Sprintf("%s:%d", s.bind, s.port)
+	// NP_API_BIND may name an IPv6 address with or without brackets ("[::]"
+	// was the only form that worked before JoinHostPort).
+	host := strings.TrimSuffix(strings.TrimPrefix(s.bind, "["), "]")
+	addr := net.JoinHostPort(host, fmt.Sprint(s.port))
+	// Bind before returning so a taken port (a second agent on the same host
+	// still on the default 8780) is reported to the caller at once instead of
+	// only in a goroutine's log line.
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("agent API cannot listen on %s: %w", addr, err)
+	}
 	s.server = &http.Server{
 		Addr:              addr,
 		Handler:           mux,
@@ -121,10 +136,10 @@ func (s *Server) Start(ctx context.Context) error {
 
 	go func() {
 		log.Printf("Agent API listening on %s", addr)
-		if err := s.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := s.server.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Printf("Agent API error: %v", err)
 			if s.health != nil {
-				s.health.SetError(fmt.Sprintf("agent API failed to listen on %s: %v", addr, err))
+				s.health.SetStartupError(fmt.Sprintf("agent API stopped serving on %s: %v", addr, err))
 			}
 		}
 	}()
@@ -270,7 +285,7 @@ func (s *Server) handleSyncRoutes(w http.ResponseWriter, r *http.Request) {
 
 	// Add all new routes.
 	for domain, route := range newRoutes {
-		if err := s.caddyClient.AddRoute(ctx, route); err != nil {
+		if err := s.addRoute(ctx, domain, route); err != nil {
 			log.Printf("Warning: failed to add route for %s: %v", domain, err)
 		}
 	}
@@ -280,6 +295,32 @@ func (s *Server) handleSyncRoutes(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "synced"})
+}
+
+// addRoute puts a route live. Caddy serves a request with the first matching
+// route, so a single host goes in front of the catch-all routes that would
+// also match it.
+func (s *Server) addRoute(ctx context.Context, domain string, route json.RawMessage) error {
+	if caddygen.IsWildcardHost(domain) {
+		return s.caddyClient.AddRoute(ctx, route)
+	}
+	err := s.caddyClient.InsertRouteFirst(ctx, route)
+	if errors.Is(err, proxy.ErrNoAdminAPI) {
+		return s.caddyClient.AddRoute(ctx, route)
+	}
+	return err
+}
+
+// storedRouteID is the admin-API @id of a domain's live route. The route names
+// it itself; the domain's slug is only the fallback for one that does not.
+func storedRouteID(domain string, route json.RawMessage) string {
+	var named struct {
+		ID string `json:"@id"`
+	}
+	if err := json.Unmarshal(route, &named); err == nil && named.ID != "" {
+		return named.ID
+	}
+	return "domain-" + slugify(domain)
 }
 
 // handleAddRoute adds or updates a single route.
@@ -308,18 +349,18 @@ func (s *Server) handleAddRoute(w http.ResponseWriter, r *http.Request) {
 
 	// Remove old route if it exists.
 	s.mu.RLock()
-	_, exists := s.routes[payload.Domain]
+	old, exists := s.routes[payload.Domain]
 	s.mu.RUnlock()
 
 	if exists {
-		routeID := "domain-" + slugify(payload.Domain)
+		routeID := storedRouteID(payload.Domain, old)
 		if err := s.caddyClient.RemoveRoute(ctx, routeID); err != nil {
 			log.Printf("Warning: failed to remove old route for %s: %v", payload.Domain, err)
 		}
 	}
 
 	// Add new route.
-	if err := s.caddyClient.AddRoute(ctx, payload.Route); err != nil {
+	if err := s.addRoute(ctx, payload.Domain, payload.Route); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to add route: " + err.Error()})
 		return
 	}
@@ -334,7 +375,7 @@ func (s *Server) handleAddRoute(w http.ResponseWriter, r *http.Request) {
 // handleDeleteRoute removes a route by domain.
 func (s *Server) handleDeleteRoute(w http.ResponseWriter, r *http.Request, domain string) {
 	s.mu.RLock()
-	_, exists := s.routes[domain]
+	stored, exists := s.routes[domain]
 	s.mu.RUnlock()
 
 	if !exists {
@@ -342,7 +383,7 @@ func (s *Server) handleDeleteRoute(w http.ResponseWriter, r *http.Request, domai
 		return
 	}
 
-	routeID := "domain-" + slugify(domain)
+	routeID := storedRouteID(domain, stored)
 	if err := s.caddyClient.RemoveRoute(r.Context(), routeID); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to remove route: " + err.Error()})
 		return
@@ -399,6 +440,7 @@ type reconfigureResponse struct {
 type remediationResponse struct {
 	Steps       []remediationStep `json:"steps"`
 	SudoersLine string            `json:"sudoers_line,omitempty"`
+	SudoersFile string            `json:"sudoers_file,omitempty"`
 }
 
 type remediationStep struct {
@@ -441,7 +483,7 @@ func (s *Server) handleReconfigure(w http.ResponseWriter, r *http.Request) {
 
 	resp := reconfigureResponse{OK: result.OK, Message: result.Message}
 	if result.Remediation != nil {
-		rr := &remediationResponse{SudoersLine: result.Remediation.SudoersLine}
+		rr := &remediationResponse{SudoersLine: result.Remediation.SudoersLine, SudoersFile: result.Remediation.SudoersFile}
 		for _, st := range result.Remediation.Steps {
 			rr.Steps = append(rr.Steps, remediationStep{Title: st.Title, Commands: st.Commands})
 		}
@@ -476,9 +518,13 @@ func slugify(s string) string {
 	return strings.Trim(result, "-")
 }
 
+// ipDetectClient queries the public IP services, never through a proxy: via
+// --proxy the services would answer with the proxy's egress address.
+var ipDetectClient = proxyenv.DirectClient(5 * time.Second)
+
 // detectIP detects the agent's public IP using external services.
 func detectIP(ctx context.Context) (string, error) {
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := ipDetectClient
 	services := []string{
 		"https://api.ipify.org",
 		"https://ifconfig.me/ip",

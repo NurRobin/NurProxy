@@ -13,6 +13,7 @@ import (
 
 // CreateAgent inserts a new agent record.
 func (d *DB) CreateAgent(a *models.Agent) error {
+	defer d.flushCritical("agent registration")
 	now := time.Now().UTC()
 	a.CreatedAt = now
 	a.UpdatedAt = now
@@ -37,8 +38,9 @@ func (d *DB) CreateAgent(a *models.Agent) error {
 
 	_, err = d.sql.Exec(`
 		INSERT INTO agents (id, name, fqdn, api_url, token_hash, dns_mode,
-			ddns_interval, public_ip, public_ip6, dns_record_id, dns_record_id6,
+			ddns_interval, anchor_families, public_ip, public_ip6, dns_record_id, dns_record_id6,
 			dns_record_owned, dns_record_owned6, dns_record_zone_id, dns_record_zone_id6,
+			dns_record_content, dns_record_content6,
 			status, last_seen, version,
 			caddy_running, last_error, dns_error,
 			detected_proxy_kind, detected_proxy_version, detected_binary_path,
@@ -47,10 +49,11 @@ func (d *DB) CreateAgent(a *models.Agent) error {
 			detected_installed, detected_at, detected_capabilities,
 			auto_reconcile_config, safe_auto_repair_override, recovery_capability,
 			created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		a.ID, a.Name, a.FQDN, a.APIURL, a.TokenHash,
-		string(a.DNSMode), a.DDNSInterval, a.PublicIP, a.PublicIP6, a.DNSRecordID, a.DNSRecordID6,
+		string(a.DNSMode), a.DDNSInterval, string(anchorFamiliesOrDefault(a.AnchorFamilies)), a.PublicIP, a.PublicIP6, a.DNSRecordID, a.DNSRecordID6,
 		boolToInt(a.DNSRecordOwned), boolToInt(a.DNSRecordOwned6), a.DNSRecordZoneID, a.DNSRecordZoneID6,
+		CanonicalRecordContent(a.DNSRecordContent), CanonicalRecordContent(a.DNSRecordContent6),
 		string(a.Status), lastSeen, a.Version,
 		boolToInt(a.CaddyRunning), a.LastError, a.DNSError,
 		det.kind, det.version, det.binaryPath, det.configDir,
@@ -62,6 +65,7 @@ func (d *DB) CreateAgent(a *models.Agent) error {
 	if err != nil {
 		return fmt.Errorf("inserting agent: %w", err)
 	}
+	d.agentChanged(a.ID)
 	return nil
 }
 
@@ -217,14 +221,14 @@ func decodeRecoveryCapability(s sql.NullString) (*recoverymodel.Capability, erro
 	if !s.Valid || s.String == "" {
 		return nil, nil
 	}
-	var capability recoverymodel.Capability
-	if err := recoverymodel.DecodeStrict([]byte(s.String), &capability); err != nil {
+	capability, err := recoverymodel.DecodeStoredCapability([]byte(s.String))
+	if err != nil {
 		return nil, fmt.Errorf("decoding recovery capability: %w", err)
 	}
 	if err := capability.Validate(); err != nil {
 		return nil, fmt.Errorf("validating recovery capability: %w", err)
 	}
-	return &capability, nil
+	return capability, nil
 }
 
 func nullableBoolValue(value *bool) any {
@@ -277,8 +281,9 @@ func scanAgent(sc interface {
 
 	err := sc.Scan(
 		&a.ID, &a.Name, &a.FQDN, &a.APIURL, &a.TokenHash,
-		&a.DNSMode, &a.DDNSInterval, &a.PublicIP, &a.PublicIP6, &a.DNSRecordID, &a.DNSRecordID6,
+		&a.DNSMode, &a.DDNSInterval, &a.AnchorFamilies, &a.PublicIP, &a.PublicIP6, &a.DNSRecordID, &a.DNSRecordID6,
 		&owned, &owned6, &a.DNSRecordZoneID, &a.DNSRecordZoneID6,
+		&a.DNSRecordContent, &a.DNSRecordContent6,
 		&a.Status, &lastSeen, &a.Version, &caddyRunning, &a.LastError,
 		&a.DNSError,
 		&det.kind, &det.version, &det.binaryPath, &det.configDir,
@@ -287,6 +292,7 @@ func scanAgent(sc interface {
 		&autoReconcile,
 		&safeAutoRepairOverride, &recoveryCapability,
 		&a.ProxyMode, &permissions,
+		&a.CertDir, &a.Instance,
 		&createdAt, &updatedAt,
 	)
 	if err != nil {
@@ -323,8 +329,9 @@ func scanAgent(sc interface {
 }
 
 const agentColumns = `id, name, fqdn, api_url, token_hash, dns_mode,
-	ddns_interval, public_ip, public_ip6, dns_record_id, dns_record_id6,
+	ddns_interval, anchor_families, public_ip, public_ip6, dns_record_id, dns_record_id6,
 	dns_record_owned, dns_record_owned6, dns_record_zone_id, dns_record_zone_id6,
+	dns_record_content, dns_record_content6,
 	status, last_seen, version,
 	caddy_running, last_error, dns_error,
 	detected_proxy_kind, detected_proxy_version, detected_binary_path,
@@ -333,7 +340,16 @@ const agentColumns = `id, name, fqdn, api_url, token_hash, dns_mode,
 	detected_installed, detected_at, detected_capabilities,
 	auto_reconcile_config, safe_auto_repair_override, recovery_capability,
 	proxy_mode, proxy_permissions,
+	cert_dir, instance,
 	created_at, updated_at`
+
+// anchorFamiliesOrDefault stores an unset choice as "both".
+func anchorFamiliesOrDefault(f models.AnchorFamilies) models.AnchorFamilies {
+	if f == "" {
+		return models.AnchorFamiliesBoth
+	}
+	return f
+}
 
 // boolToInt maps a bool to SQLite's integer boolean representation.
 func boolToInt(b bool) int {
@@ -385,12 +401,16 @@ func (d *DB) GetAgentByFQDN(fqdn string) (*models.Agent, error) {
 
 // ListAgents returns all agents ordered by creation time.
 func (d *DB) ListAgents() ([]models.Agent, error) {
+	return d.listAgents(agentColumns)
+}
+
+func (d *DB) listAgents(columns string) ([]models.Agent, error) {
 	global, err := d.safeAutoRepairSetting()
 	if err != nil {
 		return nil, err
 	}
 	rows, err := d.read.Query(
-		"SELECT " + agentColumns + " FROM agents ORDER BY created_at")
+		"SELECT " + columns + " FROM agents ORDER BY created_at")
 	if err != nil {
 		return nil, fmt.Errorf("listing agents: %w", err)
 	}
@@ -408,6 +428,33 @@ func (d *DB) ListAgents() ([]models.Agent, error) {
 	return agents, rows.Err()
 }
 
+// agentColumnsBrief is agentColumns with the detection lists (log paths, port
+// conflicts, upstreams, networks, certificates) read as empty, so scanning a
+// row does not decode them.
+const agentColumnsBrief = `id, name, fqdn, api_url, token_hash, dns_mode,
+	ddns_interval, anchor_families, public_ip, public_ip6, dns_record_id, dns_record_id6,
+	dns_record_owned, dns_record_owned6, dns_record_zone_id, dns_record_zone_id6,
+	dns_record_content, dns_record_content6,
+	status, last_seen, version,
+	caddy_running, last_error, dns_error,
+	detected_proxy_kind, detected_proxy_version, detected_binary_path,
+	detected_config_dir, '', '',
+	'', '', '',
+	detected_installed, detected_at, detected_capabilities,
+	auto_reconcile_config, safe_auto_repair_override, recovery_capability,
+	proxy_mode, proxy_permissions,
+	cert_dir, instance,
+	created_at, updated_at`
+
+// ListAgentsBrief is ListAgents without the detection lists
+// (ProxyDetection.LogPaths, PortConflicts, DiscoveredUpstreams, Networks and
+// DiscoveredCerts stay empty). The proxy kind, version and capabilities are
+// there, so it serves every caller that does not show or match discovered
+// host details.
+func (d *DB) ListAgentsBrief() ([]models.Agent, error) {
+	return d.listAgents(agentColumnsBrief)
+}
+
 // UpdateAgent updates all mutable fields of an existing agent.
 //
 // The anchor DNS columns (record ids, ownership, zone) are NOT written from the
@@ -419,6 +466,7 @@ func (d *DB) ListAgents() ([]models.Agent, error) {
 // the reconciler builds fresh records at the new name. Both happen in the same
 // transaction as the FQDN change.
 func (d *DB) UpdateAgent(a *models.Agent) error {
+	defer d.flushCritical("agent")
 	a.UpdatedAt = time.Now().UTC()
 
 	var lastSeen *string
@@ -458,7 +506,7 @@ func (d *DB) UpdateAgent(a *models.Agent) error {
 	res, err := tx.Exec(`
 		UPDATE agents
 		SET name = ?, fqdn = ?, api_url = ?, token_hash = ?,
-			dns_mode = ?, ddns_interval = ?, public_ip = ?, public_ip6 = ?,
+			dns_mode = ?, ddns_interval = ?, anchor_families = ?, public_ip = ?, public_ip6 = ?,
 			status = ?, last_seen = ?, version = ?, caddy_running = ?,
 			last_error = ?, dns_error = ?,
 			detected_proxy_kind = ?, detected_proxy_version = ?,
@@ -470,7 +518,7 @@ func (d *DB) UpdateAgent(a *models.Agent) error {
 			updated_at = ?
 		WHERE id = ?`,
 		a.Name, a.FQDN, a.APIURL, a.TokenHash,
-		string(a.DNSMode), a.DDNSInterval, a.PublicIP, a.PublicIP6,
+		string(a.DNSMode), a.DDNSInterval, string(anchorFamiliesOrDefault(a.AnchorFamilies)), a.PublicIP, a.PublicIP6,
 		string(a.Status), lastSeen, a.Version, boolToInt(a.CaddyRunning),
 		a.LastError, a.DNSError,
 		det.kind, det.version, det.binaryPath, det.configDir,
@@ -491,12 +539,14 @@ func (d *DB) UpdateAgent(a *models.Agent) error {
 		return fmt.Errorf("committing agent update: %w", err)
 	}
 
+	d.agentChanged(a.ID)
 	// Reflect what is now stored, so a caller that keeps using the struct does
 	// not carry anchor ids the database no longer has.
 	if renamed {
 		a.DNSRecordID, a.DNSRecordID6 = "", ""
 		a.DNSRecordOwned, a.DNSRecordOwned6 = false, false
 		a.DNSRecordZoneID, a.DNSRecordZoneID6 = "", ""
+		a.DNSRecordContent, a.DNSRecordContent6 = "", ""
 	}
 	return nil
 }
@@ -508,6 +558,7 @@ func (d *DB) UpdateAgent(a *models.Agent) error {
 // transaction, so the reconciler deletes the owned ones at the provider after
 // the row is gone.
 func (d *DB) DeleteAgent(id string) error {
+	defer d.flushCritical("agent deletion")
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return fmt.Errorf("beginning agent deletion: %w", err)
@@ -537,6 +588,7 @@ func (d *DB) DeleteAgent(id string) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("committing agent deletion: %w", err)
 	}
+	d.agentChanged(id)
 	return nil
 }
 
@@ -555,6 +607,7 @@ func (d *DB) UpdateAgentStatus(id string, status models.AgentStatus) error {
 	if n == 0 {
 		return fmt.Errorf("agent not found: %s", id)
 	}
+	d.agentChanged(id)
 	return nil
 }
 
@@ -571,6 +624,7 @@ func (d *DB) UpdateAgentHeartbeat(id string, ip string) error {
 		now, ip, ip, now, id,
 	)
 	if err != nil {
+		d.heartbeatFailures.Add(1)
 		return fmt.Errorf("updating agent heartbeat: %w", err)
 	}
 
@@ -707,6 +761,7 @@ func (d *DB) SetAgentAutoReconcileConfig(id string, enabled bool) error {
 	if n == 0 {
 		return fmt.Errorf("agent not found: %s", id)
 	}
+	d.agentChanged(id)
 	return nil
 }
 
@@ -809,6 +864,7 @@ func (d *DB) SetAgentDNSError(id, dnsError string) error {
 // the orchestrator must present on inbound agent-API calls; only its hash would
 // be pass-equivalent and defeat hashing entirely. Narrow UPDATE: token_enc only.
 func (d *DB) SetAgentToken(id, token string) error {
+	defer d.flushCritical("agent token")
 	enc, err := crypto.EncryptString(d.cryptoKey, token)
 	if err != nil {
 		return fmt.Errorf("encrypting agent token: %w", err)

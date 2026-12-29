@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/NurRobin/NurProxy/internal/discovery"
 	_ "github.com/NurRobin/NurProxy/internal/discovery/proxmox" // registers "proxmox"
@@ -153,13 +154,69 @@ func TestDiscoveryRunImportAndResync(t *testing.T) {
 		t.Fatalf("import result = %+v", imp)
 	}
 
-	// Importing the same machine again, even under another agent, is skipped.
-	w = call("POST", "/api/v1/agents/agent-2/servers/import", map[string]any{
+	// Importing the same machine again under the same agent is skipped.
+	w = call("POST", "/api/v1/agents/agent-1/servers/import", map[string]any{
 		"source_id": src.ID, "items": []map[string]string{{"external_id": "pve/n1/qemu/101"}},
 	})
 	imp = decode[discoverysvc.ImportResult](t, w)
 	if w.code != http.StatusOK || len(imp.Created) != 0 || len(imp.Skipped) != 1 {
 		t.Fatalf("duplicate import: %d %+v", w.code, imp)
+	}
+
+	// A name that already exists on the agent, or twice in one import, is
+	// refused for the whole request, naming every such row.
+	if err := database.CreateServer(&models.Server{ID: "srv-manual", AgentID: "agent-1", Name: "Manual", Address: "10.0.0.88"}); err != nil {
+		t.Fatal(err)
+	}
+	nameTests := []struct {
+		name          string
+		items         []map[string]string
+		wantConflicts []discoverysvc.NameConflict
+	}{
+		{
+			name:          "name of an existing server, any case",
+			items:         []map[string]string{{"external_id": "pve/n1/qemu/102", "name": " manual "}},
+			wantConflicts: []discoverysvc.NameConflict{{ExternalID: "pve/n1/qemu/102", Name: "manual"}},
+		},
+		{
+			name:          "name of an earlier import",
+			items:         []map[string]string{{"external_id": "pve/n1/qemu/102", "name": "desktop"}},
+			wantConflicts: []discoverysvc.NameConflict{{ExternalID: "pve/n1/qemu/102", Name: "desktop"}},
+		},
+	}
+	for _, tc := range nameTests {
+		before := len(mustServers(t, database, "agent-1"))
+		w = call("POST", "/api/v1/agents/agent-1/servers/import", map[string]any{"source_id": src.ID, "items": tc.items})
+		got := decode[struct {
+			Reason    string                      `json:"reason"`
+			Conflicts []discoverysvc.NameConflict `json:"conflicts"`
+		}](t, w)
+		if w.code != http.StatusConflict || got.Reason != serverNameTaken || len(got.Conflicts) != len(tc.wantConflicts) || got.Conflicts[0] != tc.wantConflicts[0] {
+			t.Fatalf("%s: %d %s", tc.name, w.code, w.body)
+		}
+		if after := len(mustServers(t, database, "agent-1")); after != before {
+			t.Fatalf("%s: a refused import created %d servers", tc.name, after-before)
+		}
+	}
+
+	if err := database.DeleteServer("srv-manual"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Another agent (e.g. a failover edge) gets its own server for the machine,
+	// and the view lists both imports.
+	w = call("POST", "/api/v1/agents/agent-2/servers/import", map[string]any{
+		"source_id": src.ID, "items": []map[string]string{{"external_id": "pve/n1/qemu/101"}},
+	})
+	imp = decode[discoverysvc.ImportResult](t, w)
+	if w.code != http.StatusCreated || len(imp.Created) != 1 || imp.Created[0].AgentID != "agent-2" {
+		t.Fatalf("import under a second agent: %d %+v", w.code, imp)
+	}
+	w = call("GET", "/api/v1/discovery/sources/"+src.ID+"/candidates", nil)
+	for _, c := range decode[discoverysvc.View](t, w).Candidates {
+		if c.ExternalID == "pve/n1/qemu/101" && len(c.Imports) != 2 {
+			t.Fatalf("imports of web = %+v, want one per agent", c.Imports)
+		}
 	}
 
 	// Imported servers stay editable.
@@ -169,7 +226,7 @@ func TestDiscoveryRunImportAndResync(t *testing.T) {
 			webID = s.ID
 		}
 	}
-	w = call("PUT", "/api/v1/servers/"+webID, map[string]string{"address": "192.168.1.21:8080", "name": "web-renamed"})
+	w = call("PUT", "/api/v1/servers/"+webID, map[string]string{"address": "192.168.1.121", "name": "web-renamed"})
 	if w.code != http.StatusOK {
 		t.Fatalf("edit imported server: %d %s", w.code, w.body)
 	}
@@ -224,7 +281,7 @@ func TestDiscoveryRunImportAndResync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if web.ExternalID != "pve/n2/qemu/101" || web.DiscoveryMissingSince != nil || web.Name != "web-renamed" || web.Address != "192.168.1.21:8080" {
+	if web.ExternalID != "pve/n2/qemu/101" || web.DiscoveryMissingSince != nil || web.Name != "web-renamed" || web.Address != "192.168.1.121" {
 		t.Fatalf("moved server = %+v; want the new node, not missing, operator edits kept", web)
 	}
 
@@ -411,5 +468,113 @@ func TestPublicSettingsHidesSecrets(t *testing.T) {
 	got := publicSettings(json.RawMessage(`{"url":"https://root:pw@pve.lan:8006","token_id":"a@pve!b","token_secret":"s"}`), []string{"token_secret"})
 	if got["url"] != "https://pve.lan:8006" || got["token_secret"] != nil || got["token_id"] != "a@pve!b" {
 		t.Fatalf("publicSettings = %v", got)
+	}
+}
+
+// The server list says what the source last reported about an imported
+// server's machine, and the source list carries the run's warnings.
+func TestServerDiscoveryStateAndSourceWarnings(t *testing.T) {
+	srv, database := testServer(t)
+	srv.SetDiscovery(discoverysvc.New(database, true))
+	handler := srv.Handler()
+	cookie := setupAdmin(t, handler)
+	if err := database.CreateAgent(&models.Agent{ID: "agent-1", Name: "Edge", FQDN: "edge.example.com", DNSMode: models.DNSModeStatic, Status: models.AgentStatusAdopted}); err != nil {
+		t.Fatal(err)
+	}
+	w := doRequest(t, handler, "POST", "/api/v1/discovery/sources", map[string]any{
+		"type": "proxmox", "name": "PVE dry",
+		"config": map[string]any{"url": "pve.sandbox.test", "token_id": "root@pam!dry", "token_secret": "dummy", "verify_tls": true},
+	}, cookie)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create source: %d %s", w.Code, w.Body.String())
+	}
+	var src struct {
+		ID       string   `json:"id"`
+		Warnings []string `json:"warnings"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &src)
+	if src.Warnings == nil {
+		t.Errorf("a source without a result has warnings = null, want []: %s", w.Body.String())
+	}
+	if w = doRequest(t, handler, "POST", "/api/v1/discovery/sources/"+src.ID+"/run", nil, cookie); w.Code != http.StatusOK {
+		t.Fatalf("run: %d %s", w.Code, w.Body.String())
+	}
+	w = doRequest(t, handler, "POST", "/api/v1/agents/agent-1/servers/import", map[string]any{
+		"source_id": src.ID, "items": []map[string]string{
+			{"external_id": "pve/pve1/qemu/103", "address": "192.168.10.50"},
+			{"external_id": "pve/pve1/lxc/200", "address": "192.168.10.99"},
+		},
+	}, cookie)
+	if w.Code != http.StatusOK && w.Code != http.StatusCreated {
+		t.Fatalf("import: %d %s", w.Code, w.Body.String())
+	}
+	if w = doRequest(t, handler, "POST", "/api/v1/agents/agent-1/servers", map[string]string{"name": "manual", "address": "10.0.0.9"}, cookie); w.Code != http.StatusCreated {
+		t.Fatalf("create manual server: %d %s", w.Code, w.Body.String())
+	}
+
+	type listed struct {
+		Name      string `json:"name"`
+		Discovery *struct {
+			Status           string   `json:"status"`
+			Addresses        []string `json:"addresses"`
+			SuggestedAddress string   `json:"suggested_address"`
+			SeenAt           string   `json:"seen_at"`
+		} `json:"discovery"`
+	}
+	list := func() map[string]listed {
+		t.Helper()
+		w := doRequest(t, handler, "GET", "/api/v1/agents/agent-1/servers", nil, cookie)
+		var servers []listed
+		if err := json.Unmarshal(w.Body.Bytes(), &servers); err != nil {
+			t.Fatalf("servers: %v: %s", err, w.Body.String())
+		}
+		out := map[string]listed{}
+		for _, s := range servers {
+			out[s.Name] = s
+		}
+		return out
+	}
+	servers := list()
+	tests := []struct {
+		name          string
+		wantStatus    string
+		wantAddresses []string
+		wantSuggested string
+	}{
+		{"win-desktop", "stopped", []string{}, ""},
+		// The loopback address the guest also reports is not offered.
+		{"jellyfin", "running", []string{"192.168.10.30"}, "192.168.10.30"},
+	}
+	for _, tt := range tests {
+		got := servers[tt.name].Discovery
+		if got == nil {
+			t.Fatalf("%s: no discovery field", tt.name)
+		}
+		if got.Status != tt.wantStatus || got.SuggestedAddress != tt.wantSuggested ||
+			got.Addresses == nil || strings.Join(got.Addresses, ",") != strings.Join(tt.wantAddresses, ",") {
+			t.Errorf("%s: discovery = %+v", tt.name, *got)
+		}
+		if got.SeenAt == "" {
+			t.Errorf("%s: seen_at missing", tt.name)
+		}
+	}
+	if servers["manual"].Discovery != nil {
+		t.Errorf("a server that was not imported has discovery = %+v", servers["manual"].Discovery)
+	}
+
+	// A failed run afterwards leaves seen_at at the last successful one.
+	seen := servers["jellyfin"].Discovery.SeenAt
+	if err := database.RecordDiscoveryFailure(src.ID, time.Now().Add(time.Hour), "connection refused"); err != nil {
+		t.Fatal(err)
+	}
+	if got := list()["jellyfin"].Discovery; got == nil || got.SeenAt != seen {
+		t.Errorf("after a failed run: discovery = %+v, want seen_at %s", got, seen)
+	}
+
+	for _, path := range []string{"/api/v1/discovery/sources/" + src.ID, "/api/v1/discovery/sources"} {
+		w := doRequest(t, handler, "GET", path, nil, cookie)
+		if !strings.Contains(w.Body.String(), `"warnings":["node pve2 is offline; its guests were skipped"]`) {
+			t.Errorf("GET %s: warnings missing: %s", path, w.Body.String())
+		}
 	}
 }

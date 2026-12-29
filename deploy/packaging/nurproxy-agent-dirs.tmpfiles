@@ -1,0 +1,10 @@
+# NurProxy agent: the directories the agent units need, for the AUR package,
+# which runs no install script (deb and rpm create them in postinstall).
+# ":" sets mode and owner only on creation, so a directory an agent from
+# `nurproxy-agent install` already uses stays as it is.
+d /var/lib/nurproxy-agent :0755 :root :root -
+d /var/lib/nurproxy-agent/state :0700 :nurproxy :nurproxy -
+d /var/lib/nurproxy-agent/helper-staging :0770 :root :nurproxy -
+d /var/lib/nurproxy-agent/helper :0700 :root :root -
+d /var/lib/nurproxy-agent/certs :0700 :root :root -
+d /var/lib/nurproxy-agent/instances :0755 :root :root -

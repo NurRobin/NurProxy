@@ -25,8 +25,10 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
 - For most subcommands you need credentials (admin API key or password). Bootstrap
   with `auth setup` + `apikey create` (see the `auth` and `apikey` tests below), or
   bring the whole seeded stack up with `make dev-sandbox` (its launcher
-  `scripts/dev-sandbox.sh:84-88` runs `auth setup` then `apikey create` and exports
-  `NP_API_URL` / `API_KEY` for you).
+  `scripts/dev-sandbox.sh:197-208` runs `auth setup --data-dir <orch dir>` then
+  `apikey create` and exports `NP_API_URL` / `API_KEY` for you). `auth setup`
+  needs the orchestrator's one-time setup token; on the same host it reads
+  `<data-dir>/setup-token` itself, so pass the instance's `--data-dir`.
 - Convenience for all examples below (point the CLI at the dry instance):
   ```bash
   export NP_API_URL=http://localhost:18081
@@ -58,7 +60,10 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
 - [ ] `domain add` (`--subdomain`, `--zone`, `--server`, `--port`, `--websocket`, `--force-https`, `--ssl-mode`, `--proxy-config-file`)
 - [ ] `domain update <id>` (same flags; tri-state bool handling)
 - [ ] `domain delete <id>`
-- [ ] `domain set-cert <id> --cert FILE --key FILE` (import an existing certificate; see 06-tls-acme §16)
+- [ ] `domain get <id>`
+- [ ] `domain maintenance <id>` (`--on`/`--off`, `--until`/`--for`/`--no-end`, `--allow`, `--page-file`/`--standard-page`)
+- [ ] `domain dns-takeover <id>` (`--dry-run`, `--expect-delete`)
+- [ ] `domain set-cert <id> --cert FILE --key-file FILE [--keep]` (import an existing certificate; see 06-tls-acme §16)
 - [ ] `domain cert-candidates <id>` (certificates agents found on disk for the host; see 06-tls-acme §17)
 - [ ] `domain adopt-cert <id> [--fingerprint FP [--from-agent ID]]` (adopt one; the fingerprint may be omitted when the serving agent has exactly one adoptable cert; another agent's cert needs both flags)
 - [ ] `domain issue-cert <id>` (skip the adoption hold and order a new certificate now)
@@ -154,8 +159,8 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
 
 ### `provider zones <id>`
 
-- **Must:** lists the zones discoverable at the provider (live provider call; mocked in dry).
-- **Access:** `nurproxy provider zones <id>`. REST: `GET /api/v1/providers/{id}/zones`.
+- **Must:** lists the provider's zones stored in NurProxy; with `--available` the zones its credentials reach, with their IDs (live provider call; mocked in dry).
+- **Access:** `nurproxy provider zones <id> [--available]`. REST: `GET /api/v1/providers/{id}/zones`, `POST /api/v1/providers/{id}/test`.
 - **Steps:** `./nurproxy provider zones <provider-id>` ; add `-json`
 - **Pass:** table `ID  NAME  PROVIDER  EXTERNAL_ID` via `printZones`
   (`cli_commands.go:550-560`); EXTERNAL_ID empty renders as `-`. `-json` prints
@@ -181,8 +186,10 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
   (`cli_commands.go:124` → `error: --provider and --name are required`).
 - **Coverage:** D
 - **Pitfalls:** `--external-id` is optional; an empty value is still sent as
-  `"external_id":""` in the body (it is a plain `map[string]string`, not the
-  `putStr` helper).
+  `"external_id":""` and the orchestrator looks the ID up by name (refused with
+  `400` when the provider does not list the zone). A zone that already exists
+  prints `zone already exists: <id>`; one that stays with another provider
+  prints `zone not added: …` with that provider (with `-json` on stderr).
 
 ### `zone delete <id>`
 
@@ -200,8 +207,13 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
 - **Access:** `nurproxy agent list`. REST: `GET /api/v1/agents`.
 - **Steps:** `./nurproxy agent list` ; `-json`
 - **Pass:** table `ID  NAME  FQDN  STATUS  VERSION  PROXY` (`cli_commands.go:168`).
-  STATUS is `pending`/`adopted` (`models.go:12-13`); VERSION empty → `-`; PROXY is
-  `yes`/`no` for `CaddyRunning`. `-json` → `[]models.Agent`.
+  STATUS is `pending`/`adopted` (`models.go:12-13`); VERSION empty → `-`. PROXY
+  follows the proxy mode (`agentProxyState`): a built-in agent (or one that has not
+  reported a mode yet) shows `built-in (running)`/`built-in (stopped)` from
+  `CaddyRunning`; an existing-mode agent shows the detected kind (`nginx`,
+  `apache`, …, or `existing` when nothing was detected) plus its permission
+  self-test: `(ok)`, `(cannot reload)`, `(cannot write config)` or
+  `(not checked)`. `-json` → `[]models.Agent`.
 - **Coverage:** D
 - **Pitfalls:** there is **no `agent get` / `GET /agents/{id}`** in the API (it 405s,
   RELEASE-QA §2.1) — use `list` and filter, or `agent status`.
@@ -209,15 +221,19 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
 ### `agent status <id>`
 
 - **Must:** shows the live status detail for one agent.
-- **Access:** `nurproxy agent status <id>`. REST: `GET /api/v1/agents/{id}/status`
-  (`cli_commands.go:173`, server route `server.go:167`).
-- **Steps:** `./nurproxy agent status <agent-id>`
-- **Pass:** prints pretty-printed JSON of the status response (`prettyJSON`,
-  `cli_commands.go:177`); `-json` prints the same raw body. Missing positional →
-  `error: missing agent id`.
+- **Access:** `nurproxy agent status <id|name|fqdn>`. REST: reads
+  `GET /api/v1/agents` and picks the agent out (`GET /api/v1/agents/{id}/status`
+  is the agent's own endpoint and needs the agent token).
+- **Steps:** `./nurproxy agent status <agent-id>` ; `-json`
+- **Pass:** key/value block (`formatAgentStatus`): ID, Name, FQDN, Status, Last
+  seen, Public IP, Version, Proxy mode, `Proxy`, Last error. `Proxy` carries the
+  same value as the PROXY column of `agent list` (there is no `Proxy running`
+  line any more). `-json` → the `models.Agent`. Unknown reference →
+  `error: no agent with id, name or FQDN "<ref>"`; an ambiguous name asks for
+  the id.
 - **Coverage:** D
-- **Pitfalls:** note this is the one "list-shaped" command that always emits JSON
-  (there is no table form) — `-json` only strips the indentation/trailing whitespace.
+- **Pitfalls:** for an existing-mode agent `Proxy` reports the host proxy and its
+  permission self-test, not `CaddyRunning` (which is always false there).
 
 ### `agent adopt <id>`
 
@@ -450,28 +466,42 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
 
 - **Must:** bootstraps the admin password on a fresh install. Needs **no
   credentials** — it bypasses the normal auth flow via an unauthenticated POST
-  (`postNoAuth`, `cli_commands.go:516-524`). The password comes from the shared
-  `--password` / `NP_API_PASSWORD`.
-- **Access:** `nurproxy auth setup --password <pw>` (or `NP_API_PASSWORD`).
-  REST: `POST /api/v1/auth/setup` body `{"password":"<pw>"}` (unauthenticated).
-- **Steps (on a fresh dry data dir):** `./nurproxy auth setup --password sandbox123`
-- **Pass:** prints `admin password configured — now run: nurproxy apikey create --password <pw>`
-  (`cli_commands.go:500`).
+  (`postNoAuth`, `cli_commands.go:1560`). The password comes from the shared
+  `--password` / `NP_API_PASSWORD`. It sends the one-time **setup token**
+  (`setup_token` in the body) when it finds one, resolved in this order (`cli_commands.go:1484-1497`,
+  `resolveSetupToken`): `--setup-token`, then `NP_SETUP_TOKEN`, then the file
+  `setup-token` in the data dir named by `--data-dir`, then `NP_DATA_DIR`, then `./data`.
+- **Access:** `nurproxy auth setup --password <pw> [--setup-token T | --data-dir DIR]`
+  (or `NP_API_PASSWORD`, `NP_SETUP_TOKEN`). REST: `POST /api/v1/auth/setup` body
+  `{"password":"<pw>","setup_token":"<token>"}` (unauthenticated).
+- **Steps (on a fresh dry data dir):**
+  ```bash
+  ./nurproxy auth setup --password sandbox123                              # from another dir: 403 setup token required
+  ./nurproxy auth setup --password sandbox123 --setup-token AAAA-BBBB-CCCC-DDDD   # 403 wrong setup token
+  ./nurproxy auth setup --password sandbox123 --data-dir /tmp/np-cli-qa    # reads /tmp/np-cli-qa/setup-token
+  ```
+- **Pass:** without a usable token the error names the token file; with it, prints
+  `admin password configured — now run: nurproxy apikey create --password <pw>`
+  (`cli_commands.go:1503`) and `/tmp/np-cli-qa/setup-token` is gone.
 - **Coverage:** D
 - **Pitfalls:** `--password` is **required** here even though it's a global flag —
-  empty → `error: --password (or NP_API_PASSWORD) is required` (`cli_commands.go:493-495`).
-  The **password must be ≥ 8 chars** (`auth.go:59-61`) or the API returns 400. Setup
+  empty → `error: --password (or NP_API_PASSWORD) is required` (`cli_commands.go:1492-1494`).
+  A token file the CLI cannot read (mode 0600, owned by the service user) means
+  running it as that user or with `sudo`, or passing `--setup-token` from the log.
+  The **password must be ≥ 8 chars** (`auth.go:142-145`) or the API returns 400; the
+  token is checked first, so a short password without a token gets 403. Setup
   only works once: a second call on an already-configured install returns **409
-  `admin password already configured`** (`auth.go:43-46`) — surfaces as an `error:` line.
+  `admin password already configured`** (`auth.go:95-99`) — surfaces as an `error:` line.
 
 ### `auth status`
 
 - **Must:** reports authentication state without needing credentials
-  (unauthenticated GET, `postNoAuthGet`, `cli_commands.go:526-533`).
+  (unauthenticated GET, `postNoAuthGet`, `cli_commands.go:1571`).
 - **Access:** `nurproxy auth status`. REST: `GET /api/v1/auth/status`.
 - **Steps:** `./nurproxy auth status`
 - **Pass:** prints pretty JSON `{"setup_required":<bool>,"authenticated":<bool>}`
-  (`auth.go:14-37`). On a fresh install `setup_required:true`; after `auth setup`,
+  (`auth.go:64-89`). On a fresh install `setup_required:true` (plus
+  `setup_token_required:true`); after `auth setup`,
   `false`. (Because the CLI sends no session cookie, `authenticated` is generally
   `false` here.) `-json` emits the same raw body.
 - **Coverage:** D
@@ -507,7 +537,7 @@ the same calls regardless of dry/real; only the orchestrator behind it differs.
 - [ ] `make build` produces `./nurproxy`; `nurproxy version` prints the build version.
 - [ ] No-credentials call errors with `no credentials: ...`; key-auth and password-auth both work; `-key` overrides `-password`.
 - [ ] Env fallbacks honored: `NP_API_URL`, `NP_API_KEY`, `NP_API_PASSWORD`.
-- [ ] `auth setup` (≥8-char pw) → `apikey create` → key works; second `setup` → 409.
+- [ ] `auth setup` without a token → 403 naming the token file; with `--data-dir` (or `--setup-token`) and a ≥8-char pw → `apikey create` → key works; second `setup` → 409.
 - [ ] `auth status` → `setup_required:false` after setup; `apikey show` masks the key; `apikey revoke` → `exists:false`.
 - [ ] provider add (`--config` and `--config-file -`) / list / zones / delete round-trip.
 - [ ] zone add / list / delete; zone-delete-with-domains → 409.

@@ -46,10 +46,13 @@ type discoverySourceResponse struct {
 	Candidates int `json:"candidates"`
 	Imported   int `json:"imported"`
 	Missing    int `json:"missing"`
+	// Warnings are the non-fatal problems of the last successful run, e.g.
+	// a cluster node that was offline. Never nil.
+	Warnings []string `json:"warnings"`
 }
 
 func (s *Server) sourceResponse(src *models.DiscoverySource) discoverySourceResponse {
-	resp := discoverySourceResponse{DiscoverySource: *src, TypeName: src.Type, Settings: map[string]any{}}
+	resp := discoverySourceResponse{DiscoverySource: *src, TypeName: src.Type, Settings: map[string]any{}, Warnings: []string{}}
 	resp.Config = ""
 	if d, err := s.discovery.Discoverer(src.Type); err == nil {
 		resp.TypeName = d.Info().Name
@@ -59,6 +62,9 @@ func (s *Server) sourceResponse(src *models.DiscoverySource) discoverySourceResp
 	if v, err := s.discovery.View(src.ID); err == nil {
 		resp.Candidates = len(v.Candidates)
 		resp.Missing = len(v.Missing)
+		if v.Warnings != nil {
+			resp.Warnings = v.Warnings
+		}
 		for _, c := range v.Candidates {
 			if c.ServerID != "" {
 				resp.Imported++
@@ -368,10 +374,45 @@ func (s *Server) handleImportServers(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.loadDiscoverySource(w, req.SourceID); !ok {
 		return
 	}
+	// Errors name the machine the way the dashboard lists it, not by its
+	// external id ("web01: address must not include a port …").
+	names := map[string]string{}
+	if v, err := s.discovery.View(req.SourceID); err == nil {
+		for _, c := range v.Candidates {
+			names[c.ExternalID] = c.Name
+		}
+	}
+	for i := range req.Items {
+		req.Items[i].Address = strings.TrimSpace(req.Items[i].Address)
+		if req.Items[i].Address == "" {
+			continue
+		}
+		if err := validateServerAddress(req.Items[i].Address); err != nil {
+			label := req.Items[i].ExternalID
+			if n := strings.TrimSpace(req.Items[i].Name); n != "" {
+				label = n
+			} else if n := names[label]; n != "" {
+				label = n
+			}
+			writeError(w, http.StatusBadRequest, label+": "+err.Error())
+			return
+		}
+	}
 	res, err := s.discovery.Import(agentID, req.SourceID, req.Items, s.auditor(r))
 	var invalid *discoverysvc.InvalidImportError
 	if errors.As(err, &invalid) {
 		writeError(w, http.StatusBadRequest, invalid.Msg)
+		return
+	}
+	var taken *discoverysvc.NameTakenError
+	if errors.As(err, &taken) {
+		// Same reason as a manual create, plus every conflicting row, so the
+		// dialog can mark them all at once.
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":     taken.Error(),
+			"reason":    serverNameTaken,
+			"conflicts": taken.Conflicts,
+		})
 		return
 	}
 	if err != nil {

@@ -17,6 +17,7 @@
 #   PORT=9000 scripts/dev-sandbox.sh   # orchestrator on :9000
 #   KEEP=0 scripts/dev-sandbox.sh      # tear everything down once seeded (smoke test)
 #   PROFILE=live scripts/dev-sandbox.sh  # agents run a REAL Caddy on loopback ports
+#   PPROF=1 scripts/dev-sandbox.sh     # pprof on 127.0.0.1:6060 (orch) and :6060+n (agent n)
 #
 # Live profile (PROFILE=live, #96): the orchestrator stays dry (no external DNS
 # or ACME), but each agent runs a real Caddy bound to 127.0.0.1 on unprivileged
@@ -32,6 +33,11 @@
 #   PASSWORD  admin password (min 8 chars)      (default sandbox123)
 #   KEEP      1 = keep running, 0 = exit + tear down after seeding (default 1)
 #   PROFILE   dry (proxy simulated in memory) | live (real Caddy)   (default dry)
+#   WIZARD    1 = leave first-run setup open so the dashboard shows the setup wizard (default 0)
+#   PPROF     1 = start each process with NP_PPROF_ADDR on loopback (default 0)
+#   TUNNEL    1 = also seed a tunnel access and one extra dry agent as a
+#             Cloudflare tunnel edge with a domain (default 1; dry profile only)
+#   PPROF_PORT  pprof port of the orchestrator; agent n uses PPROF_PORT+n (default 6060)
 # Live profile only (agent n adds 10*(n-1) to each Caddy port):
 #   CADDY_BIN      caddy binary                 (default: caddy on PATH)
 #   UPSTREAM_BIN   fake upstream binary         (default ./nurproxy-sandbox-upstream)
@@ -50,6 +56,13 @@ KEEP="${KEEP:-1}"
 BASE="http://localhost:${PORT}"
 ZONE="${ZONE:-sandbox.test}"
 PROFILE="${PROFILE:-dry}"
+WIZARD="${WIZARD:-0}"
+PPROF="${PPROF:-0}"
+PPROF_PORT="${PPROF_PORT:-6060}"
+TUNNEL="${TUNNEL:-1}"
+# The tunnel forwards to the agent's proxy on :443, which the live profile's
+# Caddy does not listen on; the tunnel edge is a dry-profile thing.
+[[ "$PROFILE" == "live" ]] && TUNNEL=0
 
 ORCH_BIN="${ORCH_BIN:-}"
 AGENT_BIN="${AGENT_BIN:-./nurproxy-agent}"
@@ -65,6 +78,10 @@ CADDY_BIN="${CADDY_BIN:-}"
 case "$PROFILE" in
   dry|live) : ;;
   *) echo "error: PROFILE must be dry or live (got '$PROFILE')" >&2; exit 1 ;;
+esac
+case "$PPROF" in
+  0|1) : ;;
+  *) echo "error: PPROF must be 0 or 1 (got '$PPROF')" >&2; exit 1 ;;
 esac
 
 PIDS=()
@@ -96,6 +113,23 @@ fi
 port_free() { # port_free PORT — true when nothing accepts connections on 127.0.0.1:PORT
   ! (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
 }
+
+# pprof_env N — prints the NP_PPROF_ADDR assignment for process N (0 = the
+# orchestrator, n = agent n) for env(1). With PPROF off the value is empty,
+# which keeps pprof off even if NP_PPROF_ADDR is set in the caller's shell.
+pprof_env() {
+  if [[ "$PPROF" == "1" ]]; then
+    echo "NP_PPROF_ADDR=127.0.0.1:$((PPROF_PORT + $1))"
+  else
+    echo "NP_PPROF_ADDR="
+  fi
+}
+if [[ "$PPROF" == "1" ]]; then
+  for n in $(seq 0 "$AGENTS"); do
+    p=$((PPROF_PORT + n))
+    port_free "$p" || { echo "error: pprof port $p is already in use" >&2; exit 1; }
+  done
+fi
 
 if [[ "$PROFILE" == "live" ]]; then
   if [[ -z "$CADDY_BIN" ]]; then CADDY_BIN=$(command -v caddy || true); fi
@@ -155,7 +189,7 @@ wait_for() { # wait_for URL DESC
 
 # --- orchestrator -----------------------------------------------------------
 echo "--> starting dry-run orchestrator on :${PORT}"
-NP_DRY_RUN=true "$ORCH_BIN" -port "$PORT" -data-dir "$WORKDIR/orch" >"$WORKDIR/orch.log" 2>&1 &
+env "$(pprof_env 0)" NP_DRY_RUN=true "$ORCH_BIN" -port "$PORT" -data-dir "$WORKDIR/orch" >"$WORKDIR/orch.log" 2>&1 &
 PIDS+=($!)
 wait_for "${BASE}/api/v1/health" "orchestrator"
 
@@ -163,7 +197,9 @@ export NP_API_URL="$BASE"
 # The workdir is wiped on every run, so the DB is always fresh — auth setup
 # must succeed. Capture its output and surface it on failure instead of masking
 # the real error behind an eventual empty API_KEY.
-if ! setup_out=$("$ORCH_BIN" auth setup --password "$PASSWORD" 2>&1); then
+# Setup always needs the one-time setup token; the CLI reads it from the
+# orchestrator's data dir.
+if ! setup_out=$("$ORCH_BIN" auth setup --password "$PASSWORD" --data-dir "$WORKDIR/orch" 2>&1); then
   echo "error: auth setup failed:" >&2
   echo "$setup_out" >&2
   cat "$WORKDIR/orch.log" >&2
@@ -173,12 +209,15 @@ API_KEY=$("$ORCH_BIN" apikey create --password "$PASSWORD" 2>&1 | grep -oE 'np_a
 [[ -n "$API_KEY" ]] || { echo "error: could not create API key" >&2; cat "$WORKDIR/orch.log" >&2; exit 1; }
 export API_KEY
 echo "    API key: ${API_KEY:0:14}…"
+# scripts/footprint/ reads the sandbox key from here (owner-only).
+(umask 077 && printf '%s\n' "$API_KEY" >"$WORKDIR/apikey")
 
 # --- provider + zone (dummy creds; dry-run mocks validation) ----------------
 echo "--> seeding provider (dummy token) + zone ${ZONE}"
 PROVIDER_ID=$(api POST /api/v1/providers '{"type":"cloudflare","name":"CF-dry","config":{"api_token":"dummy-dry-token"}}' | jget "d['id']")
 ZONE_ID=$(api POST /api/v1/zones "{\"provider_id\":\"$PROVIDER_ID\",\"name\":\"$ZONE\"}" | jget "d['id']")
 echo "    provider=$PROVIDER_ID zone=$ZONE_ID ($ZONE)"
+printf '%s\n' "$ZONE_ID" >"$WORKDIR/zone"
 
 # --- server discovery source (dry-run returns a fixed Proxmox cluster) -------
 echo "--> seeding Proxmox discovery source (dry-run fixture)"
@@ -186,7 +225,7 @@ SOURCE_ID=$(api POST /api/v1/discovery/sources '{"type":"proxmox","name":"pve-dr
 api POST "/api/v1/discovery/sources/${SOURCE_ID}/run" >/dev/null
 echo "    discovery source=$SOURCE_ID (Servers → Discover from Proxmox VE)"
 # --- live profile: fake upstream + caddy on the agents' PATH -----------------
-server_body='{"name":"app","address":"10.0.0.5:8080"}'
+server_body='{"name":"app","address":"10.0.0.5"}'
 domain_port=8080
 domain_extra=''
 if [[ "$PROFILE" == "live" ]]; then
@@ -214,13 +253,13 @@ for n in $(seq 1 "$AGENTS"); do
     # Caddy's own state (autosave, storage) goes into the agent's data dir.
     PATH="$WORKDIR/bin:$PATH" HOME="$ddir/caddy-home" \
       XDG_DATA_HOME="$ddir/caddy-home/data" XDG_CONFIG_HOME="$ddir/caddy-home/config" \
-      "$AGENT_BIN" -orchestrator "$BASE" -fqdn "$fqdn" -api-port "$apiport" -data-dir "$ddir" \
+      env "$(pprof_env "$n")" "$AGENT_BIN" -orchestrator "$BASE" -fqdn "$fqdn" -api-port "$apiport" -data-dir "$ddir" \
       -caddy-admin-port "$((ADMIN_PORT + off))" -caddy-listen-host "$LISTEN_HOST" \
       -caddy-http-port "$((HTTP_PORT + off))" -caddy-https-port "$((HTTPS_PORT + off))" \
       >"$WORKDIR/agent${n}.log" 2>&1 &
   else
     echo "--> starting dry-run agent ${n}: ${fqdn} (api :${apiport})"
-    "$AGENT_BIN" -dry-run -orchestrator "$BASE" -fqdn "$fqdn" -api-port "$apiport" -data-dir "$ddir" \
+    env "$(pprof_env "$n")" "$AGENT_BIN" -dry-run -orchestrator "$BASE" -fqdn "$fqdn" -api-port "$apiport" -data-dir "$ddir" \
       >"$WORKDIR/agent${n}.log" 2>&1 &
   fi
   PIDS+=($!)
@@ -245,11 +284,47 @@ for n in $(seq 1 "$AGENTS"); do
   echo "    domain ${sub}.${ZONE} → server ${server_id} (central TLS)"
 done
 
+# --- tunnel edge (REQ-766) --------------------------------------------------
+# A tunnel access with a dummy token and one more dry agent switched to tunnel
+# mode: the orchestrator creates the tunnel in the dry provider, the agent runs
+# its simulated connector and the dashboard shows the tunnel as connected.
+expected=$AGENTS
+if [[ "$TUNNEL" == "1" ]]; then
+  echo "--> seeding tunnel access (dummy token) + tunnel edge tunnel1.${ZONE}"
+  ACCESS_ID=$(api POST /api/v1/tunnel-providers '{"type":"cloudflare","name":"CF-Tunnel-dry","config":{"account_id":"0123456789abcdef0123456789abcdef","api_token":"dummy-dry-tunnel-token"}}' | jget "d['id']")
+  fqdn="tunnel1.${ZONE}"
+  ddir="$WORKDIR/agent-tunnel1"
+  mkdir -p "$ddir"
+  "$AGENT_BIN" -dry-run -orchestrator "$BASE" -fqdn "$fqdn" -api-port 8799 -data-dir "$ddir" \
+    >"$WORKDIR/agent-tunnel1.log" 2>&1 &
+  PIDS+=($!)
+  agent_id=""
+  for _ in $(seq 1 50); do
+    agent_id=$(api GET /api/v1/agents | jget "next((a['id'] for a in d if a['fqdn']=='$fqdn'), '')" 2>/dev/null || echo "")
+    [[ -n "$agent_id" ]] && break; sleep 0.2
+  done
+  [[ -n "$agent_id" ]] || { echo "error: agent ${fqdn} never registered" >&2; cat "$WORKDIR/agent-tunnel1.log" >&2; exit 1; }
+  api PUT "/api/v1/agents/${agent_id}/adopt" "{\"name\":\"tunnel1\",\"zone_ids\":[\"$ZONE_ID\"]}" >/dev/null
+  api PUT "/api/v1/agents/${agent_id}/tunnel" "{\"tunnel_provider_id\":\"$ACCESS_ID\"}" >/dev/null
+  server_id=$(api POST "/api/v1/agents/${agent_id}/servers" "$server_body" | jget "d['id']")
+  api POST /api/v1/domains \
+    "{\"subdomain\":\"tunapp\",\"zone_id\":\"$ZONE_ID\",\"server_id\":\"$server_id\",\"port\":${domain_port},\"ssl_mode\":\"central\"}" >/dev/null
+  echo "    tunnel edge ${agent_id}, domain tunapp.${ZONE} (proxied through the tunnel)"
+  expected=$((AGENTS + 1))
+fi
+
+# The seed covers everything the setup wizard would configure, so mark setup
+# complete; otherwise every dashboard route renders the wizard.
+if [[ "$WIZARD" != "1" ]]; then
+  api PUT /api/v1/settings/setup_complete '{"value":"true"}' >/dev/null
+  echo "    setup marked complete (WIZARD=1 keeps the setup wizard)"
+fi
+
 # --- wait for convergence ---------------------------------------------------
 echo "--> waiting for domains to converge..."
 for _ in $(seq 1 50); do
   active=$(api GET /api/v1/domains | jget "sum(1 for x in d if x['status']=='active')" 2>/dev/null || echo 0)
-  [[ "$active" -ge "$AGENTS" ]] && break; sleep 0.4
+  [[ "$active" -ge "$expected" ]] && break; sleep 0.4
 done
 
 served=0
@@ -288,12 +363,16 @@ if [[ "$PROFILE" == "live" ]]; then
 else
   echo "   Agents          : ${AGENTS} (dry-run, in-memory proxy)"
 fi
-echo "   Domains active  : ${active:-0}/${AGENTS}"
+[[ "$TUNNEL" == "1" ]] && echo "   Tunnel edge     : tunnel1.${ZONE} (dry Cloudflare Tunnel, domain tunapp.${ZONE})"
+echo "   Domains active  : ${active:-0}/${expected}"
 if [[ "$PROFILE" == "live" ]]; then
   echo "   Serving traffic : ${served}/${AGENTS}"
   echo "   Try             : curl -k --resolve app1.${ZONE}:${HTTPS_PORT}:${LISTEN_HOST} https://app1.${ZONE}:${HTTPS_PORT}/"
 fi
 echo "   Logs            : ${WORKDIR}/{orch,agent*}.log"
+if [[ "$PPROF" == "1" ]]; then
+  echo "   pprof           : http://127.0.0.1:${PPROF_PORT}/debug/pprof/ (orch), agent n on port $((PPROF_PORT))+n"
+fi
 echo "===================================================================="
 api GET /api/v1/audit-log'?limit=6' | jget "'\n'.join('   audit  %-18s source=%-7s %s' % (e['action'], e['source'], e['details'][:46]) for e in d.get('entries', []))" 2>/dev/null || true
 echo

@@ -4,6 +4,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -314,5 +319,247 @@ func TestPublishReportsWhetherAnySubscriberActuallyEnqueued(t *testing.T) {
 	<-second
 	if !h.Publish("a1", Event{Type: EventPing}) {
 		t.Fatal("publish with one available subscriber did not report delivery")
+	}
+}
+
+// A desired-state snapshot replaces an older one still queued; other events
+// keep their place and order.
+func TestPublishReplacesQueuedSnapshot(t *testing.T) {
+	ev := func(typ, data string) Event { return Event{Type: typ, Data: json.RawMessage(data)} }
+	cases := []struct {
+		name string
+		in   []Event
+		want []string // type:data in queue order
+	}{
+		{"single snapshot", []Event{ev(EventRoutes, `1`)}, []string{"routes:1"}},
+		{"last routes wins", []Event{ev(EventRoutes, `1`), ev(EventRoutes, `2`), ev(EventRoutes, `3`)}, []string{"routes:3"}},
+		{"managed replaces routes", []Event{ev(EventRoutes, `1`), ev(EventManagedRoutes, `2`)}, []string{"managed_routes:2"}},
+		{"other events keep order", []Event{ev(EventPing, `1`), ev(EventRoutes, `2`), ev(EventUpgrade, `3`), ev(EventRoutes, `4`), ev(EventPing, `5`)},
+			[]string{"ping:1", "upgrade:3", "routes:4", "ping:5"}},
+		{"non-snapshots are not coalesced", []Event{ev(EventPing, `1`), ev(EventPing, `2`)}, []string{"ping:1", "ping:2"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := New()
+			ch, unsub := h.Subscribe("a1")
+			defer unsub()
+			for _, e := range tc.in {
+				if !h.Publish("a1", e) {
+					t.Fatalf("publish %s not delivered", e.Type)
+				}
+			}
+			var got []string
+			for len(ch) > 0 {
+				e := <-ch
+				got = append(got, e.Type+":"+string(e.Data))
+			}
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Errorf("queue = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Snapshots never fill the buffer: a stream that is not read keeps exactly
+// the newest one, and later events still fit.
+func TestSnapshotsDoNotFillBuffer(t *testing.T) {
+	h := New()
+	ch, unsub := h.Subscribe("a1")
+	defer unsub()
+	for i := 0; i < 3*cap(ch); i++ {
+		if !h.PublishIntentSet("a1", proxymodel.IntentSet{Keep: []string{strconv.Itoa(i)}}) {
+			t.Fatalf("snapshot %d not delivered", i)
+		}
+	}
+	if len(ch) != 1 {
+		t.Fatalf("queue holds %d events, want 1", len(ch))
+	}
+	var set proxymodel.IntentSet
+	if err := json.Unmarshal((<-ch).Data, &set); err != nil {
+		t.Fatal(err)
+	}
+	if want := strconv.Itoa(3*cap(ch) - 1); len(set.Keep) != 1 || set.Keep[0] != want {
+		t.Errorf("queued snapshot keep = %v, want [%s]", set.Keep, want)
+	}
+}
+
+// Concurrent publishers and a reader: every non-snapshot arrives once, in
+// publish order per publisher, and the last snapshot is the newest.
+func TestConcurrentPublishWithReader(t *testing.T) {
+	h := New()
+	ch, unsub := h.Subscribe("a1")
+	done := make(chan struct{})
+	var pings int
+	var lastRoutes string
+	go func() {
+		defer close(done)
+		for e := range ch {
+			switch e.Type {
+			case EventPing:
+				pings++
+			case EventRoutes:
+				lastRoutes = string(e.Data)
+			}
+		}
+	}()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			for !h.Publish("a1", Event{Type: EventPing}) {
+				runtime.Gosched()
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			for !h.Publish("a1", Event{Type: EventRoutes, Data: json.RawMessage(strconv.Itoa(i))}) {
+				runtime.Gosched()
+			}
+		}
+	}()
+	wg.Wait()
+	unsub()
+	<-done
+	if pings != 500 {
+		t.Errorf("got %d pings, want 500", pings)
+	}
+	if lastRoutes != "499" {
+		t.Errorf("last routes = %q, want 499", lastRoutes)
+	}
+}
+
+func TestPublishWithRevisionSetsEventID(t *testing.T) {
+	h := New()
+	ch, unsubscribe := h.Subscribe("agent-1")
+	defer unsubscribe()
+	cases := []struct {
+		name    string
+		publish func() bool
+		typ, id string
+	}{
+		{"intent set", func() bool { return h.PublishIntentSetRev("agent-1", proxymodel.IntentSet{}, "rev-1") }, EventRoutes, "rev-1"},
+		{"intent set without revision", func() bool { return h.PublishIntentSet("agent-1", proxymodel.IntentSet{}) }, EventRoutes, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.publish() {
+				t.Fatal("not delivered")
+			}
+			ev := <-ch
+			if ev.Type != tc.typ || ev.ID != tc.id {
+				t.Fatalf("event %s id %q, want %s id %q", ev.Type, ev.ID, tc.typ, tc.id)
+			}
+		})
+	}
+}
+
+// CheckReport closes the connections an agent's heartbeat does not report and
+// says whether the agent holds a stream unknown here. Young connections are
+// kept and suppress the reconnect hint: the beat may predate them.
+func TestCheckReport(t *testing.T) {
+	const grace = 20 * time.Second
+	tests := []struct {
+		name       string
+		streams    []string // IDs held, all older than grace unless "young:"
+		connected  bool
+		reportedID string
+		wantClosed int
+		wantStale  bool
+		wantLeft   int
+	}{
+		{name: "agent reads the held stream", streams: []string{"a"}, connected: true, reportedID: "a", wantLeft: 1},
+		{name: "agent has no stream", streams: []string{"a"}, connected: false, wantClosed: 1, wantLeft: 0},
+		{name: "agent reads another stream", streams: []string{"a"}, connected: true, reportedID: "b", wantClosed: 1, wantStale: true, wantLeft: 0},
+		{name: "stale duplicate next to the read one", streams: []string{"a", "b"}, connected: true, reportedID: "b", wantClosed: 1, wantLeft: 1},
+		{name: "hub holds none, agent thinks it is connected", connected: true, reportedID: "a", wantStale: true},
+		{name: "young stream kept, no reconnect hint", streams: []string{"young:b"}, connected: true, reportedID: "a", wantLeft: 1},
+		{name: "young stream kept for a beat without stream", streams: []string{"young:b"}, connected: false, wantLeft: 1},
+		{name: "agent got no stream ID", streams: []string{"a"}, connected: true, wantLeft: 1},
+		{name: "nothing held, nothing reported", connected: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := New()
+			now := time.Now()
+			chans := map[string]<-chan Event{}
+			for _, id := range tc.streams {
+				young := strings.HasPrefix(id, "young:")
+				id = strings.TrimPrefix(id, "young:")
+				ch, unsubscribe := h.SubscribeStream("agent-1", id)
+				defer unsubscribe()
+				if !young {
+					h.mu.Lock()
+					for sub := range h.subs["agent-1"] {
+						if sub.id == id {
+							sub.since = now.Add(-time.Minute)
+						}
+					}
+					h.mu.Unlock()
+				}
+				chans[id] = ch
+			}
+			closed, stale := h.CheckReport("agent-1", tc.connected, tc.reportedID, now, grace)
+			if closed != tc.wantClosed || stale != tc.wantStale {
+				t.Fatalf("CheckReport = (%d, %t), want (%d, %t)", closed, stale, tc.wantClosed, tc.wantStale)
+			}
+			left := 0
+			for _, ch := range chans {
+				select {
+				case _, open := <-ch:
+					if open {
+						left++
+					}
+				default:
+					left++
+				}
+			}
+			if left != tc.wantLeft {
+				t.Errorf("open streams = %d, want %d", left, tc.wantLeft)
+			}
+			if h.Connected("agent-1") != (tc.wantLeft > 0) {
+				t.Errorf("Connected = %t with %d streams left", h.Connected("agent-1"), tc.wantLeft)
+			}
+		})
+	}
+}
+
+// TestPublishSkipsOversizedSnapshot: an agent ends its stream over a line it
+// cannot read, so a desired state that large is not sent at all.
+func TestPublishSkipsOversizedSnapshot(t *testing.T) {
+	set := func(n int) proxymodel.IntentSet {
+		return proxymodel.IntentSet{Keep: []string{strings.Repeat("k", n)}}
+	}
+	h := New()
+	ch, unsubscribe := h.Subscribe("a")
+	defer unsubscribe()
+	var events []bool
+	h.OnOversize(func(id string, _ Oversize, over bool) {
+		if id != "a" {
+			t.Errorf("event for %q", id)
+		}
+		events = append(events, over)
+	})
+	for range 2 {
+		if h.PublishIntentSet("a", set(proxymodel.MaxStreamLineBytes)) {
+			t.Error("oversized set reported as published")
+		}
+	}
+	if o, over := h.Oversized("a"); !over || o.Bytes <= o.Limit || o.Since.IsZero() {
+		t.Errorf("Oversized = %+v, %t", o, over)
+	}
+	if len(ch) != 0 {
+		t.Fatal("oversized set reached the stream")
+	}
+	if !h.PublishIntentSet("a", set(proxymodel.MaxStreamLineBytes-1024)) {
+		t.Error("a set within the limit was not published")
+	}
+	if _, over := h.Oversized("a"); over {
+		t.Error("still oversized after a push went out")
+	}
+	if !slices.Equal(events, []bool{true, false}) {
+		t.Errorf("events = %v, want one per change", events)
 	}
 }

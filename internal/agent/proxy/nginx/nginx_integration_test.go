@@ -1,7 +1,7 @@
 //go:build integration
 
 // Integration tests for the nginx backend against a REAL nginx binary running in
-// Docker (nginx:alpine), per the testing strategy in EXTERNAL_PROXIES_DESIGN.md
+// Docker (nginx:1.29-alpine), per the testing strategy in EXTERNAL_PROXIES_DESIGN.md
 // §14 and docs/ENGINEERING.md. They are guarded by the `integration` build tag
 // and run with:
 //
@@ -39,7 +39,7 @@ import (
 )
 
 // nginxImage is the real nginx the integration tests validate against (§14).
-const nginxImage = "nginx:alpine"
+const nginxImage = "nginx:1.29-alpine"
 
 // mainNginxConfTemplate is a minimal main config that includes the host
 // sites-enabled directory (where the Backend symlinks activated vhosts). The %s
@@ -112,7 +112,7 @@ type nginxFixture struct {
 }
 
 // startNginx builds the fixture: it creates host temp dirs, writes a main config
-// that includes sites-enabled, starts an nginx:alpine container with everything
+// that includes sites-enabled, starts an nginx:1.29-alpine container with everything
 // bind-mounted, waits for nginx to be ready, and returns a Backend rooted at the
 // host sites-available dir using a docker-exec Runner. The container is removed
 // via t.Cleanup.

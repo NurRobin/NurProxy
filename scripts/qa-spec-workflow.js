@@ -89,7 +89,7 @@ Read cmd/nurproxy/main.go, cmd/nurproxy/install*.go, cmd/nurproxy-agent/main.go,
 - Setup wizard flow (provider test → zone → ACME email → agent adopt → done). web SetupWizard.tsx.
 - auth/status, auth/setup (min password length), auth/login, auth/logout, auth/change-password — request/response shapes, validation.
 - The three auth schemes: session cookie (nurproxy_session: HttpOnly, SameSite=Lax, expiry from session_expiry_hours), admin API key (Bearer np_ak_), agent token (Bearer np_ag_). Which endpoints accept which. (api/middleware.go, api/auth.go, shared/auth/*)
-- API key management: GET/POST/DELETE /api/v1/api-key (plaintext shown once, masked otherwise). CLI: nurproxy apikey show/create/revoke. CLI auth flags -url/-key/-password/-json and NP_API_URL/NP_API_KEY/NP_API_PASSWORD.
+- API key management: GET/POST /api/v1/api-keys, DELETE /api/v1/api-keys/{id} (named keys, plaintext shown once, preview otherwise); the single-key GET/POST/DELETE /api/v1/api-key is deprecated (Deprecation header) and acts on the key "default". CLI: nurproxy apikey list/create [--name]/revoke [name]/show. CLI auth flags -url/-key/-password/-json and NP_API_URL/NP_API_KEY/NP_API_PASSWORD.
 - Setup via CLI: nurproxy auth setup/status.
 Access methods for each: Dashboard (Login/SetupWizard/Settings), REST, CLI. Note source tagging (ui/api) in audit.
 Read api/auth.go, api/middleware.go, api/system.go, shared/auth/{session,password,token}.go, cmd/nurproxy/cli_commands.go, web/src/pages/{Login,SetupWizard,Settings}.tsx. Verify the session cookie attributes and the exact min password length in code.`,
@@ -315,7 +315,7 @@ Read cmd/nurproxy/cli_commands.go fully and enumerate from code — do not miss 
   {
     file: '21-interface-rest-api.md',
     title: 'Interface: REST API (full endpoint reference & test surface)',
-    brief: `Scope: the complete REST surface as a reference + contract tests. Produce the authoritative endpoint table grouped by area (health, auth, providers, zones, agents, agent-stream, servers, domains, artifacts, system/audit/settings/api-key, mcp), each row: method, path, auth (none/requireAuth/requireAgentAuth), one-line purpose, body shape. Then contract-test guidance: auth enforcement (401/403), method-not-allowed (405, e.g. GET /agents/{id}), 400 on bad bodies (e.g. empty adopt body), CORS behaviour, content-types, pagination.
+    brief: `Scope: the complete REST surface as a reference + contract tests. Produce the authoritative endpoint table grouped by area (health, auth, providers, zones, agents, agent-stream, servers, domains, artifacts, system/audit/settings/api-keys, mcp), each row: method, path, auth (none/requireAuth/requireAgentAuth), one-line purpose, body shape. Then contract-test guidance: auth enforcement (401/403), method-not-allowed (405, e.g. GET /agents/{id}), 400 on bad bodies (e.g. empty adopt body), CORS behaviour, content-types, pagination.
 Access: this IS the access (curl examples against a dry instance with an API key).
 Read internal/orchestrator/api/server.go (route registration) and every handler file to confirm method+path+auth. Enumerate from code — this must be exhaustive and exact. Coverage: D.`,
   },

@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
@@ -105,7 +106,7 @@ func TestArtifacts_Reject_clearsDriftKeepsAccepted(t *testing.T) {
 	srv, _ := testServer(t)
 	h := srv.Handler()
 	cookie := setupAdmin(t, h)
-	seedArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
+	seedDomainArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
 	if err := srv.db.MarkConfigArtifactDrifted("dom-1"); err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +116,7 @@ func TestArtifacts_Reject_clearsDriftKeepsAccepted(t *testing.T) {
 		t.Fatalf("reject: %d %s", w.Code, w.Body.String())
 	}
 	got, _ := srv.db.GetConfigArtifact("dom-1")
-	if got.Drifted || got.ApplyState != models.ArtifactStateLive {
+	if got.Drifted || got.ApplyState != models.ArtifactStateApplying {
 		t.Errorf("reject did not clear drift: %+v", got)
 	}
 	if got.Content != `{"handle":[]}` || got.LiveVersion != 1 {
@@ -127,7 +128,7 @@ func TestArtifacts_Rollback(t *testing.T) {
 	srv, _ := testServer(t)
 	h := srv.Handler()
 	cookie := setupAdmin(t, h)
-	seedArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
+	seedDomainArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
 	if _, err := srv.db.AppendConfigArtifactVersion("dom-1", `{"handle":["v2"]}`, models.ArtifactSourceManual, "op", "edit"); err != nil {
 		t.Fatal(err)
 	}
@@ -139,6 +140,51 @@ func TestArtifacts_Rollback(t *testing.T) {
 	got, _ := srv.db.GetConfigArtifact("dom-1")
 	if got.Content != `{"handle":[]}` || got.LiveVersion != 3 {
 		t.Errorf("rollback result: %+v", got)
+	}
+}
+
+// Restoring a version equal to the config in effect is refused: it would pin
+// the artifact as manual without writing a version or changing the host.
+func TestArtifacts_Rollback_identicalVersionRefused(t *testing.T) {
+	tests := []struct {
+		name    string
+		v2      string // content of version 2, "" = only version 1 exists
+		restore int
+		want    int
+	}{
+		{name: "the live version itself", restore: 1, want: http.StatusConflict},
+		{name: "older version with equal content", v2: `{ "handle": [] }`, restore: 1, want: http.StatusConflict},
+		{name: "older version with other content", v2: `{"handle":["v2"]}`, restore: 1, want: http.StatusOK},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := testServer(t)
+			h := srv.Handler()
+			cookie := setupAdmin(t, h)
+			seedDomainArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)
+			if tc.v2 != "" {
+				if _, err := srv.db.AppendConfigArtifactVersion("dom-1", tc.v2, models.ArtifactSourceGenerated, "op", "apply"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, _ := srv.db.GetConfigArtifact("dom-1")
+
+			w := doRequest(t, h, "POST", "/api/v1/artifacts/dom-1/rollback", map[string]int{"version": tc.restore}, cookie)
+			if w.Code != tc.want {
+				t.Fatalf("rollback: %d %s, want %d", w.Code, w.Body.String(), tc.want)
+			}
+			if tc.want != http.StatusConflict {
+				return
+			}
+			if !strings.Contains(w.Body.String(), `"reason":"already_current"`) {
+				t.Errorf("body = %s, want reason already_current", w.Body.String())
+			}
+			after, _ := srv.db.GetConfigArtifact("dom-1")
+			if after.Source != before.Source || after.LiveVersion != before.LiveVersion {
+				t.Errorf("refused restore changed the artifact: source %s → %s, version %d → %d",
+					before.Source, after.Source, before.LiveVersion, after.LiveVersion)
+			}
+		})
 	}
 }
 
@@ -159,7 +205,7 @@ func TestArtifacts_BulkReject(t *testing.T) {
 	h := srv.Handler()
 	cookie := setupAdmin(t, h)
 	for _, id := range []string{"dom-1", "dom-2", "dom-3", "dom-4"} {
-		seedArtifact(t, srv, "agent-1", id, `{"handle":[]}`)
+		seedDomainArtifact(t, srv, "agent-1", id, `{"handle":[]}`)
 		if err := srv.db.MarkConfigArtifactDrifted(id); err != nil {
 			t.Fatal(err)
 		}
@@ -224,6 +270,9 @@ func TestHeartbeat_ChecksumFlagsAndClearsDrift(t *testing.T) {
 	})
 	if w.Code != http.StatusCreated {
 		t.Fatalf("register: %d %s", w.Code, w.Body.String())
+	}
+	if err := database.UpdateAgentStatus("agent-1", models.AgentStatusAdopted); err != nil {
+		t.Fatal(err)
 	}
 
 	art := seedArtifact(t, srv, "agent-1", "dom-1", `{"handle":[]}`)

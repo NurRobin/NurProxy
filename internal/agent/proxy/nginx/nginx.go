@@ -73,6 +73,9 @@ type Runner interface {
 // It owns files under sites-available / sites-enabled and reloads via the
 // injected Runner.
 type Backend struct {
+	// errorPages holds the custom error pages of the latest push; Render
+	// writes a route's page into errorPageDir.
+	errorPages proxy.ErrorPageFiles
 	// layout is the resolved sites-available / sites-enabled directory pair (§9).
 	layout Layout
 	// version is the parsed nginx version reported in Info, empty if unknown.
@@ -91,6 +94,9 @@ type Backend struct {
 	// nginxgen.DefaultErrorLogPath is safe on this host (see
 	// errorLogPathMatches). Probed once at construction.
 	errorLogLevel bool
+	// realIP reports that nginx has ngx_http_realip_module, so the vhost can
+	// take the visitor address from a trusted proxy's header.
+	realIP bool
 }
 
 // New builds an nginx backend from the agent's per-backend Config (§9). It
@@ -122,7 +128,32 @@ func New(cfg proxy.Config) *Backend {
 		b.certs = certstore.New(cfg.CertDir, cfg.EncryptKey)
 	}
 	b.errorLogLevel = errorLogPathMatches(binary)
+	b.realIP = hasRealIPModule(binary)
 	return b
+}
+
+// hasRealIPModule reports whether `<binary> -V` lists ngx_http_realip_module.
+// It is not built by default from source, and set_real_ip_from is an unknown
+// directive without it, which would fail `nginx -t` for every vhost.
+func hasRealIPModule(binary string) bool {
+	if binary == "" {
+		return false
+	}
+	out, err := exec.Command(binary, "-V").CombinedOutput()
+	if err != nil {
+		return false
+	}
+	return realIPCompiled(string(out))
+}
+
+// realIPCompiled reports whether `nginx -V` output names the realip module.
+func realIPCompiled(versionOutput string) bool {
+	for _, field := range strings.Fields(versionOutput) {
+		if field == "--with-http_realip_module" {
+			return true
+		}
+	}
+	return false
 }
 
 // probeNginxVersion runs `<binary> -v` and parses the version (e.g. "1.18.0").
@@ -191,6 +222,12 @@ func (b *Backend) Capabilities() proxy.Capabilities {
 		AccessLog:     true,
 		ErrorLogLevel: b.errorLogLevel,
 		PathRoutes:    true,
+		ErrorPage:     true,
+		// The maintenance page travels and is stored like an error page.
+		Maintenance: true,
+		// Only with ngx_http_realip_module; without it the orchestrator does
+		// not send Route.ClientIP at all.
+		ClientIPHeader: b.realIP,
 	}
 }
 
@@ -224,6 +261,29 @@ func (b *Backend) Render(ctx context.Context, route proxymodel.Route) (proxy.Art
 		} else {
 			in.AuthFile = authPath
 		}
+	}
+
+	// Write the route's custom error page into the page directory. A failure
+	// renders the route without the page, and the renderer reports that as a
+	// dropped option.
+	if !route.IsRaw() && route.Host != "" && route.Maintenance == nil {
+		pagePath, err := b.errorPages.Sync(b.errorPageDir(), route.ErrorPage)
+		if err != nil {
+			slog.WarnContext(ctx, "nginx: could not write the custom error page; serving without it",
+				slog.String("host", route.Host), slog.Any("err", err))
+		}
+		in.ErrorPagePath = pagePath
+	}
+	// In maintenance the maintenance page takes the error page's place. It is
+	// a pushed page like an error page and shares its directory; without the
+	// file the route still answers 503.
+	if m := route.Maintenance; m != nil && !route.IsRaw() && route.Host != "" {
+		pagePath, err := b.errorPages.Sync(b.errorPageDir(), &proxymodel.ErrorPageRef{Digest: m.PageDigest})
+		if err != nil {
+			slog.WarnContext(ctx, "nginx: could not write the maintenance page; answering 503 without it",
+				slog.String("host", route.Host), slog.Any("err", err))
+		}
+		in.MaintenancePagePath = pagePath
 	}
 
 	res, err := nginxgen.Render(in)
@@ -570,16 +630,22 @@ func (b *Backend) InstallCerts(ctx context.Context, certs []proxy.CertBundle) er
 			slog.Int("bundles", len(certs)))
 		return nil
 	}
+	changed := 0
 	for _, c := range certs {
 		paths, err := b.certs.Install(certstore.Bundle{Host: c.Host, CertPEM: c.CertPEM, KeyPEM: c.KeyPEM, MaterializePlain: c.MaterializeKey})
 		if err != nil {
 			return proxy.NewFailure(proxy.KindNginx, proxy.FailurePhaseCertInstall, err.Error(), err)
 		}
+		if !paths.Changed {
+			continue
+		}
+		changed++
 		slog.InfoContext(ctx, "nginx: installed central cert bundle",
 			slog.String("host", c.Host),
 			slog.String("cert_path", paths.CertPath),
 			slog.Bool("key_encrypted_at_rest", paths.Encrypted))
 	}
+	slog.InfoContext(ctx, "nginx: central cert bundles checked", slog.Int("bundles", len(certs)), slog.Int("changed", changed))
 	return nil
 }
 
@@ -603,6 +669,27 @@ func (b *Backend) enabledLinkFor(availablePath string) string {
 // ReadManaged/Prune treat it as auxiliary (skipped from the artifact set, removed
 // alongside its vhost).
 const htpasswdSuffix = ".htpasswd"
+
+// errorPageDir holds the custom error pages, one file per page digest, in a
+// subdirectory of the config dir: the workers can read it, no include
+// pattern loads it, and agents before the error page feature skip
+// directories when they read the config dir.
+func (b *Backend) errorPageDir() string {
+	return filepath.Join(b.layout.Available, proxy.ExistingErrorPageDirName)
+}
+
+// PruneErrorPages implements proxy.ErrorPagePruner.
+func (b *Backend) PruneErrorPages() error {
+	return b.errorPages.Prune(b.errorPageDir())
+}
+
+// SetErrorPages implements proxy.ErrorPageReceiver. It also removes the page
+// files no recent push carries.
+func (b *Backend) SetErrorPages(pages []proxymodel.ErrorPage, _ []string) {
+	if err := b.errorPages.Set(b.errorPageDir(), pages); err != nil {
+		slog.Warn("nginx: could not remove error pages no route uses", slog.Any("err", err))
+	}
+}
 
 // authFilePath is the htpasswd path for a host's managed vhost: the same
 // nurproxy-<host> base in the config dir, with a .htpasswd suffix.

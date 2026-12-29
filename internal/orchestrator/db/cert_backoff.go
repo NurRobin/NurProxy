@@ -97,3 +97,24 @@ func (d *DB) ActiveCertBackoffs(now time.Time) (map[string]time.Time, error) {
 	}
 	return active, rows.Err()
 }
+
+// ListCertBackoffs returns every recorded backoff row keyed by host, including
+// holds that already elapsed (the host is retried on the next scan).
+func (d *DB) ListCertBackoffs() (map[string]CertBackoff, error) {
+	rows, err := d.read.Query(`SELECT host, attempts, next_attempt_at, last_error FROM cert_backoff`)
+	if err != nil {
+		return nil, fmt.Errorf("listing cert backoffs: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]CertBackoff{}
+	for rows.Next() {
+		var b CertBackoff
+		var next string
+		if err := rows.Scan(&b.Host, &b.Attempts, &next, &b.LastError); err != nil {
+			return nil, fmt.Errorf("scanning cert backoff: %w", err)
+		}
+		b.NextAttemptAt, _ = time.Parse(time.RFC3339, next)
+		out[b.Host] = b
+	}
+	return out, rows.Err()
+}

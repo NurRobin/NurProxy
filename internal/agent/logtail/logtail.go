@@ -143,10 +143,10 @@ func (t *Tailer) Run(ctx context.Context) {
 		t.emit(Chunk{Err: fmt.Errorf("opening log %q: %w", t.path, err)})
 		return
 	}
-	defer f.Close()
 
 	offset, backlog, err := readBacklog(f, t.backlog)
 	if err != nil {
+		_ = f.Close()
 		t.emit(Chunk{Err: fmt.Errorf("reading log backlog %q: %w", t.path, err)})
 		return
 	}
@@ -154,31 +154,59 @@ func (t *Tailer) Run(ctx context.Context) {
 		t.emitBatched(backlog)
 	}
 
-	t.follow(ctx, f, offset)
+	f = t.follow(ctx, f, offset)
+	_ = f.Close()
 	t.emit(Chunk{EOF: true})
+}
+
+// reopenIfRotated checks whether the path now names a different file than the
+// open handle (a rename-style rotation such as the agent's own RotatingFile or
+// logrotate without copytruncate). If so it drains nothing more from the old
+// handle, opens the new file and returns it with offset 0. Otherwise it returns
+// the current handle unchanged.
+func (t *Tailer) reopenIfRotated(f *os.File, offset int64) (*os.File, int64, bool) {
+	cur, err := f.Stat()
+	if err != nil {
+		return f, offset, false
+	}
+	now, err := os.Stat(t.path)
+	if err != nil || os.SameFile(cur, now) {
+		return f, offset, false
+	}
+	nf, err := os.Open(t.path)
+	if err != nil {
+		return f, offset, false
+	}
+	_ = f.Close()
+	return nf, 0, true
 }
 
 // follow polls the open file from offset for appended bytes until ctx is canceled,
 // emitting each batch of complete new lines. A partial trailing line (no newline
 // yet) is held back until it completes, so a half-written line is never shown.
-func (t *Tailer) follow(ctx context.Context, f *os.File, offset int64) {
+// It returns the handle it ended on (a rotation swaps it) for the caller to close.
+func (t *Tailer) follow(ctx context.Context, f *os.File, offset int64) *os.File {
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	var carry []byte
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return f
 		case <-ticker.C:
 			lines, newOffset, leftover, err := readAppended(f, offset, carry)
 			if err != nil {
 				t.emit(Chunk{Err: fmt.Errorf("following log %q: %w", t.path, err)})
-				return
+				return f
 			}
 			offset = newOffset
 			carry = leftover
 			if len(lines) > 0 {
 				t.emitBatched(lines)
+			}
+			// After draining the old handle, switch to a rotated-in file.
+			if nf, off, rotated := t.reopenIfRotated(f, offset); rotated {
+				f, offset, carry = nf, off, nil
 			}
 		}
 	}

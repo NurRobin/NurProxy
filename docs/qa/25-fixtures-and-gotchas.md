@@ -87,7 +87,7 @@
   NP_LOG_FORMAT=json NP_DRY_RUN=true ./nurproxy -port 18081 -data-dir /tmp/np-sec
   # in another shell, bootstrap auth + a key:
   export NP_API_URL=http://localhost:18081
-  ./nurproxy auth setup --password 'sandbox-sec-pass'
+  ./nurproxy auth setup --password 'sandbox-sec-pass' --data-dir /tmp/np-sec   # reads the one-time /tmp/np-sec/setup-token
   ./nurproxy apikey create --password 'sandbox-sec-pass'   # prints: API key (shown once): np_ak_…
   ```
   Flags are verified at `cmd/nurproxy/main.go:69` (`-data-dir`, default `./data`) and `main.go:70` (`-dry-run`); `NP_DRY_RUN` is read at `main.go:87`. JSON logging at `internal/shared/logging/logging.go:33`.
@@ -97,6 +97,7 @@
   - **Run the lockout / register-ratelimit tests against THIS instance, never prod** — they lock the real login/register for ~15 min.
   - Use a port that does not collide with `dev-sandbox` (default `8099`) or a real orchestrator (`8080`). `18081` is the book's convention for the security battery.
   - `/tmp/np-sec` survives between runs; `rm -rf /tmp/np-sec` to start from a clean `setup_required:true` state.
+  - `auth setup` without `--data-dir` looks for `./data/setup-token` and, not finding it, gets `403 setup token required`. Point it at the instance's data dir, or pass `--setup-token` (or `NP_SETUP_TOKEN`) with the token from the orchestrator log.
 
 ### `make dev-sandbox` launcher (whole stack in one command)
 
@@ -183,8 +184,8 @@
 - **Steps:**
   ```bash
   export NP_API_URL=http://localhost:18081       # or whatever port the instance is on
-  ./nurproxy auth setup --password '<pw>'         # bootstrap admin pw (no creds needed)  cli_commands.go:488
-  ./nurproxy auth status                          # setup_required true/false             cli_commands.go:503
+  ./nurproxy auth setup --password '<pw>' --data-dir <orch data dir>   # bootstrap admin pw (no creds, but the setup token)  cli_commands.go:1482
+  ./nurproxy auth status                          # setup_required true/false             cli_commands.go:1505
   ./nurproxy apikey create --password '<pw>'      # POST /api/v1/api-key → np_ak_… (shown once)  cli_commands.go:463-468
   ./nurproxy apikey show                           # GET  /api/v1/api-key                  cli_commands.go:455
   ./nurproxy apikey revoke                          # DELETE /api/v1/api-key                 cli_commands.go:471-472
@@ -193,8 +194,9 @@
 - **Pass:** `apikey create` prints `API key (shown once): np_ak_…`; that key authenticates as `Authorization: Bearer np_ak_…`; `apikey revoke` (DELETE) invalidates it.
 - **Coverage:** D.
 - **Pitfalls:**
-  - `--password` (or `NP_API_PASSWORD`) is **required** for `auth setup` and `apikey create` (`cli_commands.go:494`).
-  - The key is shown **once** — capture it. The `dev-sandbox.sh` pattern greps it: `... apikey create --password "$PASSWORD" | grep -oE 'np_ak_[a-f0-9]+'` (`dev-sandbox.sh:85`).
+  - `--password` (or `NP_API_PASSWORD`) is **required** for `auth setup` and `apikey create` (`cli_commands.go:1493`).
+  - `auth setup` also needs the orchestrator's one-time **setup token** (`cli_commands.go:1484-1497`): `--setup-token`, then `NP_SETUP_TOKEN`, then `<data-dir>/setup-token` (`--data-dir`, `NP_DATA_DIR`, `./data`). The file is mode 0600 and deleted once setup is done. A raw `POST /api/v1/auth/setup` needs it as `setup_token` in the body, or answers 403 (`setup_token_required` / `setup_token_invalid`).
+  - The key is shown **once** — capture it. The `dev-sandbox.sh` pattern greps it: `... apikey create --password "$PASSWORD" | grep -oE 'np_ak_[a-f0-9]+'` (`dev-sandbox.sh:208`).
   - **Revoke test keys when done** (`apikey revoke` / `DELETE /api/v1/api-key`) — they end up in transcripts.
 
 ### bcrypt one-liner (for `basic_auth`)
@@ -230,7 +232,7 @@
 - [ ] `make dev-sandbox AGENTS=3` brings up 3 isolated dry agents (api ports `8781-8783`, distinct `app1/2/3` subdomains).
 - [ ] `KEEP=0 make dev-sandbox` seeds and tears down cleanly.
 - [ ] `make test-sandbox` is green.
-- [ ] Throwaway dry orchestrator on `:18081` (`/tmp/np-sec`) boots, `auth setup` + `apikey create` yield a working `np_ak_…` key.
+- [ ] Throwaway dry orchestrator on `:18081` (`/tmp/np-sec`) boots, `auth setup --data-dir /tmp/np-sec` + `apikey create` yield a working `np_ak_…` key; without the token `auth setup` gets 403.
 - [ ] `NP_LOG_FORMAT=json` emits parseable JSON lines on stderr; `NP_LOG_LEVEL` filters.
 - [ ] Dry agent without `-data-dir` relocates to `${TMPDIR}/nurproxy-agent-dry-<fqdn>`.
 - [ ] bcrypt one-liner produces a `$2b$…` hash (`pip install bcrypt`).

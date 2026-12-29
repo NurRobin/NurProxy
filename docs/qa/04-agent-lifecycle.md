@@ -36,7 +36,7 @@ The agent token + agent ID are persisted in the agent's data dir (`token`, `agen
 ## Tests
 
 ### register (agent bootstrap, no auth)
-- **Must:** an unadopted agent POSTs its identity + token and is created in `pending`. Re-registering an FQDN that already exists returns **409** and the agent keeps running via heartbeat. The token is stored **hashed** (`auth.HashToken`), never in plaintext.
+- **Must:** an unadopted agent POSTs its identity + token and is created in `pending`. Re-registering an FQDN that already exists returns **409** and the agent keeps running via heartbeat. The token is stored **hashed** (`auth.HashToken`), never in plaintext. Until the adoption the token only opens `status`, `heartbeat` (keeps the addresses and the version, writes no audit entry), `recovery/authority` and `admin-ops` claim/ack; other agent routes answer **403** `agent is not approved yet`.
 - **Access:**
   - REST: `POST /api/v1/agents/register` — **no auth** (`internal/orchestrator/api/server.go:143`). Body (`internal/agent/adoption/adoption.go:36-52`, handler `internal/orchestrator/api/agents.go:52-62`):
     ```json
@@ -149,7 +149,9 @@ The agent token + agent ID are persisted in the agent's data dir (`token`, `agen
 - **Steps (dry):**
   ```bash
   make dev-sandbox
-  # watch the orchestrator log for recurring "heartbeat 200" and the agent log for "Heartbeat sent (IP: ...)"
+  # successful heartbeats are not logged per beat: the orchestrator logs a heartbeat request only when it
+  # fails or takes > 1 s (NP_LOG_REQUESTS=all logs every one), the agent logs "Heartbeat sent (IP: ...)"
+  # on the first beat, after a failure and when its address changes
   tail -f /tmp/nurproxy-sandbox*/orch.log   # path printed by dev-sandbox; or the WORKDIR it reports
   # confirm fields land:
   curl -s $BASE/api/v1/agents/<id>/status | jq '{last_seen,version,caddy_running,proxy_mode,public_ip}'

@@ -2,9 +2,13 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/NurRobin/NurProxy/internal/agent/caddy"
@@ -432,5 +436,75 @@ func TestHandleRoutesSubpathMethodNotAllowed(t *testing.T) {
 
 	if w.Code != http.StatusMethodNotAllowed {
 		t.Errorf("POST /routes/test.example.com status = %d, want %d", w.Code, http.StatusMethodNotAllowed)
+	}
+}
+
+// orderedCaddy records the live route IDs in Caddy's matching order.
+type orderedCaddy struct {
+	*caddy.Client
+	live []string
+}
+
+func (o *orderedCaddy) AddRoute(_ context.Context, route json.RawMessage) error {
+	o.live = append(o.live, storedRouteID("", route))
+	return nil
+}
+
+func (o *orderedCaddy) InsertRouteFirst(_ context.Context, route json.RawMessage) error {
+	o.live = append([]string{storedRouteID("", route)}, o.live...)
+	return nil
+}
+
+func (o *orderedCaddy) ClearRoutes(context.Context) error {
+	o.live = nil
+	return nil
+}
+
+func (o *orderedCaddy) RemoveRoute(_ context.Context, id string) error {
+	i := slices.Index(o.live, id)
+	if i < 0 {
+		return fmt.Errorf("unknown object ID %q", id)
+	}
+	o.live = slices.Delete(o.live, i, i+1)
+	return nil
+}
+
+// TestRoutesKeepCatchAllLast: Caddy serves the first matching route, so a
+// catch-all must stay behind the single hosts, in a sync and when a host is
+// added later.
+func TestRoutesKeepCatchAllLast(t *testing.T) {
+	be := &orderedCaddy{Client: caddy.NewMockClient()}
+	s := New(0, be, testToken)
+	do := func(method, body string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.handleRoutes(w, httptest.NewRequest(method, "/routes", strings.NewReader(body)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s /routes = %d %s", method, w.Code, w.Body)
+		}
+	}
+	do(http.MethodPut, `{"*.example.com":{"@id":"wild"},"a.example.com":{"@id":"a"},"b.example.com":{"@id":"b"}}`)
+	do(http.MethodPost, `{"domain":"late.example.com","route":{"@id":"late"}}`)
+	if len(be.live) != 4 || be.live[3] != "wild" {
+		t.Fatalf("route order = %v, want the catch-all last", be.live)
+	}
+}
+
+// TestRouteReplacedByItsOwnID: the ID of a live route is the one it was
+// pushed with, which depends on the orchestrator's version.
+func TestRouteReplacedByItsOwnID(t *testing.T) {
+	be := &orderedCaddy{Client: caddy.NewMockClient()}
+	s := New(0, be, testToken)
+	for _, id := range []string{"domain-a-b-example-com", "domain-a-b-example-com--0123456789abcdef"} {
+		w := httptest.NewRecorder()
+		s.handleRoutes(w, httptest.NewRequest(http.MethodPost, "/routes", strings.NewReader(`{"domain":"a-b.example.com","route":{"@id":"`+id+`"}}`)))
+		if w.Code != http.StatusOK || !slices.Equal(be.live, []string{id}) {
+			t.Fatalf("add %s = %d, live routes %v", id, w.Code, be.live)
+		}
+	}
+	w := httptest.NewRecorder()
+	s.handleRoutes(w, httptest.NewRequest(http.MethodDelete, "/routes/a-b.example.com", nil))
+	if w.Code != http.StatusOK || len(be.live) != 0 {
+		t.Fatalf("delete = %d %s, live routes %v", w.Code, w.Body, be.live)
 	}
 }

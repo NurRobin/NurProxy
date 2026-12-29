@@ -17,7 +17,7 @@ func TestManagedVhostKeyMatchesBackendFileNames(t *testing.T) {
 		if got, want := nginx.ManagedFileName(host), "nurproxy-"+key+".conf"; got != want {
 			t.Errorf("nginx file for %q = %q, key gives %q", host, got, want)
 		}
-		if got, want := apache.ManagedFileName(host), "nurproxy-"+key+".conf"; got != want {
+		if got, want := apache.ManagedFileName(host), "nurproxy-"+helperprotocol.ManagedApacheVhostKey(host)+".conf"; got != want {
 			t.Errorf("apache file for %q = %q, key gives %q", host, got, want)
 		}
 	}

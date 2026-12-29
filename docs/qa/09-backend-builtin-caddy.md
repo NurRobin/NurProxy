@@ -120,6 +120,8 @@
   - This step runs **after** InstallCerts and **after** EnsureServer but **before** routes (`stream.go:426-433`) — a provided cert referenced before it is installed would make Caddy fail to load the file.
   - No cert store configured (`-data-dir` certs dir empty) ⇒ no `load_files`; the host falls through to Caddy self-ACME (`internal/agent/proxy/caddy/caddy.go:392-400`). That is a *fallback*, not a failure — but on a host with no DNS provider it means the cert is whatever Caddy ACMEs itself.
 
+  - Raw routes (a manual config) count too: a Caddy route cannot load a certificate, so without its TLS intent the host would drop out of `load_files` and every handshake would fail. The raw intent carries the domain's TLS policy; one from an older orchestrator has none and counts as central when the push has a bundle for the host. After editing a route on the Config page, `load_files` must still list the host (live sandbox test: `liveManualRoute`).
+
 ### 9.6 Real HTTPS end-to-end — :443 terminates TLS on the provided LE cert
 - **Must:** with a route applied and the provided LE cert loaded, `:443` terminates TLS using the **LE leaf for the host** and reverse-proxies to the upstream. This is the whole point of the default mode.
 - **Access:** observed externally — there is no NurProxy CLI for it. Verify via `curl --resolve` + `openssl s_client` against the agent IP, and the admin-API config GET.
@@ -190,22 +192,26 @@
 - **Pitfalls:** do **not** validate the built-in path against a `latest` Caddy you happened to have in `PATH` — the result is meaningless (a pass hides a schema break against the shipped version; a fail may be a false alarm). The admin-API error surfaces as `caddy API returned <code>: <body>` (`internal/agent/caddy/caddy.go:459-461`).
 
 ### 9.10 Route render shape + per-route admin-API operations
-- **Must:** `Render` turns a `proxymodel.Route` into an Artifact whose target is `Kind: caddy-route` and `Path: caddy:route:<@id>`, with `@id = "domain-" + slugify(host)` and content = the route JSON (top-level subroute → reverse_proxy with `X-Forwarded-Proto`/`X-Real-IP` defaults) (`internal/agent/proxy/caddy/caddy.go:189-205,433-461`; `internal/shared/caddygen/generate.go:121-343`). `Remove` deletes by the `@id` recovered from the target handle; `RemoveRoute` hits `/id/<routeID>` (`internal/agent/caddy/caddy.go:352-366`). `Validate` round-trips `GET /config/` through the admin API (`internal/agent/proxy/caddy/caddy.go:312-322`).
+- **Must:** `Render` turns a `proxymodel.Route` into an Artifact whose target is `Kind: caddy-route` and `Path: caddy:route:<@id>`, with `@id = "domain-" + slugify(host)` (plus `--<hash>` for a host with a wildcard, dash or underscore, whose slug another host can share) and content = the route JSON (top-level subroute → reverse_proxy with `X-Forwarded-Proto`/`X-Real-IP` defaults) (`internal/agent/proxy/caddy/caddy.go:189-205,433-461`; `internal/shared/caddygen/generate.go:121-343`). `Remove` deletes by the `@id` recovered from the target handle; `RemoveRoute` hits `/id/<routeID>` (`internal/agent/caddy/caddy.go:352-366`). `Validate` round-trips `GET /config/` through the admin API (`internal/agent/proxy/caddy/caddy.go:312-322`).
 - **Access:** automatic via stream apply/remove; backend methods `Render`, `ReadManaged`, `Remove`, `RemoveRoute`, `ListRoutes`, `GetConfig`, `Validate`.
 - **Prerequisites:** none for the render shape (dry); real Caddy for the live ops.
 - **Steps (dry):** create a domain in `make dev-sandbox` and inspect the apply-ACK / agent log for the artifact `TargetKind: caddy-route` and `TargetPath: caddy:route:domain-<slug>`.
 - **Steps (real):**
   ```bash
   curl -s http://localhost:2019/config/apps/http/servers/srv0/routes \
-    | jq '.[]."@id"'        # expect "domain-app-example-com" style ids
+    | jq '.[]."@id"'        # expect "domain-app-example-com" style ids; "domain-example-com--<16 hex>" for *.example.com
   # delete a domain, then confirm the route id is gone:
   curl -s http://localhost:2019/config/apps/http/servers/srv0/routes | jq '.[]."@id"'
   ```
-- **Pass:** `@id` is `domain-<slug>`; deleting the domain removes exactly that route; ListRoutes/GetConfig succeed; `Validate` returns no error.
+- **Pass:** `@id` is `domain-<slug>` or `domain-<slug>--<hash>`; no two routes share one; the routes of catch-all hosts (`*.…`) come after all others, because Caddy serves the first match; deleting the domain removes exactly that route; ListRoutes/GetConfig succeed; `Validate` returns no error.
 - **Coverage:** D (render shape, slug, id recovery — `generate_test.go`, `caddy_test.go`); R (live add/remove).
 - **Pitfalls:**
   - `Prune` is a **no-op** for built-in Caddy — `applyIntents` ClearRoutes-then-re-add replaces the whole set, so a dropped route is already gone; there is no orphaned on-disk vhost (`internal/agent/proxy/caddy/caddy.go:287-293`). Don't expect a `Prune` count > 0 here.
   - **Raw escape hatch:** when the domain carries a `ProxyConfig.RawConfig`, `GenerateRoute` short-circuits the structured render and returns the operator's raw JSON verbatim — but only after asserting `Raw.Backend == "caddy"` (an empty backend defaults to `caddy`); a payload tagged for `nginx`/`apache` errors with `raw config targets backend %q, not "caddy"`, and malformed JSON errors with `invalid raw Caddy JSON` (`internal/shared/caddygen/generate.go:124-138`). The raw blob must carry its own `@id` or the route lands under the bare `caddy:route:` handle (no slug). Verify the raw JSON is admin-API-valid for the **bundled** Caddy (9.9) — there is no structural validation beyond well-formed JSON.
+
+  - **Upgrade:** a host with a dash, underscore or wildcard gets one new config version when the agent first renders the new `@id`, and none after that. The same goes for a manual or raw config whose top-level `@id` is the old generated one, including a restored older version; an `@id` of the operator's own stays. The inbound fallback still sends the old ID, which older agents derive from the host.
+  - **Options together:** `TestIntegration_caddyOptionsTogether` (`internal/shared/caddygen`, tag `integration`) runs password, body limit, IP lists, maintenance and error page in one real Caddy. With an error page, 401 and 413 must keep their status: a route whose `errors` do not handle an error answers an empty 200.
+  - **Host to HTTPS upstreams:** Caddy 2.11+ replaces the `Host` with the upstream address unless the route sets it, so the renderer sets `{http.request.hostport}`; a `Host` request header of the operator wins.
 
 ### 9.11 Capabilities + rate-limit module probe
 - **Must:** the backend advertises ReverseProxy/WebSocket/ForceHTTPS/CustomHeaders/PathRewrite/BasicAuth/IPFilter/CentralTLS = true always; **RateLimit is true only if `http.handlers.rate_limit` is compiled into the live binary**, probed via `caddy list-modules` (`internal/agent/proxy/caddy/caddy.go:113-187`). A missing binary / mock / probe error ⇒ RateLimit=false (no guessing).

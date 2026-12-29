@@ -87,26 +87,6 @@ func TestProvider_ConfigOmittedFromJSON(t *testing.T) {
 	}
 }
 
-func TestNotifier_ConfigOmittedFromJSON(t *testing.T) {
-	n := Notifier{
-		ID:     "notif-1",
-		Type:   "webhook",
-		Name:   "alerts",
-		Config: "secret-webhook-url",
-	}
-	data, err := json.Marshal(n)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var m map[string]interface{}
-	if err := json.Unmarshal(data, &m); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := m["config"]; ok {
-		t.Error("Notifier.Config should be omitted from JSON (json:\"-\") but was present")
-	}
-}
-
 func TestAgent_TokenHashOmittedFromJSON(t *testing.T) {
 	a := Agent{
 		ID:        "agent-1",

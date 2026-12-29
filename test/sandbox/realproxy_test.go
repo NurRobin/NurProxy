@@ -101,6 +101,11 @@ func fullCaddyConfig(mock mockCaddyConfig) ([]byte, int, error) {
 	if raw := mock["tls_connection_policies"]; isJSONValue(raw) {
 		srv0["tls_connection_policies"] = raw
 	}
+	for _, key := range []string{"trusted_proxies", "client_ip_headers"} {
+		if raw := mock[key]; isJSONValue(raw) {
+			srv0[key] = raw
+		}
+	}
 	apps := map[string]any{"http": map[string]any{"servers": map[string]any{"srv0": srv0}}}
 	if raw := mock["tls_load_files"]; isJSONValue(raw) {
 		apps["tls"] = map[string]any{"certificates": map[string]any{"load_files": raw}}
@@ -153,6 +158,16 @@ func validateDryCaddyAgent(t *testing.T, agentAPIPort int, agentDataDir string, 
 		t.Log("real-proxy validation: caddy not found (set NP_SANDBOX_CADDY or put caddy on PATH); skipped")
 		return
 	}
+	_, routes, config := dryCaddyConfig(t, agentAPIPort, agentDataDir, wantRoutes)
+	caddyValidate(t, caddyBin, config)
+	t.Logf("real-proxy validation: caddy (%s) accepted %d rendered route(s) plus the TLS strategy", caddyBin, routes)
+}
+
+// dryCaddyConfig waits until the dry built-in agent's in-memory Caddy holds at
+// least wantRoutes routes and its TLS strategy, and returns that record and
+// the full config built from it.
+func dryCaddyConfig(t *testing.T, agentAPIPort int, agentDataDir string, wantRoutes int) (mockCaddyConfig, int, []byte) {
+	t.Helper()
 	token, err := os.ReadFile(filepath.Join(agentDataDir, "token"))
 	if err != nil {
 		t.Fatalf("read agent token: %v", err)
@@ -175,8 +190,7 @@ func validateDryCaddyAgent(t *testing.T, agentAPIPort int, agentDataDir string, 
 		config, routes, err = fullCaddyConfig(mock)
 		return err == nil && routes >= wantRoutes && isJSONValue(mock["tls_load_files"])
 	})
-	caddyValidate(t, caddyBin, config)
-	t.Logf("real-proxy validation: caddy (%s) accepted %d rendered route(s) plus the TLS strategy", caddyBin, routes)
+	return mock, routes, config
 }
 
 // nginxTestConf is a main config that includes only the managed vhosts and

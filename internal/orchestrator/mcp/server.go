@@ -9,17 +9,16 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
-	"github.com/NurRobin/NurProxy/internal/shared/auth"
 	"github.com/NurRobin/NurProxy/internal/shared/caddygen"
 	"github.com/NurRobin/NurProxy/internal/shared/dnsname"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
@@ -35,6 +34,50 @@ type Handler struct {
 	version string
 	// limiter blunts brute-forcing the admin API key against this endpoint.
 	limiter *ratelimit.Limiter
+	// checker runs the REST API's tunnel check on created and updated
+	// domains; without one, domains on tunnel edges are refused.
+	checker DomainChecker
+}
+
+// DomainChecker checks a domain against the tunnel of its agent like the REST
+// API does (api.Server implements it). It returns an error when the domain's
+// agent is a tunnel edge that cannot route it; with zoneCheck the zone is
+// checked at the tunnel provider too. The warnings do not block.
+type DomainChecker interface {
+	CheckDomain(ctx context.Context, dom *models.Domain, zoneCheck bool) (warnings []string, err error)
+}
+
+// SetDomainChecker wires the tunnel check of the REST API into the domain
+// tools.
+func (h *Handler) SetDomainChecker(c DomainChecker) {
+	h.checker = c
+}
+
+// checkDomain runs the tunnel check on dom. Without a checker it fails
+// closed: a routed domain on a tunnel edge is refused, since nothing can tell
+// whether the tunnel can route it.
+func (h *Handler) checkDomain(ctx context.Context, dom *models.Domain, zoneCheck bool) ([]string, error) {
+	if h.checker != nil {
+		return h.checker.CheckDomain(ctx, dom, zoneCheck)
+	}
+	if !dom.CertOnly && tunnelAgentOfServer(h.db, dom.ServerID) != "" {
+		return nil, fmt.Errorf("the domain's agent is a tunnel edge and this server cannot check tunnel domains; use the REST API")
+	}
+	return nil, nil
+}
+
+// tunnelAgentOfServer returns the agent ID of the server's agent when that
+// agent is a tunnel edge, "" otherwise.
+func tunnelAgentOfServer(d *db.DB, serverID string) string {
+	srv, err := d.GetServer(serverID)
+	if err != nil {
+		return ""
+	}
+	agent, err := d.GetAgent(srv.AgentID)
+	if err != nil || agent.DNSMode != models.DNSModeTunnel {
+		return ""
+	}
+	return agent.ID
 }
 
 // New creates an MCP handler backed by the given database.
@@ -53,34 +96,16 @@ func (h *Handler) enabled() bool {
 	return err == nil && v == "true"
 }
 
-// authorized checks the request's Bearer token against the admin API key. MCP is
-// unusable until an admin API key has been generated.
+// authorized checks the request's Bearer token against the named admin API
+// keys. MCP is unusable until an admin API key has been generated.
 func (h *Handler) authorized(r *http.Request) bool {
-	key, err := h.db.GetSetting("admin_api_key")
-	if err != nil || key == "" {
-		return false
-	}
 	authz := r.Header.Get("Authorization")
 	const prefix = "Bearer "
 	if !strings.HasPrefix(authz, prefix) {
 		return false
 	}
-	token := strings.TrimSpace(authz[len(prefix):])
-	// The stored key is the SHA-256 digest since the hashing change (a legacy
-	// plaintext row is accepted too). Comparing the raw token against the
-	// stored value locked MCP out on every hashed install — always use the
-	// shared helper.
-	ok, _ := auth.MatchesStoredAPIKey(key, token)
-	return ok
-}
-
-// mcpClientIP returns the peer IP for rate-limiting. Like the REST side it keys
-// on RemoteAddr, not the spoofable X-Forwarded-For header.
-func mcpClientIP(r *http.Request) string {
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
-	}
-	return r.RemoteAddr
+	_, err := h.db.MatchAPIKey(strings.TrimSpace(authz[len(prefix):]))
+	return err == nil
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -94,7 +119,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	ip := mcpClientIP(r)
+	// Like the REST side this keys on RemoteAddr, not the spoofable
+	// X-Forwarded-For header.
+	ip := ratelimit.ClientKey(r.RemoteAddr)
 	if ok, retryAfter := h.limiter.Allow(ip); !ok {
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(retryAfter.Seconds())+1))
 		http.Error(w, "too many failed attempts", http.StatusTooManyRequests)
@@ -119,11 +146,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, nil, parseError, "invalid JSON")
 		return
 	}
-	h.dispatch(w, &req)
+	h.dispatch(r.Context(), w, &req)
 }
 
 // dispatch routes a single JSON-RPC request to its handler.
-func (h *Handler) dispatch(w http.ResponseWriter, req *rpcRequest) {
+func (h *Handler) dispatch(ctx context.Context, w http.ResponseWriter, req *rpcRequest) {
 	// Notifications (e.g. notifications/initialized) carry no id and expect no
 	// response — just acknowledge at the HTTP layer.
 	if strings.HasPrefix(req.Method, "notifications/") {
@@ -143,7 +170,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, req *rpcRequest) {
 	case "tools/list":
 		writeResult(w, req.ID, map[string]any{"tools": toolList()})
 	case "tools/call":
-		h.handleToolCall(w, req)
+		h.handleToolCall(ctx, w, req)
 	default:
 		writeError(w, req.ID, methodNotFound, "unknown method: "+req.Method)
 	}
@@ -151,7 +178,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, req *rpcRequest) {
 
 // handleToolCall validates the requested tool and arguments, runs it, and wraps
 // the result (or error) in MCP tool-result content.
-func (h *Handler) handleToolCall(w http.ResponseWriter, req *rpcRequest) {
+func (h *Handler) handleToolCall(ctx context.Context, w http.ResponseWriter, req *rpcRequest) {
 	var params struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -167,7 +194,7 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, req *rpcRequest) {
 		return
 	}
 
-	result, err := tool.run(h.db, params.Arguments)
+	result, err := tool.run(ctx, h, params.Arguments)
 	if err != nil {
 		// Tool-level failures are reported as a tool result with isError=true
 		// (per MCP), not a JSON-RPC protocol error.
@@ -185,7 +212,14 @@ type tool struct {
 	name        string
 	description string
 	inputSchema string // JSON Schema literal
-	run         func(d *db.DB, args json.RawMessage) (any, error)
+	run         func(ctx context.Context, h *Handler, args json.RawMessage) (any, error)
+}
+
+// dbTool adapts a tool that needs only the database.
+func dbTool(f func(d *db.DB, args json.RawMessage) (any, error)) func(context.Context, *Handler, json.RawMessage) (any, error) {
+	return func(_ context.Context, h *Handler, args json.RawMessage) (any, error) {
+		return f(h.db, args)
+	}
 }
 
 var tools = func() map[string]tool {
@@ -195,55 +229,67 @@ var tools = func() map[string]tool {
 			name:        "list_agents",
 			description: "List all registered agents with their status and health.",
 			inputSchema: `{"type":"object","properties":{},"additionalProperties":false}`,
-			run:         toolListAgents,
+			run:         dbTool(toolListAgents),
 		},
 		{
 			name:        "get_agent_status",
 			description: "Get the status and health of a single agent by id.",
 			inputSchema: `{"type":"object","properties":{"agent_id":{"type":"string"}},"required":["agent_id"],"additionalProperties":false}`,
-			run:         toolGetAgentStatus,
+			run:         dbTool(toolGetAgentStatus),
 		},
 		{
 			name:        "list_servers",
 			description: "List backend servers, optionally filtered to one agent.",
 			inputSchema: `{"type":"object","properties":{"agent_id":{"type":"string"}},"additionalProperties":false}`,
-			run:         toolListServers,
+			run:         dbTool(toolListServers),
 		},
 		{
 			name:        "list_domains",
 			description: "List proxied domains, optionally filtered by agent_id or status.",
 			inputSchema: `{"type":"object","properties":{"agent_id":{"type":"string"},"status":{"type":"string"}},"additionalProperties":false}`,
-			run:         toolListDomains,
+			run:         dbTool(toolListDomains),
 		},
 		{
 			name:        "create_domain",
 			description: "Create a proxied domain (subdomain in a zone, pointing at a server+port).",
 			inputSchema: `{"type":"object","properties":{"subdomain":{"type":"string"},"zone_id":{"type":"string"},"server_id":{"type":"string"},"port":{"type":"integer"},"websocket":{"type":"boolean"},"force_https":{"type":"boolean"},"ssl_mode":{"type":"string","enum":["auto","manual","off"]},"proxied":{"type":["boolean","null"],"description":"Cloudflare proxy (orange cloud). Omit or null to keep whatever the existing record has; true/false is enforced. true only for Cloudflare zones."},` + loggingSchemaProps + `,` + routesSchemaProp + `},"required":["subdomain","zone_id","server_id","port"],"additionalProperties":false}`,
-			run:         toolCreateDomain,
+			run: func(ctx context.Context, h *Handler, args json.RawMessage) (any, error) {
+				return h.toolCreateDomain(ctx, args)
+			},
 		},
 		{
 			name:        "update_domain",
 			description: "Update fields of an existing domain by id. Re-queues it for reconciliation.",
 			inputSchema: `{"type":"object","properties":{"id":{"type":"integer"},"subdomain":{"type":"string"},"zone_id":{"type":"string"},"server_id":{"type":"string"},"port":{"type":"integer"},"websocket":{"type":"boolean"},"force_https":{"type":"boolean"},"ssl_mode":{"type":"string","enum":["auto","manual","off"]},"proxied":{"type":["boolean","null"],"description":"Cloudflare proxy (orange cloud). Omit to leave unchanged, null to go back to keeping the existing record state; true/false is enforced. true only for Cloudflare zones."},` + loggingSchemaProps + `,` + routesSchemaProp + `},"required":["id"],"additionalProperties":false}`,
-			run:         toolUpdateDomain,
+			run: func(ctx context.Context, h *Handler, args json.RawMessage) (any, error) {
+				return h.toolUpdateDomain(ctx, args)
+			},
 		},
 		{
 			name:        "get_domain_failover",
 			description: "Show which servers may serve a domain (primary and failover backups on other agents), their agents' health, and which agent the domain's DNS record currently points at.",
 			inputSchema: `{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false}`,
-			run:         toolGetDomainFailover,
+			run:         dbTool(toolGetDomainFailover),
 		},
 		{
 			name:        "set_domain_backups",
 			description: "Set a domain's failover backup servers, most preferred first; an empty list removes failover. Each backup must be a server on its own agent, other than the primary's, that serves the domain's zone. Backup agents get the route and certificate in advance; the DNS record moves to the first healthy agent when the active one goes offline. At most 3.",
 			inputSchema: `{"type":"object","properties":{"id":{"type":"integer"},"server_ids":{"type":"array","items":{"type":"string"},"maxItems":3}},"required":["id","server_ids"],"additionalProperties":false}`,
-			run:         toolSetDomainBackups,
+			run: func(ctx context.Context, h *Handler, args json.RawMessage) (any, error) {
+				return h.toolSetDomainBackups(ctx, args)
+			},
+		},
+		{
+			name:        "set_domain_maintenance",
+			description: "Switch a domain's maintenance mode on or off. While on, agents that support it answer every request with 503 and the maintenance page (Retry-After names the end time, if any); clients in allow still reach the backend. At the end time the reconciler switches it off. Fields left out keep their value. Returns the stored mode.",
+			inputSchema: `{"type":"object","properties":{"id":{"type":"integer"},"enabled":{"type":"boolean"},"until":{"type":["string","null"],"description":"End time, RFC 3339 (e.g. 2026-12-24T18:00:00Z), in the future; null removes it."},"allow":{"type":"array","items":{"type":"string"},"maxItems":512,"description":"IP addresses or CIDR ranges that still reach the backend; replaces the list."},"html":{"type":["string","null"],"description":"The domain's own maintenance page (static HTML, at most 64 KiB); null goes back to the standard page."}},"required":["id"],"additionalProperties":false}`,
+			run:         dbTool(toolSetDomainMaintenance),
 		},
 		{
 			name:        "delete_domain",
 			description: "Delete a domain by id (marks it for teardown of its DNS record and route).",
 			inputSchema: `{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false}`,
-			run:         toolDeleteDomain,
+			run:         dbTool(toolDeleteDomain),
 		},
 	} {
 		m[t.name] = t
@@ -361,6 +407,13 @@ func toolListDomains(d *db.DB, args json.RawMessage) (any, error) {
 	if err := d.FillDomainFailover(domains); err != nil {
 		return nil, err
 	}
+	if err := d.FillDomainApexRecords(domains); err != nil {
+		return nil, err
+	}
+	// Same redaction as REST: the basic-auth hash never leaves the orchestrator.
+	for i := range domains {
+		domains[i] = domains[i].Redacted()
+	}
 	return domains, nil
 }
 
@@ -373,7 +426,8 @@ const loggingSchemaProps = `"access_log":{"type":"string","enum":["default","off
 // update_domain input schemas.
 const routesSchemaProp = `"routes":{"type":"array","maxItems":32,"description":"Extra path-routed upstreams. Exact beats prefix, the longest prefix wins; everything else goes to server_id/port. A prefix /api matches /api and /api/..., not /apix. Each server must be on the same agent as the domain's server. On update the list replaces the stored one; [] removes all.","items":{"type":"object","properties":{"match":{"type":"string","enum":["prefix","exact"]},"path":{"type":"string","description":"request path starting with /; letters, digits, - . _ / only; a prefix has no trailing slash"},"server_id":{"type":"string"},"port":{"type":"integer"},"upstream_scheme":{"type":"string","enum":["http","https"]},"websocket":{"type":"boolean"},"strip_prefix":{"type":"boolean","description":"remove the path before forwarding (prefix only)"}},"required":["match","path","server_id","port"],"additionalProperties":false}}`
 
-func toolCreateDomain(d *db.DB, args json.RawMessage) (any, error) {
+func (h *Handler) toolCreateDomain(ctx context.Context, args json.RawMessage) (any, error) {
+	d := h.db
 	var in struct {
 		Subdomain     string             `json:"subdomain"`
 		ZoneID        string             `json:"zone_id"`
@@ -408,6 +462,9 @@ func toolCreateDomain(d *db.DB, args json.RawMessage) (any, error) {
 	if err := d.ValidateDomainProxied(in.ZoneID, false, in.Proxied); err != nil {
 		return nil, err
 	}
+	if err := d.ValidateDomainApex(in.ZoneID, in.Subdomain, in.ServerID, false); err != nil {
+		return nil, err
+	}
 	existing, _ := d.ListDomains(db.DomainFilter{})
 	for i := range existing {
 		if existing[i].Subdomain == in.Subdomain && existing[i].ZoneID == in.ZoneID {
@@ -437,18 +494,23 @@ func toolCreateDomain(d *db.DB, args json.RawMessage) (any, error) {
 	if err := d.CheckDomainRoutes(dom); err != nil {
 		return nil, err
 	}
+	// A domain on a tunnel edge must be in a zone the tunnel can route.
+	warnings, err := h.checkDomain(ctx, dom, true)
+	if err != nil {
+		return nil, err
+	}
 	if err := d.CreateDomain(dom); err != nil {
 		return nil, err
 	}
 	auditMCP(d, "domain", fmt.Sprintf("%d", dom.ID), "create", dom.Subdomain)
-	var warnings []string
 	if err := d.ClaimDomainRoute(dom); err != nil {
 		warnings = append(warnings, "colliding route tombstones could not be dropped: "+err.Error())
 	}
 	return domainWithWarnings(dom, warnings), nil
 }
 
-func toolUpdateDomain(d *db.DB, args json.RawMessage) (any, error) {
+func (h *Handler) toolUpdateDomain(ctx context.Context, args json.RawMessage) (any, error) {
+	d := h.db
 	var in struct {
 		ID            int64               `json:"id"`
 		Subdomain     *string             `json:"subdomain"`
@@ -516,6 +578,9 @@ func toolUpdateDomain(d *db.DB, args json.RawMessage) (any, error) {
 	if err := d.ValidateDomainProxied(dom.ZoneID, dom.CertOnly, dom.Proxied); err != nil {
 		return nil, err
 	}
+	if err := d.ValidateDomainApex(dom.ZoneID, dom.Subdomain, dom.ServerID, dom.CertOnly); err != nil {
+		return nil, err
+	}
 	applyLoggingArgs(&dom.ProxyConfig, in.AccessLog, in.ErrorLogLevel)
 	if err := d.CheckDomainBackendOptions(dom); err != nil {
 		return nil, err
@@ -531,6 +596,13 @@ func toolUpdateDomain(d *db.DB, args json.RawMessage) (any, error) {
 	// Checked on every update: a server or zone change must keep the route
 	// servers on the domain's agent.
 	if err := d.CheckDomainRoutes(dom); err != nil {
+		return nil, err
+	}
+	// On a tunnel edge the settings must work through the tunnel; a new
+	// name, zone or agent also needs a zone the tunnel can route.
+	warnings, err := h.checkDomain(ctx, dom,
+		dom.Subdomain != before.Subdomain || dom.ZoneID != before.ZoneID || dom.ServerID != before.ServerID)
+	if err != nil {
 		return nil, err
 	}
 	dom.Status = models.DomainStatusPending // re-queue for reconciliation
@@ -565,7 +637,6 @@ func toolUpdateDomain(d *db.DB, args json.RawMessage) (any, error) {
 	}
 	// The update is committed from here on, so cleanup failures are reported
 	// as warnings next to the domain rather than as a tool error.
-	var warnings []string
 	if removed, err := d.CompleteDomainMove(move); err != nil {
 		warnings = append(warnings, "stale config artifact could not be removed: "+err.Error())
 	} else if removed {
@@ -601,10 +672,11 @@ type domainResult struct {
 }
 
 func domainWithWarnings(dom *models.Domain, warnings []string) any {
+	shown := dom.Redacted()
 	if len(warnings) == 0 {
-		return dom
+		return &shown
 	}
-	return domainResult{Domain: dom, Warnings: warnings}
+	return domainResult{Domain: &shown, Warnings: warnings}
 }
 
 func toolDeleteDomain(d *db.DB, args json.RawMessage) (any, error) {
@@ -633,6 +705,41 @@ func toolDeleteDomain(d *db.DB, args json.RawMessage) (any, error) {
 		return map[string]any{"id": in.ID, "status": "deleting", "warnings": []string{"standby route deletions could not be stored yet: " + standbyErr.Error()}}, nil
 	}
 	return map[string]any{"id": in.ID, "status": "deleting"}, nil
+}
+
+// toolSetDomainMaintenance stores a domain's maintenance mode through the
+// same checks as the REST API. The agents get it on the next reconcile cycle.
+func toolSetDomainMaintenance(d *db.DB, args json.RawMessage) (any, error) {
+	var in struct {
+		ID int64 `json:"id"`
+		models.MaintenanceUpdate
+	}
+	if err := json.Unmarshal(args, &in); err != nil {
+		return nil, fmt.Errorf("invalid arguments: %w", err)
+	}
+	if in.ID == 0 {
+		return nil, fmt.Errorf("id is required")
+	}
+	change, err := d.UpdateDomainMaintenance(in.ID, in.MaintenanceUpdate, time.Now())
+	var fe *models.MaintenanceFieldError
+	switch {
+	case err == nil:
+	case errors.As(err, &fe):
+		return nil, fmt.Errorf("%s: %s", fe.Field, fe.Message)
+	case errors.Is(err, db.ErrDomainNotFound):
+		return nil, fmt.Errorf("domain not found")
+	default:
+		return nil, err
+	}
+	dom, err := d.GetDomain(in.ID)
+	if err != nil {
+		return nil, fmt.Errorf("domain not found")
+	}
+	if change.Changed() {
+		auditMCP(d, "domain", fmt.Sprintf("%d", in.ID), "maintenance_set",
+			dom.Subdomain+": "+db.DescribeMaintenance(change.Before, change.PageBefore)+" → "+db.DescribeMaintenance(change.After, change.PageAfter))
+	}
+	return map[string]any{"id": in.ID, "maintenance": dom.Maintenance, "active": dom.Maintenance.Active(time.Now()), "own_page": change.PageAfter != nil}, nil
 }
 
 // auditMCP records a mutation made through the MCP channel.
@@ -674,7 +781,8 @@ func toolGetDomainFailover(d *db.DB, args json.RawMessage) (any, error) {
 // toolSetDomainBackups stores the backup list like the REST API. The agents
 // that gain or lose a standby route, and the DNS target, follow on the next
 // reconcile cycle.
-func toolSetDomainBackups(d *db.DB, args json.RawMessage) (any, error) {
+func (h *Handler) toolSetDomainBackups(_ context.Context, args json.RawMessage) (any, error) {
+	d := h.db
 	var in struct {
 		ID        int64    `json:"id"`
 		ServerIDs []string `json:"server_ids"`
@@ -684,6 +792,17 @@ func toolSetDomainBackups(d *db.DB, args json.RawMessage) (any, error) {
 	}
 	if in.ServerIDs == nil {
 		return nil, fmt.Errorf("server_ids is required (an empty list removes all backups)")
+	}
+	// Failover between tunnel edges and anchored edges is not supported,
+	// like the REST API; removing all backups stays possible.
+	if len(in.ServerIDs) > 0 {
+		if dom, err := d.GetDomain(in.ID); err == nil {
+			for _, id := range append([]string{dom.ServerID}, in.ServerIDs...) {
+				if agentID := tunnelAgentOfServer(d, id); agentID != "" {
+					return nil, fmt.Errorf("failover with tunnel edges is not supported: agent %s is a tunnel edge (tunnel_failover_unsupported)", agentID)
+				}
+			}
+		}
 	}
 	if _, err := d.SetDomainBackups(in.ID, in.ServerIDs, time.Now().UTC()); err != nil {
 		if errors.Is(err, db.ErrDomainNotFound) {

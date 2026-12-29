@@ -218,7 +218,7 @@ func TestTakeoverDomainDNS_incomplete(t *testing.T) {
 			fail: func(hp *hookDNSProvider) {
 				hp.createErr = errors.New("provider says no")
 			},
-			wantText: []string{"were already deleted", "A → 203.0.113.99", "TXT → v=spf1 -all", "provider says no", "has no DNS record now", "Retry the takeover"},
+			wantText: []string{"were already deleted", "A → 203.0.113.99", "TXT → v=spf1 -all", "provider says no", "may have no DNS record now", "retry the takeover"},
 		},
 		{
 			name: "second delete fails",
@@ -271,6 +271,26 @@ func TestTakeoverDomainDNS_incomplete(t *testing.T) {
 				t.Errorf("after retry dns_error=%q error_msg=%q managed=%v, want cleared and managed", got.DNSError, got.ErrorMsg, got.DNSManaged)
 			}
 		})
+	}
+}
+
+// TestTakeoverDomainDNS_keepsAddressWhenOtherRecordStays: credentials that may
+// not delete an MX must not cost the name its address.
+func TestTakeoverDomainDNS_keepsAddressWhenOtherRecordStays(t *testing.T) {
+	hp := registerHookProvider(t)
+	d := testDB(t)
+	_, _, _, _, dom := setupScenario(t, d)
+	hp.seedRecord(provider.Record{Type: "A", Name: "app.example.com", Content: "203.0.113.99"})
+	hp.seedRecord(provider.Record{Type: "MX", Name: "app.example.com", Content: "10 mail.example.com"})
+	hp.failDeleteAt, hp.failDeleteErr = 1, errors.New("MX may not be changed")
+	r := New(d, newMockAgentClient(), time.Minute)
+
+	_, err := r.TakeoverDomainDNS(context.Background(), dom.ID, nil)
+	if err == nil || !strings.Contains(err.Error(), "(MX); nothing was changed") {
+		t.Errorf("err = %v, want the MX refused before anything changed", err)
+	}
+	if n := len(recordsAt(t, hp, "app.example.com")); n != 2 {
+		t.Errorf("%d records left, want both", n)
 	}
 }
 

@@ -70,7 +70,7 @@ func TestUpdateDomainRenameCleansUp(t *testing.T) {
 	}, &created); isErr {
 		t.Fatal("create_domain returned isError")
 	}
-	if err := d.UpdateDomainDNSRecord(created.ID, "rec-old", true); err != nil {
+	if err := d.UpdateDomainDNSRecord(created.ID, "rec-old", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.UpsertCertificate(&models.Certificate{ID: "cert-old", Host: "app.example.com", Names: []string{"app.example.com"}, CertPEM: "LEAF", KeyPEM: "KEY"}); err != nil {

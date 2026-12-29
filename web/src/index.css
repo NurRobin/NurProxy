@@ -12,6 +12,8 @@
  */
 :root {
   color-scheme: light;
+  /* Height of the dry-run / CA banner above the shell; set by DryRunBanner. */
+  --banner-h: 0px;
 
   --bg:            oklch(0.975 0.006 70);
   --surface:       oklch(0.995 0.004 70);
@@ -19,16 +21,19 @@
   --surface-3:     oklch(0.920 0.010 70);
   --border:        oklch(0.900 0.010 70);
   --border-strong: oklch(0.830 0.013 70);
+  /* Form-control outline: >= 3:1 against surface/bg (WCAG 1.4.11). */
+  --border-input:  oklch(0.635 0.014 70);
 
   --fg:            oklch(0.270 0.015 60);
-  --fg-muted:      oklch(0.480 0.012 60);
-  --fg-faint:      oklch(0.610 0.010 60);
+  --fg-muted:      oklch(0.420 0.012 60);
+  /* Faint is still readable text: >= 4.5:1 on bg, surface and surface-2. */
+  --fg-faint:      oklch(0.505 0.010 60);
 
-  --accent:        oklch(0.575 0.150 45);
-  --accent-hover:  oklch(0.515 0.155 45);
+  --accent:        oklch(0.530 0.150 45);
+  --accent-hover:  oklch(0.470 0.150 45);
   --accent-fg:     oklch(0.990 0.010 70);
   --accent-soft:   oklch(0.935 0.040 50);
-  --accent-ring:   oklch(0.575 0.150 45 / 0.45);
+  --accent-ring:   oklch(0.530 0.150 45 / 0.45);
 
   --success:       oklch(0.560 0.130 150);
   --success-soft:  oklch(0.945 0.040 150);
@@ -46,6 +51,8 @@
   --info-soft:     oklch(0.945 0.035 250);
   --info-fg:       oklch(0.470 0.100 250);
 
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23524c47' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
   --shadow-card:   0 1px 2px oklch(0.4 0.02 60 / 0.06), 0 4px 12px oklch(0.4 0.02 60 / 0.05);
   --shadow-pop:    0 8px 30px oklch(0.3 0.02 60 / 0.14), 0 2px 6px oklch(0.3 0.02 60 / 0.08);
 }
@@ -59,10 +66,11 @@
   --surface-3:     oklch(0.310 0.012 65);
   --border:        oklch(0.320 0.012 65);
   --border-strong: oklch(0.400 0.014 65);
+  --border-input:  oklch(0.540 0.014 65);
 
   --fg:            oklch(0.950 0.006 70);
   --fg-muted:      oklch(0.730 0.010 70);
-  --fg-faint:      oklch(0.580 0.010 70);
+  --fg-faint:      oklch(0.680 0.010 70);
 
   --accent:        oklch(0.705 0.140 48);
   --accent-hover:  oklch(0.765 0.140 48);
@@ -86,6 +94,8 @@
   --info-soft:     oklch(0.305 0.050 250);
   --info-fg:       oklch(0.800 0.100 250);
 
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23aca7a1' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
   --shadow-card:   0 1px 2px oklch(0 0 0 / 0.30), 0 6px 16px oklch(0 0 0 / 0.30);
   --shadow-pop:    0 12px 40px oklch(0 0 0 / 0.50), 0 2px 8px oklch(0 0 0 / 0.40);
 }
@@ -99,6 +109,7 @@
   --color-surface-3:     var(--surface-3);
   --color-border:        var(--border);
   --color-border-strong: var(--border-strong);
+  --color-border-input:  var(--border-input);
 
   --color-fg:            var(--fg);
   --color-fg-muted:      var(--fg-muted);
@@ -112,18 +123,22 @@
   --color-success:       var(--success);
   --color-success-soft:  var(--success-soft);
   --color-success-fg:    var(--success-fg);
+  --color-success-border: color-mix(in oklch, var(--success) 45%, transparent);
 
   --color-warning:       var(--warning);
   --color-warning-soft:  var(--warning-soft);
   --color-warning-fg:    var(--warning-fg);
+  --color-warning-border: color-mix(in oklch, var(--warning) 55%, transparent);
 
   --color-danger:        var(--danger);
   --color-danger-soft:   var(--danger-soft);
   --color-danger-fg:     var(--danger-fg);
+  --color-danger-border: color-mix(in oklch, var(--danger) 45%, transparent);
 
   --color-info:          var(--info);
   --color-info-soft:     var(--info-soft);
   --color-info-fg:       var(--info-fg);
+  --color-info-border:   color-mix(in oklch, var(--info) 45%, transparent);
 
   --font-sans:    "Hanken Grotesk", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-display: "Bricolage Grotesque", "Hanken Grotesk", ui-sans-serif, system-ui, sans-serif;
@@ -139,6 +154,7 @@
 
   html {
     scroll-behavior: smooth;
+    accent-color: var(--accent);
   }
 
   body {
@@ -182,6 +198,11 @@
   to   { opacity: 1; transform: translateY(0) scale(1); }
 }
 
+@keyframes toast-countdown {
+  from { transform: scaleX(1); }
+  to   { transform: scaleX(0); }
+}
+
 @keyframes fade-in {
   from { opacity: 0; }
   to   { opacity: 1; }
@@ -192,12 +213,23 @@
   to   { opacity: 1; transform: translateY(0) scale(1); }
 }
 
+@layer components {
+  /* Themed arrow for <Select>; the native one ignores the palette. */
+  .np-select {
+    background-image: var(--select-chevron);
+    background-repeat: no-repeat;
+    background-position: right 0.75rem center;
+    background-size: 1rem;
+  }
+}
+
 @layer utilities {
   .shadow-card { box-shadow: var(--shadow-card); }
   .shadow-pop  { box-shadow: var(--shadow-pop); }
 
   .animate-toast-in { animation: toast-in 0.22s cubic-bezier(0.16, 1, 0.3, 1); }
   .animate-fade-in  { animation: fade-in 0.18s ease-out; }
+  .animate-toast-countdown { animation: toast-countdown linear forwards; }
   .animate-pop-in   { animation: pop-in 0.2s cubic-bezier(0.16, 1, 0.3, 1); }
 
   @media (prefers-reduced-motion: reduce) {

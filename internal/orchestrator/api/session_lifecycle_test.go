@@ -79,7 +79,7 @@ func TestChangePassword_InvalidatesLiveToken(t *testing.T) {
 // (with whatever Secure attribute the server set).
 func runSetup(t *testing.T, handler http.Handler, mutate func(*http.Request)) *http.Cookie {
 	t.Helper()
-	b, err := json.Marshal(map[string]string{"password": "testpassword123"})
+	b, err := json.Marshal(map[string]string{"password": "testpassword123", "setup_token": testSetupToken})
 	if err != nil {
 		t.Fatal(err)
 	}

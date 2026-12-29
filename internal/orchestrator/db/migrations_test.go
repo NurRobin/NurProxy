@@ -2,8 +2,10 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/NurRobin/NurProxy/internal/shared/crypto"
@@ -181,8 +183,8 @@ func TestMigration_UpgradeFrom14(t *testing.T) {
 	if got := schemaVersion(t, d); got != len(migrations) {
 		t.Fatalf("schema_version = %d, want %d after upgrade", got, len(migrations))
 	}
-	if len(migrations) != 41 {
-		t.Fatalf("this test pins the schema target at 41 migrations; have %d — update the test", len(migrations))
+	if len(migrations) != 57 {
+		t.Fatalf("this test pins the schema target at 57 migrations; have %d — update the test", len(migrations))
 	}
 
 	// --- new columns exist with the declared defaults on pre-existing rows ---
@@ -192,12 +194,17 @@ func TestMigration_UpgradeFrom14(t *testing.T) {
 		col  string
 		want string
 	}{
-		{"detected_upstreams", ""}, // migration 15
-		{"detected_networks", ""},  // migration 16
-		{"public_ip6", ""},         // migration 18
-		{"dns_record_id6", ""},     // migration 18
-		{"token_enc", ""},          // migration 19
-		{"detected_certs", ""},     // migration 40
+		{"detected_upstreams", ""},  // migration 15
+		{"detected_networks", ""},   // migration 16
+		{"public_ip6", ""},          // migration 18
+		{"dns_record_id6", ""},      // migration 18
+		{"token_enc", ""},           // migration 19
+		{"detected_certs", ""},      // migration 40
+		{"anchor_families", "both"}, // migration 49
+		{"cert_dir", ""},            // migration 53
+		{"instance", ""},            // migration 53
+		{"dns_record_content", ""},  // migration 56
+		{"dns_record_content6", ""}, // migration 56
 	}
 	for _, tc := range agentStr {
 		t.Run("agent_col_"+tc.col, func(t *testing.T) {
@@ -220,6 +227,33 @@ func TestMigration_UpgradeFrom14(t *testing.T) {
 		}
 		if dnsManaged != 0 {
 			t.Errorf("domains.dns_managed = %d, want 0 (default on pre-existing row)", dnsManaged)
+		}
+	})
+
+	// migration 54: maintenance mode off, no end time, empty allow list, no
+	// own page, and the row reads back as a domain without maintenance.
+	t.Run("domain_maintenance_defaults", func(t *testing.T) {
+		var enabled int
+		var until, allow string
+		if err := d.sql.QueryRow("SELECT maintenance_enabled, maintenance_until, maintenance_allow FROM domains WHERE id=1").Scan(&enabled, &until, &allow); err != nil {
+			t.Fatalf("select maintenance columns: %v", err)
+		}
+		if enabled != 0 || until != "" || allow != "[]" {
+			t.Errorf("maintenance columns = (%d, %q, %q), want (0, \"\", \"[]\")", enabled, until, allow)
+		}
+		var pages int
+		if err := d.sql.QueryRow("SELECT COUNT(*) FROM domain_maintenance_pages").Scan(&pages); err != nil {
+			t.Fatalf("domain_maintenance_pages: %v", err)
+		}
+		if pages != 0 {
+			t.Errorf("domain_maintenance_pages has %d rows, want 0", pages)
+		}
+		dom, err := d.GetDomain(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dom.Maintenance.Enabled || dom.Maintenance.Until != nil || dom.Maintenance.Allow != nil {
+			t.Errorf("migrated domain maintenance = %+v, want off", dom.Maintenance)
 		}
 	})
 
@@ -400,5 +434,41 @@ func TestSchemaVersion_readOnly(t *testing.T) {
 	}
 	if current != len(migrations) || target != len(migrations) {
 		t.Errorf("SchemaVersion = (%d, %d), want (%d, %d)", current, target, len(migrations), len(migrations))
+	}
+}
+
+// A database migrated by a newer NurProxy is refused at Open with a message
+// that names the way back (a backup), and is left untouched.
+func TestOpenRefusesNewerSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nurproxy.db")
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := Open(path, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := len(migrations) + 1
+	if _, err := d.sql.Exec("INSERT INTO schema_version (version) VALUES (?)", newer); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = Open(path, key)
+	var tooNew *SchemaTooNewError
+	if !errors.As(err, &tooNew) {
+		t.Fatalf("Open = %v, want SchemaTooNewError", err)
+	}
+	if tooNew.Current != newer || tooNew.Known != len(migrations) {
+		t.Fatalf("error carries %d/%d, want %d/%d", tooNew.Current, tooNew.Known, newer, len(migrations))
+	}
+	if !strings.Contains(err.Error(), "backup") {
+		t.Fatalf("error does not name the backup: %v", err)
+	}
+	if current, _, err := SchemaVersion(path); err != nil || current != newer {
+		t.Fatalf("schema version after refusal = %d, %v; want %d", current, err, newer)
 	}
 }

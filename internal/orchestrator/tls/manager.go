@@ -107,6 +107,20 @@ type RenewalStore interface {
 	ClearBackoff(ctx context.Context, host string) error
 }
 
+// CertStatusStore is optionally implemented by a RenewalStore to keep the
+// outcome of the last attempt per host, so the dashboard can say why a host has
+// no current certificate (F4). The renewer records every failed order and
+// clears the record after a successful one.
+type CertStatusStore interface {
+	RecordCertFailure(ctx context.Context, host, detail string) error
+	ClearCertFailure(ctx context.Context, host string) error
+}
+
+// ErrNothingToRenew reports that RenewNow found no order to place for a host:
+// it needs no central certificate, its zone has no DNS provider, it waits for
+// a rate-limit hold or an adoption from disk, or the ACME contact is unset.
+var ErrNothingToRenew = errors.New("tls: nothing to renew for this host right now")
+
 // Reloader is invoked after a certificate is renewed and saved, to re-push the
 // new bundle to the agent(s) serving the host and trigger a reload. It rides the
 // agent-initiated stream (the orchestrator never probes the agent inbound, §7):
@@ -269,10 +283,13 @@ func (r *Renewer) RunOnce(ctx context.Context) error {
 			// A CA-unreachable failure is an orchestrator EGRESS problem (#91) —
 			// audit it distinctly so it is never mistaken for per-domain
 			// DNS/validation flakiness.
-			if IsCAUnreachable(err) {
+			switch {
+			case IsCAUnreachable(err):
 				r.auditEvent("certificate", t.Host, "cert_ca_unreachable",
 					fmt.Sprintf("orchestrator cannot reach the ACME CA (egress problem on the orchestrator host, not a domain/DNS issue): %v", err))
-			} else {
+			case isRateLimit(err):
+				// issueAndSave already audited cert_rate_limited.
+			default:
 				r.auditEvent("certificate", t.Host, "renew_failed", err.Error())
 			}
 			continue
@@ -315,10 +332,13 @@ func (r *Renewer) EnsureCertForHost(ctx context.Context, host string) error {
 			r.logger.InfoContext(ctx, "tls: on-demand issuance skipped — ACME contact email not configured", slog.String("host", host))
 			return nil
 		}
-		if IsCAUnreachable(err) {
+		switch {
+		case IsCAUnreachable(err):
 			r.auditEvent("certificate", host, "cert_ca_unreachable",
 				fmt.Sprintf("orchestrator cannot reach the ACME CA (egress problem on the orchestrator host, not a domain/DNS issue): %v", err))
-		} else {
+		case isRateLimit(err):
+			// issueAndSave already audited cert_rate_limited.
+		default:
 			r.auditEvent("certificate", host, "issue_failed", err.Error())
 		}
 		return err
@@ -440,15 +460,22 @@ func (r *Renewer) issueAndSave(ctx context.Context, t RenewTarget) error {
 
 	res, err := r.issueWithRetry(ctx, req, t.Provider, t.Config)
 	if err != nil {
+		if !errors.Is(err, ErrACMENotConfigured) && ctx.Err() == nil {
+			r.recordFailure(ctx, t.Host, err)
+		}
 		// A CA rate limit will not clear on the next scan — persist a hold so the
 		// scans skip this host until it plausibly can succeed, instead of burning
 		// the remaining quota every interval (#70).
 		var rl *RateLimitError
 		if asRateLimit(err, &rl) {
+			// This is the one audit event for a rate-limited attempt: the
+			// callers skip their renew_failed/issue_failed for it, so the
+			// activity feed and the notifier report it once.
 			next, mErr := r.store.MarkRateLimited(ctx, t.Host, rl.Detail, rl.RetryAfter)
 			if mErr != nil {
 				r.logger.WarnContext(ctx, "tls: could not record rate-limit backoff",
 					slog.String("host", t.Host), slog.Any("error", mErr))
+				r.auditEvent("certificate", t.Host, "cert_rate_limited", rl.Detail)
 			} else {
 				r.logger.WarnContext(ctx, "tls: issuance rate-limited, backing off",
 					slog.String("host", t.Host), slog.Time("next_attempt", next))
@@ -475,11 +502,18 @@ func (r *Renewer) issueAndSave(ctx context.Context, t RenewTarget) error {
 		r.logger.WarnContext(ctx, "tls: could not clear rate-limit backoff",
 			slog.String("host", t.Host), slog.Any("error", err))
 	}
-	details := fmt.Sprintf("re-issued %d name(s), re-pushing to serving agent", len(res.Names))
+	r.clearFailure(ctx, t.Host)
+	// A target without a prior certificate is a first issuance, audited as such
+	// so the log does not claim a renewal of something that never existed.
+	action, verb := "renewed", "re-issued"
+	if t.PriorCertPEM == "" {
+		action, verb = "cert_issued", "issued"
+	}
+	details := fmt.Sprintf("%s %d name(s), pushing to serving agent", verb, len(res.Names))
 	if t.IsWildcard {
 		details += "; " + WildcardSharedKeyWarning
 	}
-	r.auditEvent("certificate", t.Host, "renewed", details)
+	r.auditEvent("certificate", t.Host, action, details)
 
 	if r.reloader != nil {
 		if err := r.reloader.RepushCertForHost(ctx, t.Host); err != nil {
@@ -493,6 +527,75 @@ func (r *Renewer) issueAndSave(ctx context.Context, t RenewTarget) error {
 		}
 	}
 	return nil
+}
+
+// RenewNow orders a certificate for host right away, whether or not its
+// current one is inside the renew window: the operator's "Renew now". A host
+// without a certificate gets its first issuance. Holds still apply (rate-limit
+// backoff, adoption from disk), and then ErrNothingToRenew is returned, as it is
+// for a host that needs no central certificate.
+func (r *Renewer) RenewNow(ctx context.Context, host string) error {
+	if host == "" {
+		return ErrNothingToRenew
+	}
+	// The scan resolver already knows how to build a renewal target (name set,
+	// wildcard scope, DNS provider) for a stored certificate. An unbounded
+	// window turns every consumed certificate into a candidate.
+	targets, err := r.store.DueForRenewal(ctx, 100*365*24*time.Hour)
+	if err != nil {
+		return fmt.Errorf("tls: resolving renewal target for %s: %w", host, err)
+	}
+	for _, t := range targets {
+		if t.Host != host {
+			continue
+		}
+		if err := r.renewOne(ctx, t); err != nil {
+			if errors.Is(err, ErrACMENotConfigured) {
+				return ErrNothingToRenew
+			}
+			return err
+		}
+		return nil
+	}
+	lk := r.hostLock(host)
+	lk.Lock()
+	defer lk.Unlock()
+	target, err := r.store.TargetForHost(ctx, host)
+	if err != nil {
+		return fmt.Errorf("tls: resolving issue target for %s: %w", host, err)
+	}
+	if target == nil {
+		return ErrNothingToRenew
+	}
+	if err := r.issueAndSave(ctx, *target); err != nil {
+		if errors.Is(err, ErrACMENotConfigured) {
+			return ErrNothingToRenew
+		}
+		return err
+	}
+	return nil
+}
+
+func (r *Renewer) recordFailure(ctx context.Context, host string, err error) {
+	st, ok := r.store.(CertStatusStore)
+	if !ok {
+		return
+	}
+	if rErr := st.RecordCertFailure(ctx, host, err.Error()); rErr != nil {
+		r.logger.WarnContext(ctx, "tls: could not record issuance failure",
+			slog.String("host", host), slog.Any("error", rErr))
+	}
+}
+
+func (r *Renewer) clearFailure(ctx context.Context, host string) {
+	st, ok := r.store.(CertStatusStore)
+	if !ok {
+		return
+	}
+	if err := st.ClearCertFailure(ctx, host); err != nil {
+		r.logger.WarnContext(ctx, "tls: could not clear issuance failure",
+			slog.String("host", host), slog.Any("error", err))
+	}
 }
 
 // sansFromNames returns the SAN list (everything except the primary name) for a
@@ -521,6 +624,12 @@ func trimWildcard(host string) string {
 		return host[2:]
 	}
 	return host
+}
+
+// isRateLimit reports whether err is (or wraps) a CA rate limit.
+func isRateLimit(err error) bool {
+	var rl *RateLimitError
+	return asRateLimit(err, &rl)
 }
 
 func (r *Renewer) auditEvent(entityType, entityID, action, details string) {

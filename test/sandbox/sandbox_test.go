@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"io/fs"
 	"math/big"
 	"net"
@@ -33,11 +34,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	agentproxy "github.com/NurRobin/NurProxy/internal/agent/proxy"
+	"github.com/NurRobin/NurProxy/internal/shared/errorpage"
+	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 	"github.com/NurRobin/NurProxy/internal/shared/recoverymodel"
 )
 
@@ -117,9 +121,10 @@ func TestSandboxEndToEnd(t *testing.T) {
 		ID string `json:"id"`
 	}
 	api.post("/api/v1/agents/"+agentID+"/servers", map[string]string{
-		"name": "app", "address": "10.0.0.5:8080",
+		"name": "app", "address": "10.0.0.5",
 	}, &server)
-	assertDiscoveryImport(t, api, agentID)
+	assertDiscoveryImport(t, api, agentID, server.ID)
+	assertQuietQueuesAndLegacyKeyEndpoint(t, api)
 
 	var domain struct {
 		ID int `json:"id"`
@@ -169,6 +174,8 @@ func TestSandboxEndToEnd(t *testing.T) {
 	}
 	// A domain on the Caddy agent that turns on most structured proxy options,
 	// so the real-caddy check below covers more of caddygen than a bare proxy.
+	// It is Cloudflare-proxied, so its IP allowlist matches client_ip and srv0
+	// trusts Cloudflare's networks for CF-Connecting-IP.
 	var caddyServer struct {
 		ID string `json:"id"`
 	}
@@ -180,7 +187,7 @@ func TestSandboxEndToEnd(t *testing.T) {
 	}
 	api.post("/api/v1/domains", map[string]any{
 		"subdomain": "api", "zone_id": zone.ID, "server_id": caddyServer.ID,
-		"port": 9000, "ssl_mode": "central",
+		"port": 9000, "ssl_mode": "central", "proxied": true,
 		"proxy_config": map[string]any{
 			"force_https":             true,
 			"websocket":               true,
@@ -273,10 +280,10 @@ func TestSandboxEndToEnd(t *testing.T) {
 	api.get("/api/v1/audit-log?limit=200", &wildAudit)
 	issued := 0
 	for _, e := range wildAudit.Entries {
-		if e.Action == "renewed" && e.EntityID == "*.sandbox.test" {
+		if isIssuance(e.Action) && e.EntityID == "*.sandbox.test" {
 			issued++
 		}
-		if e.Action == "renewed" && (e.EntityID == "w1.sandbox.test" || e.EntityID == "w2.sandbox.test") {
+		if isIssuance(e.Action) && (e.EntityID == "w1.sandbox.test" || e.EntityID == "w2.sandbox.test") {
 			t.Fatalf("wildcard domain got a per-host certificate: %+v", e)
 		}
 	}
@@ -286,6 +293,10 @@ func TestSandboxEndToEnd(t *testing.T) {
 	// The Caddy agent's domain converges in the same cycle; then its recorded
 	// config goes through a real caddy when one is available (#96).
 	stack.waitDomainActive(t, caddyDomain.ID)
+	caddyMock, _, _ := dryCaddyConfig(t, caddyAgentPort, caddyAgentDataDir, 1)
+	if !strings.Contains(string(caddyMock["client_ip_headers"]), "CF-Connecting-IP") || !strings.Contains(string(caddyMock["trusted_proxies"]), "173.245.48.0/20") {
+		t.Fatalf("proxied domain on the built-in agent: srv0 trusts no Cloudflare networks: trusted_proxies=%s client_ip_headers=%s", caddyMock["trusted_proxies"], caddyMock["client_ip_headers"])
+	}
 	validateDryCaddyAgent(t, caddyAgentPort, caddyAgentDataDir, 1)
 
 	// The DNS record must be a simulated one (dryrun-* ID from the in-memory store).
@@ -310,7 +321,7 @@ func TestSandboxEndToEnd(t *testing.T) {
 		if e.Source == "dryrun" && (e.Action == "dns_created" || e.Action == "a_record_created") {
 			sawDryRunDNS = true
 		}
-		if e.Source == "dryrun" && (e.Action == "renewed" || e.Action == "issue_failed") {
+		if e.Source == "dryrun" && (isIssuance(e.Action) || e.Action == "issue_failed") {
 			sawIssuance = true
 		}
 	}
@@ -423,9 +434,49 @@ func TestSandboxEndToEnd(t *testing.T) {
 		t.Fatalf("logging change on one domain rewrote another domain's vhost: err=%v", err)
 	}
 
+	// The global error page (#768) reaches the existing-mode nginx agent as
+	// one page file per digest in a subdirectory of the config dir (agents
+	// before #768 skip directories there), referenced by path only.
+	api.put("/api/v1/settings/error-page", map[string]any{"enabled": true, "mode": "builtin"}, nil)
+	appPage := filepath.Join(proxyConfigDir, agentproxy.ExistingErrorPageDirName, proxymodel.ErrorPageFileName(proxymodel.ErrorPageDigest(errorpage.Default())))
+	waitFor(t, 75*time.Second, func() bool {
+		content, err := os.ReadFile(appPath)
+		return err == nil && bytes.Contains(content, []byte("error_page 502 503 504 /__nurproxy_error.html;")) &&
+			bytes.Contains(content, []byte("alias "+appPage+";")) && fileContent(appPage) != ""
+	})
+	if page := fileContent(appPage); !strings.Contains(page, "temporarily unavailable") {
+		t.Fatalf("error page file does not hold the built-in page: %q", page)
+	}
+
+	// The apex is Cloudflare-proxied and the fixture nginx has the realip
+	// module: its vhost takes the visitor from CF-Connecting-IP for
+	// Cloudflare's networks only, the other domains keep the TCP peer.
+	waitFor(t, 75*time.Second, func() bool {
+		content, err := os.ReadFile(apexVhostPath)
+		return err == nil && bytes.Contains(content, []byte("    real_ip_header CF-Connecting-IP;\n")) &&
+			bytes.Contains(content, []byte("    set_real_ip_from 173.245.48.0/20;\n"))
+	})
+	if content, err := os.ReadFile(appPath); err != nil || bytes.Contains(content, []byte("real_ip")) {
+		t.Fatalf("domain without proxied got realip directives: err=%v", err)
+	}
+
+	// Maintenance (REQ-775) on the app domain replaces its error page with
+	// the maintenance page and adds the geo block, so the real nginx below
+	// also checks those.
+	disableMaintenance := enableExistingNginxMaintenance(t, api, agentID, domain.ID, appPath, proxyConfigDir)
+
 	// The agent's nginx is a fixture that accepts anything; a real nginx must
-	// accept the rendered vhosts too, with their real cert paths (#96).
+	// accept the rendered vhosts too, with their real cert, error page and
+	// maintenance page paths (#96).
 	validateNginxVhosts(t, proxyConfigDir, agentDataDir)
+	disableMaintenance()
+
+	api.put("/api/v1/settings/error-page", map[string]any{"enabled": false, "mode": "builtin"}, nil)
+	waitFor(t, 75*time.Second, func() bool {
+		content, err := os.ReadFile(appPath)
+		_, statErr := os.Lstat(appPage)
+		return err == nil && !bytes.Contains(content, []byte("error_page")) && os.IsNotExist(statErr)
+	})
 
 	stalePath := filepath.Join(proxyConfigDir, "nurproxy-stale.sandbox.test.conf.nurproxy-tmp")
 	if err := os.WriteFile(stalePath, []byte(agentproxy.ManagedArtifactMarker+"\n# stale sandbox temp\n"), 0o644); err != nil {
@@ -599,7 +650,7 @@ func TestSandboxEndToEnd(t *testing.T) {
 			switch {
 			case e.Source == "dryrun" && e.Action == "dns_deleted" && e.EntityType == "domain" && e.EntityID == fmt.Sprint(apex.ID):
 				sawOldDeleted = true
-			case e.Source == "dryrun" && e.Action == "renewed" && e.EntityID == "www.sandbox.test":
+			case e.Source == "dryrun" && isIssuance(e.Action) && e.EntityID == "www.sandbox.test":
 				sawRenamedIssued = true
 			case e.Action == "deleted" && e.EntityType == "certificate" && e.EntityID == "sandbox.test":
 				sawOldCertDropped = true
@@ -608,6 +659,50 @@ func TestSandboxEndToEnd(t *testing.T) {
 		return sawOldDeleted && sawRenamedIssued && sawOldCertDropped
 	})
 	t.Logf("renamed apex to www: record %s -> %s", apexBefore.DNSRecordID, renamedRecord)
+
+	// Deleting a domain tears it down at once (AC-773.2): the record and the
+	// row are gone within seconds, not after the next reconcile cycle, which
+	// still runs every 60 s here.
+	var doomed struct {
+		ID int `json:"id"`
+	}
+	api.post("/api/v1/domains", map[string]any{
+		"subdomain": "doomed", "zone_id": zone.ID, "server_id": server.ID,
+		"port": 8080, "ssl_mode": "central",
+	}, &doomed)
+	waitFor(t, 75*time.Second, func() bool {
+		var d struct {
+			DNSManaged  bool   `json:"dns_managed"`
+			DNSRecordID string `json:"dns_record_id"`
+		}
+		api.get(fmt.Sprintf("/api/v1/domains/%d", doomed.ID), &d)
+		return d.DNSManaged && d.DNSRecordID != ""
+	})
+	deleteStart := time.Now()
+	api.del(fmt.Sprintf("/api/v1/domains/%d", doomed.ID))
+	var rowGone, recordGone time.Duration
+	waitFor(t, 10*time.Second, func() bool {
+		if rowGone == 0 && api.status(http.MethodGet, fmt.Sprintf("/api/v1/domains/%d", doomed.ID)) == http.StatusNotFound {
+			rowGone = time.Since(deleteStart)
+		}
+		if recordGone == 0 {
+			var audit struct {
+				Entries []struct {
+					EntityType string `json:"entity_type"`
+					EntityID   string `json:"entity_id"`
+					Action     string `json:"action"`
+				} `json:"entries"`
+			}
+			api.get("/api/v1/audit-log?limit=200", &audit)
+			for _, e := range audit.Entries {
+				if e.EntityType == "domain" && e.EntityID == fmt.Sprint(doomed.ID) && e.Action == "dns_deleted" {
+					recordGone = time.Since(deleteStart)
+				}
+			}
+		}
+		return rowGone > 0 && recordGone > 0
+	})
+	t.Logf("delete of domain %d: DNS record gone after %v, row gone after %v", doomed.ID, recordGone, rowGone)
 
 	managedPath := filepath.Join(proxyConfigDir, "nurproxy-app.sandbox.test.conf")
 	managedBefore, err := os.ReadFile(managedPath)
@@ -812,10 +907,12 @@ func TestSandboxEndToEnd(t *testing.T) {
 
 // assertDiscoveryImport drives server discovery (#25) through the dry stack:
 // a Proxmox source with dummy credentials (the connection test is simulated),
-// a run that returns the dry-run fixture, an import of two machines (one with
-// a detected address, one with an operator-supplied address), and a re-run
-// plus re-import that must not duplicate anything.
-func assertDiscoveryImport(t *testing.T, api *apiClient, agentID string) {
+// a run that returns the dry-run fixture, an import of three machines (one
+// with a detected address, two with an operator-supplied address), and a
+// re-run plus re-import that must not duplicate anything. The server list
+// then says what the source knows about each imported machine, and nothing
+// about manualServerID, which was added by hand.
+func assertDiscoveryImport(t *testing.T, api *apiClient, agentID, manualServerID string) {
 	t.Helper()
 	var src struct {
 		ID string `json:"id"`
@@ -849,9 +946,11 @@ func assertDiscoveryImport(t *testing.T, api *apiClient, agentID string) {
 	items := []map[string]string{
 		{"external_id": "pve/pve1/qemu/101"},
 		{"external_id": "pve/pve1/qemu/103", "address": "192.168.10.23"},
+		// An address the container no longer has.
+		{"external_id": "pve/pve1/lxc/200", "address": "192.168.10.99"},
 	}
 	api.post("/api/v1/agents/"+agentID+"/servers/import", map[string]any{"source_id": src.ID, "items": items}, &imp)
-	if len(imp.Created) != 2 || imp.Created[0].Address != "192.168.10.21" || imp.Created[1].Address != "192.168.10.23" {
+	if len(imp.Created) != 3 || imp.Created[0].Address != "192.168.10.21" || imp.Created[1].Address != "192.168.10.23" {
 		t.Fatalf("discovery import = %+v", imp)
 	}
 	api.post("/api/v1/discovery/sources/"+src.ID+"/run", nil, &v)
@@ -861,13 +960,86 @@ func assertDiscoveryImport(t *testing.T, api *apiClient, agentID string) {
 			imported++
 		}
 	}
-	if imported != 2 || len(v.Missing) != 0 {
-		t.Fatalf("re-run after import = %+v, want 2 imported and none missing", v)
+	if imported != 3 || len(v.Missing) != 0 {
+		t.Fatalf("re-run after import = %+v, want 3 imported and none missing", v)
 	}
 	imp.Created, imp.Skipped = nil, nil
 	api.post("/api/v1/agents/"+agentID+"/servers/import", map[string]any{"source_id": src.ID, "items": items}, &imp)
-	if len(imp.Created) != 0 || len(imp.Skipped) != 2 {
-		t.Fatalf("re-import = %+v, want both skipped", imp)
+	if len(imp.Created) != 0 || len(imp.Skipped) != 3 {
+		t.Fatalf("re-import = %+v, want all three skipped", imp)
+	}
+
+	// What the source last said about each imported machine, from the stored
+	// result.
+	type discovered struct {
+		Status           string   `json:"status"`
+		Addresses        []string `json:"addresses"`
+		SuggestedAddress string   `json:"suggested_address"`
+		SeenAt           string   `json:"seen_at"`
+	}
+	var servers []struct {
+		ID         string      `json:"id"`
+		ExternalID string      `json:"external_id"`
+		Discovery  *discovered `json:"discovery"`
+	}
+	api.get("/api/v1/agents/"+agentID+"/servers", &servers)
+	state := map[string]*discovered{}
+	for _, srv := range servers {
+		if srv.ID == manualServerID {
+			if srv.Discovery != nil {
+				t.Fatalf("a server added by hand has discovery = %+v", srv.Discovery)
+			}
+			continue
+		}
+		state[srv.ExternalID] = srv.Discovery
+	}
+	if d := state["pve/pve1/qemu/103"]; d == nil || d.Status != "stopped" || d.Addresses == nil || len(d.Addresses) != 0 || d.SeenAt == "" {
+		t.Fatalf("stopped VM win-desktop: discovery = %+v, want status stopped, no addresses and a seen_at", d)
+	}
+	if d := state["pve/pve1/lxc/200"]; d == nil || d.Status != "running" || d.SuggestedAddress != "192.168.10.30" ||
+		len(d.Addresses) != 1 || d.Addresses[0] != "192.168.10.30" {
+		t.Fatalf("jellyfin imported with an old address: discovery = %+v, want 192.168.10.30 suggested", d)
+	}
+	var sources []struct {
+		ID       string   `json:"id"`
+		Warnings []string `json:"warnings"`
+	}
+	api.get("/api/v1/discovery/sources", &sources)
+	if len(sources) != 1 || len(sources[0].Warnings) != 1 || !strings.Contains(sources[0].Warnings[0], "pve2") {
+		t.Fatalf("discovery sources = %+v, want the offline-node warning on pve-dry", sources)
+	}
+}
+
+// assertQuietQueuesAndLegacyKeyEndpoint checks two things that hold on a
+// fresh stack: no DNS record waits for deletion, and the single-key endpoint
+// of older releases still answers, marked as deprecated.
+func assertQuietQueuesAndLegacyKeyEndpoint(t *testing.T, api *apiClient) {
+	t.Helper()
+	var cleanups struct {
+		Pending  *int  `json:"pending"`
+		Failing  *int  `json:"failing"`
+		Cleanups []any `json:"cleanups"`
+	}
+	api.get("/api/v1/dns/cleanups", &cleanups)
+	if cleanups.Pending == nil || *cleanups.Pending != 0 || cleanups.Failing == nil || *cleanups.Failing != 0 ||
+		cleanups.Cleanups == nil || len(cleanups.Cleanups) != 0 {
+		t.Fatalf("GET /dns/cleanups on a fresh stack = %+v, want an empty list with pending 0", cleanups)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, api.base+"/api/v1/api-key", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+api.key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/v1/api-key: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Deprecation") != "true" ||
+		!strings.Contains(resp.Header.Get("Link"), "/api/v1/api-keys") {
+		t.Fatalf("GET /api/v1/api-key = %d, Deprecation %q, Link %q; want 200 marked deprecated with its successor",
+			resp.StatusCode, resp.Header.Get("Deprecation"), resp.Header.Get("Link"))
 	}
 }
 
@@ -892,19 +1064,54 @@ type sandboxStack struct {
 // via t.Cleanup.
 func startDryOrchestrator(t *testing.T, bin binaries, dataRoot string) *sandboxStack {
 	t.Helper()
-	orchPort := freePort(t)
-	base := fmt.Sprintf("http://127.0.0.1:%d", orchPort)
-	orch := startProcess(t, bin.orch, []string{
-		"-port", fmt.Sprintf("%d", orchPort),
-		"-data-dir", filepath.Join(dataRoot, "orch"),
-	}, "NP_DRY_RUN=true")
-	t.Cleanup(orch.stop)
+	s, _ := startDryOrchestratorEnv(t, bin, dataRoot)
+	return s
+}
 
+// orchProcess is a dry-run orchestrator that can be restarted on the same
+// port and data directory.
+type orchProcess struct {
+	t    *testing.T
+	bin  string
+	args []string
+	env  []string
+	base string
+	proc *process
+	// logs are the log files of every run, oldest first.
+	logs []string
+}
+
+func (o *orchProcess) start() {
+	o.t.Helper()
+	o.proc = startProcess(o.t, o.bin, o.args, o.env...)
+	o.t.Cleanup(o.proc.stop)
+	o.logs = append(o.logs, o.proc.logPath)
 	// A fresh-DB cold boot must run every migration and a single WAL fsync
 	// before the API serves /health; on slow/loaded CI disks that can take tens
 	// of seconds, so allow a generous readiness window (the convergence wait
 	// uses 75s for a full reconciler cycle).
-	waitFor(t, 60*time.Second, func() bool { return httpOK(base + "/api/v1/health") })
+	waitFor(o.t, 60*time.Second, func() bool { return httpOK(o.base + "/api/v1/health") })
+}
+
+// restart stops the orchestrator and starts it again.
+func (o *orchProcess) restart() {
+	o.t.Helper()
+	o.proc.terminate(10 * time.Second)
+	o.start()
+}
+
+// startDryOrchestratorEnv is startDryOrchestrator with extra environment for
+// the orchestrator, returning its process as well.
+func startDryOrchestratorEnv(t *testing.T, bin binaries, dataRoot string, env ...string) (*sandboxStack, *orchProcess) {
+	t.Helper()
+	orchPort := freePort(t)
+	base := fmt.Sprintf("http://127.0.0.1:%d", orchPort)
+	orch := &orchProcess{
+		t: t, bin: bin.orch, base: base,
+		args: []string{"-port", fmt.Sprintf("%d", orchPort), "-data-dir", filepath.Join(dataRoot, "orch")},
+		env:  append([]string{"NP_DRY_RUN=true"}, env...),
+	}
+	orch.start()
 
 	// Health must advertise the sandbox so the dashboard banner lights up.
 	var health map[string]any
@@ -916,11 +1123,11 @@ func startDryOrchestrator(t *testing.T, bin binaries, dataRoot string) *sandboxS
 	// --- bootstrap auth + API key (cookie session) ---------------------------
 	jar, _ := cookiejar.New(nil)
 	cli := &http.Client{Jar: jar}
-	postJSON(t, cli, base+"/api/v1/auth/setup", map[string]string{"password": adminPassword}, nil)
+	setupAdmin(t, cli, base, filepath.Join(dataRoot, "orch"))
 	var keyResp struct {
 		APIKey string `json:"api_key"`
 	}
-	postJSON(t, cli, base+"/api/v1/api-key", map[string]string{}, &keyResp)
+	postJSON(t, cli, base+"/api/v1/api-keys", map[string]string{"name": "sandbox"}, &keyResp)
 	if keyResp.APIKey == "" {
 		t.Fatal("no API key returned")
 	}
@@ -938,7 +1145,7 @@ func startDryOrchestrator(t *testing.T, bin binaries, dataRoot string) *sandboxS
 		t.Fatal("provider not created (dry-run validation should accept a dummy token)")
 	}
 	s.api.post("/api/v1/zones", map[string]string{"provider_id": prov.ID, "name": "sandbox.test"}, &s.zone)
-	return s
+	return s, orch
 }
 
 // adoptAgent waits for the agent with fqdn to register and adopts it onto the
@@ -1104,14 +1311,27 @@ func (p *process) logTail(n int) string {
 	return string(b)
 }
 
+// handedOutPorts holds every port freePort returned in this test binary.
+var handedOutPorts sync.Map
+
+// freePort returns a free loopback port. The kernel may offer a port again as
+// soon as its listener is closed, so ports handed out before are skipped: a
+// test asking for several must never get the same one twice.
 func freePort(t *testing.T) int {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("free port: %v", err)
+	for range 100 {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("free port: %v", err)
+		}
+		port := l.Addr().(*net.TCPAddr).Port
+		_ = l.Close()
+		if _, dup := handedOutPorts.LoadOrStore(port, true); !dup {
+			return port
+		}
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+	t.Fatal("free port: only got ports that were handed out before")
+	return 0
 }
 
 func waitFor(t *testing.T, d time.Duration, cond func() bool) {
@@ -1174,6 +1394,33 @@ func postJSON(t *testing.T, cli *http.Client, url string, body, out any) {
 	}
 }
 
+// setupAdmin sets the admin password the way an operator on the host does:
+// with the one-time setup token from <data-dir>/setup-token. It first checks
+// that a loopback request without the token is refused, since a reverse proxy
+// on the same host would look just like this client.
+func setupAdmin(t *testing.T, cli *http.Client, base, dataDir string) {
+	t.Helper()
+	resp, err := cli.Post(base+"/api/v1/auth/setup", "application/json", strings.NewReader(`{"password":"`+adminPassword+`"}`))
+	if err != nil {
+		t.Fatalf("POST auth/setup: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("setup from loopback without the setup token = %d, want 403", resp.StatusCode)
+	}
+	raw, err := os.ReadFile(filepath.Join(dataDir, "setup-token"))
+	if err != nil {
+		t.Fatalf("reading the setup token: %v", err)
+	}
+	postJSON(t, cli, base+"/api/v1/auth/setup", map[string]string{
+		"password":    adminPassword,
+		"setup_token": strings.TrimSpace(string(raw)),
+	}, nil)
+	if _, err := os.Stat(filepath.Join(dataDir, "setup-token")); !os.IsNotExist(err) {
+		t.Fatalf("setup token file still there after setup: %v", err)
+	}
+}
+
 // apiClient is a tiny Bearer-authenticated REST helper for the seeding calls.
 type apiClient struct {
 	base string
@@ -1205,7 +1452,8 @@ func (c *apiClient) do(method, path string, body, out any) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		c.t.Fatalf("%s %s: status %d", method, path, resp.StatusCode)
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		c.t.Fatalf("%s %s: status %d: %s", method, path, resp.StatusCode, bytes.TrimSpace(msg))
 	}
 	if out != nil {
 		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
@@ -1240,6 +1488,12 @@ func (c *apiClient) status(method, path string) int {
 // in for an operator's existing bundle.
 func sandboxServerCert(t *testing.T, host string) (certPEM, keyPEM string) {
 	t.Helper()
+	return sandboxServerCertUntil(t, host, time.Now().Add(60*24*time.Hour))
+}
+
+// sandboxServerCertUntil is sandboxServerCert expiring at notAfter.
+func sandboxServerCertUntil(t *testing.T, host string, notAfter time.Time) (certPEM, keyPEM string) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -1249,7 +1503,7 @@ func sandboxServerCert(t *testing.T, host string) (certPEM, keyPEM string) {
 		Subject:      pkix.Name{CommonName: host},
 		DNSNames:     []string{host},
 		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(60 * 24 * time.Hour),
+		NotAfter:     notAfter,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
@@ -1296,4 +1550,10 @@ func findFileWithContent(root, name, want string) string {
 		return nil
 	})
 	return found
+}
+
+// isIssuance reports whether an audit action records a certificate being
+// issued: cert_issued for a host's first certificate, renewed afterwards.
+func isIssuance(action string) bool {
+	return action == "cert_issued" || action == "renewed"
 }

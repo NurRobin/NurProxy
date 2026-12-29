@@ -145,7 +145,7 @@ func TestReconcileDNS_driftEnforcesProxiedSetting(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d, mp, agent, dom := proxiedScenario(t, tc.setting)
 			id := mp.seedRecord(provider.Record{Type: "CNAME", Name: "app.example.com", Content: agent.FQDN, Proxied: tc.existing})
-			if err := d.UpdateDomainDNSRecord(dom.ID, id, true); err != nil {
+			if err := d.UpdateDomainDNSRecord(dom.ID, id, true, ""); err != nil {
 				t.Fatalf("UpdateDomainDNSRecord: %v", err)
 			}
 			r := New(d, newMockAgentClient(), time.Minute)
@@ -176,7 +176,7 @@ func TestReconcileDNS_contentDriftKeepsOrSetsProxied(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d, mp, agent, dom := proxiedScenario(t, tc.setting)
 			id := mp.seedRecord(provider.Record{Type: "CNAME", Name: "app.example.com", Content: "old.example.net", Proxied: tc.existing})
-			if err := d.UpdateDomainDNSRecord(dom.ID, id, true); err != nil {
+			if err := d.UpdateDomainDNSRecord(dom.ID, id, true, ""); err != nil {
 				t.Fatalf("UpdateDomainDNSRecord: %v", err)
 			}
 			r := New(d, newMockAgentClient(), time.Minute)

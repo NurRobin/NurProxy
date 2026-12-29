@@ -101,7 +101,7 @@ func (s *Server) upsertAdoptedArtifact(r *http.Request, agentID, host string, a 
 			Content: a.Content,
 			Enabled: a.Enabled,
 		}
-		if cErr := s.db.CreateConfigArtifact(art, "agent:"+agentID, "adopted from host"); cErr != nil {
+		if cErr := s.db.CreateConfigArtifact(art, "agent:"+agentID, versionNote(noteAdopted, nil, false)); cErr != nil {
 			log.Printf("adopt: failed to create artifact %s: %v", a.ArtifactID, cErr)
 			return adoptNoop
 		}
@@ -129,7 +129,7 @@ func (s *Server) upsertAdoptedArtifact(r *http.Request, agentID, host string, a 
 	}
 
 	prevVersion := existing.LiveVersion
-	ver, aErr := s.db.AppendConfigArtifactVersion(a.ArtifactID, a.Content, source, "agent:"+agentID, "adopted from host")
+	ver, aErr := s.db.AppendConfigArtifactVersion(a.ArtifactID, a.Content, source, "agent:"+agentID, versionNote(noteAdopted, nil, false))
 	if aErr != nil {
 		log.Printf("adopt: failed to append artifact %s version: %v", a.ArtifactID, aErr)
 		return adoptNoop

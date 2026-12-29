@@ -24,7 +24,7 @@ func TestAuthSetup_ConcurrentRequestsMintOnlyWinnerSession(t *testing.T) {
 	ready.Add(len(passwords))
 	for _, password := range passwords {
 		go func(password string) {
-			body, err := json.Marshal(map[string]string{"password": password})
+			body, err := json.Marshal(map[string]string{"password": password, "setup_token": testSetupToken})
 			if err != nil {
 				results <- result{status: -1}
 				return

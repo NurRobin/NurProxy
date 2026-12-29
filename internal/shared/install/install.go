@@ -11,13 +11,19 @@ package install
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+
+	"github.com/NurRobin/NurProxy/internal/orchestrator/dataperms"
 )
 
 func ParseEnvironmentDataDir(r io.Reader) (string, bool, error) {
@@ -136,22 +142,39 @@ var AgentCapabilities = []string{"CAP_NET_BIND_SERVICE"}
 // Service describes a NurProxy service to install. The same descriptor is
 // consumed by every Manager; fields without meaning on a given OS are ignored.
 type Service struct {
-	Name         string            // unit base name, e.g. "nurproxy" -> nurproxy.service
-	Description  string            // human-readable description
-	BinaryPath   string            // absolute path to the executable
-	Args         []string          // extra ExecStart arguments
-	User         string            // service user (e.g. "root")
-	Group        string            // optional primary service group (systemd)
-	DataDir      string            // data directory (made ReadWritePaths)
-	WritePaths   []string          // extra ReadWritePaths to punch through ProtectSystem=strict (e.g. proxy config/log/cache trees); prefix an entry with "-" to ignore it when absent
-	AfterUnits   []string          // additional systemd ordering dependencies
-	WantsUnits   []string          // additional weak systemd dependencies
-	EnvFile      string            // optional EnvironmentFile path (systemd)
-	Env          map[string]string // environment variables for the service
-	ConfigFile   string            // optional extra config file to write (e.g. agent.yaml)
-	ConfigData   string            // contents of ConfigFile
-	Capabilities []string          // ambient capabilities, e.g. CAP_NET_BIND_SERVICE (systemd-only)
-	PrivateData  bool              // owner-only data dir (orchestrator); agent defaults retain service-user layout
+	Name        string   // unit base name, e.g. "nurproxy" -> nurproxy.service
+	Description string   // human-readable description
+	BinaryPath  string   // absolute path to the executable
+	Args        []string // extra ExecStart arguments
+	User        string   // service user (e.g. "root")
+	Group       string   // optional primary service group (systemd)
+	// SupplementaryGroups are extra groups of the service process (systemd
+	// SupplementaryGroups=). Every group named here must exist on the host,
+	// or systemd refuses to start the unit.
+	SupplementaryGroups []string
+	DataDir             string            // data directory (made ReadWritePaths)
+	WritePaths          []string          // extra ReadWritePaths to punch through ProtectSystem=strict (e.g. proxy config/log/cache trees); prefix an entry with "-" to ignore it when absent
+	AfterUnits          []string          // additional systemd ordering dependencies
+	WantsUnits          []string          // additional weak systemd dependencies
+	EnvFile             string            // optional EnvironmentFile path (systemd)
+	Env                 map[string]string // environment variables for the service
+	// UnitEnvironment are Environment= assignments written into the systemd
+	// unit itself (not the EnvironmentFile), e.g. "NP_INSTANCE=%i" in a
+	// template unit. Other service managers ignore them.
+	UnitEnvironment []string
+	ConfigFile      string   // optional extra config file to write (e.g. agent.yaml)
+	ConfigData      string   // contents of ConfigFile
+	Capabilities    []string // ambient capabilities, e.g. CAP_NET_BIND_SERVICE (systemd-only)
+	PrivateData     bool     // owner-only data dir (orchestrator); agent defaults retain service-user layout
+	// CreateUser creates User and a group of the same name as system accounts
+	// when they are missing. Without it a missing user fails the install.
+	CreateUser bool
+	// RootDir is a directory above DataDir that must belong to root and let
+	// User pass through; it is created or corrected before DataDir.
+	RootDir string
+	// DataEntries limits what a purge removes to these entries of DataDir,
+	// for a directory shared with other services; nil removes all of it.
+	DataEntries []string
 }
 
 // fprintf writes progress to the caller's writer; output errors are non-fatal.
@@ -201,8 +224,14 @@ func RenderUnit(s Service) string {
 	if s.Group != "" {
 		w("Group=%s\n", s.Group)
 	}
+	if len(s.SupplementaryGroups) > 0 {
+		w("SupplementaryGroups=%s\n", strings.Join(s.SupplementaryGroups, " "))
+	}
 	if s.EnvFile != "" {
 		w("EnvironmentFile=%s\n", s.EnvFile)
+	}
+	for _, assignment := range s.UnitEnvironment {
+		w("Environment=%s\n", assignment)
 	}
 	execStart := s.BinaryPath
 	if len(s.Args) > 0 {
@@ -239,6 +268,84 @@ func RenderUnit(s Service) string {
 	w("WantedBy=multi-user.target\n")
 
 	return b.String()
+}
+
+// ProxyNoProxy is the NO_PROXY value written next to a --proxy setting, so
+// loopback traffic (Caddy admin API, local health checks) never takes the proxy.
+const ProxyNoProxy = "localhost,127.0.0.1,::1"
+
+// ReadProxyFlag returns the proxy URL for a --proxy flag value. "-" reads it as
+// one line from stdin, so a URL with a password stays out of the process list.
+// It reads byte by byte to leave the rest of stdin to later prompts.
+func ReadProxyFlag(value string, stdin io.Reader) (string, error) {
+	if value != "-" {
+		return value, nil
+	}
+	const maxLen = 4096
+	var line []byte
+	buf := make([]byte, 1)
+	for len(line) <= maxLen {
+		n, err := stdin.Read(buf)
+		if n == 1 {
+			if buf[0] == '\n' {
+				break
+			}
+			line = append(line, buf[0])
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", fmt.Errorf("reading the proxy URL from stdin: %w", err)
+		}
+	}
+	if len(line) > maxLen {
+		return "", errors.New("the proxy URL on stdin is too long")
+	}
+	raw := strings.TrimSpace(string(line))
+	if raw == "" {
+		return "", errors.New("no proxy URL on stdin")
+	}
+	return raw, nil
+}
+
+// ProxyEnv validates an outbound proxy URL given with --proxy and returns the
+// environment the service needs to use it: HTTPS_PROXY, HTTP_PROXY and
+// NO_PROXY. Go's default HTTP transport reads these variables. An empty raw
+// value returns nil, so callers can merge the result unconditionally.
+func ProxyEnv(raw string) (map[string]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	for _, r := range raw {
+		if r < 0x21 || r == 0x7f || strings.ContainsRune("\"'\\$`", r) {
+			return nil, errors.New("proxy URL contains whitespace, a control character or one of \" ' \\ $ ` (percent-encode them in the user name or password)")
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		// url.Error repeats the input, which may carry a password.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		return nil, fmt.Errorf("proxy URL is invalid: %w", err)
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, errors.New("proxy URL needs a scheme of http, https, socks5 or socks5h (e.g. http://proxy.example.com:3128)")
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("proxy URL has no host")
+	}
+	return map[string]string{
+		"HTTPS_PROXY": raw,
+		"HTTP_PROXY":  raw,
+		"NO_PROXY":    ProxyNoProxy,
+	}, nil
 }
 
 // RenderEnv renders an EnvironmentFile body with keys sorted for stable output.
@@ -329,14 +436,26 @@ func runTool(out io.Writer, bin string, args ...string) error {
 // systemctl runs a systemctl command, streaming output.
 func systemctl(out io.Writer, args ...string) error { return runTool(out, "systemctl", args...) }
 
-// WriteEnvFile writes env to path (mode 0640), creating the parent directory.
-// Used by the agent's `setup` command to fill an already-installed unit's
+// WriteEnvFile replaces path with env (mode 0640, whatever mode it had, since
+// it can hold a proxy password) and creates the parent directory. When root
+// writes it and group exists, that group can read it. Used by the agent's `setup` command to fill an already-installed unit's
 // EnvironmentFile without rewriting the unit itself.
-func WriteEnvFile(path string, env map[string]string, out io.Writer) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+func WriteEnvFile(path string, env map[string]string, group string, out io.Writer) error {
+	dir, _, err := dataperms.OpenServiceDir(filepath.Dir(path), true)
+	if err != nil {
 		return fmt.Errorf("creating config dir: %w", err)
 	}
-	if err := os.WriteFile(path, []byte(RenderEnv(env)), 0o640); err != nil {
+	defer dir.Close()
+	uid, gid := -1, -1
+	if os.Geteuid() == 0 {
+		uid = 0
+		if g, err := user.LookupGroup(group); err == nil {
+			if n, err := strconv.Atoi(g.Gid); err == nil {
+				gid = n
+			}
+		}
+	}
+	if err := dir.ReplaceFile(filepath.Base(path), []byte(RenderEnv(env)), 0o640, uid, gid); err != nil {
 		return fmt.Errorf("writing env file %s: %w", path, err)
 	}
 	fprintf(out, "• env file %s\n", path)

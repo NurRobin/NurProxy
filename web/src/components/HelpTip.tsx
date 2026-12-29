@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useTranslation } from 'react-i18next';
 import { glossary } from '../lib/glossary';
 import { useHelp } from './help-context';
 
@@ -11,6 +12,7 @@ import { useHelp } from './help-context';
  * focus into it so "Learn more" is reachable; Escape closes and restores focus.
  */
 export default function HelpTip({ term, label }: { term: string; label?: string }) {
+  const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const btnRef = useRef<HTMLButtonElement>(null);
@@ -53,7 +55,7 @@ export default function HelpTip({ term, label }: { term: string; label?: string 
       <button
         ref={btnRef}
         type="button"
-        aria-label={`What is ${label ?? entry.term}?`}
+        aria-label={t('help.whatIs', { term: label ?? entry.term })}
         aria-expanded={open}
         aria-haspopup="dialog"
         onClick={(e) => {
@@ -63,7 +65,7 @@ export default function HelpTip({ term, label }: { term: string; label?: string 
         }}
         onMouseEnter={show}
         onMouseLeave={hideSoon}
-        className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-border text-[10px] font-semibold leading-none text-fg-faint transition-colors hover:border-accent hover:text-accent"
+        className="relative inline-flex h-4 w-4 items-center justify-center rounded-full border border-border-strong text-[10px] font-semibold leading-none text-fg-muted transition-colors after:absolute after:-inset-3 after:content-[''] hover:border-accent hover:text-accent sm:after:-inset-1"
       >
         ?
       </button>
@@ -87,7 +89,7 @@ export default function HelpTip({ term, label }: { term: string; label?: string 
               onClick={() => { openHelp(entry.doc); setOpen(false); }}
               className="mt-2 inline-block rounded text-xs font-medium text-accent hover:underline"
             >
-              Learn more →
+              {t('help.learnMore')} →
             </button>
           )}
         </div>,

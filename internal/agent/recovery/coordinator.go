@@ -44,11 +44,42 @@ type Coordinator struct {
 	policyKnown bool
 	privileged  bool
 	diagnostics map[string]recoverymodel.Diagnostic
-	candidates  map[string]proxy.RecoveryCandidate
-	operations  map[string]recoverymodel.OperationReport
-	sequence    uint64
-	lastNow     time.Time
+	// applyDerived holds the IDs of diagnostics that Observe classified from an
+	// apply error and that no inspection has seen since. A later apply that
+	// succeeds in full clears them.
+	applyDerived map[string]struct{}
+	// snapshotSent records whether a diagnostic snapshot went out since start.
+	// The orchestrator still holds what the previous process reported, and only
+	// a snapshot resolves it.
+	snapshotSent bool
+	candidates   map[string]proxy.RecoveryCandidate
+	operations   map[string]recoverymodel.OperationReport
+	sequence     uint64
+	lastNow      time.Time
+	// certSeen holds the cert hosts whose bundle has been on disk at least once.
+	// certPendingSince records when a host first showed up without its bundle.
+	// Together they tell a first install still in flight apart from a bundle
+	// that went missing later.
+	certSeen         map[string]struct{}
+	certPendingSince map[string]time.Time
+	// onDiagnostics is called with every new diagnostic snapshot.
+	onDiagnostics func([]recoverymodel.Diagnostic)
 }
+
+// OnDiagnostics registers fn to receive every new diagnostic snapshot. It is
+// called with the coordinator locked, so it must not call back into it and
+// must not block.
+func (c *Coordinator) OnDiagnostics(fn func([]recoverymodel.Diagnostic)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onDiagnostics = fn
+}
+
+// certInstallGrace is how long a newly desired cert host may lack its bundle
+// before the missing bundle is reported. The orchestrator pushes a new host's
+// bundle together with the route, and the agent inspects before it installs
+// the push's certs, so a brand-new host is briefly "missing" on every push.
+const certInstallGrace = 2 * time.Minute
 
 func NewCoordinator(agentID string, backend CoordinatorBackend, store *SnapshotStore, breaker *Breaker, reporter ReportQueue, guard *PathGuard, clock func() time.Time) *Coordinator {
 	if clock == nil {
@@ -57,7 +88,7 @@ func NewCoordinator(agentID string, backend CoordinatorBackend, store *SnapshotS
 	if breaker == nil {
 		breaker = NewBreaker()
 	}
-	return &Coordinator{agentID: agentID, backend: backend, store: store, breaker: breaker, reporter: reporter, guard: guard, clock: clock, diagnostics: make(map[string]recoverymodel.Diagnostic), candidates: make(map[string]proxy.RecoveryCandidate), operations: make(map[string]recoverymodel.OperationReport)}
+	return &Coordinator{agentID: agentID, backend: backend, store: store, breaker: breaker, reporter: reporter, guard: guard, clock: clock, diagnostics: make(map[string]recoverymodel.Diagnostic), applyDerived: make(map[string]struct{}), certSeen: make(map[string]struct{}), certPendingSince: make(map[string]time.Time), candidates: make(map[string]proxy.RecoveryCandidate), operations: make(map[string]recoverymodel.OperationReport)}
 }
 
 func (c *Coordinator) SetDesired(desired func() DesiredState) {
@@ -102,11 +133,52 @@ func (c *Coordinator) ActiveDiagnostics() []recoverymodel.Diagnostic {
 	return out
 }
 
-func (c *Coordinator) ReconcileSucceeded(ctx context.Context) error {
+// ReconcileSucceeded re-inspects the backend after an apply whose agent-level
+// steps succeeded and reports the resulting snapshot. complete says that every
+// artifact of the apply went live as well. When the inspection fails and the
+// apply was complete, the diagnostics the apply has disproved are dropped and
+// reported as in ApplySucceeded, so a stale apply error never outlives a
+// working apply. An incomplete apply disproves nothing (one artifact may have
+// failed with the very error a diagnosis records), so the diagnostics stay.
+func (c *Coordinator) ReconcileSucceeded(ctx context.Context, complete bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_, err := c.inspectLocked(ctx)
-	return err
+	if _, err := c.inspectLocked(ctx); err != nil {
+		if complete {
+			c.clearApplyDerivedLocked()
+		}
+		return err
+	}
+	return nil
+}
+
+// ApplySucceeded records that a desired-state apply went live in full without
+// inspecting the backend (the managed path, whose files belong to the root
+// helper). It drops every diagnostic classified from an earlier apply error,
+// except one whose repair failed to roll back, and reports the snapshot when
+// that changed anything or when none was sent since the agent started.
+func (c *Coordinator) ApplySucceeded() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.clearApplyDerivedLocked()
+}
+
+func (c *Coordinator) clearApplyDerivedLocked() {
+	changed := false
+	for id := range c.applyDerived {
+		if c.rollbackFailedDiagnostic(id) {
+			continue
+		}
+		delete(c.applyDerived, id)
+		if _, ok := c.diagnostics[id]; ok {
+			delete(c.diagnostics, id)
+			delete(c.candidates, id)
+			changed = true
+		}
+	}
+	if changed || !c.snapshotSent {
+		c.emitDiagnosticSnapshot()
+	}
 }
 
 func (c *Coordinator) Capability() recoverymodel.Capability {
@@ -144,6 +216,7 @@ func (c *Coordinator) Observe(_ context.Context, err error) recoverymodel.Diagno
 		}
 	}
 	c.recordDiagnostic(diagnostic, candidate)
+	c.applyDerived[diagnostic.ID] = struct{}{}
 	return diagnostic
 }
 
@@ -175,11 +248,17 @@ func (c *Coordinator) inspectLocked(ctx context.Context) ([]recoverymodel.Diagno
 	if err != nil {
 		return nil, err
 	}
+	pendingFirstInstall := c.trackCertInstalls(desired.Recovery.KeepCertHosts, candidates)
 	diagnostics := make([]recoverymodel.Diagnostic, 0, len(candidates))
 	seen := make(map[string]struct{}, len(candidates))
 	for _, candidate := range candidates {
 		if err := candidate.Validate(); err != nil {
 			continue
+		}
+		if candidate.Action == recoverymodel.ActionRematerializeCertBundle {
+			if _, pending := pendingFirstInstall[candidate.Host]; pending {
+				continue
+			}
 		}
 		diagnostic := diagnosticForCandidate(c.agentID, candidate, c.now())
 		if candidate.Action == recoverymodel.ActionRematerializeCertBundle {
@@ -189,6 +268,7 @@ func (c *Coordinator) inspectLocked(ctx context.Context) ([]recoverymodel.Diagno
 			}
 		}
 		c.recordDiagnostic(diagnostic, candidate)
+		delete(c.applyDerived, diagnostic.ID)
 		seen[diagnostic.ID] = struct{}{}
 		diagnostics = append(diagnostics, diagnostic)
 	}
@@ -198,9 +278,56 @@ func (c *Coordinator) inspectLocked(ctx context.Context) ([]recoverymodel.Diagno
 		}
 		delete(c.diagnostics, id)
 		delete(c.candidates, id)
+		delete(c.applyDerived, id)
 	}
 	c.emitDiagnosticSnapshot()
 	return diagnostics, nil
+}
+
+// trackCertInstalls updates which desired cert hosts have had their bundle on
+// disk and returns the hosts whose missing bundle is a first install still
+// within certInstallGrace. Hosts that are no longer desired are forgotten, so a
+// host that is removed and added again gets a fresh grace window.
+func (c *Coordinator) trackCertInstalls(keep []string, candidates []proxy.RecoveryCandidate) map[string]struct{} {
+	missing := make(map[string]struct{})
+	for _, candidate := range candidates {
+		if candidate.Action == recoverymodel.ActionRematerializeCertBundle {
+			missing[candidate.Host] = struct{}{}
+		}
+	}
+	desired := make(map[string]struct{}, len(keep))
+	pending := make(map[string]struct{})
+	now := c.now()
+	for _, host := range keep {
+		desired[host] = struct{}{}
+		if _, isMissing := missing[host]; !isMissing {
+			c.certSeen[host] = struct{}{}
+			delete(c.certPendingSince, host)
+			continue
+		}
+		if _, installedBefore := c.certSeen[host]; installedBefore {
+			continue
+		}
+		since, ok := c.certPendingSince[host]
+		if !ok {
+			since = now
+			c.certPendingSince[host] = now
+		}
+		if now.Sub(since) < certInstallGrace {
+			pending[host] = struct{}{}
+		}
+	}
+	for host := range c.certSeen {
+		if _, ok := desired[host]; !ok {
+			delete(c.certSeen, host)
+		}
+	}
+	for host := range c.certPendingSince {
+		if _, ok := desired[host]; !ok {
+			delete(c.certPendingSince, host)
+		}
+	}
+	return pending
 }
 
 func (c *Coordinator) rollbackFailedDiagnostic(id string) bool {
@@ -468,6 +595,7 @@ func (c *Coordinator) repairLocked(ctx context.Context, diagnostic recoverymodel
 	c.operations[opID] = report
 	delete(c.diagnostics, diagnostic.ID)
 	delete(c.candidates, diagnostic.ID)
+	delete(c.applyDerived, diagnostic.ID)
 	_ = c.breaker.Record(key, report.State, at, source == recoverymodel.RequestSourceUser)
 	c.emitOperation(report)
 	_ = c.store.Prune(at)
@@ -605,9 +733,10 @@ func (c *Coordinator) recordDiagnostic(d recoverymodel.Diagnostic, candidate pro
 }
 
 func (c *Coordinator) emitDiagnosticSnapshot() {
-	if c.reporter == nil {
+	if c.reporter == nil && c.onDiagnostics == nil {
 		return
 	}
+	c.snapshotSent = true
 	diagnostics := make([]recoverymodel.Diagnostic, 0, len(c.diagnostics))
 	for _, diagnostic := range c.diagnostics {
 		diagnostics = append(diagnostics, diagnostic)
@@ -616,7 +745,12 @@ func (c *Coordinator) emitDiagnosticSnapshot() {
 	if diagnostics == nil {
 		diagnostics = []recoverymodel.Diagnostic{}
 	}
-	c.reporter.Enqueue(proxymodel.RecoveryReport{Diagnostics: diagnostics})
+	if c.onDiagnostics != nil {
+		c.onDiagnostics(diagnostics)
+	}
+	if c.reporter != nil {
+		c.reporter.Enqueue(proxymodel.RecoveryReport{Diagnostics: diagnostics})
+	}
 }
 
 func diagnosticForCandidate(agentID string, candidate proxy.RecoveryCandidate, now time.Time) recoverymodel.Diagnostic {

@@ -4,7 +4,13 @@
 # Output is a static site (GitHub Pages / Cloudflare Pages / any web host).
 #
 # Usage:
-#   scripts/build-repo.sh <packages-dir> <output-dir>
+#   scripts/build-repo.sh <packages-dir> <output-dir> [<nightly-packages-dir>]
+#
+# APT suites: 'stable' holds <packages-dir>. 'nightly' holds the same packages
+# plus the .deb files from <nightly-packages-dir>, so a host on the nightly
+# suite always gets the highest version: the nightly while it is newer than the
+# last release, the release once one ships. The nightly suite is published
+# (possibly equal to stable) whenever stable is, so its apt line never 404s.
 #
 # Required env:
 #   GPG_KEY_ID        signing key id/email (must be importable by gpg)
@@ -13,8 +19,9 @@
 #   REPO_BASE_URL     public URL the repo is served at (used in generated docs)
 set -euo pipefail
 
-PKG_DIR="${1:?usage: build-repo.sh <packages-dir> <output-dir>}"
-OUT="${2:?usage: build-repo.sh <packages-dir> <output-dir>}"
+PKG_DIR="${1:?usage: build-repo.sh <packages-dir> <output-dir> [<nightly-packages-dir>]}"
+OUT="${2:?usage: build-repo.sh <packages-dir> <output-dir> [<nightly-packages-dir>]}"
+NIGHTLY_DIR="${3:-}"
 BASE_URL="${REPO_BASE_URL:-https://nurrobin.github.io/NurProxy}"
 : "${GPG_KEY_ID:?set GPG_KEY_ID to the signing key id/email}"
 
@@ -33,18 +40,31 @@ gpg --export "$GPG_KEY_ID"          > "$OUT/nurproxy.gpg"
 
 # --- APT repo ----------------------------------------------------------------
 apt_root="$OUT/apt"
-mkdir -p "$apt_root/pool/main"
+mkdir -p "$apt_root/pool/main" "$apt_root/pool/nightly"
 cp "$PKG_DIR"/*.deb "$apt_root/pool/main/" 2>/dev/null || true
+if [ -n "$NIGHTLY_DIR" ]; then
+  cp "$NIGHTLY_DIR"/*.deb "$apt_root/pool/nightly/" 2>/dev/null || true
+fi
 
-if ls "$apt_root"/pool/main/*.deb >/dev/null 2>&1; then
-  echo "==> building APT repo"
+# build_suite <suite> <pool-dir>... — writes and signs dists/<suite> from the
+# .deb files under the given pool directories (relative to $apt_root).
+build_suite() {
+  suite="$1"; shift
   (
     cd "$apt_root"
-    arches="$(for f in pool/main/*.deb; do dpkg-deb -f "$f" Architecture; done | sort -u)"
+    debs="$(find "$@" -name '*.deb' | sort)"
+    [ -n "$debs" ] || return 0
+    echo "==> building APT suite $suite"
+    # Space-separated: a newline-separated list breaks the Release field.
+    arches="$(for f in $debs; do dpkg-deb -f "$f" Architecture; done | sort -u | tr '\n' ' ')"
+    arches="${arches% }"
     for arch in $arches; do
-      mkdir -p "dists/stable/main/binary-$arch"
-      dpkg-scanpackages -a "$arch" -m pool/main > "dists/stable/main/binary-$arch/Packages" 2>/dev/null
-      gzip -9kf "dists/stable/main/binary-$arch/Packages"
+      mkdir -p "dists/$suite/main/binary-$arch"
+      : > "dists/$suite/main/binary-$arch/Packages"
+      for dir in "$@"; do
+        dpkg-scanpackages -a "$arch" -m "$dir" >> "dists/$suite/main/binary-$arch/Packages" 2>/dev/null
+      done
+      gzip -9kf "dists/$suite/main/binary-$arch/Packages"
     done
     # apt-ftparchive does NOT auto-populate Date; modern apt rejects a Release
     # without it. Valid-Until is deliberately omitted so a long gap between
@@ -52,16 +72,19 @@ if ls "$apt_root"/pool/main/*.deb >/dev/null 2>&1; then
     apt-ftparchive \
       -o APT::FTPArchive::Release::Origin=NurProxy \
       -o APT::FTPArchive::Release::Label=NurProxy \
-      -o APT::FTPArchive::Release::Suite=stable \
-      -o APT::FTPArchive::Release::Codename=stable \
+      -o "APT::FTPArchive::Release::Suite=$suite" \
+      -o "APT::FTPArchive::Release::Codename=$suite" \
       -o APT::FTPArchive::Release::Components=main \
       -o "APT::FTPArchive::Release::Architectures=$arches" \
       -o "APT::FTPArchive::Release::Date=$(date -Ru)" \
-      release dists/stable > dists/stable/Release
-    gpg_sign -abs -o dists/stable/Release.gpg dists/stable/Release
-    gpg_sign --clearsign -o dists/stable/InRelease dists/stable/Release
+      release "dists/$suite" > "dists/$suite/Release"
+    gpg_sign -abs -o "dists/$suite/Release.gpg" "dists/$suite/Release"
+    gpg_sign --clearsign -o "dists/$suite/InRelease" "dists/$suite/Release"
   )
-fi
+}
+
+build_suite stable pool/main
+build_suite nightly pool/main pool/nightly
 
 # --- YUM repo ----------------------------------------------------------------
 yum_root="$OUT/rpm"
@@ -100,6 +123,11 @@ echo "deb [signed-by=/usr/share/keyrings/nurproxy.gpg] $BASE_URL/apt stable main
   | sudo tee /etc/apt/sources.list.d/nurproxy.list
 sudo apt update
 sudo apt install nurproxy          # or: nurproxy-agent</pre>
+
+<p>Nightly builds from the development branch (for testing, not for production):
+use <code>nightly</code> instead of <code>stable</code> in the line above. The
+nightly suite also carries every release, so apt moves to a release once it is
+newer than the last nightly.</p>
 
 <h2>Fedora / RHEL (DNF/YUM)</h2>
 <pre>sudo curl -fsSL $BASE_URL/nurproxy.repo -o /etc/yum.repos.d/nurproxy.repo

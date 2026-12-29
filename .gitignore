@@ -50,6 +50,7 @@ coverage.html
 # Root-level markdown: ignore all except whitelisted
 /*.md
 !/README.md
+!/README.de.md
 !/CLAUDE.md
 !/CONTRIBUTING.md
 !/RELEASING.md
@@ -58,6 +59,9 @@ coverage.html
 # Build artifacts + local dev sandbox state
 /nurproxy-agent-*
 /.dev-sandbox/
+/footprint-results.jsonl
+scripts/footprint/__pycache__/
 
 # Local ghosttree projection (generated per machine, never committed)
 .ghosttree/
+/helperidle-results/

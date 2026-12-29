@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isPrerelease, outdatedAgents, rolloutRunning, upgradeActive, upgradeAvailability, upgradeTone } from '../src/lib/upgrade.ts';
+import { hostUpdateCommand, updateOnHost, upgradeErrorInfo, isPrerelease, outdatedAgents, rolloutRunning, upgradeActive, upgradeAvailability, upgradeTone } from '../src/lib/upgrade.ts';
 import type { Agent, AgentUpgrade, AgentUpgradeState } from '../src/lib/types.ts';
 
 const upgrade = (state: AgentUpgradeState) => ({ id: 'u1', agent_id: 'a1', state } as AgentUpgrade);
@@ -49,4 +49,19 @@ test('rolloutRunning', () => {
 test('isPrerelease recognizes -rc and -beta release versions only', () => {
   for (const v of ['1.4.0-rc.1', 'v0.6.0-beta.2']) assert.equal(isPrerelease(v), true, v);
   for (const v of ['1.4.0', 'v1.4.0', 'dev', '', undefined]) assert.equal(isPrerelease(v), false, String(v));
+});
+
+test('package installs are updated on the host, with the package manager command', () => {
+  const deb = agent({ self_update: { supported: false, install_kind: 'deb' } });
+  assert.equal(updateOnHost(deb), true);
+  assert.match(hostUpdateCommand(deb) ?? '', /sudo apt install --only-upgrade nurproxy-agent/);
+  assert.equal(hostUpdateCommand(agent({ self_update: { supported: false, install_kind: 'container' } })), null);
+  assert.equal(updateOnHost(agent({ self_update: { supported: true, install_kind: 'standalone' } })), false);
+  assert.equal(updateOnHost(agent({})), false, 'older agents that report nothing are offered the button');
+});
+
+test('rollout errors are read once, in plain words', () => {
+  assert.deepEqual(upgradeErrorInfo('rolled back: health proof missing after 3m0s'), { kind: 'unhealthy', minutes: 3, rolledBack: true });
+  assert.deepEqual(upgradeErrorInfo('upgrade rolled_back: the new agent did not report healthy within 3m0s'), { kind: 'unhealthy', minutes: 3, rolledBack: true });
+  assert.deepEqual(upgradeErrorInfo('upgrade failed: download: 404'), { kind: 'other', text: 'download: 404' });
 });

@@ -342,3 +342,40 @@ func assertMode(t *testing.T, path string, want os.FileMode) {
 		t.Errorf("mode %s = %04o, want %04o", path, got, want)
 	}
 }
+
+func TestHardenRestrictsEveryOrchestratorSecretAndSidecar(t *testing.T) {
+	tests := []struct {
+		name string
+		file string
+	}{
+		{name: "database", file: "nurproxy.db"},
+		{name: "wal sidecar", file: "nurproxy.db-wal"},
+		{name: "shm sidecar", file: "nurproxy.db-shm"},
+		{name: "rollback journal", file: "nurproxy.db-journal"},
+		{name: "encryption key", file: "encryption.key"},
+		{name: "acme account key", file: "acme-account.key"},
+		{name: "recovery authority key", file: "recovery-authority.key"},
+		{name: "setup token", file: "setup-token"},
+		{name: "database backup", file: "nurproxy.db.backup-20261201"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dataDir := filepath.Join(t.TempDir(), "data")
+			if err := os.Mkdir(dataDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dataDir, tt.file)
+			if err := os.WriteFile(path, []byte(tt.file), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			report, err := Harden(dataDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, skipped := range report.Skipped {
+				t.Errorf("skipped %s", skipped)
+			}
+			assertMode(t, path, 0o600)
+		})
+	}
+}

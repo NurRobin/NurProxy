@@ -25,6 +25,13 @@ func main() {
 	flag.Parse()
 
 	mux := http.NewServeMux()
+	// The backend's own 502: a proxy must pass it through unchanged, custom
+	// error page or not.
+	mux.HandleFunc("/status/502", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = fmt.Fprintf(w, "%s own-502 name=%s\n", Marker, *name)
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("X-Sandbox-Upstream", *name)

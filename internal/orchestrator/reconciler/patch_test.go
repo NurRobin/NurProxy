@@ -70,7 +70,7 @@ func TestReconcileDNS_patchesOnlyDriftedFields(t *testing.T) {
 				t.Fatal(err)
 			}
 			id := mp.seedRecord(provider.Record{Type: "CNAME", Name: "app.example.com", Content: tc.content, Proxied: tc.existing})
-			if err := d.UpdateDomainDNSRecord(dom.ID, id, true); err != nil {
+			if err := d.UpdateDomainDNSRecord(dom.ID, id, true, ""); err != nil {
 				t.Fatal(err)
 			}
 			r := New(d, newMockAgentClient(), time.Minute)

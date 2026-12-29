@@ -9,17 +9,19 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/netip"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/NurRobin/NurProxy/internal/orchestrator/agenthub"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/failover"
 	"github.com/NurRobin/NurProxy/internal/provider"
 	"github.com/NurRobin/NurProxy/internal/provider/dryrun"
-	"github.com/NurRobin/NurProxy/internal/shared/caddygen"
 	"github.com/NurRobin/NurProxy/internal/shared/configeq/caddyeq"
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
@@ -71,16 +73,41 @@ type Reconciler struct {
 	// domainDNSCleanupMaxWait bounds how long an old domain record released by
 	// a rename waits for the record at the new name.
 	domainDNSCleanupMaxWait time.Duration
-	// dnsMu serializes the domain DNS phases, which the periodic cycle and an
-	// API-triggered pass (ReconcileDNSNow) may otherwise run at the same time
-	// and both create a record for one name.
-	dnsMu sync.Mutex
+	// The DNS locks. No lock is held across domains, so a provider that does
+	// not answer only holds up the records it serves. Order: domainDNSLock,
+	// then dnsNameLock. agentDNSLock and agentTunnelLock are never held while
+	// taking one of those two or each other.
+	//
 	// domainDNSLocks holds one *sync.Mutex per domain id (domainDNSLock).
 	domainDNSLocks sync.Map
+	// dnsNameLocks holds one *sync.Mutex per DNS name (dnsNameLock).
+	dnsNameLocks sync.Map
+	// agentDNSLocks holds one *sync.Mutex per agent id (agentDNSLock).
+	agentDNSLocks sync.Map
+	// pauses are the DNS accounts not asked for a while (guardProvider).
+	pauses providerPauses
+	// idle spreads drift checks on accounts with a small request limit.
+	idle idleChecks
+	// alive knows since when heartbeats have been stored without a break
+	// (failoverPolicy).
+	alive liveness
 	// dnsReadFailures counts consecutive transient failures to read a
 	// domain's DNS record (domain id -> int), so one provider hiccup does not
 	// put the domain in error (dnsReadFailureLimit).
 	dnsReadFailures sync.Map
+	// apexHeld holds, per apex record (apexKey), the new address an agent
+	// outside DDNS mode reported while its record keeps its anchor's, so
+	// the hold is audited once per reported address, not on every pass.
+	apexHeld sync.Map
+	// parentDeletionMu serializes finalizePendingParentDeletions, which the
+	// cycle and an immediate domain teardown (TeardownDomainNow) both run, so
+	// two runs never both try to delete the same cascade parent.
+	parentDeletionMu sync.Mutex
+
+	// unmanagedSeen holds, per agent, the unmanaged routes already reported
+	// (newUnmanagedRoutes).
+	unmanagedMu   sync.Mutex
+	unmanagedSeen map[string]map[string]bool
 
 	applyAuthority interface {
 		SignApplyIntent(helperprotocol.ApplyIntent) (helperprotocol.Signed[helperprotocol.ApplyIntent], error)
@@ -91,6 +118,22 @@ type Reconciler struct {
 	// startedAt starts the failover settle period: right after a start no
 	// agent had a chance to heartbeat yet.
 	startedAt time.Time
+
+	// tunnelDryRun routes every tunnel provider call through the in-memory
+	// sandbox (SetDryRunTunnel).
+	tunnelDryRun bool
+	// agentTunnelLocks holds one *sync.Mutex per agent id (agentTunnelLock).
+	agentTunnelLocks sync.Map
+	// tunnels is what is remembered about tunnel edges (tunnel.go).
+	tunnels tunnelTracker
+	// tunnelAsync runs a send a heartbeat triggered; nil starts a goroutine.
+	// Tests run it inline.
+	tunnelAsync func(func())
+
+	// pushes coalesces stream pushes per agent while the loop runs.
+	pushes *pushScheduler
+	// sync tracks which desired state each agent runs (pushgate.go).
+	sync syncTracker
 }
 
 func (r *Reconciler) SetApplyAuthority(authority interface {
@@ -101,7 +144,7 @@ func (r *Reconciler) SetApplyAuthority(authority interface {
 
 // New creates a Reconciler.
 func New(database *db.DB, agentClient AgentClient, interval time.Duration) *Reconciler {
-	return &Reconciler{
+	r := &Reconciler{
 		db:                database,
 		agentClient:       agentClient,
 		interval:          interval,
@@ -111,6 +154,26 @@ func New(database *db.DB, agentClient AgentClient, interval time.Duration) *Reco
 		clock:                   time.Now,
 		startedAt:               time.Now().UTC(),
 	}
+	r.pushes = newPushScheduler(r.pushFromWorker)
+	return r
+}
+
+// pushFromWorker is the push a coalescing worker runs. It reports whether a
+// stream took it and the revision it carried.
+func (r *Reconciler) pushFromWorker(agentID string) (bool, string) {
+	if r.hub == nil || !r.hub.Connected(agentID) {
+		return false, ""
+	}
+	agent, err := r.db.GetAgent(agentID)
+	if err != nil {
+		log.Printf("reconciler: push to agent %s: %v", agentID, err)
+		return false, ""
+	}
+	published, rev, err := r.pushAgent(agent)
+	if err != nil {
+		log.Printf("reconciler: push to agent %s: %v", agentID, err)
+	}
+	return published, rev
 }
 
 // SetDryRunDNS toggles DNS sandbox mode. When on, the reconciler wraps every
@@ -120,13 +183,15 @@ func (r *Reconciler) SetDryRunDNS(on bool) {
 	r.dnsDryRun = on
 }
 
-// wrapDNS returns p unchanged, or its dry-run sandbox decorator when DNS dry-run
-// mode is active. Applied at every point the reconciler resolves a DNS provider.
+// wrapDNS returns p, or its dry-run sandbox decorator when DNS dry-run mode is
+// active, behind the guard that leaves an unresponsive or rate-limited account
+// alone (guardProvider). Applied at every point the reconciler resolves a DNS
+// provider.
 func (r *Reconciler) wrapDNS(p provider.Provider) provider.Provider {
 	if r.dnsDryRun {
-		return dryrun.Wrap(p, nil)
+		p = dryrun.Wrap(p, nil)
 	}
-	return p
+	return r.guardProvider(p)
 }
 
 // SetHub attaches the agent connection hub so the reconciler can push routes to
@@ -134,53 +199,145 @@ func (r *Reconciler) wrapDNS(p provider.Provider) provider.Provider {
 // inbound agent client.
 func (r *Reconciler) SetHub(hub RouteHub) {
 	r.hub = hub
+	if h, ok := hub.(oversizeHub); ok {
+		h.OnOversize(func(agentID string, o agenthub.Oversize, over bool) {
+			if over {
+				r.audit("agent", agentID, "config_push_failed", o.String())
+			} else {
+				r.audit("agent", agentID, "config_push_recovered", "the configuration fits into one push again and was sent")
+			}
+		})
+	}
+}
+
+// oversizeHub is a RouteHub that refuses a desired state too large for the
+// agent to read and remembers which agents that applies to.
+type oversizeHub interface {
+	Oversized(agentID string) (agenthub.Oversize, bool)
+	OnOversize(fn func(agentID string, o agenthub.Oversize, over bool))
 }
 
 // PushAgentRoutes computes an agent's desired route set and delivers it over its
 // live stream. It's the instant-push entry point: API handlers call it the
 // moment a domain changes, so connected agents apply config without waiting for
 // the next reconcile tick. A no-op if the agent isn't currently connected.
+//
+// While the reconciler runs (Start), the push is handed to the agent's push
+// worker, which coalesces bursts and returns nil at once; otherwise it is
+// built and published before returning.
 func (r *Reconciler) PushAgentRoutes(agentID string) error {
+	r.markDirty(agentID)
 	if r.hub == nil || !r.hub.Connected(agentID) {
 		return nil
 	}
+	if r.pushes.schedule(agentID, false) {
+		return nil
+	}
+	return r.pushAgentNow(agentID)
+}
+
+// PushAgentRoutesNow is PushAgentRoutes without the coalescing delay, for an
+// agent whose stream just (re)connected and has nothing applied from it yet.
+func (r *Reconciler) PushAgentRoutesNow(agentID string) error {
+	r.markDirty(agentID)
+	if r.hub == nil || !r.hub.Connected(agentID) {
+		return nil
+	}
+	if r.pushes.schedule(agentID, true) {
+		return nil
+	}
+	return r.pushAgentNow(agentID)
+}
+
+// pushAgentNow builds agentID's desired state and publishes it.
+func (r *Reconciler) pushAgentNow(agentID string) error {
 	agent, err := r.db.GetAgent(agentID)
 	if err != nil {
 		return fmt.Errorf("loading agent %s: %w", agentID, err)
 	}
-	desired, keepExtra, err := r.buildDesiredRoutes(agent)
-	if err != nil {
-		return err
-	}
-	r.publishIntentSet(agentID, r.intentSetFor(agent, desired, keepExtra))
-	return nil
+	_, _, err = r.pushAgent(agent)
+	return err
 }
 
-func (r *Reconciler) publishIntentSet(agentID string, set proxymodel.IntentSet) bool {
-	agent, err := r.db.GetAgent(agentID)
+// pushAgent builds agent's desired state from one snapshot, stores the status
+// changes the build found and publishes the intent set with its revision. It
+// reports whether a live stream took the set, and the revision.
+func (r *Reconciler) pushAgent(agent *models.Agent) (bool, string, error) {
+	snap, err := r.db.LoadAgentPushSnapshot(agent.ID)
 	if err != nil {
-		log.Printf("reconciler: cannot resolve backend for agent %s: %v", agentID, err)
-		return false
+		return false, "", fmt.Errorf("loading desired state of agent %s: %w", agent.ID, err)
 	}
+	now := r.clock()
+	b := buildDesired(agent, snap, now)
+	r.applyDesiredWrites(b.writes)
+	needs, keep := certPlan(snap, b.desired, now)
+	bundles, digests, err := r.db.LoadCertBundlesDigests(storeHosts(needs))
+	if err != nil {
+		// Like a missing cert: never fail the push over a cert read.
+		log.Printf("reconciler: cannot read certificates for agent %s: %v", agent.ID, err)
+	}
+	rev, err := r.revisionOf(agent, b, needs, keep, digests)
+	if err != nil {
+		// Push without one: the agent then reports no revision and is
+		// pushed again on the next cycle.
+		log.Printf("reconciler: revision of agent %s: %v", agent.ID, err)
+		rev = ""
+	}
+	set := assembleIntentSet(agent, b.desired, b.keepExtra, needs, keep, bundles, b.errorPages)
+	published := r.publishIntentSet(agent, set, rev)
+	if published {
+		r.notePushed(agent.ID, rev)
+	} else if h, ok := r.hub.(oversizeHub); ok {
+		// Push again every cycle, also once the desired state is back at what
+		// the agent runs: only a push that goes out ends the problem.
+		if _, over := h.Oversized(agent.ID); over {
+			r.markDirty(agent.ID)
+		}
+	}
+	return published, rev, nil
+}
+
+// revisionHub is a RouteHub that sends a desired state's revision along (the
+// SSE "id:" line).
+type revisionHub interface {
+	PublishIntentSetRev(agentID string, set proxymodel.IntentSet, rev string) bool
+	PublishManagedIntentSetRev(agentID string, envelope helperprotocol.ManagedIntentSetEnvelope, rev string) bool
+}
+
+func (r *Reconciler) publishPlain(agentID string, set proxymodel.IntentSet, rev string) bool {
+	if h, ok := r.hub.(revisionHub); ok {
+		return h.PublishIntentSetRev(agentID, set, rev)
+	}
+	return r.hub.PublishIntentSet(agentID, set)
+}
+
+func (r *Reconciler) publishIntentSet(agent *models.Agent, set proxymodel.IntentSet, rev string) bool {
+	agentID := agent.ID
 	backend := backendForAgent(agent)
 	if backend != "nginx" && backend != "apache" {
-		return r.hub.PublishIntentSet(agentID, set)
+		return r.publishPlain(agentID, set, rev)
 	}
 	for _, intent := range set.Intents {
 		if intent.Backend != backend {
-			return r.hub.PublishIntentSet(agentID, set)
+			return r.publishPlain(agentID, set, rev)
 		}
 	}
 	managedHub, managed := r.hub.(interface {
 		PublishManagedIntentSet(string, helperprotocol.ManagedIntentSetEnvelope) bool
 	})
 	if !managed || r.applyAuthority == nil {
-		return r.hub.PublishIntentSet(agentID, set)
+		return r.publishPlain(agentID, set, rev)
+	}
+	publishManaged := func(envelope helperprotocol.ManagedIntentSetEnvelope) bool {
+		if h, ok := r.hub.(revisionHub); ok {
+			return h.PublishManagedIntentSetRev(agentID, envelope, rev)
+		}
+		return managedHub.PublishManagedIntentSet(agentID, envelope)
 	}
 	set = helperprotocol.NormalizeManagedIntentSet(set)
 	helper, err := r.db.GetRecoveryHelper(agentID)
 	if err != nil {
-		return r.hub.PublishIntentSet(agentID, set)
+		return r.publishPlain(agentID, set, rev)
 	}
 	deletions, err := r.db.ListManagedRouteTombstones(agentID)
 	if err != nil {
@@ -200,10 +357,10 @@ func (r *Reconciler) publishIntentSet(agentID string, set proxymodel.IntentSet) 
 		currentDeletionDigest, currentDigestErr := helperprotocol.Digest(current.SignedIntent.Envelope.Payload.DeletionSet)
 		deletionDigest, deletionDigestErr := helperprotocol.Digest(deletions)
 		if currentDigestErr == nil && deletionDigestErr == nil && currentDeletionDigest == deletionDigest {
-			return managedHub.PublishManagedIntentSet(agentID, helperprotocol.ManagedIntentSetEnvelope{IntentSet: set, Intent: current.SignedIntent})
+			return publishManaged(helperprotocol.ManagedIntentSetEnvelope{IntentSet: set, Intent: current.SignedIntent})
 		}
 	}
-	intent, err := buildApplyIntent(agentID, helper.HelperInstanceID, set, now)
+	intent, err := buildApplyIntent(agentID, helper.HelperInstanceID, set, revision, now)
 	if err != nil {
 		log.Printf("reconciler: cannot build managed apply intent for agent %s: %v", agentID, err)
 		return false
@@ -222,7 +379,7 @@ func (r *Reconciler) publishIntentSet(agentID string, set proxymodel.IntentSet) 
 		log.Printf("reconciler: cannot persist managed apply intent for agent %s: %v", agentID, err)
 		return false
 	}
-	return managedHub.PublishManagedIntentSet(agentID, helperprotocol.ManagedIntentSetEnvelope{IntentSet: set, Intent: signed})
+	return publishManaged(helperprotocol.ManagedIntentSetEnvelope{IntentSet: set, Intent: signed})
 }
 
 // deletionsOutsideDesired drops tombstones that collide with the agent's
@@ -256,13 +413,11 @@ func deletionsOutsideDesired(deletions []helperprotocol.ManagedDeletion, intents
 	return kept
 }
 
-func buildApplyIntent(agentID, helperInstanceID string, set proxymodel.IntentSet, issued time.Time) (helperprotocol.ApplyIntent, error) {
-	set = helperprotocol.NormalizeManagedIntentSet(set)
+// buildApplyIntent binds a normalized intent set (NormalizeManagedIntentSet)
+// to the agent's helper. revision is the set's digest, computed once by the
+// caller.
+func buildApplyIntent(agentID, helperInstanceID string, set proxymodel.IntentSet, revision string, issued time.Time) (helperprotocol.ApplyIntent, error) {
 	if err := set.Validate(); err != nil {
-		return helperprotocol.ApplyIntent{}, err
-	}
-	revision, err := helperprotocol.Digest(set)
-	if err != nil {
 		return helperprotocol.ApplyIntent{}, err
 	}
 	resources := make([]string, 0, len(set.Intents))
@@ -300,120 +455,12 @@ func buildApplyIntent(agentID, helperInstanceID string, set proxymodel.IntentSet
 		AuthorizationKind:    helperprotocol.AuthorizationStoredConvergence,
 		AuthorizationEventID: "desired-" + revision[:24],
 		IssuedAt:             issued.Format(time.RFC3339Nano), ExpiresAt: issued.Add(5 * time.Minute).Format(time.RFC3339Nano),
+		ErrorPages: append([]proxymodel.ErrorPage(nil), set.ErrorPages...),
 	}
 	if err := intent.Validate(); err != nil {
 		return helperprotocol.ApplyIntent{}, err
 	}
 	return intent, nil
-}
-
-// intentSetFor assembles the complete stream push for an agent: the rendered
-// intents plus, under preflight ordering (§5/§7), every cert the agent needs
-// FIRST — the agent installs the certs (InstallCerts) before applying the
-// referencing config, so a generated config never validates against a missing
-// cert file. Cert-only domains have no intent but still need their cert
-// installed (§7). Because this is the agent's complete cert set, PruneCerts
-// lets the agent scrub any cert-store entry not in CertKeep — cleaning up a
-// deleted host's cert (notably a cert-only host with no vhost to drive
-// removal). Used by both the instant push and the periodic tick, so the two
-// paths cannot drift apart.
-func (r *Reconciler) intentSetFor(agent *models.Agent, desired map[string]desiredRoute, keepExtra []string) proxymodel.IntentSet {
-	certs := r.gatherCerts(desired)
-	certs = append(certs, r.gatherCertOnlyCerts(agent)...)
-	certKeepSet := make(map[string]struct{}, len(certs))
-	for i := range certs {
-		certKeepSet[certs[i].Host] = struct{}{}
-	}
-	for _, host := range r.liveCertificateKeep(agent) {
-		certKeepSet[host] = struct{}{}
-	}
-	certKeep := make([]string, 0, len(certKeepSet))
-	for host := range certKeepSet {
-		certKeep = append(certKeep, host)
-	}
-	sort.Strings(certKeep)
-	// desired is a map, so both slices come out in random order. The managed
-	// apply revision is a digest of this set; without a stable order an unchanged
-	// desired state gets a new revision, and a new signed intent, on every tick.
-	sort.SliceStable(certs, func(i, j int) bool { return certs[i].Host < certs[j].Host })
-	intents := intentsFromDesired(desired, backendForAgent(agent))
-	sort.Slice(intents, func(i, j int) bool {
-		if intents[i].ArtifactID != intents[j].ArtifactID {
-			return intents[i].ArtifactID < intents[j].ArtifactID
-		}
-		return intents[i].Route.Host < intents[j].Route.Host
-	})
-	return proxymodel.IntentSet{
-		Intents: intents,
-		Certs:   certs, Keep: keepExtra,
-		PruneCerts: true, CertKeep: certKeep,
-	}
-}
-
-func (r *Reconciler) liveCertificateKeep(agent *models.Agent) []string {
-	domains, err := r.db.ListDomainsByAgent(agent.ID)
-	if err != nil {
-		log.Printf("reconciler: cannot list live certificate consumers for agent %s: %v", agent.ID, err)
-		return nil
-	}
-	zoneNames := make(map[string]string)
-	hosts := make([]string, 0, len(domains))
-	for i := range domains {
-		domain := &domains[i]
-		if domain.Status == models.DomainStatusDeleting {
-			continue
-		}
-		zoneName, ok := zoneNames[domain.ZoneID]
-		if !ok {
-			zone, zoneErr := r.db.GetZone(domain.ZoneID)
-			if zoneErr != nil {
-				continue
-			}
-			zoneName = zone.Name
-			zoneNames[domain.ZoneID] = zoneName
-		}
-		hosts = append(hosts, domain.FQDN(zoneName))
-	}
-	hosts = append(hosts, r.standbyHosts(agent)...)
-	sort.Strings(hosts)
-	return hosts
-}
-
-// gatherCertOnlyCerts collects the cert bundles for an agent's cert-only domains
-// (§7): NurProxy issues + renews their certificate and installs it on the agent,
-// but renders no vhost, so they are excluded from the desired route set and their
-// certs must be gathered here to ride the push. A domain whose cert is not issued
-// yet is skipped (it installs on the next push after issuance); when its cert is
-// present the domain flips to active so the dashboard reflects "cert ready".
-func (r *Reconciler) gatherCertOnlyCerts(agent *models.Agent) []proxymodel.CertBundle {
-	domains, err := r.db.ListDomainsByAgent(agent.ID)
-	if err != nil {
-		log.Printf("reconciler: cannot list cert-only domains for agent %s: %v", agent.ID, err)
-		return nil
-	}
-	var bundles []proxymodel.CertBundle
-	for i := range domains {
-		dom := &domains[i]
-		if !dom.CertOnly || dom.Status == models.DomainStatusDeleting {
-			continue
-		}
-		zone, zErr := r.db.GetZone(dom.ZoneID)
-		if zErr != nil {
-			continue
-		}
-		fqdn := dom.FQDN(zone.Name)
-		cert := r.certForDomain(dom, fqdn, zone.Name)
-		if cert == nil {
-			continue // not issued yet; installs on a later push
-		}
-		bundles = append(bundles, proxymodel.CertBundle{Host: fqdn, CertPEM: cert.CertPEM, KeyPEM: cert.KeyPEM, MaterializeKey: true})
-		if dom.Status != models.DomainStatusActive {
-			if uErr := r.db.UpdateDomainStatus(dom.ID, models.DomainStatusActive, ""); uErr != nil {
-				log.Printf("reconciler: failed to mark cert-only domain %d active: %v", dom.ID, uErr)
-			}
-		}
-	}
-	return bundles
 }
 
 // RepushCertForHost re-pushes the config + cert bundle to every agent serving
@@ -425,7 +472,10 @@ func (r *Reconciler) gatherCertOnlyCerts(agent *models.Agent) []proxymodel.CertB
 // down the agent-initiated stream ahead of the intents (preflight ordering). It
 // satisfies tls.Reloader. Best-effort by contract: if an agent is offline
 // PushAgentRoutes is a no-op and the agent re-syncs (with the fresh cert) on
-// reconnect; the first push error is returned after all agents were tried.
+// reconnect. While the loop runs, pushes go to the agents' push workers, so a
+// renewal run of many hosts costs one push per agent, and only a failure to
+// resolve the serving agents is returned; without workers the first push error
+// is returned after all agents were tried.
 func (r *Reconciler) RepushCertForHost(_ context.Context, host string) error {
 	if strings.HasPrefix(host, "*.") {
 		// A zone wildcard cert is installed on every agent serving one of its
@@ -457,45 +507,6 @@ func (r *Reconciler) RepushCertForHost(_ context.Context, host string) error {
 	return first
 }
 
-// gatherCerts collects the cert bundles for the FQDNs in the desired route set, so
-// they can ride the push and be installed before Apply (preflight ordering,
-// §5/§7). A host with no stored certificate is simply skipped (built-in Caddy
-// self-ACME fallback, §7); a lookup error is logged and skipped rather than failing
-// the whole push (invariant #4). The returned bundles carry the decrypted private
-// key only for the in-memory hop onto the TLS stream — the agent re-encrypts it at
-// rest on install.
-func (r *Reconciler) gatherCerts(desired map[string]desiredRoute) []proxymodel.CertBundle {
-	if len(desired) == 0 {
-		return nil
-	}
-	bundles := make([]proxymodel.CertBundle, 0, len(desired))
-	for fqdn, d := range desired {
-		cert := r.certForDomain(d.domain, fqdn, d.zoneName)
-		if cert == nil {
-			// No cert for this host yet (or lookup failed): skip — the host either
-			// has no central cert or falls back to self-ACME. Never fail the push.
-			continue
-		}
-		bundles = append(bundles, proxymodel.CertBundle{
-			// Keyed by the route's FQDN, not cert.Host: a shared zone wildcard
-			// cert is installed once per domain under that domain's name, so the
-			// agent's per-host install and prune paths see an ordinary host cert.
-			Host:    fqdn,
-			CertPEM: cert.CertPEM,
-			KeyPEM:  cert.KeyPEM,
-			// A raw vhost is rendered centrally and references the conventional
-			// <host>.key.plain directly; the backend skips CertPaths for raw routes,
-			// so the plaintext key must be (re)materialized on install or it drifts
-			// from the re-issued cert (cert/key mismatch blocking all applies).
-			MaterializeKey: d.intent.IsRaw(),
-		})
-	}
-	if len(bundles) == 0 {
-		return nil
-	}
-	return bundles
-}
-
 // intentsFromDesired flattens the desired route map into the intent snapshot
 // pushed over the stream (the canonical wire format, §3/B1). backend tags each
 // intent with the agent's actual proxy backend so the round-tripped artifact is
@@ -525,7 +536,8 @@ func backendForAgent(agent *models.Agent) string {
 	return "caddy"
 }
 
-// Start launches the periodic reconciliation loop in a background goroutine.
+// Start launches the periodic reconciliation loop and the failover timer
+// (runFailoverTimer) in background goroutines.
 func (r *Reconciler) Start(ctx context.Context) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -537,8 +549,10 @@ func (r *Reconciler) Start(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
 	r.running = true
+	r.pushes.start(ctx)
 
 	go r.loop(ctx)
+	go r.runFailoverTimer(ctx)
 }
 
 // Stop halts the periodic loop. It is safe to call even if the loop is not
@@ -551,6 +565,7 @@ func (r *Reconciler) Stop() {
 		return
 	}
 
+	r.pushes.stop()
 	r.cancel()
 	r.running = false
 }
@@ -599,12 +614,14 @@ func (r *Reconciler) currentInterval() time.Duration {
 }
 
 // RunOnce executes a single reconciliation cycle. It is safe to call
-// concurrently with the periodic loop.
+// concurrently with the periodic loop. A clean cycle logs nothing of its own;
+// failed phases are logged where they fail and counted in a closing line.
 func (r *Reconciler) RunOnce(ctx context.Context) error {
-	log.Println("reconciler: starting cycle")
+	failed := 0
 
 	if err := r.reconcileAgents(ctx); err != nil {
 		log.Printf("reconciler: agents phase failed: %v", err)
+		failed++
 		// Continue with the other phases even if agents fail.
 	}
 
@@ -612,6 +629,7 @@ func (r *Reconciler) RunOnce(ctx context.Context) error {
 	// don't re-create records/routes for them.
 	if err := r.reconcileDeletions(ctx); err != nil {
 		log.Printf("reconciler: deletions phase failed: %v", err)
+		failed++
 	}
 
 	// Finalize deferred cascade deletions (#104): a parent (server/agent/zone)
@@ -624,24 +642,50 @@ func (r *Reconciler) RunOnce(ctx context.Context) error {
 	// opted out, or moved zones) before the pushes below gather certs.
 	r.pruneUnusedWildcardCerts()
 
+	// Switch off maintenance whose end time passed. The pushes below already
+	// leave such a domain out of maintenance; this makes it show as off.
+	r.expireMaintenance()
+
 	// Reconcile routes for each adopted agent.
-	agents, err := r.db.ListAgents()
+	agents, err := r.db.ListAgentsBrief()
 	if err != nil {
 		return fmt.Errorf("listing agents for route reconciliation: %w", err)
 	}
+	// Push state of deleted agents is not needed any more.
+	known := make(map[string]struct{}, len(agents))
+	for i := range agents {
+		known[agents[i].ID] = struct{}{}
+	}
+	r.sync.retain(known)
 	for i := range agents {
 		if agents[i].Status != models.AgentStatusAdopted {
 			continue
 		}
 		if err := r.reconcileRoutes(ctx, &agents[i]); err != nil {
 			log.Printf("reconciler: routes for agent %s failed: %v", agents[i].ID, err)
+			failed++
 		}
+	}
+
+	// Tunnel edges: their tunnels must exist before their domains' records
+	// point at them (tunnel.go).
+	if err := r.reconcileTunnels(ctx); err != nil {
+		log.Printf("reconciler: tunnel phase failed: %v", err)
+		failed++
 	}
 
 	r.runDomainDNSPhases(ctx)
 
+	// Tunnels of agents that left tunnel mode go once their domains' records
+	// point back at the anchor.
+	if err := r.removeLeftTunnels(ctx); err != nil {
+		log.Printf("reconciler: tunnel removal phase failed: %v", err)
+		failed++
+	}
+
 	if err := r.reconcileAgentDNS(ctx); err != nil {
 		log.Printf("reconciler: agent DNS phase failed: %v", err)
+		failed++
 	}
 
 	// Delete anchor records released by agent renames/deletions (#152). Runs
@@ -649,10 +693,26 @@ func (r *Reconciler) RunOnce(ctx context.Context) error {
 	// already been taken back out of the queue.
 	if err := r.reconcileAgentAnchorCleanups(ctx); err != nil {
 		log.Printf("reconciler: anchor cleanup phase failed: %v", err)
+		failed++
 	}
 
-	log.Println("reconciler: cycle complete")
+	if failed > 0 {
+		log.Printf("reconciler: cycle finished with %d failed phase(s)", failed)
+	}
 	return nil
+}
+
+// expireMaintenance switches off the maintenance of every domain whose end
+// time passed, at the reconciler's clock, and audits each.
+func (r *Reconciler) expireMaintenance() {
+	ended, err := r.db.ExpireDomainMaintenance(r.clock())
+	if err != nil {
+		log.Printf("reconciler: %v", err)
+		return
+	}
+	for _, e := range ended {
+		r.audit("domain", strconv.FormatInt(e.DomainID, 10), "maintenance_ended", e.Subdomain+": end time reached, maintenance switched off")
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -666,7 +726,7 @@ func (r *Reconciler) RunOnce(ctx context.Context) error {
 // is alive by heartbeating out; if those stop arriving for longer than the
 // configured timeout, we mark it offline.
 func (r *Reconciler) reconcileAgents(_ context.Context) error {
-	agents, err := r.db.ListAgents()
+	agents, err := r.db.ListAgentsBrief()
 	if err != nil {
 		return fmt.Errorf("listing agents: %w", err)
 	}
@@ -706,6 +766,31 @@ func (r *Reconciler) reconcileAgents(_ context.Context) error {
 	return nil
 }
 
+// newUnmanagedRoutes remembers the unmanaged routes currently on an agent and
+// returns, sorted, the ones that were not there on the previous pass. The
+// memory lasts as long as the process: after a restart each is reported once
+// more.
+func (r *Reconciler) newUnmanagedRoutes(agentID string, current map[string]bool) []string {
+	r.unmanagedMu.Lock()
+	defer r.unmanagedMu.Unlock()
+	var fresh []string
+	for fqdn := range current {
+		if !r.unmanagedSeen[agentID][fqdn] {
+			fresh = append(fresh, fqdn)
+		}
+	}
+	sort.Strings(fresh)
+	if r.unmanagedSeen == nil {
+		r.unmanagedSeen = map[string]map[string]bool{}
+	}
+	if len(current) == 0 {
+		delete(r.unmanagedSeen, agentID)
+	} else {
+		r.unmanagedSeen[agentID] = current
+	}
+	return fresh
+}
+
 // offlineTimeout is how long an agent may go without a heartbeat before it is
 // considered offline. It reads the agent_offline_timeout setting (seconds),
 // clamped to a sane floor so a misconfiguration can't make agents flap.
@@ -717,178 +802,17 @@ func (r *Reconciler) offlineTimeout() time.Duration {
 // Routes
 // ---------------------------------------------------------------------------
 
-// buildDesiredRoutes computes the route set an agent should be serving, keyed by
-// FQDN, straight from the database. It is shared by the inbound reconcile path
-// and by PushAgentRoutes (which delivers the same set over the agent's stream),
-// so both paths always agree on desired state.
+// buildDesiredRoutes computes the route set an agent should be serving, keyed
+// by FQDN, from one snapshot, and stores the status changes it found. The
+// inbound fallback uses it; the stream push goes through pushAgent.
 func (r *Reconciler) buildDesiredRoutes(agent *models.Agent) (map[string]desiredRoute, []string, error) {
-	domains, err := r.db.ListDomainsByAgent(agent.ID)
+	snap, err := r.db.LoadAgentPushSnapshot(agent.ID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("listing domains for agent %s: %w", agent.ID, err)
+		return nil, nil, fmt.Errorf("loading desired state of agent %s: %w", agent.ID, err)
 	}
-
-	// Domains this agent holds as warm standby for failover (#74): the same
-	// route, proxied to the backup server on this agent, under its own
-	// artifact identity.
-	standby, err := r.db.ListStandbyDomains(agent.ID)
-	if err != nil {
-		return nil, nil, fmt.Errorf("listing standby domains for agent %s: %w", agent.ID, err)
-	}
-	sources := make([]desiredSource, 0, len(domains)+len(standby))
-	for i := range domains {
-		sources = append(sources, desiredSource{domain: &domains[i], serverID: domains[i].ServerID, artifactID: artifactIDForDomain(domains[i].ID)})
-	}
-	for i := range standby {
-		sd := &standby[i]
-		sources = append(sources, desiredSource{domain: &sd.Domain, serverID: sd.Server.ID, artifactID: db.StandbyArtifactID(sd.Domain.ID, agent.ID), standby: true})
-	}
-
-	zoneNames := make(map[string]string) // zoneID -> name
-
-	// keepExtra holds generated artifact paths the agent must RETAIN even though
-	// they are not in the pushed intents this round — currently the drifted ones we
-	// skip (awaiting review). The agent's prune keeps applied-targets ∪ keepExtra,
-	// so a drifted file is never mistaken for a deleted domain's orphan (invariant #3).
-	var keepExtra []string
-
-	desiredByFQDN := make(map[string]desiredRoute)
-	for _, src := range sources {
-		dom := src.domain
-
-		// Domains being deleted are handled by reconcileDeletions; do not
-		// (re-)push routes for them here.
-		if dom.Status == models.DomainStatusDeleting {
-			continue
-		}
-
-		// Cert-only domains get a certificate installed on the agent but NO vhost
-		// (§7): the operator hand-writes the config. Exclude them from the route
-		// set; their certs ride the push via gatherCertOnlyCerts.
-		if dom.CertOnly {
-			continue
-		}
-
-		// Resolve zone name from the domain's zone.
-		zoneName, ok := zoneNames[dom.ZoneID]
-		if !ok {
-			zone, zErr := r.db.GetZone(dom.ZoneID)
-			if zErr != nil {
-				log.Printf("reconciler: cannot resolve zone %s for domain %d: %v", dom.ZoneID, dom.ID, zErr)
-				continue
-			}
-			zoneName = zone.Name
-			zoneNames[dom.ZoneID] = zoneName
-		}
-		fqdn := dom.FQDN(zoneName)
-
-		// Resolve server address.
-		srv, sErr := r.db.GetServer(src.serverID)
-		if sErr != nil {
-			log.Printf("reconciler: cannot resolve server %s for domain %d: %v", src.serverID, dom.ID, sErr)
-			continue
-		}
-
-		// A standby copy cannot carry path routes: their servers sit on the
-		// primary agent (db.ErrRoutesWithBackups). The API refuses the
-		// combination; this covers rows stored before it did.
-		if src.standby && len(dom.ProxyConfig.Routes) > 0 {
-			log.Printf("reconciler: not pushing standby route for domain %d (%s) to agent %s: %v", dom.ID, fqdn, agent.ID, db.ErrRoutesWithBackups)
-			continue
-		}
-
-		artifactID := src.artifactID
-		storedArt, artErr := r.db.GetConfigArtifact(artifactID)
-
-		// Drift = review, not bulldoze (§11, invariant #3): if this domain's
-		// artifact is in an unresolved drifted state, do NOT push it — leave the
-		// operator's on-disk change in place until they Accept or Reject it. The
-		// opt-in per-agent auto-reconcile policy overrides this, restoring the old
-		// hands-off auto-correction (the artifact is pushed normally so the agent
-		// re-applies the generated content over the drift). DNS reconciliation is
-		// untouched by this gate — it stays automatic.
-		if !agent.AutoReconcileConfig && artErr == nil && storedArt.Drifted {
-			log.Printf("reconciler: skipping push for %s (artifact %s drifted, awaiting review)", fqdn, artifactID)
-			// Retain the drifted file: it is under review, not deleted. Without this
-			// the agent's prune would treat the skipped file as an orphan and remove
-			// it, clobbering the operator's edit (invariant #3).
-			if storedArt.Target.Path != "" {
-				keepExtra = append(keepExtra, storedArt.Target.Path)
-			}
-			continue
-		}
-
-		var intent proxymodel.Route
-		if artErr == nil && storedArt.Source == models.ArtifactSourceManual {
-			// The operator's accepted hand-edit (drift-accept / raw-edit / rollback to
-			// a manual version) is authoritative: push the stored content verbatim as a
-			// raw intent so the agent re-applies exactly those bytes (idempotent with
-			// on-disk) instead of re-rendering from the domain and clobbering the edit
-			// (§6/§11). The artifact stays in the desired set, so the Fix-1 prune never
-			// mistakes it for an orphan.
-			intent = proxymodel.Route{
-				Host: fqdn,
-				Raw:  proxymodel.RawConfig{Backend: backendForAgent(agent), Content: storedArt.Content},
-			}
-		} else {
-			routeAddrs, rErr := r.db.PathRouteAddrs(*dom)
-			intent = caddygen.ConfigFromDomain(*dom, fqdn, srv.Address, routeAddrs)
-			// The agent's helper refuses the whole apply batch when one route
-			// fails validation. Hold back only this route, keep its current
-			// file on the agent (like a drifted artifact) and show the reason
-			// on the domain, so one bad stored value neither blocks the other
-			// domains nor goes unnoticed. Path routes the agent's backend
-			// cannot render are held back the same way: an older agent would
-			// drop them without a word.
-			vErr := rErr
-			if vErr == nil {
-				vErr = intent.Validate()
-			}
-			if vErr == nil && len(intent.PathRoutes) > 0 {
-				vErr = dom.ProxyConfig.CheckRoutesSupported(agent.ProxyCapabilities, backendForAgent(agent))
-			}
-			if vErr != nil {
-				log.Printf("reconciler: not pushing domain %d (%s): stored proxy settings are invalid: %v", dom.ID, fqdn, vErr)
-				if dErr := r.db.UpdateDomainStatus(dom.ID, models.DomainStatusError, fmt.Sprintf("proxy settings are invalid, fix them to apply this domain again: %v", vErr)); dErr != nil {
-					log.Printf("reconciler: failed to update domain status: %v", dErr)
-				}
-				if artErr == nil && storedArt.Target.Path != "" {
-					keepExtra = append(keepExtra, storedArt.Target.Path)
-				}
-				continue
-			}
-		}
-
-		// route (Caddy JSON) feeds only the inbound same-host fallback; the stream
-		// path uses intent. A raw intent for a file backend can't render to Caddy
-		// JSON, so fall back to the raw bytes there (the fallback never serves a
-		// file backend anyway). Read them from the intent, not storedArt: a raw
-		// intent can also come from the domain row's manual config before any
-		// artifact exists (ConfigFromDomain), where storedArt is nil.
-		route, gErr := caddygen.GenerateRoute(intent)
-		if gErr != nil {
-			if intent.IsRaw() {
-				route = json.RawMessage(intent.Raw.Content)
-			} else {
-				log.Printf("reconciler: cannot generate route for domain %d (%s): %v", dom.ID, fqdn, gErr)
-				if dErr := r.db.UpdateDomainStatus(dom.ID, models.DomainStatusError, fmt.Sprintf("route generation failed: %v", gErr)); dErr != nil {
-					log.Printf("reconciler: failed to update domain status: %v", dErr)
-				}
-				continue
-			}
-		}
-
-		desiredByFQDN[fqdn] = desiredRoute{
-			domain:     dom,
-			fqdn:       fqdn,
-			zoneName:   zoneName,
-			route:      route,
-			intent:     intent,
-			artifactID: artifactID,
-			standby:    src.standby,
-		}
-	}
-
-	return desiredByFQDN, keepExtra, nil
+	b := buildDesired(agent, snap, time.Now())
+	r.applyDesiredWrites(b.writes)
+	return b.desired, b.keepExtra, nil
 }
 
 // desiredSource is one route an agent should serve: a domain whose primary
@@ -901,12 +825,40 @@ type desiredSource struct {
 	standby    bool
 }
 
-func (r *Reconciler) reconcileRoutes(ctx context.Context, agent *models.Agent) error {
-	desiredByFQDN, keepExtra, err := r.buildDesiredRoutes(agent)
-	if err != nil {
-		return err
-	}
+// InboundFallbackSetting turns on the reconciler's direct call of the agent
+// API for an agent without a stream. Off unless set to "true".
+const InboundFallbackSetting = "agent_inbound_fallback"
 
+// inboundFallbackAllowed reports whether the reconciler may call agent's API
+// directly: the setting is on and the api_url host is a loopback, private
+// (RFC 1918, IPv6 ULA) or link-local address, or "localhost".
+func (r *Reconciler) inboundFallbackAllowed(agent *models.Agent) bool {
+	if v, err := r.db.GetSetting(InboundFallbackSetting); err != nil || v != "true" {
+		return false
+	}
+	return inboundTargetAllowed(agent.APIURL)
+}
+
+func inboundTargetAllowed(apiURL string) bool {
+	u, err := url.Parse(apiURL)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		// A name would need a lookup whose answer can change; only
+		// literal addresses are trusted.
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
+}
+
+func (r *Reconciler) reconcileRoutes(ctx context.Context, agent *models.Agent) error {
 	// Prefer the live stream: if the agent holds an open connection, push the
 	// desired set down it and stop. This is the path that works behind NAT (the
 	// agent dialed us) and the one to rely on in production; the agent applies
@@ -915,13 +867,36 @@ func (r *Reconciler) reconcileRoutes(ctx context.Context, agent *models.Agent) e
 	// orchestrator can reach the agent directly. Keep carries the drifted-but-retained
 	// paths so the agent's prune doesn't mistake them for orphans (invariant #3).
 	if r.hub != nil && r.hub.Connected(agent.ID) {
+		// An agent that reports its applied revision is pushed only when
+		// needPush says so (pushgate.go); any other agent every cycle.
+		if !r.cycleWantsPush(agent) {
+			return nil
+		}
 		// Same push as PushAgentRoutes (§5/§7): the periodic tick must also carry
 		// the cert bundles (incl. cert-only hosts) and the prune/keep set, or an
 		// agent that missed the instant push (or lost its cert store) keeps
 		// receiving TLS configs it can never validate — and deleted hosts' certs
 		// would never get scrubbed by the tick.
-		r.publishIntentSet(agent.ID, r.intentSetFor(agent, desiredByFQDN, keepExtra))
+		if r.pushes.schedule(agent.ID, false) {
+			return nil
+		}
+		_, _, err := r.pushAgent(agent)
+		return err
+	}
+
+	// The inbound fallback is off unless the operator turned it on, and then
+	// only reaches loopback or private addresses: it sends the agent's token
+	// over plain HTTP, and the reported api_url is normally the agent's public
+	// IP, where the agent API does not listen (it binds to loopback) and which
+	// behind CGNAT belongs to someone else. Without the stream the agent gets
+	// its routes when it reconnects.
+	if !r.inboundFallbackAllowed(agent) {
 		return nil
+	}
+
+	desiredByFQDN, _, err := r.buildDesiredRoutes(agent)
+	if err != nil {
+		return err
 	}
 
 	// The inbound fallback authenticates with the agent's plaintext token
@@ -1013,12 +988,18 @@ func (r *Reconciler) reconcileRoutes(ctx context.Context, agent *models.Agent) e
 		}
 	}
 
-	// Check for unmanaged routes (on agent but not in DB).
+	// Check for unmanaged routes (on agent but not in DB). A route that
+	// stays is reported once, not on every cycle; one that went away and
+	// came back is reported again.
+	unmanaged := map[string]bool{}
 	for fqdn := range actualByFQDN {
 		if _, desired := desiredByFQDN[fqdn]; !desired {
-			log.Printf("reconciler: WARNING unmanaged route %s on agent %s", fqdn, agent.ID)
-			r.audit("agent", agent.ID, "unmanaged_route", fmt.Sprintf("unmanaged route detected: %s", fqdn))
+			unmanaged[fqdn] = true
 		}
+	}
+	for _, fqdn := range r.newUnmanagedRoutes(agent.ID, unmanaged) {
+		log.Printf("reconciler: WARNING unmanaged route %s on agent %s", fqdn, agent.ID)
+		r.audit("agent", agent.ID, "unmanaged_route", fmt.Sprintf("unmanaged route detected: %s", fqdn))
 	}
 
 	return nil
@@ -1034,10 +1015,53 @@ func (r *Reconciler) reconcileDNS(ctx context.Context) error {
 		return fmt.Errorf("listing domains: %w", err)
 	}
 
+	known := make(map[string]bool, len(domains))
 	for i := range domains {
-		r.reconcileDomainDNSByID(ctx, domains[i].ID)
+		known[domainCheckKey(domains[i].ID)] = true
 	}
+	r.idle.retain(domainCheckPrefix, known)
+	r.reconcileDomainsDNS(ctx, domains)
 	return nil
+}
+
+// reconcileDomainsDNS runs the DNS pass of domains: one after the other at one
+// DNS provider, different providers at the same time, so one that does not
+// answer does not hold up the others. It returns when all are done.
+func (r *Reconciler) reconcileDomainsDNS(ctx context.Context, domains []models.Domain) {
+	providerOf, err := r.zoneProviders()
+	if err != nil {
+		log.Printf("reconciler: %v", err)
+	}
+	groups := map[string][]int64{}
+	for i := range domains {
+		p := providerOf[domains[i].ZoneID]
+		groups[p] = append(groups[p], domains[i].ID)
+	}
+	var wg sync.WaitGroup
+	for _, ids := range groups {
+		wg.Go(func() {
+			for _, id := range ids {
+				if ctx.Err() != nil {
+					return
+				}
+				r.reconcileDomainDNSByID(ctx, id)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// zoneProviders maps each zone's id to the id of its DNS provider.
+func (r *Reconciler) zoneProviders() (map[string]string, error) {
+	zones, err := r.db.ListZones()
+	if err != nil {
+		return nil, fmt.Errorf("listing zones: %w", err)
+	}
+	out := make(map[string]string, len(zones))
+	for i := range zones {
+		out[zones[i].ID] = zones[i].ProviderID
+	}
+	return out, nil
 }
 
 // reconcileDomainDNSByID converges one domain's record under its DNS lock,
@@ -1048,6 +1072,12 @@ func (r *Reconciler) reconcileDomainDNSByID(ctx context.Context, domainID int64)
 	lk := r.domainDNSLock(domainID)
 	lk.Lock()
 	defer lk.Unlock()
+	r.reconcileDomainDNSLocked(ctx, domainID)
+}
+
+// reconcileDomainDNSLocked is reconcileDomainDNSByID for callers that hold the
+// domain's DNS lock.
+func (r *Reconciler) reconcileDomainDNSLocked(ctx context.Context, domainID int64) {
 	dom, err := r.db.GetDomain(domainID)
 	if err != nil {
 		if !errors.Is(err, db.ErrDomainNotFound) {
@@ -1088,8 +1118,10 @@ func (r *Reconciler) noteDNSReadFailure(domainID int64) int {
 	return n
 }
 
-// dnsConverged clears a DNS error recorded by an earlier pass.
+// dnsConverged records that the domain's records are in place and clears a DNS
+// error recorded by an earlier pass.
 func (r *Reconciler) dnsConverged(dom *models.Domain) {
+	r.domainSettled(dom)
 	if dom.DNSError == "" {
 		return
 	}
@@ -1099,7 +1131,9 @@ func (r *Reconciler) dnsConverged(dom *models.Domain) {
 }
 
 // reconcileDomainDNS converges one domain's CNAME: create or adopt it when the
-// domain has none, otherwise fix content and proxy drift. Every way it can
+// domain has none, otherwise fix content and proxy drift. An apex domain on a
+// provider without CNAME flattening gets address records instead
+// (reconcileApexAddresses). Every way it can
 // fail to put the record in place is recorded on the domain (failDomainDNS),
 // so a domain without its record always names the reason. Callers hold the
 // domain's DNS lock.
@@ -1134,36 +1168,80 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 		r.failDomainDNS(dom, fmt.Sprintf("DNS not managed: DNS provider type %s of zone %s is not available: %v", prov.Type, zone.Name, pErr), "")
 		return
 	}
+	// The apex of a zone whose provider cannot hold a CNAME there gets the
+	// agent's addresses instead (REQ-778).
+	apexAddress := dom.IsApex() && !dnsProvider.Info().ApexCNAME
 	dnsProvider = r.wrapDNS(dnsProvider)
 
 	// Merge zone's external ID into provider config for DNS API calls.
 	provConfig := mergeZoneIDIntoConfig(prov.Config, zone.ExternalID)
 
 	fqdn := dom.FQDN(zone.Name)
+	name := r.dnsNameLock(fqdn)
+	name.Lock()
+	defer name.Unlock()
 
 	// Resolve the CNAME target: the primary server's agent, or with failover
 	// backups the agent the failover decision picks (#74).
-	agent, aErr := r.selectDNSTarget(dom)
+	target, aErr := r.selectDNSTarget(dom)
 	if aErr != nil {
 		r.failDomainDNS(dom, fmt.Sprintf("DNS record for %s not created: cannot resolve the failover target: %v", fqdn, aErr), "")
 		return
 	}
+	agent := target.agent
+	ttl := dnsProvider.Info().ClampTTL(domainTTL(target.failover))
 
+	// A tunnel edge's domains point at its tunnel instead of its anchor.
+	tun, tErr := r.tunnelDNSTarget(target)
+	if tErr != nil {
+		r.failDomainDNS(dom, fmt.Sprintf("DNS record for %s not created: %v", fqdn, tErr), "")
+		return
+	}
+	if tun.wait != "" {
+		log.Printf("reconciler: not writing the DNS record for %s yet: %s", fqdn, tun.wait)
+		return
+	}
+	if apexAddress {
+		// The API refuses an apex domain on a tunnel edge here; one from
+		// before, or an agent that became a tunnel edge, gets the same reason.
+		if tun.target != "" {
+			r.failDomainDNS(dom, "DNS record not created: "+db.ApexUnsupportedError(zone.Name, prov.Type, agent.Name).Error(), "")
+			return
+		}
+		r.reconcileApexAddresses(ctx, dom, fqdn, target, dnsProvider, provConfig)
+		return
+	}
 	expectedTarget := agent.FQDN
+	if tun.target != "" {
+		if tun.proxied && !dnsProvider.Info().SupportsProxied {
+			r.failDomainDNS(dom, fmt.Sprintf("DNS record for %s not created: the tunnel needs a proxied record, which DNS provider %s of zone %s cannot write", fqdn, prov.Type, zone.Name), "")
+			return
+		}
+		expectedTarget, ttl = tun.target, 0
+		if tun.proxied {
+			dom = withProxied(dom)
+		}
+	}
 	if expectedTarget == "" {
 		r.failDomainDNS(dom, fmt.Sprintf("DNS record for %s not created: agent %s has no FQDN to point the CNAME at", fqdn, agent.ID), "")
 		return
 	}
 
+	check := domainCheckKey(dom.ID)
+	if !r.idle.due(check, cnameState(dom, fqdn, expectedTarget, ttl), dom.DNSError, []readLoad{newReadLoad(dnsProvider, provConfig, 1)}, r.clock()) {
+		return
+	}
+	ctx = countRequests(ctx, check)
+
 	if dom.DNSRecordID == "" {
 		// No record ID on file — resolve by name (adopt an identical existing
 		// record, flag a conflict, or create) instead of blind-creating.
-		r.ensureDomainCNAME(ctx, dom, fqdn, expectedTarget, dnsProvider, provConfig)
+		r.ensureDomainCNAME(ctx, dom, fqdn, expectedTarget, ttl, dnsProvider, provConfig)
 		return
 	}
 
 	// Record exists — verify content.
-	rec, gErr := dnsProvider.GetRecord(ctx, provConfig, dom.DNSRecordID)
+	rec, gErr := readOwnRecord(ctx, dnsProvider, provConfig, ownRef{dom.DNSRecordID, fqdn, "CNAME", dom.DNSRecordContent})
 	if gErr != nil {
 		// Only a genuine not-found (the record was deleted at the provider) means
 		// we should re-resolve by name — adopt the live record if it still exists,
@@ -1182,7 +1260,11 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 			return
 		}
 		log.Printf("reconciler: DNS record %s for domain %d no longer exists, re-resolving by name: %v", dom.DNSRecordID, dom.ID, gErr)
-		r.ensureDomainCNAME(ctx, dom, fqdn, expectedTarget, dnsProvider, provConfig)
+		r.ensureDomainCNAME(ctx, dom, fqdn, expectedTarget, ttl, dnsProvider, provConfig)
+		return
+	}
+	// The id was not read back after the last update.
+	if db.IsRecordSetID(dom.DNSRecordID) && rec.ID != dom.DNSRecordID && !r.storeDomainCNAME(dom, fqdn, rec.Content, rec.ID, rec.Proxied) {
 		return
 	}
 
@@ -1194,22 +1276,29 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 	wantProxied := desiredProxied(dom, rec.Proxied)
 	contentDrift := rec.Content != expectedTarget
 	proxiedDrift := rec.Proxied != wantProxied
-	if contentDrift || proxiedDrift {
-		log.Printf("reconciler: DNS drift for %s: have %s (proxied=%t), want %s (proxied=%t)", fqdn, rec.Content, rec.Proxied, expectedTarget, wantProxied)
+	// The TTL only follows when it matters (failover); a proxied record has
+	// the provider's own TTL anyway.
+	ttlPatch := provider.RecordPatch{}
+	if !wantProxied {
+		ttlPatch = recordTTLPatch(rec, ttl)
+	}
+	if contentDrift || proxiedDrift || ttlPatch.TTL != nil {
+		log.Printf("reconciler: DNS drift for %s: have %s (proxied=%t, ttl=%d), want %s (proxied=%t, ttl=%d)", fqdn, rec.Content, rec.Proxied, rec.TTL, expectedTarget, wantProxied, ttl)
 		// Patch only the fields that drifted, so a provider that supports it
 		// keeps the record's comment, tags and settings.
-		var patch provider.RecordPatch
+		patch := ttlPatch
 		if contentDrift {
 			patch.Content = &expectedTarget
 		}
 		if proxiedDrift {
 			patch.Proxied = &wantProxied
 		}
-		if uErr := provider.PatchOrUpdate(ctx, dnsProvider, provConfig, dom.DNSRecordID, patch, provider.Record{
+		// A name has one CNAME, so the new target was not there before.
+		if uErr := updateRecord(ctx, dnsProvider, provConfig, dom.DNSRecordID, patch, provider.Record{
 			Type:    "CNAME",
 			Name:    fqdn,
 			Content: expectedTarget,
-			TTL:     0,
+			TTL:     ttl,
 			Proxied: wantProxied,
 		}); uErr != nil {
 			r.failDomainDNS(dom, fmt.Sprintf("DNS update failed for %s: %v", fqdn, uErr), "dns_update_failed")
@@ -1221,8 +1310,54 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 		if proxiedDrift {
 			r.auditDNS("domain", fmt.Sprintf("%d", dom.ID), "dns_proxied_updated", proxiedChangeDetail(fqdn, rec.Proxied, wantProxied))
 		}
+		if patch.TTL != nil {
+			r.auditDNS("domain", fmt.Sprintf("%d", dom.ID), "dns_ttl_updated", fmt.Sprintf("CNAME %s: TTL %s -> %d s", fqdn, ttlWord(rec.TTL), ttl))
+		}
+		if contentDrift && !r.rereadDomainCNAME(ctx, dom, fqdn, expectedTarget, wantProxied, dnsProvider, provConfig) {
+			return
+		}
 	}
 	r.dnsConverged(dom)
+}
+
+// rereadDomainCNAME stores the domain's CNAME after its target changed: first
+// the target, then the id, which changed with it on a provider with record
+// sets. It reports false when either could not be stored. A failed read is left
+// to the next pass, which finds the record by its content (readOwnRecord).
+func (r *Reconciler) rereadDomainCNAME(ctx context.Context, dom *models.Domain, fqdn, target string, proxied bool, p provider.Provider, cfg json.RawMessage) bool {
+	if !r.storeDomainCNAME(dom, fqdn, target, dom.DNSRecordID, proxied) {
+		return false
+	}
+	id, err := rereadRecordID(ctx, p, cfg, dom.DNSRecordID, fqdn, "CNAME", target)
+	if err != nil {
+		log.Printf("reconciler: cannot read back the CNAME at %s after the update, resolving it next cycle: %v", fqdn, err)
+		return true
+	}
+	if id == "" || id == dom.DNSRecordID {
+		return true
+	}
+	return r.storeDomainCNAME(dom, fqdn, target, id, proxied)
+}
+
+// storeDomainCNAME stores id and target of the domain's own CNAME, keeping the
+// stored ownership. When the domain was renamed meanwhile, a record NurProxy
+// created is queued for cleanup with them (the rename queued the old ones),
+// and false is returned; an adopted record stays the operator's.
+func (r *Reconciler) storeDomainCNAME(dom *models.Domain, fqdn, target, id string, proxied bool) bool {
+	err := r.db.SetDomainDNSRecordIfNamed(dom.ID, dom.Subdomain, dom.ZoneID, id, dom.DNSManaged, target)
+	switch {
+	case errors.Is(err, db.ErrDomainRenamed):
+		if dom.DNSManaged {
+			r.queueStaleCreatedRecord(dom, fqdn, target, id, proxied)
+		}
+		log.Printf("reconciler: domain %d left %s while its CNAME was updated", dom.ID, fqdn)
+		return false
+	case err != nil:
+		r.failDomainDNS(dom, fmt.Sprintf("could not store the CNAME %s for %s, retrying next cycle: %v", id, fqdn, err), "")
+		return false
+	}
+	dom.DNSRecordID, dom.DNSRecordContent = id, target
+	return true
 }
 
 // ensureDomainCNAME makes the domain's CNAME exist and point at target WITHOUT
@@ -1233,8 +1368,8 @@ func (r *Reconciler) reconcileDomainDNS(ctx context.Context, dom *models.Domain)
 //   - nothing present              -> create it
 //
 // It owns the domain's status + record ID + audit writes for this step.
-func (r *Reconciler) ensureDomainCNAME(ctx context.Context, dom *models.Domain, fqdn, target string, dnsProvider provider.Provider, provConfig json.RawMessage) {
-	existing, lErr := lookupRecordsByName(ctx, dnsProvider, provConfig, fqdn)
+func (r *Reconciler) ensureDomainCNAME(ctx context.Context, dom *models.Domain, fqdn, target string, ttl int, dnsProvider provider.Provider, provConfig json.RawMessage) {
+	existing, lErr := lookupAllRecordsByName(ctx, dnsProvider, provConfig, fqdn)
 	if lErr != nil {
 		// Lookup failed (transient API/auth). Don't create blind — retry next cycle.
 		r.failDomainDNS(dom, fmt.Sprintf("DNS lookup for %s failed, retrying next cycle: %v", fqdn, lErr), "")
@@ -1245,11 +1380,15 @@ func (r *Reconciler) ensureDomainCNAME(ctx context.Context, dom *models.Domain, 
 	// domain is back at its old name) is taken back whatever it points at; the
 	// content check on the next pass retargets it. Without this it would count as
 	// a foreign conflict while its own cleanup waits for the name to be free.
+	if qErr := r.refreshQueuedDomainRecords(dom, fqdn, "CNAME", existing); qErr != nil {
+		r.failDomainDNS(dom, fmt.Sprintf("DNS record for %s not created: cannot check the DNS cleanup queue, retrying next cycle: %v", fqdn, qErr), "")
+		return
+	}
 	for i := range existing {
 		if !strings.EqualFold(existing[i].Type, "CNAME") {
 			continue
 		}
-		owned, queued, qErr := r.db.QueuedDomainDNSRecord(existing[i].ID, dom.ZoneID)
+		owned, queued, qErr := r.db.QueuedDomainDNSRecord(existing[i].ID, dom.ZoneID, existing[i].Content)
 		if qErr != nil {
 			r.failDomainDNS(dom, fmt.Sprintf("DNS record for %s not created: cannot check the DNS cleanup queue, retrying next cycle: %v", fqdn, qErr), "")
 			return
@@ -1257,7 +1396,7 @@ func (r *Reconciler) ensureDomainCNAME(ctx context.Context, dom *models.Domain, 
 		if !queued || !owned {
 			continue
 		}
-		if _, dErr := r.db.AdoptDomainDNSRecord(dom.ID, dom.Subdomain, existing[i].ID, dom.ZoneID); dErr != nil {
+		if _, dErr := r.db.AdoptDomainDNSRecord(dom.ID, dom.Subdomain, existing[i].ID, dom.ZoneID, existing[i].Content); dErr != nil {
 			if errors.Is(dErr, db.ErrDomainRenamed) {
 				log.Printf("reconciler: did not take back DNS record %s for domain %d: %v", existing[i].ID, dom.ID, dErr)
 			} else {
@@ -1279,7 +1418,7 @@ func (r *Reconciler) ensureDomainCNAME(ctx context.Context, dom *models.Domain, 
 		// ("it's the record we'd set anyway, just skip"). managed=false: we did NOT
 		// create this record, so teardown must never delete it (§79). An adopted
 		// record still queued after a rename leaves the queue here.
-		if _, dErr := r.db.AdoptDomainDNSRecord(dom.ID, dom.Subdomain, adopt.ID, dom.ZoneID); dErr != nil {
+		if _, dErr := r.db.AdoptDomainDNSRecord(dom.ID, dom.Subdomain, adopt.ID, dom.ZoneID, adopt.Content); dErr != nil {
 			// ErrDomainRenamed: the record belongs to a name the domain left,
 			// nothing was written, and the next pass resolves the new name.
 			if errors.Is(dErr, db.ErrDomainRenamed) {
@@ -1308,6 +1447,7 @@ func (r *Reconciler) ensureDomainCNAME(ctx context.Context, dom *models.Domain, 
 		// a record we didn't create — surface an explicit, actionable error.
 		msg := fmt.Sprintf("a DNS record for %s already exists that does not match the desired CNAME → %s. Current: %s. Resolve it at your DNS provider (delete it or point it at %s); NurProxy won't overwrite a record it didn't create.", fqdn, target, describeRecords(existing), target)
 		r.failDomainDNS(dom, msg, "dns_conflict")
+		r.domainSettled(dom)
 		return
 	}
 
@@ -1323,7 +1463,10 @@ func (r *Reconciler) ensureDomainCNAME(ctx context.Context, dom *models.Domain, 
 		log.Printf("reconciler: not creating the DNS record for %s yet: %s", fqdn, wait)
 		return
 	}
-	recordID, cErr := dnsProvider.CreateRecord(ctx, provConfig, provider.Record{Type: "CNAME", Name: fqdn, Content: target, TTL: 0, Proxied: proxied})
+	if proxied {
+		ttl = 0
+	}
+	recordID, cErr := dnsProvider.CreateRecord(ctx, provConfig, provider.Record{Type: "CNAME", Name: fqdn, Content: target, TTL: ttl, Proxied: proxied})
 	if cErr != nil {
 		r.failDomainDNS(dom, fmt.Sprintf("DNS create failed for CNAME %s -> %s: %v", fqdn, target, cErr), "dns_create_failed")
 		return
@@ -1332,7 +1475,7 @@ func (r *Reconciler) ensureDomainCNAME(ctx context.Context, dom *models.Domain, 
 	// managed=true: NurProxy created this record, so teardown may delete it (§79).
 	// Stored only while the domain still has this name; a rename that landed
 	// meanwhile makes the new record stale at once, so it is queued instead.
-	sErr := r.db.SetDomainDNSRecordIfNamed(dom.ID, dom.Subdomain, dom.ZoneID, recordID, true)
+	sErr := r.db.SetDomainDNSRecordIfNamed(dom.ID, dom.Subdomain, dom.ZoneID, recordID, true, target)
 	switch {
 	case errors.Is(sErr, db.ErrDomainRenamed):
 		r.queueStaleCreatedRecord(dom, fqdn, target, recordID, proxied)
@@ -1403,11 +1546,24 @@ func proxiedChangeDetail(fqdn string, from, to bool) string {
 }
 
 // lookupRecordsByName returns the provider's records whose name equals fqdn
-// (normalized), so the reconciler can adopt or diff before creating. An empty
-// result means the name is free.
+// (normalized), so the reconciler can adopt or diff before creating. Records
+// the server does not return (provider.ErrUnreadableRecords) are left out
+// without an error: they may stand next to an address record. Whoever puts a
+// CNAME at the name uses lookupAllRecordsByName.
 func lookupRecordsByName(ctx context.Context, p provider.Provider, config json.RawMessage, fqdn string) ([]provider.Record, error) {
+	recs, err := lookupAllRecordsByName(ctx, p, config, fqdn)
+	if errors.Is(err, provider.ErrUnreadableRecords) {
+		return recs, nil
+	}
+	return recs, err
+}
+
+// lookupAllRecordsByName is lookupRecordsByName for a caller that needs the
+// name to itself: an empty result without an error means the name is free, and
+// records that cannot be read are an error.
+func lookupAllRecordsByName(ctx context.Context, p provider.Provider, config json.RawMessage, fqdn string) ([]provider.Record, error) {
 	recs, err := p.ListRecords(ctx, config, fqdn, "")
-	if err != nil {
+	if err != nil && !errors.Is(err, provider.ErrUnreadableRecords) {
 		return nil, err
 	}
 	out := make([]provider.Record, 0, len(recs))
@@ -1416,7 +1572,7 @@ func lookupRecordsByName(ctx context.Context, p provider.Provider, config json.R
 			out = append(out, rec)
 		}
 	}
-	return out, nil
+	return out, err
 }
 
 // matchingRecord returns the first record of the given type whose content equals
@@ -1443,9 +1599,9 @@ func firstRecordOfType(records []provider.Record, recordType string) *provider.R
 }
 
 // sameRecordContent compares record contents tolerant of case and a trailing dot
-// (CNAME targets the provider may canonicalize); IPs compare unchanged.
+// (CNAME targets the provider may canonicalize) and of how an IP is written.
 func sameRecordContent(a, b string) bool {
-	return normalizeDNSName(a) == normalizeDNSName(b)
+	return db.CanonicalRecordContent(a) == db.CanonicalRecordContent(b)
 }
 
 // normalizeDNSName lowercases and trims surrounding space and any trailing dot.
@@ -1473,156 +1629,384 @@ func describeRecords(records []provider.Record) string {
 
 // reconcileAgentDNS ensures every adopted agent has an A record for its FQDN
 // pointing at its current public IP. In DDNS mode the record is updated whenever
-// the IP changes; in static mode it is created once and left untouched (an admin
-// can force an update through the API).
+// the IP changes; in static mode it is created once and left untouched. The
+// operator moves it by changing the record at the DNS provider, or by switching
+// the agent to DDNS mode and back.
 func (r *Reconciler) reconcileAgentDNS(ctx context.Context) error {
-	agents, err := r.db.ListAgents()
+	agents, err := r.db.ListAgentsBrief()
 	if err != nil {
 		return fmt.Errorf("listing agents: %w", err)
 	}
 
+	known := make(map[string]bool, len(agents))
+	for i := range agents {
+		known[agentCheckKey(agents[i].ID)] = true
+	}
+	r.idle.retain(agentCheckPrefix, known)
 	for i := range agents {
 		a := &agents[i]
 		if a.Status != models.AgentStatusAdopted && a.Status != models.AgentStatusOffline {
 			continue
 		}
-		if a.PublicIP == "" {
-			continue // nothing to point the record at yet
-		}
-
-		// Find the zone (among the agent's assigned zones) that the FQDN lives in.
-		zones, zErr := r.db.ListAgentZones(a.ID)
-		if zErr != nil {
-			log.Printf("reconciler: cannot list zones for agent %s: %v", a.ID, zErr)
-			continue
-		}
-		zone := matchZoneForFQDN(a.FQDN, zones)
-		if zone == nil {
-			// FQDN not covered by any assigned zone — we can't create its A record,
-			// and every domain CNAME pointing at this FQDN will dangle. Surface a
-			// clear, actionable error instead of failing silently.
-			msg := fmt.Sprintf("FQDN %q is not inside any assigned DNS zone — set the agent's anchor to a host within one of its zones (e.g. host.%s) or assign the matching zone", a.FQDN, firstZoneName(zones))
-			r.setAgentDNSError(a, msg)
-			continue
-		}
-		// FQDN is inside a managed zone — clear any prior "outside zone" error.
-		r.setAgentDNSError(a, "")
-
-		prov, pErr := r.db.GetProvider(zone.ProviderID)
-		if pErr != nil {
-			log.Printf("reconciler: cannot get provider %s for agent %s: %v", zone.ProviderID, a.ID, pErr)
-			continue
-		}
-		dnsProvider, gErr := provider.Get(prov.Type)
-		if gErr != nil {
-			log.Printf("reconciler: provider %s not registered: %v", prov.Type, gErr)
-			continue
-		}
-		dnsProvider = r.wrapDNS(dnsProvider)
-		provConfig := mergeZoneIDIntoConfig(prov.Config, zone.ExternalID)
-
-		// Always ensure the IPv4 A record. Also ensure an IPv6 AAAA record when the
-		// agent reported a routable IPv6 — both families coexist on the same FQDN,
-		// each tracked by its own provider record ID so DDNS updates them
-		// independently.
-		r.ensureAgentAddressRecord(ctx, a, dnsProvider, provConfig, "A", a.PublicIP, a.DNSRecordID, func(id string, owned bool) {
-			if stored, ok := r.persistAgentAnchor(a, "A", id, zone.ID, owned); ok {
-				a.DNSRecordID, a.DNSRecordOwned, a.DNSRecordZoneID = id, stored, zone.ID
-			}
-		})
-		if a.PublicIP6 != "" {
-			r.ensureAgentAddressRecord(ctx, a, dnsProvider, provConfig, "AAAA", a.PublicIP6, a.DNSRecordID6, func(id string, owned bool) {
-				if stored, ok := r.persistAgentAnchor(a, "AAAA", id, zone.ID, owned); ok {
-					a.DNSRecordID6, a.DNSRecordOwned6, a.DNSRecordZoneID6 = id, stored, zone.ID
-				}
-			})
-		}
+		r.reconcileAgentDNSByID(ctx, a.ID)
 	}
 
 	return nil
 }
 
+// reconcileAgentDNSByID ensures one agent's anchor records under the agent's
+// DNS lock, from a fresh read of the agent: the cycle and ReconcileAgentDNSNow
+// may run at the same time, and the one that comes second must see the record
+// the first one stored instead of adopting it as foreign.
+func (r *Reconciler) reconcileAgentDNSByID(ctx context.Context, agentID string) {
+	lk := r.agentDNSLock(agentID)
+	lk.Lock()
+	defer lk.Unlock()
+	a, err := r.db.GetAgent(agentID)
+	if err != nil {
+		log.Printf("reconciler: DNS pass for agent %s: %v", agentID, err)
+		return
+	}
+	r.reconcileOneAgentDNS(ctx, a)
+}
+
+// reconcileOneAgentDNS ensures the agent's A and AAAA records: each one when
+// the agent reported an address of that family and its anchor families allow
+// it, so an IPv6-only host gets an anchor with only AAAA. A record of a family
+// the agent no longer publishes is released first. Callers hold the agent's
+// DNS lock.
+func (r *Reconciler) reconcileOneAgentDNS(ctx context.Context, a *models.Agent) {
+	if a.Status != models.AgentStatusAdopted && a.Status != models.AgentStatusOffline {
+		return
+	}
+	if a.DNSMode == models.DNSModeTunnel {
+		r.releaseAnchorsForTunnel(a)
+		return
+	}
+	wantA := a.PublicIP != "" && a.AnchorFamilies.Publishes("A")
+	wantAAAA := a.PublicIP6 != "" && a.AnchorFamilies.Publishes("AAAA")
+	if !wantA {
+		r.releaseAnchorFamily(a, "A")
+	}
+	if !wantAAAA {
+		r.releaseAnchorFamily(a, "AAAA")
+	}
+	if !wantA && !wantAAAA {
+		return // nothing to point a record at yet
+	}
+
+	// Find the zone (among the agent's assigned zones) that the FQDN lives in.
+	zones, zErr := r.db.ListAgentZones(a.ID)
+	if zErr != nil {
+		log.Printf("reconciler: cannot list zones for agent %s: %v", a.ID, zErr)
+		return
+	}
+	zone := matchZoneForFQDN(a.FQDN, zones)
+	if zone == nil {
+		// FQDN not covered by any assigned zone — we can't create its A record,
+		// and every domain CNAME pointing at this FQDN will dangle. Surface a
+		// clear, actionable error instead of failing silently.
+		msg := fmt.Sprintf("FQDN %q is not inside any assigned DNS zone — set the agent's anchor to a host within one of its zones (e.g. host.%s) or assign the matching zone", a.FQDN, firstZoneName(zones))
+		r.setAgentDNSError(a, msg)
+		return
+	}
+	prov, pErr := r.db.GetProvider(zone.ProviderID)
+	if pErr != nil {
+		log.Printf("reconciler: cannot get provider %s for agent %s: %v", zone.ProviderID, a.ID, pErr)
+		return
+	}
+	dnsProvider, gErr := provider.Get(prov.Type)
+	if gErr != nil {
+		log.Printf("reconciler: provider %s not registered: %v", prov.Type, gErr)
+		return
+	}
+	dnsProvider = r.wrapDNS(dnsProvider)
+	provConfig := mergeZoneIDIntoConfig(prov.Config, zone.ExternalID)
+
+	reads := 0
+	for _, f := range []struct {
+		recordType string
+		want       bool
+	}{{"A", wantA}, {"AAAA", wantAAAA}} {
+		// The stored record of a static agent is never read.
+		if f.want && (a.DNSMode == models.DNSModeDDNS || anchorOf(a, f.recordType).id == "") {
+			reads++
+		}
+	}
+	state := anchorState(a) + fmt.Sprintf("%q", zone.ID)
+	check := agentCheckKey(a.ID)
+	if !r.idle.due(check, state, a.DNSError, []readLoad{newReadLoad(dnsProvider, provConfig, reads)}, r.clock()) {
+		return
+	}
+	ctx = countRequests(ctx, check)
+
+	// FQDN is inside a managed zone — clear any prior "outside zone" error, or a
+	// conflict the pass reports again when it is still there.
+	r.setAgentDNSError(a, "")
+
+	// A and AAAA coexist on the same FQDN, each tracked by its own provider
+	// record ID so DDNS updates them independently.
+	settled := true
+	if wantA {
+		settled = r.ensureAgentAddressRecord(ctx, a, dnsProvider, provConfig, "A", a.PublicIP, zone.ID)
+	}
+	if wantAAAA {
+		settled = r.ensureAgentAddressRecord(ctx, a, dnsProvider, provConfig, "AAAA", a.PublicIP6, zone.ID) && settled
+	}
+	if settled {
+		r.idle.settled(check, r.clock())
+	}
+}
+
 // ensureAgentAddressRecord creates, adopts, or (in DDNS mode) updates a single
 // address record — A or AAAA — for the agent's anchor FQDN. A and AAAA legitimately
 // coexist on the same name, so the only hard conflict is a CNAME already sitting
-// there. persist stores the resolved provider record ID (in memory + DB) for the
-// family, with owned=true only when this call created the record; recordID is
-// the currently stored ID ("" if none yet). All failures are logged + audited
-// and never abort the surrounding reconcile loop.
-func (r *Reconciler) ensureAgentAddressRecord(ctx context.Context, a *models.Agent, dnsProvider provider.Provider, provConfig json.RawMessage, recordType, ip, recordID string, persist func(id string, owned bool)) {
-	action := strings.ToLower(recordType) + "_record" // "a_record" | "aaaa_record"
-	rec := provider.Record{Type: recordType, Name: a.FQDN, Content: ip, TTL: 0}
+// there. zoneID is the zone the FQDN is in now. All failures are logged +
+// audited and never abort the surrounding reconcile loop. It reports whether
+// the next pass has nothing to do unless something changes (idleChecks.settled).
+func (r *Reconciler) ensureAgentAddressRecord(ctx context.Context, a *models.Agent, dnsProvider provider.Provider, provConfig json.RawMessage, recordType, ip, zoneID string) bool {
+	mine := anchorOf(a, recordType)
+	ttl := dnsProvider.Info().ClampTTL(anchorTTL(a))
+	rec := provider.Record{Type: recordType, Name: a.FQDN, Content: ip, TTL: ttl}
+	recordID := mine.id
 
 	if recordID == "" {
-		// Resolve by name before creating: the record may already exist (prior run /
-		// operator), and blind-creating would hit the provider's "already exists".
-		existing, lErr := lookupRecordsByName(ctx, dnsProvider, provConfig, a.FQDN)
-		if lErr != nil {
-			log.Printf("reconciler: %s lookup for agent %s failed, retrying next cycle: %v", recordType, a.ID, lErr)
-			return
-		}
-		if adopt := firstRecordOfType(existing, recordType); adopt != nil {
-			// Only adopt a record whose content ALREADY matches the agent IP — "it's the
-			// record we'd set anyway". A record of the same type but a different IP is one
-			// NurProxy did not create (an operator's own A/AAAA at this name); never
-			// UpdateRecord over it — that would silently clobber a record we don't own,
-			// unlike the safe domain-CNAME path. Raise an explicit, actionable conflict
-			// instead (mirrors the CNAME-conflict handling below).
-			if !sameRecordContent(adopt.Content, ip) {
-				msg := fmt.Sprintf("a %s record for %s already exists with a different address (%s, want %s). NurProxy won't overwrite a record it didn't create — point it at %s or remove it at your DNS provider.", recordType, a.FQDN, adopt.Content, ip, ip)
-				log.Printf("reconciler: %s record conflict for agent %s: %s", recordType, a.ID, msg)
-				r.setAgentDNSError(a, msg)
-				r.auditDNS("agent", a.ID, action+"_conflict", msg)
-				return
-			}
-			// Content matches what we'd set: adopt it (record its ID).
-			persist(adopt.ID, false)
-			r.auditDNS("agent", a.ID, action+"_adopted", fmt.Sprintf("adopted existing %s %s -> %s", recordType, a.FQDN, ip))
-			return
-		}
-		if cname := firstRecordOfType(existing, "CNAME"); cname != nil {
-			// A CNAME can't coexist with an address record at the same name.
-			msg := fmt.Sprintf("cannot create the %s record for %s: a CNAME already exists there (%s). An address record can't coexist with a CNAME — remove it or pick a different FQDN.", recordType, a.FQDN, describeRecords([]provider.Record{*cname}))
-			log.Printf("reconciler: %s record conflict for agent %s: %s", recordType, a.ID, msg)
-			r.setAgentDNSError(a, msg)
-			r.auditDNS("agent", a.ID, action+"_conflict", msg)
-			return
-		}
-		newID, cErr := dnsProvider.CreateRecord(ctx, provConfig, rec)
-		if cErr != nil {
-			log.Printf("reconciler: failed to create %s record for agent %s: %v", recordType, a.ID, cErr)
-			r.auditDNS("agent", a.ID, action+"_create_failed", cErr.Error())
-			return
-		}
-		persist(newID, true)
-		r.auditDNS("agent", a.ID, action+"_created", fmt.Sprintf("created %s %s -> %s", recordType, a.FQDN, ip))
-		return
+		return r.resolveAgentAddressRecord(ctx, a, dnsProvider, provConfig, rec, zoneID)
 	}
 
 	// Static mode: created once, never auto-updated.
 	if a.DNSMode != models.DNSModeDDNS {
-		return
+		return true
 	}
 
-	// DDNS mode: update only when the IP actually changed.
-	existing, gErr := dnsProvider.GetRecord(ctx, provConfig, recordID)
-	if gErr != nil {
-		// The provider gives a generic error for transient failures and genuine
-		// 404s alike. Recreating here would risk duplicate records on a transient
-		// error, so skip and retry next cycle instead.
-		log.Printf("reconciler: cannot read %s record %s for agent %s, skipping this cycle: %v", recordType, recordID, a.ID, gErr)
-		return
+	// A record set id names no zone. In another zone it, or the stored content,
+	// would find a record someone else put there, so the stored record is
+	// released with its own zone and the name resolved in the new one.
+	if db.IsRecordSetID(recordID) {
+		moved, zErr := r.anchorZoneMoved(mine.zoneID, zoneID)
+		if zErr != nil {
+			log.Printf("reconciler: cannot check the zone of the %s record of agent %s, skipping this cycle: %v", recordType, a.ID, zErr)
+			return false
+		}
+		if moved {
+			if r.releaseAnchor(a, recordType, db.AnchorReleaseZone, "the agent's name is now in another DNS zone") {
+				return r.resolveAgentAddressRecord(ctx, a, dnsProvider, provConfig, rec, zoneID)
+			}
+			return false
+		}
 	}
-	if existing.Content == ip {
-		return // already up to date — avoid an unnecessary API call
+
+	existing, gErr := readOwnRecord(ctx, dnsProvider, provConfig, ownRef{recordID, a.FQDN, recordType, mine.content})
+	if gErr != nil {
+		// Only a genuine not-found may be resolved by name: after a transient
+		// error that would adopt the agent's own record as a foreign one. A
+		// record stored for another zone is not looked for here either.
+		otherZone := mine.zoneID != "" && mine.zoneID != zoneID && !db.IsRecordSetID(recordID)
+		if !errors.Is(gErr, provider.ErrRecordNotFound) || otherZone {
+			log.Printf("reconciler: cannot read %s record %s for agent %s, skipping this cycle: %v", recordType, recordID, a.ID, gErr)
+			return false
+		}
+		log.Printf("reconciler: %s record %s of agent %s no longer exists, re-resolving by name", recordType, recordID, a.ID)
+		return r.resolveAgentAddressRecord(ctx, a, dnsProvider, provConfig, rec, zoneID)
+	}
+	if db.IsRecordSetID(recordID) && existing.ID != recordID {
+		// The id was not read back after the last update.
+		if !r.updateAgentAnchor(a, recordType, existing.ID, zoneID, existing.Content) {
+			return false
+		}
+	}
+	return r.moveAgentAnchor(ctx, a, dnsProvider, provConfig, existing, rec, zoneID)
+}
+
+// moveAgentAnchor brings existing, the agent's stored anchor record as the
+// provider has it, to the address and TTL of rec when they are off. It reports false when the
+// record could not be brought there and still has its old address or TTL.
+func (r *Reconciler) moveAgentAnchor(ctx context.Context, a *models.Agent, dnsProvider provider.Provider, provConfig json.RawMessage, existing *provider.Record, rec provider.Record, zoneID string) bool {
+	recordType, ip, recordID := rec.Type, rec.Content, existing.ID
+	if !db.IsRecordSetID(recordID) {
+		recordID = anchorOf(a, recordType).id
+	}
+	var patch provider.RecordPatch
+	if !existing.Proxied {
+		patch = recordTTLPatch(existing, rec.TTL)
+	}
+	if !sameRecordContent(existing.Content, ip) {
+		patch.Content = &ip
+	}
+	if patch.Empty() {
+		return true // already up to date — avoid an unnecessary API call
+	}
+	if patch.Content != nil && db.IsRecordSetID(recordID) && anchorOf(a, recordType).owned {
+		// The update would merge the agent's own record with one that already
+		// holds the new address, and that one would then count as its own.
+		recs, lErr := lookupRecordsByName(ctx, dnsProvider, provConfig, a.FQDN)
+		if lErr != nil {
+			log.Printf("reconciler: %s lookup for agent %s failed, retrying next cycle: %v", recordType, a.ID, lErr)
+			return false
+		}
+		if other := matchingRecord(recs, recordType, ip); other != nil {
+			return r.replaceAgentAnchor(a, recordType, ip, zoneID, other, recs)
+		}
 	}
 	rec.Proxied = existing.Proxied
-	if uErr := provider.PatchOrUpdate(ctx, dnsProvider, provConfig, recordID, provider.RecordPatch{Content: &ip}, rec); uErr != nil {
+	if uErr := updateRecord(ctx, dnsProvider, provConfig, recordID, patch, rec); uErr != nil {
 		log.Printf("reconciler: failed to update %s record for agent %s: %v", recordType, a.ID, uErr)
-		r.auditDNS("agent", a.ID, action+"_update_failed", uErr.Error())
+		r.auditDNS("agent", a.ID, anchorAction(recordType, "update_failed"), uErr.Error())
+		return false
+	}
+	if patch.Content != nil {
+		r.auditDNS("agent", a.ID, "ddns_updated", fmt.Sprintf("updated %s %s: %s -> %s", recordType, a.FQDN, existing.Content, ip))
+	}
+	if patch.TTL != nil {
+		r.auditDNS("agent", a.ID, "dns_ttl_updated", fmt.Sprintf("%s %s: TTL %s -> %d s", recordType, a.FQDN, ttlWord(existing.TTL), rec.TTL))
+	}
+	if patch.Content == nil {
+		return true
+	}
+	// On a provider with record sets the id changed with the content. The
+	// content is stored first, so when the id cannot be read back the next pass
+	// still finds the record (readOwnRecord).
+	if !r.updateAgentAnchor(a, recordType, recordID, zoneID, ip) {
+		return true
+	}
+	newID, rErr := rereadRecordID(ctx, dnsProvider, provConfig, recordID, a.FQDN, recordType, ip)
+	if rErr != nil {
+		log.Printf("reconciler: cannot read back the %s record of agent %s after the update, resolving it next cycle: %v", recordType, a.ID, rErr)
+		return true
+	}
+	if newID != "" && newID != recordID {
+		r.updateAgentAnchor(a, recordType, newID, zoneID, ip)
+	}
+	return true
+}
+
+// replaceAgentAnchor makes other, a record at the agent's name that already
+// holds its new address ip, the agent's anchor and releases the record it had.
+// recs are the records at the name. It reports whether the swap was made.
+func (r *Reconciler) replaceAgentAnchor(a *models.Agent, recordType, ip, zoneID string, other *provider.Record, recs []provider.Record) bool {
+	if _, err := r.queuedOwnAnchor(a, zoneID, recordType, recs); err != nil {
+		log.Printf("reconciler: cannot check the anchor cleanup queue for agent %s, retrying next cycle: %v", a.ID, err)
+		return false
+	}
+	if !r.releaseAnchor(a, recordType, db.AnchorReleaseReplaced, "another record there already holds the agent's address "+ip) {
+		return false
+	}
+	r.adoptAgentAnchor(a, recordType, zoneID, other)
+	return true
+}
+
+// reclaimAgentAnchor takes own, the agent's record from the cleanup queue,
+// back and brings it to rec. A static agent's stored record is never looked at
+// again, so when the correction fails there, the record goes back into the
+// queue and the next pass repeats both steps.
+func (r *Reconciler) reclaimAgentAnchor(ctx context.Context, a *models.Agent, dnsProvider provider.Provider, provConfig json.RawMessage, own *provider.Record, rec provider.Record, zoneID string) {
+	recordType := rec.Type
+	if !r.persistAgentAnchor(a, recordType, own.ID, zoneID, false, own.Content) {
 		return
 	}
-	r.auditDNS("agent", a.ID, "ddns_updated", fmt.Sprintf("updated %s %s: %s -> %s", recordType, a.FQDN, existing.Content, ip))
+	if !anchorOf(a, recordType).owned {
+		r.auditStoredAnchor(a, recordType, own.Content)
+		return
+	}
+	if r.moveAgentAnchor(ctx, a, dnsProvider, provConfig, own, rec, zoneID) || a.DNSMode == models.DNSModeDDNS {
+		// Otherwise a record already holding the address took its place, and
+		// replaceAgentAnchor recorded that.
+		if anchorOf(a, recordType).owned {
+			r.auditStoredAnchor(a, recordType, own.Content)
+		}
+		return
+	}
+	ok, err := r.db.ReleaseAgentAnchorRecord(a.ID, a.FQDN, recordType, anchorOf(a, recordType).id, db.AnchorReleaseRetry)
+	if err != nil {
+		log.Printf("reconciler: releasing %s record %s of agent %s for another try: %v", recordType, own.ID, a.ID, err)
+	}
+	if ok {
+		putAnchor(a, recordType, storedAnchor{})
+	}
+	r.setAgentDNSError(a, fmt.Sprintf("could not update the %s record for %s to %s, it still holds %s; retrying next cycle", recordType, a.FQDN, rec.Content, own.Content))
+}
+
+// adoptAgentAnchor stores rec, found at the agent's name, as its anchor record.
+// It stays someone else's unless it waits in the cleanup queue as created by
+// NurProxy; then the agent takes it back. It reports whether it was stored.
+func (r *Reconciler) adoptAgentAnchor(a *models.Agent, recordType, zoneID string, rec *provider.Record) bool {
+	if !r.persistAgentAnchor(a, recordType, rec.ID, zoneID, false, rec.Content) {
+		return false
+	}
+	r.auditStoredAnchor(a, recordType, rec.Content)
+	return true
+}
+
+// auditStoredAnchor records that a record found at the agent's name, holding
+// content, was stored as its anchor: taken back or adopted.
+func (r *Reconciler) auditStoredAnchor(a *models.Agent, recordType, content string) {
+	if anchorOf(a, recordType).owned {
+		r.auditDNS("agent", a.ID, anchorAction(recordType, "reclaimed"), fmt.Sprintf("took back queued %s %s -> %s (created by NurProxy)", recordType, a.FQDN, content))
+	} else {
+		r.auditDNS("agent", a.ID, anchorAction(recordType, "adopted"), fmt.Sprintf("adopted existing %s %s -> %s", recordType, a.FQDN, content))
+	}
+}
+
+// resolveAgentAddressRecord puts the agent's anchor record rec in place by
+// name, when none is stored or the stored one is gone. The agent's own record,
+// waiting for cleanup after a rename, is taken back whatever its address and
+// then corrected. Otherwise a record that already holds the agent's address is
+// adopted, one with another address or a CNAME is a conflict, and without any
+// the record is created. It reports the same as ensureAgentAddressRecord; a
+// conflict counts, because only the operator can end it.
+func (r *Reconciler) resolveAgentAddressRecord(ctx context.Context, a *models.Agent, dnsProvider provider.Provider, provConfig json.RawMessage, rec provider.Record, zoneID string) bool {
+	recordType, ip := rec.Type, rec.Content
+	action := strings.ToLower(recordType) + "_record"
+	// Resolve by name before creating: the record may already exist (prior run /
+	// operator), and blind-creating would hit the provider's "already exists".
+	existing, lErr := lookupRecordsByName(ctx, dnsProvider, provConfig, a.FQDN)
+	if lErr != nil {
+		log.Printf("reconciler: %s lookup for agent %s failed, retrying next cycle: %v", recordType, a.ID, lErr)
+		return false
+	}
+	if adopt := firstRecordOfType(existing, recordType); adopt != nil {
+		own, qErr := r.queuedOwnAnchor(a, zoneID, recordType, existing)
+		if qErr != nil {
+			log.Printf("reconciler: cannot check the anchor cleanup queue for agent %s, retrying next cycle: %v", a.ID, qErr)
+			return false
+		}
+		if own != nil {
+			r.reclaimAgentAnchor(ctx, a, dnsProvider, provConfig, own, rec, zoneID)
+			return false
+		}
+		// Only adopt a record whose content ALREADY matches the agent IP — "it's the
+		// record we'd set anyway". A record of the same type but a different IP is one
+		// NurProxy did not create (an operator's own A/AAAA at this name); never
+		// UpdateRecord over it — that would silently clobber a record we don't own,
+		// unlike the safe domain-CNAME path. Raise an explicit, actionable conflict
+		// instead (mirrors the CNAME-conflict handling below).
+		if !sameRecordContent(adopt.Content, ip) {
+			msg := fmt.Sprintf("a %s record for %s already exists with a different address (%s, want %s). NurProxy won't overwrite a record it didn't create — point it at %s or remove it at your DNS provider.", recordType, a.FQDN, adopt.Content, ip, ip)
+			log.Printf("reconciler: %s record conflict for agent %s: %s", recordType, a.ID, msg)
+			r.setAgentDNSError(a, msg)
+			r.auditDNS("agent", a.ID, action+"_conflict", msg)
+			return true
+		}
+		// Content matches what we'd set: adopt it (record its ID).
+		return r.adoptAgentAnchor(a, recordType, zoneID, adopt)
+	}
+	if cname := firstRecordOfType(existing, "CNAME"); cname != nil {
+		// A CNAME can't coexist with an address record at the same name.
+		msg := fmt.Sprintf("cannot create the %s record for %s: a CNAME already exists there (%s). An address record can't coexist with a CNAME — remove it or pick a different FQDN.", recordType, a.FQDN, describeRecords([]provider.Record{*cname}))
+		log.Printf("reconciler: %s record conflict for agent %s: %s", recordType, a.ID, msg)
+		r.setAgentDNSError(a, msg)
+		r.auditDNS("agent", a.ID, action+"_conflict", msg)
+		return true
+	}
+	newID, cErr := dnsProvider.CreateRecord(ctx, provConfig, rec)
+	if cErr != nil {
+		log.Printf("reconciler: failed to create %s record for agent %s: %v", recordType, a.ID, cErr)
+		r.auditDNS("agent", a.ID, action+"_create_failed", cErr.Error())
+		return false
+	}
+	stored := r.persistAgentAnchor(a, recordType, newID, zoneID, true, ip)
+	r.auditDNS("agent", a.ID, action+"_created", fmt.Sprintf("created %s %s -> %s", recordType, a.FQDN, ip))
+	return stored
 }
 
 // setAgentDNSError persists an orchestrator-side DNS error for the agent, but
@@ -1705,6 +2089,28 @@ func (r *Reconciler) reconcileDeletions(ctx context.Context) error {
 	return nil
 }
 
+// TeardownDomainNow tears down one domain marked for deletion at once, instead
+// of waiting up to a full cycle: DNS record, artifact, row and certificate,
+// then a re-push to every agent that served it (primary and standby) and the
+// cascade parents its removal frees. The API calls it after a delete. It runs
+// under the domain's DNS lock like the cycle's teardown, so a cycle tearing
+// the same domain down at the same time makes one of them find the row gone
+// and do nothing. A step that fails leaves the domain in "deleting" for the
+// cycle, which stays the backstop.
+func (r *Reconciler) TeardownDomainNow(domainID int64) {
+	r.idle.forget(domainCheckKey(domainID))
+	ctx, cancel := context.WithTimeout(context.Background(), immediateDNSPassTimeout)
+	defer cancel()
+	affectedAgents := make(map[string]bool)
+	r.teardownDomainLocked(ctx, domainID, affectedAgents)
+	for agentID := range affectedAgents {
+		if err := r.PushAgentRoutes(agentID); err != nil {
+			log.Printf("reconciler: re-push after immediate delete of domain %d failed for agent %s: %v", domainID, agentID, err)
+		}
+	}
+	r.finalizePendingParentDeletions()
+}
+
 // teardownDomainLocked tears down one domain marked for deletion under its DNS
 // lock, from a fresh read of the row, so a takeover that finished in the
 // meantime has its record deleted with the domain instead of orphaned.
@@ -1725,7 +2131,7 @@ func (r *Reconciler) teardownDomainLocked(ctx context.Context, domainID int64, a
 	r.teardownDomain(ctx, dom, affectedAgents)
 }
 
-// teardownDomain removes one domain's DNS record (only one NurProxy created),
+// teardownDomain removes one domain's DNS records (only ones NurProxy created),
 // config artifact, row and certificate. A step that fails leaves the domain in
 // "deleting" for the next cycle.
 func (r *Reconciler) teardownDomain(ctx context.Context, dom *models.Domain, affectedAgents map[string]bool) {
@@ -1756,8 +2162,16 @@ func (r *Reconciler) teardownDomain(ctx context.Context, dom *models.Domain, aff
 			return
 		}
 		provConfig := mergeZoneIDIntoConfig(prov.Config, zone.ExternalID)
-		dErr := dnsProvider.DeleteRecord(ctx, provConfig, dom.DNSRecordID)
+		fqdn := dom.FQDN(zone.Name)
+		ctx, due := r.deleteDue(ctx, domainCheckKey(dom.ID), dnsProvider, provConfig, dom.DNSRecordID, fqdn, dom.DNSRecordContent)
+		if !due {
+			return // the provider keeps rejecting the delete
+		}
+		usedID, dErr := deleteOwnRecord(ctx, dnsProvider, provConfig, ownRef{dom.DNSRecordID, fqdn, "CNAME", dom.DNSRecordContent}, nil)
+		dom.DNSRecordID = usedID
 		switch {
+		case errors.Is(dErr, errContentUnknown):
+			r.auditDNS("domain", fmt.Sprintf("%d", dom.ID), "dns_left_unknown", leftUnknownDetail("CNAME", dom.DNSRecordID, fqdn))
 		case dErr == nil:
 			r.auditDNS("domain", fmt.Sprintf("%d", dom.ID), "dns_deleted", fmt.Sprintf("deleted record %s", dom.DNSRecordID))
 		case errors.Is(dErr, provider.ErrRecordNotFound):
@@ -1771,13 +2185,18 @@ func (r *Reconciler) teardownDomain(ctx context.Context, dom *models.Domain, aff
 		}
 		// Record gone: clear its id and the managed flag so a later-step
 		// failure this cycle does not re-attempt a delete against a dead id.
-		if uErr := r.db.UpdateDomainDNSRecord(dom.ID, "", false); uErr != nil {
+		if uErr := r.db.UpdateDomainDNSRecord(dom.ID, "", false, ""); uErr != nil {
 			log.Printf("reconciler: failed to clear DNS record id for domain %d: %v", dom.ID, uErr)
 		}
 		dom.DNSRecordID = ""
 	} else if dom.DNSRecordID != "" && !dom.DNSManaged {
 		log.Printf("reconciler: leaving adopted DNS record %s for domain %d in place (NurProxy did not create it)", dom.DNSRecordID, dom.ID)
 		r.auditDNS("domain", fmt.Sprintf("%d", dom.ID), "dns_left_adopted", fmt.Sprintf("kept operator-owned record %s", dom.DNSRecordID))
+	}
+	// An apex domain on a provider without CNAME flattening has address
+	// records instead, under the same rules.
+	if !r.deleteApexRecords(ctx, dom) {
+		return
 	}
 
 	// Route cleanup on the host rides the dial-out stream (the re-push after this
@@ -1881,7 +2300,7 @@ func (r *Reconciler) cleanupCertForDomain(dom *models.Domain) {
 	if strings.HasPrefix(host, "*.") {
 		// A catch-all "*" domain shares its cert with the zone's wildcard
 		// opt-in domains; delete it only when none of them is left.
-		deleted, dErr := r.db.DeleteWildcardCertIfUnused(host, dom.ZoneID)
+		deleted, dErr := r.db.DeleteWildcardCertIfUnused(host)
 		if dErr != nil {
 			log.Printf("reconciler: failed to delete certificate for %s: %v", host, dErr)
 			return
@@ -2033,6 +2452,8 @@ func (r *Reconciler) auditWithSource(source models.AuditSource, entityType, enti
 // stays pending for the next cycle; a parent row that is already gone clears
 // the intent. Failures are logged and retried next cycle, never fatal.
 func (r *Reconciler) finalizePendingParentDeletions() {
+	r.parentDeletionMu.Lock()
+	defer r.parentDeletionMu.Unlock()
 	pending, err := r.db.ListPendingParentDeletions()
 	if err != nil {
 		log.Printf("reconciler: cannot list pending parent deletions: %v", err)
@@ -2075,7 +2496,19 @@ func (r *Reconciler) finalizePendingParentDeletions() {
 		case "server":
 			delErr = r.db.DeleteServer(p.EntityID)
 		case "agent":
+			// Its tunnel goes first: the row restricts the delete, and a
+			// tunnel left at the provider keeps its connector token working.
+			ctx, cancel := context.WithTimeout(context.Background(), tunnelOpTimeout)
+			tErr := r.RemoveAgentTunnel(ctx, p.EntityID)
+			cancel()
+			if tErr != nil {
+				log.Printf("reconciler: cascade delete of agent %s waits for its tunnel: %v", p.EntityID, tErr)
+				continue
+			}
 			delErr = r.db.DeleteAgent(p.EntityID)
+			if delErr == nil {
+				r.ForgetTunnelAgent(p.EntityID)
+			}
 		case "zone":
 			delErr = r.db.DeleteZone(p.EntityID)
 		}

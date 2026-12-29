@@ -2,6 +2,7 @@ package nginxparse
 
 import (
 	"fmt"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -12,12 +13,30 @@ import (
 
 // ManagedPolicy names the values an nginx vhost must use verbatim before the
 // privileged helper writes it: the route's host and the helper-owned
-// certificate, key and htpasswd paths.
+// certificate, key, htpasswd and error page paths.
 type ManagedPolicy struct {
 	Host     string
 	CertPath string
 	KeyPath  string
 	AuthPath string
+	// ErrorPagePath is the helper-written error page file. Empty refuses
+	// error_page and its internal location, as does a raw config.
+	ErrorPagePath string
+	// MaintenancePagePath is the helper-written maintenance page file of a
+	// route in maintenance. It takes the error page's place at
+	// proxymodel.ErrorPageURI, and only when it is set may a rendered config
+	// carry the maintenance geo block and its `if` in the locations. A raw
+	// config never does.
+	MaintenancePagePath string
+}
+
+// pagePath is the file the rendered config may serve at ErrorPageURI: the
+// maintenance page while the route is in maintenance, else the error page.
+func (p ManagedPolicy) pagePath() string {
+	if p.MaintenancePagePath != "" {
+		return p.MaintenancePagePath
+	}
+	return p.ErrorPagePath
 }
 
 // ValidateManaged reports whether a raw nginx config is a bounded single-route
@@ -47,6 +66,21 @@ func ValidateRendered(content string, policy ManagedPolicy) error {
 	if err != nil {
 		return err
 	}
+	scope := policyScope{ManagedPolicy: policy, content: content}
+	servers := make([]block, 0, len(blocks))
+	geos := 0
+	for _, b := range blocks {
+		if !isGeoBlock(b) {
+			servers = append(servers, b)
+			continue
+		}
+		if geos++; geos > 1 {
+			return fmt.Errorf("line %d: rendered nginx configuration may hold only one maintenance geo block", lineAt(content, b.offset))
+		}
+		if err := validateMaintenanceGeo(b, scope); err != nil {
+			return err
+		}
+	}
 	zone := ""
 	for _, d := range directives {
 		if d.comment || !plainName(d.tokens[0]) || d.tokens[0].value != "limit_req_zone" || zone != "" {
@@ -56,7 +90,8 @@ func ValidateRendered(content string, policy ManagedPolicy) error {
 			return fmt.Errorf("line %d: rendered nginx limit_req_zone has unsupported arguments", lineAt(content, d.offset))
 		}
 	}
-	return validateServers(blocks, policyScope{ManagedPolicy: policy, content: content, zone: zone})
+	scope.zone = zone
+	return validateServers(servers, scope)
 }
 
 // parsePolicyConfig tokenizes content for a policy check and enforces the
@@ -77,11 +112,19 @@ func parsePolicyConfig(content string, policy ManagedPolicy) ([]block, []directi
 	if longestWordOrComment(content) > MaxWordBytes {
 		return nil, nil, fmt.Errorf("nginx configuration has a word or comment longer than %d bytes", MaxWordBytes)
 	}
-	if len(blocks) == 0 {
-		return nil, nil, fmt.Errorf("nginx configuration has no server block")
+	// A rendered config's maintenance geo block does not count against the
+	// server blocks; a raw config with one is refused by validateServers.
+	servers := 0
+	for _, b := range blocks {
+		if isGeoBlock(b) {
+			continue
+		}
+		if servers++; servers > 2 {
+			return nil, nil, fmt.Errorf("line %d: nginx configuration may hold at most two server blocks (the proxied server and its port-80 redirect)", lineAt(content, b.offset))
+		}
 	}
-	if len(blocks) > 2 {
-		return nil, nil, fmt.Errorf("line %d: nginx configuration may hold at most two server blocks (the proxied server and its port-80 redirect)", lineAt(content, blocks[2].offset))
+	if servers == 0 {
+		return nil, nil, fmt.Errorf("nginx configuration has no server block")
 	}
 	return blocks, directives, nil
 }
@@ -224,11 +267,32 @@ var proxiedServerOnly = map[string]argRule{
 	},
 	"allow": func(a []token, _ policyScope) bool { return plainMatch(a, addressRe) },
 	"deny":  func(a []token, _ policyScope) bool { return plainMatch(a, addressRe) },
-	"limit_req": func(a []token, p policyScope) bool {
-		return p.zone != "" && len(a) == 3 && plainOneOf(a[:1], "zone="+p.zone) && plainMatch(a[1:2], burstRe) && plainOneOf(a[2:], "nodelay")
+	// The visitor address from a trusted proxy's header. Both only change
+	// which address nginx attributes the request to.
+	"set_real_ip_from": func(a []token, _ policyScope) bool { return plainMatch(a, cidrRe) && ipOrCIDR(a[0].value) },
+	"real_ip_header":   func(a []token, _ policyScope) bool { return plainMatch(a, headerNameRe) },
+	"limit_req":        limitReqRule,
+	"error_log":        errorLogRule,
+	"server_tokens":    onOff,
+	// The custom error page needs the file the helper writes, so like basic
+	// auth a raw config cannot carry it.
+	"error_page": func(a []token, p policyScope) bool {
+		if p.raw || p.pagePath() == "" || len(a) != len(proxymodel.ErrorPageStatuses)+1 {
+			return false
+		}
+		for i, code := range proxymodel.ErrorPageStatuses {
+			if !plainExact(a[i:i+1], strconv.Itoa(code)) {
+				return false
+			}
+		}
+		return plainExact(a[len(a)-1:], proxymodel.ErrorPageURI)
 	},
-	"error_log":     errorLogRule,
-	"server_tokens": onOff,
+}
+
+// limitReqRule admits the limit_req nginxgen renders, referencing the zone the
+// rendered config declares.
+func limitReqRule(a []token, p policyScope) bool {
+	return p.zone != "" && len(a) == 3 && plainOneOf(a[:1], "zone="+p.zone) && plainMatch(a[1:2], burstRe) && plainOneOf(a[2:], "nodelay")
 }
 
 // locationOnly are the directives allowed in `location / {}` but not directly
@@ -236,6 +300,9 @@ var proxiedServerOnly = map[string]argRule{
 var locationOnly = map[string]argRule{
 	"proxy_pass": func(a []token, _ policyScope) bool { return managedProxyPass(a) },
 	"rewrite":    func(a []token, _ policyScope) bool { return managedRewrite(a) },
+	// A route in maintenance carries its rate limit in the proxying
+	// locations, so it does not run on the redirect to the maintenance page.
+	"limit_req": func(a []token, p policyScope) bool { return p.maintenance() && limitReqRule(a, p) },
 }
 
 // proxiedServerDirectives are the only directives allowed directly in the
@@ -288,6 +355,7 @@ var (
 	headerNameRe       = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	bodySizeRe         = regexp.MustCompile(`^[0-9]{1,9}[kKmMgG]?$`)
 	addressRe          = regexp.MustCompile(`^(all|[0-9A-Fa-f:.]+(/[0-9]{1,3})?)$`)
+	cidrRe             = regexp.MustCompile(`^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$`)
 	sizeRe             = regexp.MustCompile(`^([0-9]{1,9})([kKmM]?)$`)
 	countRe            = regexp.MustCompile(`^([2-9]|[1-5][0-9]|6[0-4])$`)
 	durationRe         = regexp.MustCompile(`^[0-9]{1,6}(ms|s|m|h)?$`)
@@ -412,8 +480,12 @@ func validateProxiedServer(server block, scope policyScope) error {
 	if n := countDirectives(server.directives, "server_name"); n != 1 {
 		return fmt.Errorf("line %d: the proxied server block needs exactly one server_name %s, found %d", scope.line(server.offset), scope.Host, n)
 	}
-	if len(server.blocks) > 1+2*proxymodel.MaxPathRoutes {
-		return fmt.Errorf("line %d: the server block holds more than %d location blocks", scope.line(server.offset), 1+2*proxymodel.MaxPathRoutes)
+	maxLocations := 1 + 2*proxymodel.MaxPathRoutes
+	if !scope.raw && scope.pagePath() != "" {
+		maxLocations++
+	}
+	if len(server.blocks) > maxLocations {
+		return fmt.Errorf("line %d: the server block holds more than %d location blocks", scope.line(server.offset), maxLocations)
 	}
 	serverBuffers := readProxyBuffers(server.directives)
 	if err := serverBuffers.check(); err != nil {
@@ -421,7 +493,15 @@ func validateProxiedServer(server block, scope policyScope) error {
 	}
 	root := 0
 	seen := map[string]bool{}
+	errorPages := countDirectives(server.directives, "error_page")
 	for _, location := range server.blocks {
+		if errorPageLocation(location, scope) {
+			if err := validateErrorPageLocation(location, scope); err != nil {
+				return err
+			}
+			errorPages--
+			continue
+		}
 		match, ok := managedLocation(location)
 		if !ok {
 			return fmt.Errorf("line %d: nginx block %s is not allowed in the server block, only location /, location = <path> and location <path>/", scope.line(location.offset), blockName(location))
@@ -434,8 +514,11 @@ func validateProxiedServer(server block, scope policyScope) error {
 			root++
 		}
 		where := "location " + match
-		if len(location.blocks) != 0 {
-			return fmt.Errorf("line %d: nginx block %s is not allowed inside %s", scope.line(location.blocks[0].offset), blockName(location.blocks[0]), where)
+		for i, inner := range location.blocks {
+			if i == 0 && scope.maintenance() && maintenanceIf(inner, scope) {
+				continue
+			}
+			return fmt.Errorf("line %d: nginx block %s is not allowed inside %s", scope.line(inner.offset), blockName(inner), where)
 		}
 		if err := validateDirectives(location.directives, locationDirectives, scope, where); err != nil {
 			return err
@@ -449,6 +532,47 @@ func validateProxiedServer(server block, scope policyScope) error {
 	}
 	if root != 1 {
 		return fmt.Errorf("line %d: the server block needs exactly one location / block, found %d", scope.line(server.offset), root)
+	}
+	if errorPages != 0 {
+		return fmt.Errorf("line %d: the server block needs error_page together with exactly one location = %s", scope.line(server.offset), proxymodel.ErrorPageURI)
+	}
+	return nil
+}
+
+// errorPageLocation reports whether a block is the custom error page's
+// `location = <ErrorPageURI>` of a rendered config that has one. Anywhere
+// else that header is an ordinary exact path location.
+func errorPageLocation(b block, scope policyScope) bool {
+	return !scope.raw && scope.pagePath() != "" && header(b, "location", "=", proxymodel.ErrorPageURI)
+}
+
+// errorPageLocationDirectives are the only directives allowed in the custom
+// error page location: nginxgen renders `internal;`, an alias to the
+// helper-written page file and the response headers.
+var errorPageLocationDirectives = map[string]argRule{
+	"internal": func(a []token, _ policyScope) bool { return len(a) == 0 },
+	"alias": func(a []token, p policyScope) bool {
+		return p.pagePath() != "" && plainExact(a, p.pagePath())
+	},
+	"add_header": tuningDirectives["add_header"],
+	// A route in maintenance exempts the page from basic auth: the 503 fires
+	// before the access phase and the redirect here would otherwise answer 401.
+	"auth_basic": func(a []token, p policyScope) bool { return p.maintenance() && plainExact(a, "off") },
+}
+
+// validateErrorPageLocation checks the internal location nginxgen renders
+// for the custom error page. It serves exactly the helper-written file and is
+// internal, so a client cannot request it directly.
+func validateErrorPageLocation(location block, scope policyScope) error {
+	where := "location = " + proxymodel.ErrorPageURI
+	if len(location.blocks) != 0 {
+		return fmt.Errorf("line %d: nginx block %s is not allowed inside %s", scope.line(location.blocks[0].offset), blockName(location.blocks[0]), where)
+	}
+	if err := validateDirectives(location.directives, errorPageLocationDirectives, scope, where); err != nil {
+		return err
+	}
+	if countDirectives(location.directives, "internal") != 1 || countDirectives(location.directives, "alias") != 1 {
+		return fmt.Errorf("line %d: %s needs exactly one internal and one alias", scope.line(location.offset), where)
 	}
 	return nil
 }
@@ -573,7 +697,7 @@ func countDirectives(directives []directive, name string) int {
 var repeatableDirectives = map[string]bool{
 	"listen": true, "server_name": true, "ssl_certificate": true, "ssl_certificate_key": true,
 	"add_header": true, "proxy_set_header": true, "proxy_hide_header": true,
-	"allow": true, "deny": true, "access_log": true, "error_log": true, "rewrite": true,
+	"allow": true, "deny": true, "set_real_ip_from": true, "access_log": true, "error_log": true, "rewrite": true,
 	"gzip_types": true, "gzip_proxied": true,
 }
 
@@ -670,6 +794,15 @@ func plainOneOf(args []token, options ...string) bool {
 		}
 	}
 	return false
+}
+
+// ipOrCIDR reports whether v is an IP address or a CIDR range nginx parses.
+func ipOrCIDR(v string) bool {
+	if _, err := netip.ParseAddr(v); err == nil {
+		return true
+	}
+	_, err := netip.ParsePrefix(v)
+	return err == nil
 }
 
 func plainMatch(args []token, re *regexp.Regexp) bool {

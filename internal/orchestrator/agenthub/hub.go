@@ -11,7 +11,9 @@ package agenthub
 
 import (
 	"encoding/json"
+	"fmt"
 	"sync"
+	"time"
 
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
@@ -23,6 +25,9 @@ import (
 type Event struct {
 	Type string          `json:"type"`
 	Data json.RawMessage `json:"data,omitempty"`
+	// ID is sent as the SSE "id:" line. For a desired-state snapshot it is
+	// the revision of that state; an agent that predates revisions ignores it.
+	ID string `json:"id,omitempty"`
 }
 
 // Event type constants.
@@ -50,6 +55,36 @@ const (
 	// EventUpgrade asks the agent to upgrade itself (#73). The payload is a
 	// models.UpgradeCommand; progress comes back on the upgrade report endpoint.
 	EventUpgrade = "upgrade"
+	// EventProxyRestart asks the agent to restart its built-in proxy. It has no
+	// payload. Only sent to agents that announced models.AgentFeatureProxyRestart.
+	EventProxyRestart = "proxy_restart"
+	// EventRecoveryWake tells the agent to fetch its recovery plans now, e.g.
+	// after an operator confirmed one. No payload. Only sent to agents that
+	// announced models.AgentFeatureRecoveryWake.
+	EventRecoveryWake = "recovery_wake"
+	// EventDetectNow asks the agent to drop its cached proxy detection and
+	// report a fresh one. No payload. Only sent to agents that announced
+	// models.AgentFeatureDetectNow.
+	EventDetectNow = "detect_now"
+	// EventIPRefresh asks a DDNS agent to look its public address up again
+	// and send a heartbeat now: the orchestrator saw it from another address.
+	// No payload. Only sent to agents that announced
+	// models.AgentFeatureIPRefresh.
+	EventIPRefresh = "ip_refresh"
+	// EventReachProbe asks an agent to serve a one-time answer for a
+	// reachability check (payload models.ReachProbeRequest). Only sent to an
+	// agent that announced models.AgentFeatureReachProbe.
+	EventReachProbe = "reach_probe"
+	// EventReachProbeRun asks an agent to check another agent from its own
+	// network (payload models.ReachProbeRun) and report over POST
+	// .../reach/report. Only sent to an agent that announced
+	// models.AgentFeatureReachProber.
+	EventReachProbeRun = "reach_probe_run"
+	// EventTunnel tells a tunnel edge which tunnel connector to run (payload
+	// models.TunnelAssignment). Deliberately not part of the IntentSet, so
+	// the root helper never sees it. Only sent to an agent that announced the
+	// tunnel type's connector feature (models.AgentFeatureTunnelCloudflared).
+	EventTunnel = "tunnel"
 )
 
 // maxStreamsPerAgent caps how many concurrent SSE streams a single agent may
@@ -65,9 +100,72 @@ const maxStreamsPerAgent = 2
 type subscriber struct {
 	ch  chan Event
 	seq uint64 // monotonic registration order; lower == older
+	// id names the connection to the agent (models.StreamIDHeader); since is
+	// when it was registered. Both serve CheckReport.
+	id     string
+	since  time.Time
+	origin Origin
+	// mu serializes publishers on this connection, so replacing a queued
+	// snapshot (offer) never interleaves with another publish.
+	mu sync.Mutex
+}
+
+// isSnapshot reports whether events of type t carry the agent's complete
+// desired state. Only the newest one matters, so a new one replaces any still
+// queued instead of queueing behind it.
+func isSnapshot(t string) bool {
+	return t == EventRoutes || t == EventManagedRoutes
+}
+
+// offer enqueues ev without blocking and reports whether it fit. A snapshot
+// first takes every older snapshot out of the queue; other events keep their
+// order. The connection's reader may take events meanwhile, which only means
+// it got them earlier.
+func (s *subscriber) offer(ev Event) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if isSnapshot(ev.Type) {
+		s.dropQueuedSnapshots()
+	}
+	select {
+	case s.ch <- ev:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *subscriber) dropQueuedSnapshots() {
+	queued := len(s.ch)
+	if queued == 0 {
+		return
+	}
+	kept := make([]Event, 0, queued)
+	for i := 0; i < queued; i++ {
+		var ev Event
+		select {
+		case ev = <-s.ch:
+		default:
+			i = queued // the reader took the rest
+			continue
+		}
+		if !isSnapshot(ev.Type) {
+			kept = append(kept, ev)
+		}
+	}
+	// Fits: only this publisher adds, and it took out at least as many.
+	for _, ev := range kept {
+		s.ch <- ev
+	}
 }
 
 func (h *Hub) PublishManagedIntentSet(agentID string, envelope helperprotocol.ManagedIntentSetEnvelope) bool {
+	return h.PublishManagedIntentSetRev(agentID, envelope, "")
+}
+
+// PublishManagedIntentSetRev is PublishManagedIntentSet for the desired state
+// with revision rev.
+func (h *Hub) PublishManagedIntentSetRev(agentID string, envelope helperprotocol.ManagedIntentSetEnvelope, rev string) bool {
 	if envelope.Validate() != nil {
 		return false
 	}
@@ -75,7 +173,7 @@ func (h *Hub) PublishManagedIntentSet(agentID string, envelope helperprotocol.Ma
 	if err != nil {
 		return false
 	}
-	return h.Publish(agentID, Event{Type: EventManagedRoutes, Data: data})
+	return h.publishSnapshot(agentID, Event{Type: EventManagedRoutes, Data: data, ID: rev})
 }
 
 // Hub tracks live agent connections and fans events out to them. It is safe for
@@ -87,22 +185,101 @@ type Hub struct {
 	mu      sync.RWMutex
 	subs    map[string]map[*subscriber]struct{} // agentID -> set of subscribers
 	nextSeq uint64                              // monotonic counter for subscriber ordering
+	// hist keeps per-agent stream history (reconnects, last disconnect) in
+	// memory only; it starts empty with every orchestrator start.
+	hist    map[string]*agentHistory
+	now     func() time.Time
+	started time.Time
+
+	oversizeMu sync.Mutex
+	oversized  map[string]Oversize // agents whose desired state is too large to send
+	onOversize func(agentID string, o Oversize, over bool)
+}
+
+// Oversize says that an agent's desired state is longer than the agent reads,
+// so the agent gets no change until it is smaller.
+type Oversize struct {
+	Bytes int       `json:"bytes"`
+	Limit int       `json:"limit"`
+	Since time.Time `json:"since"`
+}
+
+func (o Oversize) String() string {
+	return fmt.Sprintf("the agent gets no changes and no renewed certificates: its configuration takes %d KiB and it reads at most %d KiB; use fewer or smaller error pages, or fewer domains on this agent",
+		(o.Bytes+1023)>>10, o.Limit>>10)
+}
+
+// Oversized returns the state of an agent whose desired state was last refused
+// as too large and not sent since. It starts empty with every orchestrator
+// start and is filled again by the next push.
+func (h *Hub) Oversized(agentID string) (Oversize, bool) {
+	h.oversizeMu.Lock()
+	defer h.oversizeMu.Unlock()
+	o, ok := h.oversized[agentID]
+	return o, ok
+}
+
+// OnOversize sets the function called when an agent's desired state becomes
+// too large to send (over) and when one was sent again. Set it before the
+// first push.
+func (h *Hub) OnOversize(fn func(agentID string, o Oversize, over bool)) {
+	h.oversizeMu.Lock()
+	defer h.oversizeMu.Unlock()
+	h.onOversize = fn
+}
+
+// noteOversize stores whether agentID's desired state is too large and reports
+// a change of that.
+func (h *Hub) noteOversize(agentID string, bytes int, over bool) {
+	h.oversizeMu.Lock()
+	o, was := h.oversized[agentID]
+	if over {
+		if !was {
+			o.Since = h.now().UTC()
+		}
+		o.Bytes, o.Limit = bytes, proxymodel.MaxStreamLineBytes
+		h.oversized[agentID] = o
+	} else {
+		delete(h.oversized, agentID)
+	}
+	fn := h.onOversize
+	h.oversizeMu.Unlock()
+	if over != was && fn != nil {
+		fn(agentID, o, over)
+	}
 }
 
 // New creates an empty Hub.
 func New() *Hub {
-	return &Hub{subs: make(map[string]map[*subscriber]struct{})}
+	return newWithClock(time.Now)
+}
+
+func newWithClock(now func() time.Time) *Hub {
+	return &Hub{subs: make(map[string]map[*subscriber]struct{}), hist: make(map[string]*agentHistory), oversized: make(map[string]Oversize), now: now, started: now()}
 }
 
 // Subscribe registers a new connection for agentID and returns its event channel
 // plus an unsubscribe function that must be called when the connection ends. The
-// channel is buffered so a slow consumer doesn't block publishers; if it fills,
-// further events for that connection are dropped (the agent recovers via the
-// full-sync snapshot it receives on its next reconnect).
+// channel is buffered so a slow consumer doesn't block publishers. A desired-state
+// snapshot replaces an older one still queued, so snapshots cannot fill it; if
+// other events do, further events for that connection are dropped and the
+// reconciler's next periodic push restores the desired state.
 func (h *Hub) Subscribe(agentID string) (<-chan Event, func()) {
-	sub := &subscriber{ch: make(chan Event, 16)}
+	return h.SubscribeStream(agentID, "")
+}
+
+// SubscribeStream is Subscribe for a connection the agent knows as streamID.
+func (h *Hub) SubscribeStream(agentID, streamID string) (<-chan Event, func()) {
+	return h.SubscribeStreamFrom(agentID, streamID, Origin{})
+}
+
+// SubscribeStreamFrom is SubscribeStream for a connection that came from
+// origin (shown by Connection).
+func (h *Hub) SubscribeStreamFrom(agentID, streamID string, origin Origin) (<-chan Event, func()) {
+	sub := &subscriber{ch: make(chan Event, 16), id: streamID, since: h.now(), origin: origin}
 
 	h.mu.Lock()
+	h.noteOpenLocked(agentID, sub.since)
 	if h.subs[agentID] == nil {
 		h.subs[agentID] = make(map[*subscriber]struct{})
 	}
@@ -136,6 +313,7 @@ func (h *Hub) Subscribe(agentID string) (<-chan Event, func()) {
 				delete(set, sub)
 				if len(set) == 0 {
 					delete(h.subs, agentID)
+					h.noteGoneLocked(agentID, h.now())
 				}
 			}
 			h.mu.Unlock()
@@ -151,6 +329,48 @@ func (h *Hub) Subscribe(agentID string) (<-chan Event, func()) {
 	return sub.ch, unsubscribe
 }
 
+// CheckReport compares an agent's heartbeat report of its stream with the
+// connections held here. A connection the agent does not report (it has none,
+// or a different one) is closed: nobody reads it, and events pushed into it
+// would be lost while the agent looks connected. It returns true when the
+// agent reports a stream this hub does not hold, so the agent should drop it
+// and reconnect.
+//
+// Connections registered less than grace ago are left alone, and their
+// presence keeps the agent from being told to reconnect: the heartbeat may
+// have been put together before that connection was up.
+func (h *Hub) CheckReport(agentID string, connected bool, streamID string, now time.Time, grace time.Duration) (closed int, agentStale bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	set := h.subs[agentID]
+	held, young := false, false
+	for sub := range set {
+		if connected && streamID != "" && sub.id == streamID {
+			held = true
+			continue
+		}
+		if now.Sub(sub.since) < grace {
+			young = true
+			continue
+		}
+		if connected && streamID == "" {
+			// The agent got no ID from us (stripped header): it cannot say
+			// which connection it reads, so nothing is closed.
+			continue
+		}
+		delete(set, sub)
+		close(sub.ch)
+		closed++
+	}
+	if len(set) == 0 {
+		delete(h.subs, agentID)
+		if closed > 0 {
+			h.noteGoneLocked(agentID, now)
+		}
+	}
+	return closed, connected && streamID != "" && !held && !young
+}
+
 // Connected reports whether the agent currently has at least one live connection.
 func (h *Hub) Connected(agentID string) bool {
 	h.mu.RLock()
@@ -159,8 +379,9 @@ func (h *Hub) Connected(agentID string) bool {
 }
 
 // Publish sends ev to every live connection for agentID. It never blocks: a
-// connection whose buffer is full simply drops this event. Returns true only if
-// at least one live connection actually enqueued the event.
+// connection whose buffer is full simply drops this event, and a snapshot
+// replaces an older one still queued (offer). Returns true only if at least one
+// live connection actually enqueued the event.
 func (h *Hub) Publish(agentID string, ev Event) bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -171,11 +392,8 @@ func (h *Hub) Publish(agentID string, ev Event) bool {
 	}
 	delivered := false
 	for sub := range set {
-		select {
-		case sub.ch <- ev:
+		if sub.offer(ev) {
 			delivered = true
-		default:
-			// Buffer full — drop. The agent re-syncs fully on reconnect.
 		}
 	}
 	return delivered
@@ -196,11 +414,32 @@ func (h *Hub) PublishIntents(agentID string, intents []proxymodel.RouteIntent) b
 // config (preflight ordering). Certs ride this agent-initiated stream — there is
 // no inbound probe of the agent (invariant #2).
 func (h *Hub) PublishIntentSet(agentID string, set proxymodel.IntentSet) bool {
+	return h.PublishIntentSetRev(agentID, set, "")
+}
+
+// PublishIntentSetRev is PublishIntentSet for the desired state with
+// revision rev.
+func (h *Hub) PublishIntentSetRev(agentID string, set proxymodel.IntentSet, rev string) bool {
 	data, err := json.Marshal(set)
 	if err != nil {
 		return false
 	}
-	return h.Publish(agentID, Event{Type: EventRoutes, Data: data})
+	return h.publishSnapshot(agentID, Event{Type: EventRoutes, Data: data, ID: rev})
+}
+
+// publishSnapshot publishes a desired state unless its line is longer than
+// the agent reads. Sending it would end the agent's stream, and again after
+// every reconnect; without it the agent keeps what it runs and stays reachable.
+func (h *Hub) publishSnapshot(agentID string, ev Event) bool {
+	if n := len("data: \n") + len(ev.Data); n > proxymodel.MaxStreamLineBytes {
+		h.noteOversize(agentID, n, true)
+		return false
+	}
+	if !h.Publish(agentID, ev) {
+		return false
+	}
+	h.noteOversize(agentID, 0, false)
+	return true
 }
 
 // PublishUpgrade pushes a self-update command. It reports whether a live

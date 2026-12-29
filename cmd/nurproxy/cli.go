@@ -27,29 +27,31 @@ import (
 // there is no dashboard to mint the first API key: `nurproxy auth setup` then
 // `nurproxy apikey create` gets you a key with nothing but the binary.
 
+// cliGroups maps each management subcommand group to its handler. The help
+// test walks this map, so a group registered here is covered automatically.
+var cliGroups = map[string]func([]string){
+	"provider":  cmdProvider,
+	"zone":      cmdZone,
+	"agent":     cmdAgent,
+	"server":    cmdServer,
+	"discovery": cmdDiscovery,
+	"domain":    cmdDomain,
+	"apikey":    cmdAPIKey,
+	"auth":      cmdAuth,
+	"audit":     cmdAudit,
+	"cert":      cmdCert,
+	"config":    cmdConfig,
+	"settings":  cmdSettings,
+}
+
 // runCLI dispatches a management subcommand. It returns false if name is not a
 // CLI subcommand, letting main() fall through to running the server.
 func runCLI(name string, args []string) bool {
-	switch name {
-	case "provider":
-		cmdProvider(args)
-	case "zone":
-		cmdZone(args)
-	case "agent":
-		cmdAgent(args)
-	case "server":
-		cmdServer(args)
-	case "discovery":
-		cmdDiscovery(args)
-	case "domain":
-		cmdDomain(args)
-	case "apikey":
-		cmdAPIKey(args)
-	case "auth":
-		cmdAuth(args)
-	default:
+	cmd, ok := cliGroups[name]
+	if !ok {
 		return false
 	}
+	cmd(args)
 	return true
 }
 
@@ -64,13 +66,39 @@ type client struct {
 }
 
 // registerClientFlags adds the auth/output flags shared by every subcommand to
-// fs. Call newClient after fs.Parse to build the client from them.
+// fs. The key and password flags have no default: a default is printed in the
+// usage text, and the usage is printed on every flag error, so secrets from
+// the environment are read only after parsing (see clientFromFlags).
 func registerClientFlags(fs *flag.FlagSet) (*string, *string, *string, *bool) {
-	url := fs.String("url", envOr("NP_API_URL", "http://localhost:8080"), "Orchestrator base URL")
-	key := fs.String("key", os.Getenv("NP_API_KEY"), "Admin API key (or NP_API_KEY)")
-	pass := fs.String("password", os.Getenv("NP_API_PASSWORD"), "Admin password for login-based auth (or NP_API_PASSWORD)")
+	url := fs.String("url", "", "Orchestrator base URL (or NP_API_URL; default http://localhost:8080)")
+	key := fs.String("key", "", "Admin API key "+envHint("NP_API_KEY"))
+	pass := fs.String("password", "", "Admin password for login-based auth "+envHint("NP_API_PASSWORD"))
 	asJSON := fs.Bool("json", false, "Output raw JSON instead of a table")
 	return url, key, pass, asJSON
+}
+
+// envHint names the environment variable a flag falls back to and says
+// whether it is set, never its value.
+func envHint(name string) string {
+	if os.Getenv(name) != "" {
+		return "(or " + name + ", set)"
+	}
+	return "(or " + name + ")"
+}
+
+// clientFromFlags builds the client from parsed flags, falling back to
+// NP_API_URL, NP_API_KEY and NP_API_PASSWORD for flags left empty.
+func clientFromFlags(url, key, pass string, asJSON bool) *client {
+	if url == "" {
+		url = envOr("NP_API_URL", "http://localhost:8080")
+	}
+	if key == "" {
+		key = os.Getenv("NP_API_KEY")
+	}
+	if pass == "" {
+		pass = os.Getenv("NP_API_PASSWORD")
+	}
+	return newClient(url, key, pass, asJSON)
 }
 
 func newClient(url, key, pass string, asJSON bool) *client {
@@ -124,22 +152,29 @@ func (c *client) login(password string) error {
 // do performs an authenticated request and returns the decoded response body.
 // A non-2xx status is turned into an error carrying the API's message.
 func (c *client) do(method, path string, body interface{}) ([]byte, error) {
+	data, _, err := c.doHeader(method, path, body)
+	return data, err
+}
+
+// doHeader is do that also returns the response headers, for downloads that
+// name their file in Content-Disposition.
+func (c *client) doHeader(method, path string, body interface{}) ([]byte, http.Header, error) {
 	if err := c.ensureAuth(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var reader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		reader = bytes.NewReader(b)
 	}
 
 	req, err := http.NewRequest(method, c.baseURL+path, reader)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -152,16 +187,31 @@ func (c *client) do(method, path string, body interface{}) ([]byte, error) {
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 
 	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("%s %s: %s", method, path, apiErrorBytes(resp.StatusCode, data))
+		return nil, resp.Header, &apiStatusError{
+			Status: resp.StatusCode,
+			Body:   data,
+			msg:    fmt.Sprintf("%s %s: %s", method, path, apiErrorBytes(resp.StatusCode, data)),
+		}
 	}
-	return data, nil
+	return data, resp.Header, nil
 }
+
+// apiStatusError is a non-2xx answer from the API. Error() is the short
+// message; Body keeps the full JSON for commands that print more of it (the
+// domains blocking a server delete, for example).
+type apiStatusError struct {
+	Status int
+	Body   []byte
+	msg    string
+}
+
+func (e *apiStatusError) Error() string { return e.msg }
 
 func (c *client) get(path string) ([]byte, error) { return c.do(http.MethodGet, path, nil) }
 func (c *client) del(path string) ([]byte, error) { return c.do(http.MethodDelete, path, nil) }
@@ -233,18 +283,40 @@ func fatalf(format string, args ...interface{}) {
 // dnsCell names who owns a domain's DNS record: "managed" (NurProxy created
 // or took it over and deletes it with the domain), "adopted" (an existing
 // record NurProxy uses but leaves in place), "operator" for a cert-only domain,
-// or "none" while it has no record.
+// or "none" while it has no record. An apex domain on a DNS provider without
+// CNAME flattening has A/AAAA records instead of the CNAME: managed only when
+// NurProxy created all of them, as the dashboard counts it.
 func dnsCell(d models.Domain) string {
 	switch {
 	case d.CertOnly:
 		return "operator"
-	case d.DNSRecordID == "":
-		return "none"
-	case d.DNSManaged:
-		return "managed"
-	default:
+	case d.DNSRecordID != "":
+		if d.DNSManaged {
+			return "managed"
+		}
 		return "adopted"
+	case len(d.ApexRecords) == 0:
+		return "none"
 	}
+	for _, rec := range d.ApexRecords {
+		if !rec.Managed {
+			return "adopted"
+		}
+	}
+	return "managed"
+}
+
+// dnsRecordIDCell lists the domain's record ids: the CNAME's, or an apex
+// domain's A/AAAA records as "TYPE id".
+func dnsRecordIDCell(d models.Domain) string {
+	if d.DNSRecordID != "" || len(d.ApexRecords) == 0 {
+		return dash(d.DNSRecordID)
+	}
+	parts := make([]string, len(d.ApexRecords))
+	for i, rec := range d.ApexRecords {
+		parts[i] = rec.Type + " " + rec.RecordID
+	}
+	return strings.Join(parts, ", ")
 }
 
 // takeoverText renders a DNS takeover response (or its dry run) for humans:

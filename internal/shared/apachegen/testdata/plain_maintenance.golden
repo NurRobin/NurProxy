@@ -1,0 +1,32 @@
+----
+<VirtualHost *:80>
+    ServerName app.example.com
+
+    ErrorDocument 502 /__nurproxy_error.html
+    ErrorDocument 503 /__nurproxy_error.html
+    ErrorDocument 504 /__nurproxy_error.html
+    Alias /__nurproxy_error.html /etc/apache2/nurproxy-errorpages/errorpage-maintenance.html
+    <Directory /etc/apache2/nurproxy-errorpages>
+        <Files errorpage-maintenance.html>
+            Require all granted
+            Header always set Cache-Control "no-store"
+            Header always set Retry-After "Thu, 24 Dec 2026 06:00:00 GMT"
+        </Files>
+    </Directory>
+    RewriteEngine On
+    RewriteCond %{ENV:REDIRECT_STATUS} ^$
+    RewriteRule ^/+__nurproxy_error\.html(/|$) - [R=404]
+    RewriteCond %{REQUEST_URI} !=/__nurproxy_error.html
+    RewriteCond expr "! -R '10.1.0.0/16'"
+    RewriteCond expr "! -R '203.0.113.7'"
+    RewriteCond expr "! -R '2001:db8::/32'"
+    RewriteRule ^ - [R=503]
+
+    RequestHeader set X-Forwarded-Proto http
+    ProxyPreserveHost On
+
+    ProxyPass /__nurproxy_error.html !
+
+    ProxyPass / http://10.0.0.4:8080/
+    ProxyPassReverse / http://10.0.0.4:8080/
+</VirtualHost>

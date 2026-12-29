@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NurRobin/NurProxy/internal/agent/instance"
 	"github.com/NurRobin/NurProxy/internal/agent/proxy"
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
@@ -394,7 +395,7 @@ func TestManagedApplyPrunesOnlyRecognizedUnretainedCertificateFiles(t *testing.T
 func TestManagedApplyRefusesRawConfigurationUntilPolicyParserAdmitsIt(t *testing.T) {
 	action, intent, _ := newManagedApplyTest(t)
 	intent.Routes[0].Route.Raw = proxymodel.RawConfig{Backend: "nginx", Content: "server { listen 8443; }"}
-	if _, err := action.Plan(context.Background(), intent); err == nil {
+	if err := planOrWithheld(t, action, intent); err == nil {
 		t.Fatal("raw configuration bypassed managed custom policy")
 	}
 }
@@ -494,8 +495,8 @@ func TestManagedApplyRawNginxLogDirectivesPolicy(t *testing.T) {
 			intent.Routes[0].Route.Raw = proxymodel.RawConfig{Backend: "nginx", Content: fmt.Sprintf(base, tt.logs)}
 			if tt.wantErr {
 				// Policy-foreign raw config is only ever kept if exactly these
-				// bytes already exist on disk; with nothing there, Plan refuses.
-				if _, err := action.Plan(context.Background(), intent); err == nil {
+				// bytes already exist on disk; with nothing there, it is held back.
+				if err := planOrWithheld(t, action, intent); err == nil {
 					t.Fatal("policy-foreign log directive was admitted")
 				}
 				return
@@ -542,7 +543,7 @@ func TestManagedApplyRawNginxTuningAndRefusalReason(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			action, intent, _ := newManagedApplyTest(t)
 			intent.Routes[0].Route.Raw = proxymodel.RawConfig{Backend: "nginx", Content: fmt.Sprintf(base, tt.statement)}
-			_, err := action.Plan(context.Background(), intent)
+			err := planOrWithheld(t, action, intent)
 			if tt.wantReason == "" {
 				if err != nil {
 					t.Fatalf("raw config with tuning directives was refused: %v", err)
@@ -688,7 +689,7 @@ func TestManagedApplyPreservesExactLegacyGeneratedBasicAuthSidecarLayout(t *test
 	intent.Routes[0].Route.BasicAuth = &proxymodel.BasicAuth{Username: "operator", PasswordHash: "$2a$10$abcdefghijklmnopqrstuuuuuuuuuuuuuuuuuuuuuuuuuuuu"}
 	available := filepath.Join(action.layout.AvailableDir, managedFileName("nginx", "app.example.com"))
 	legacyAuthPath := strings.TrimSuffix(available, ".conf") + ".htpasswd"
-	legacyContent, err := action.renderRoute(intent.Routes[0].Route, "", "", legacyAuthPath)
+	legacyContent, err := action.renderRoute(intent.Routes[0].Route, "", "", legacyAuthPath, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -723,7 +724,7 @@ func TestManagedApplyRefusesPolicyForeignRawConfigurationWhenLiveBytesDiffer(t *
 	if err := os.WriteFile(available, []byte("server { listen 80; }"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := action.Plan(context.Background(), intent); err == nil {
+	if err := planOrWithheld(t, action, intent); err == nil {
 		t.Fatal("policy-foreign raw config was admitted despite different live bytes")
 	}
 }
@@ -799,4 +800,33 @@ func bytesOfLength(length int, value byte) []byte {
 		data[index] = value
 	}
 	return data
+}
+
+// RunRootHelper builds the managed apply action with the helper's instance
+// name; the layout must be checked against that instance, not the default.
+func TestNewManagedApplyActionBindsInstanceLayout(t *testing.T) {
+	journal, err := NewJournal(filepath.Join(t.TempDir(), "journal"), uint32(os.Getuid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := &fakeProxyServiceHost{}
+	nginx := ProxyTargetConfig{Kind: "nginx", Binary: "/usr/sbin/nginx", Unit: "nginx.service", SystemctlBinary: "/usr/bin/systemctl", ConfigRoots: []string{"/etc/nginx"}}
+	alpha := *instanceLayout("alpha", instance.For("alpha").NginxIncludeDir, "")
+	beta := *instanceLayout("beta", instance.For("beta").NginxIncludeDir, "")
+	if action, err := newManagedApplyAction("alpha", 1000, nginx, alpha, journal, host); err != nil || action == nil {
+		t.Fatalf("own instance layout rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		layout ManagedApplyTargetConfig
+	}{
+		{"alpha", beta},
+		{"", alpha},
+		{instance.Default, alpha},
+		{"beta", alpha},
+	} {
+		if _, err := newManagedApplyAction(tc.name, 1000, nginx, tc.layout, journal, host); err == nil {
+			t.Fatalf("instance %q accepted layout %+v", tc.name, tc.layout)
+		}
+	}
 }

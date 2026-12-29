@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/provider"
+	"github.com/NurRobin/NurProxy/internal/provider/rrset"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
@@ -23,9 +26,11 @@ const defaultDomainDNSCleanupMaxWait = time.Hour
 // converges every domain's record, then deletes records released by renames
 // and zone moves (#151). The cleanup runs last, so the record at the new name
 // has had its chance to be created and a record taken back has left the queue.
+//
+// It holds no lock across domains: the failover timer and API-triggered passes
+// run in between, and the locks per domain and per name (domainDNSLock,
+// dnsNameLock) keep them apart where they meet.
 func (r *Reconciler) runDomainDNSPhases(ctx context.Context) {
-	r.dnsMu.Lock()
-	defer r.dnsMu.Unlock()
 	r.snapshotDomainDNSCleanups(ctx, 0)
 	if err := r.reconcileDNS(ctx); err != nil {
 		log.Printf("reconciler: DNS phase failed: %v", err)
@@ -36,26 +41,67 @@ func (r *Reconciler) runDomainDNSPhases(ctx context.Context) {
 }
 
 // immediateDNSPassTimeout bounds an API-triggered DNS pass. It starts once the
-// pass holds the DNS lock, so time spent waiting never expires it.
+// pass holds the domain's DNS lock, so time spent waiting never expires it.
 const immediateDNSPassTimeout = 2 * time.Minute
+
+// immediateDNSPassRetries and immediateDNSPassRetry bound how long an
+// API-triggered pass keeps trying for the domain's DNS lock before it leaves the
+// domain to the next cycle. Variables so tests can shorten them.
+var (
+	immediateDNSPassRetries = 10
+	immediateDNSPassRetry   = time.Second
+)
 
 // ReconcileDomainDNSNow runs the domain DNS phases for one domain at once. The
 // API calls it after a rename or zone move, so the new name gets its record
-// without waiting up to a full cycle while the old vhost is already gone. When
-// a cycle (or another immediate pass) holds the DNS lock it does nothing: the
-// cycle covers every domain, and the next one picks this domain up anyway.
+// without waiting up to a full cycle while the old vhost is already gone.
+// It reads the records at the provider even when a drift check is not due yet
+// (idleChecks): someone asked for it.
+// While another pass holds the domain's DNS lock it tries again every
+// immediateDNSPassRetry: that pass may work from what the domain was before
+// the change. After immediateDNSPassRetries it leaves the domain to the next cycle.
+// It blocks while it waits; the API runs it in a goroutine.
 func (r *Reconciler) ReconcileDomainDNSNow(domainID int64) {
-	if !r.dnsMu.TryLock() {
-		return
+	r.idle.forget(domainCheckKey(domainID))
+	if cleanups, err := r.db.ListDomainDNSCleanups(); err != nil {
+		log.Printf("reconciler: cannot list domain DNS cleanups: %v", err)
+	} else {
+		for i := range cleanups {
+			if cleanups[i].DomainID == domainID {
+				r.idle.forget(domainCleanupCheckKey(cleanups[i].ID))
+			}
+		}
 	}
-	defer r.dnsMu.Unlock()
+	for range immediateDNSPassRetries {
+		if r.reconcileDomainDNSNow(domainID) {
+			return
+		}
+		time.Sleep(immediateDNSPassRetry)
+	}
+	if !r.reconcileDomainDNSNow(domainID) {
+		log.Printf("reconciler: immediate DNS pass for domain %d skipped: another pass holds its DNS lock; the next cycle covers it", domainID)
+	}
+}
+
+// reconcileDomainDNSNow is ReconcileDomainDNSNow that reports whether the pass
+// ran (false: the domain's DNS lock was held), for callers that retry instead of
+// leaving the domain to the next cycle (the failover timer).
+func (r *Reconciler) reconcileDomainDNSNow(domainID int64) bool {
+	lk := r.domainDNSLock(domainID)
+	if !lk.TryLock() {
+		return false
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), immediateDNSPassTimeout)
 	defer cancel()
-	r.snapshotDomainDNSCleanups(ctx, domainID)
-	r.reconcileDomainDNSByID(ctx, domainID)
+	func() {
+		defer lk.Unlock()
+		r.snapshotDomainDNSCleanups(ctx, domainID)
+		r.reconcileDomainDNSLocked(ctx, domainID)
+	}()
 	if err := r.cleanupDomainDNS(ctx, domainID); err != nil {
 		log.Printf("reconciler: immediate DNS cleanup for domain %d failed: %v", domainID, err)
 	}
+	return true
 }
 
 // snapshotDomainDNSCleanups reads, once per queued record, the proxy state the
@@ -153,7 +199,38 @@ const (
 // record at its new name, so the row's proxied snapshot is still needed.
 func (s *cleanupScope) ownStillWaiting(c *db.DomainDNSCleanup) bool {
 	own, ok := s.byID[c.DomainID]
-	return ok && own.Status != models.DomainStatusDeleting && own.DNSRecordID == "" && !own.CertOnly
+	return ok && own.Status != models.DomainStatusDeleting && !s.hasRecord(own) && !own.CertOnly
+}
+
+// hasRecord reports whether the domain has a record at its name: its CNAME,
+// or the address records of an apex domain (REQ-778).
+func (s *cleanupScope) hasRecord(d *models.Domain) bool {
+	return d.DNSRecordID != "" || len(s.apex[d.ID]) > 0
+}
+
+// holds reports whether the domain holds the record with this id.
+func (s *cleanupScope) holds(d *models.Domain, recordID string) bool {
+	if d.DNSRecordID == recordID {
+		return true
+	}
+	for _, rec := range s.apex[d.ID] {
+		if rec.RecordID == recordID {
+			return true
+		}
+	}
+	return false
+}
+
+// recordIDs names the records the domain holds, for messages.
+func (s *cleanupScope) recordIDs(d *models.Domain) string {
+	if d.DNSRecordID != "" {
+		return d.DNSRecordID
+	}
+	ids := make([]string, 0, len(s.apex[d.ID]))
+	for _, rec := range s.apex[d.ID] {
+		ids = append(ids, rec.RecordID)
+	}
+	return strings.Join(ids, ", ")
 }
 
 // cleanupScope is the domain state one cleanup pass decides against.
@@ -161,7 +238,11 @@ type cleanupScope struct {
 	domains []models.Domain
 	byID    map[int64]*models.Domain
 	zones   map[string]models.Zone
-	now     time.Time
+	// apex are the address records of apex domains, by domain.
+	apex map[int64][]models.DomainApexRecord
+	// agents are read for their anchors (anchorUses).
+	agents []models.Agent
+	now    time.Time
 }
 
 func (r *Reconciler) loadCleanupScope() (*cleanupScope, error) {
@@ -173,8 +254,16 @@ func (r *Reconciler) loadCleanupScope() (*cleanupScope, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing zones: %w", err)
 	}
+	apex, err := r.db.AllDomainApexRecords()
+	if err != nil {
+		return nil, fmt.Errorf("listing apex records: %w", err)
+	}
+	agents, err := r.db.ListAgentsBrief()
+	if err != nil {
+		return nil, fmt.Errorf("listing agents: %w", err)
+	}
 	s := &cleanupScope{domains: domains, byID: make(map[int64]*models.Domain, len(domains)),
-		zones: make(map[string]models.Zone, len(zones)), now: time.Now().UTC()}
+		zones: make(map[string]models.Zone, len(zones)), apex: apex, agents: agents, now: time.Now().UTC()}
 	for i := range domains {
 		s.byID[domains[i].ID] = &domains[i]
 	}
@@ -195,6 +284,28 @@ func (s *cleanupScope) sameProviderZone(zoneID string, c *db.DomainDNSCleanup) b
 	return ok && c.ZoneExternalID != "" && z.ExternalID == c.ZoneExternalID
 }
 
+// anchorUses returns why the released record belongs to an agent's anchor
+// and must stay: it is an agent's stored anchor record in the same provider
+// zone, or it sits at a name an agent uses as its FQDN (an apex domain that
+// left a zone named like an agent). "" means no anchor uses it. Only an
+// adopted agent (offline or failing included) holds its name: a pending one
+// has no anchor records yet, and anyone can register one, so its FQDN must
+// not keep a record standing.
+func (s *cleanupScope) anchorUses(c *db.DomainDNSCleanup) string {
+	for i := range s.agents {
+		a := &s.agents[i]
+		if a.Status != models.AgentStatusPending && sameRecordContent(a.FQDN, c.FQDN) {
+			return fmt.Sprintf("record %s at %s left in place: agent %s uses that name for its anchor records", c.RecordID, c.FQDN, a.Name)
+		}
+		for _, anchor := range []struct{ id, zone string }{{a.DNSRecordID, a.DNSRecordZoneID}, {a.DNSRecordID6, a.DNSRecordZoneID6}} {
+			if anchor.id == c.RecordID && (anchor.zone == "" || s.sameProviderZone(anchor.zone, c)) {
+				return fmt.Sprintf("record %s at %s left in place: it is the anchor record of agent %s", c.RecordID, c.FQDN, a.Name)
+			}
+		}
+	}
+	return ""
+}
+
 // decide returns what to do with c and why. Nothing is ever deleted that a
 // live domain may still use: a record any domain holds (in the same provider
 // zone), or a record at a name any domain serves, whatever its zone or
@@ -208,12 +319,15 @@ func (s *cleanupScope) decide(c *db.DomainDNSCleanup, maxWait time.Duration) (cl
 		}
 		return cleanupForget, ""
 	}
+	if why := s.anchorUses(c); why != "" {
+		return cleanupDrop, why
+	}
 	for i := range s.domains {
 		d := &s.domains[i]
 		if d.Status == models.DomainStatusDeleting {
 			continue
 		}
-		if d.DNSRecordID == c.RecordID && s.sameProviderZone(d.ZoneID, c) {
+		if s.holds(d, c.RecordID) && s.sameProviderZone(d.ZoneID, c) {
 			return cleanupDrop, fmt.Sprintf("record %s at %s is in use by domain %d; left in place", c.RecordID, c.FQDN, d.ID)
 		}
 	}
@@ -228,13 +342,13 @@ func (s *cleanupScope) decide(c *db.DomainDNSCleanup, maxWait time.Duration) (cl
 			// the record back; the operator owns DNS at this name.
 			return cleanupDrop, fmt.Sprintf("cert-only domain %d serves %s; old record %s left in place for the operator", d.ID, c.FQDN, c.RecordID)
 		}
-		if d.DNSRecordID == "" {
+		if !s.hasRecord(d) {
 			if s.now.Before(c.CreatedAt.Add(maxWait)) {
 				return cleanupWait, fmt.Sprintf("domain %d uses %s again and may take the record back", d.ID, c.FQDN)
 			}
 			return cleanupDrop, fmt.Sprintf("domain %d serves %s but has had no DNS record for %s; old record %s left in place, delete it at the provider if it is no longer needed", d.ID, c.FQDN, maxWait, c.RecordID)
 		}
-		return cleanupDrop, fmt.Sprintf("domain %d serves %s again (record %s); old record %s left in place, delete it at the provider if it is no longer needed", d.ID, c.FQDN, d.DNSRecordID, c.RecordID)
+		return cleanupDrop, fmt.Sprintf("domain %d serves %s again (record %s); old record %s left in place, delete it at the provider if it is no longer needed", d.ID, c.FQDN, s.recordIDs(d), c.RecordID)
 	}
 	if s.ownStillWaiting(c) && s.now.Before(c.CreatedAt.Add(maxWait)) {
 		return cleanupWait, "no record at the new name yet"
@@ -263,6 +377,13 @@ func (r *Reconciler) cleanupDomainDNS(ctx context.Context, domainID int64) error
 	if err != nil {
 		return fmt.Errorf("listing domain DNS cleanups: %w", err)
 	}
+	if domainID == 0 {
+		known := make(map[string]bool, len(cleanups))
+		for i := range cleanups {
+			known[domainCleanupCheckKey(cleanups[i].ID)] = true
+		}
+		r.idle.retain(domainCleanupCheckPrefix, known)
+	}
 	if len(cleanups) == 0 {
 		return nil
 	}
@@ -276,69 +397,140 @@ func (r *Reconciler) cleanupDomainDNS(ctx context.Context, domainID int64) error
 		if domainID != 0 && c.DomainID != domainID {
 			continue
 		}
-		entityID := fmt.Sprintf("%d", c.DomainID)
-		action, why := scope.decide(c, r.domainDNSCleanupMaxWait)
-		switch action {
-		case cleanupWait:
+		// Most rows only wait; that needs no lock and no fresh read.
+		if action, why := scope.decide(c, r.domainDNSCleanupMaxWait); action == cleanupWait {
 			if why != "" {
 				log.Printf("reconciler: keeping old DNS record %s at %s for domain %d: %s", c.RecordID, c.FQDN, c.DomainID, why)
 			}
 			continue
-		case cleanupForget:
-			r.removeDomainDNSCleanup(c)
-			continue
-		case cleanupDrop:
-			auditAction := "dns_left_in_use"
-			if !c.Owned {
-				auditAction = "dns_left_adopted"
-			}
-			r.auditDNS("domain", entityID, auditAction, why)
-			r.finishDomainDNSCleanup(c, scope)
-			continue
 		}
-
-		dnsProvider, provConfig, rErr := r.resolveDomainCleanupProvider(c)
-		if rErr != nil {
-			r.failDomainDNSCleanup(c, rErr.Error())
+		ok, cErr := r.cleanupDomainRecord(ctx, c.ID, c.FQDN)
+		if cErr != nil {
+			return cErr
+		}
+		if !ok {
 			failing++
-			continue
 		}
-		rec, gErr := dnsProvider.GetRecord(ctx, provConfig, c.RecordID)
-		switch {
-		case errors.Is(gErr, provider.ErrRecordNotFound):
-			r.auditDNS("domain", entityID, "dns_delete_skipped",
-				fmt.Sprintf("record %s at old name %s already absent", c.RecordID, c.FQDN))
-			r.finishDomainDNSCleanup(c, scope)
-			continue
-		case gErr != nil:
-			r.failDomainDNSCleanup(c, "reading record before delete: "+gErr.Error())
-			failing++
-			continue
-		case !sameRecordContent(rec.Name, c.FQDN) || (c.Content != "" && !sameRecordContent(rec.Content, c.Content)):
-			r.auditDNS("domain", entityID, "dns_left_changed",
-				fmt.Sprintf("record %s is now %s -> %s, not the released %s -> %s; left in place", c.RecordID, rec.Name, rec.Content, c.FQDN, c.Content))
-			r.finishDomainDNSCleanup(c, scope)
-			continue
-		}
-		dErr := dnsProvider.DeleteRecord(ctx, provConfig, c.RecordID)
-		switch {
-		case dErr == nil:
-			r.auditDNS("domain", entityID, "dns_deleted",
-				fmt.Sprintf("deleted record %s at old name %s (domain renamed)", c.RecordID, c.FQDN))
-		case errors.Is(dErr, provider.ErrRecordNotFound):
-			r.auditDNS("domain", entityID, "dns_delete_skipped",
-				fmt.Sprintf("record %s at old name %s already absent", c.RecordID, c.FQDN))
-		default:
-			r.failDomainDNSCleanup(c, dErr.Error())
-			failing++
-			continue
-		}
-		r.finishDomainDNSCleanup(c, scope)
 	}
 	if failing > 0 {
 		log.Printf("reconciler: %d old domain DNS record deletion(s) failing, retrying next cycle", failing)
 	}
 	return nil
+}
+
+// cleanupDomainRecord carries out the cleanup of the queue row id, a record at
+// fqdn, under the lock of that name and from a fresh read: a domain may have
+// taken the name or the record meanwhile, or another pass finished the row. ok
+// is false when the record could not be deleted; a delete the provider rejected
+// before and that is not due again yet (idleChecks) is left for a later cycle.
+func (r *Reconciler) cleanupDomainRecord(ctx context.Context, id int64, fqdn string) (ok bool, err error) {
+	name := r.dnsNameLock(fqdn)
+	name.Lock()
+	defer name.Unlock()
+	rows, err := r.db.ListDomainDNSCleanups()
+	if err != nil {
+		return false, fmt.Errorf("listing domain DNS cleanups: %w", err)
+	}
+	at := slices.IndexFunc(rows, func(row db.DomainDNSCleanup) bool { return row.ID == id })
+	if at < 0 {
+		return true, nil
+	}
+	c := &rows[at]
+	scope, err := r.loadCleanupScope()
+	if err != nil {
+		return false, err
+	}
+	entityID := fmt.Sprintf("%d", c.DomainID)
+	action, why := scope.decide(c, r.domainDNSCleanupMaxWait)
+	switch action {
+	case cleanupWait:
+		return true, nil
+	case cleanupForget:
+		r.removeDomainDNSCleanup(c)
+		return true, nil
+	case cleanupDrop:
+		auditAction := "dns_left_in_use"
+		if !c.Owned {
+			auditAction = "dns_left_adopted"
+		}
+		r.auditDNS("domain", entityID, auditAction, why)
+		r.finishDomainDNSCleanup(c, scope)
+		return true, nil
+	}
+
+	dnsProvider, provConfig, rErr := r.resolveDomainCleanupProvider(c)
+	if rErr != nil {
+		r.failDomainDNSCleanup(c, rErr.Error())
+		return false, nil
+	}
+	ctx, due := r.deleteDue(ctx, domainCleanupCheckKey(c.ID), dnsProvider, provConfig, c.RecordID, c.FQDN, c.Content, c.ZoneID)
+	if !due {
+		return true, nil
+	}
+	dErr := r.deleteReleasedRecord(ctx, c, dnsProvider, provConfig)
+	var changed *recordChangedError
+	var held *recordHeldError
+	switch {
+	case errors.As(dErr, &changed):
+		r.auditDNS("domain", entityID, "dns_left_changed", changed.Error())
+	case errors.As(dErr, &held):
+		r.auditDNS("domain", entityID, "dns_left_in_use", fmt.Sprintf("kept record %s at old name %s: %s", c.RecordID, c.FQDN, held.why))
+	case errors.Is(dErr, errContentUnknown):
+		r.auditDNS("domain", entityID, "dns_left_unknown", leftUnknownDetail(releasedType(c), c.RecordID, c.FQDN))
+	case dErr == nil:
+		r.auditDNS("domain", entityID, "dns_deleted",
+			fmt.Sprintf("deleted record %s at old name %s (domain renamed)", c.RecordID, c.FQDN))
+	case errors.Is(dErr, provider.ErrRecordNotFound):
+		r.auditDNS("domain", entityID, "dns_delete_skipped",
+			fmt.Sprintf("record %s at old name %s already absent", c.RecordID, c.FQDN))
+	default:
+		r.failDomainDNSCleanup(c, dErr.Error())
+		return false, nil
+	}
+	r.finishDomainDNSCleanup(c, scope)
+	return true, nil
+}
+
+// recordChangedError reports a released record that no longer has the name or
+// content it was released with.
+type recordChangedError struct {
+	rec *provider.Record
+	c   *db.DomainDNSCleanup
+}
+
+func (e *recordChangedError) Error() string {
+	return fmt.Sprintf("record %s is now %s -> %s, not the released %s -> %s; left in place", e.c.RecordID, e.rec.Name, e.rec.Content, e.c.FQDN, e.c.Content)
+}
+
+// releasedType is the type of the record c stands for. An apex domain's
+// address records are queued like CNAMEs, so it comes from the id.
+func releasedType(c *db.DomainDNSCleanup) string {
+	if id, err := rrset.Parse(c.RecordID); err == nil {
+		return id.Type
+	}
+	return "CNAME"
+}
+
+// deleteReleasedRecord deletes the record c stands for if it still is what was
+// released. c gets the record's current id when the queued one was stale.
+func (r *Reconciler) deleteReleasedRecord(ctx context.Context, c *db.DomainDNSCleanup, p provider.Provider, cfg json.RawMessage) error {
+	if db.IsRecordSetID(c.RecordID) {
+		id, err := deleteOwnRecord(ctx, p, cfg, ownRef{c.RecordID, c.FQDN, releasedType(c), c.Content}, func(id string) (string, error) {
+			return r.db.RecordHolder(id, c.FQDN, c.Content, c.ZoneID, c.ZoneExternalID)
+		})
+		c.RecordID = id
+		return err
+	}
+	rec, err := p.GetRecord(ctx, cfg, c.RecordID)
+	switch {
+	case errors.Is(err, provider.ErrRecordNotFound):
+		return err
+	case err != nil:
+		return fmt.Errorf("reading record before delete: %w", err)
+	case !sameRecordContent(rec.Name, c.FQDN) || (c.Content != "" && !sameRecordContent(rec.Content, c.Content)):
+		return &recordChangedError{rec, c}
+	}
+	return p.DeleteRecord(ctx, cfg, c.RecordID)
 }
 
 // resolveDomainCleanupProvider returns the DNS provider and zone config the

@@ -1,3 +1,5 @@
+import type { DomainMaintenance } from './maintenance';
+
 export interface Provider {
   id: string;
   type: string;
@@ -6,6 +8,11 @@ export interface Provider {
   created_at: string;
   /** Whether zones of this provider can proxy records (Cloudflare orange cloud). */
   supports_proxied?: boolean;
+  /** False: zones are typed in by hand, the provider cannot list them. */
+  lists_zones?: boolean;
+  /** False: no CNAME flattening; a domain on the zone apex gets A/AAAA
+   *  records with its agent's addresses, and is refused on a tunnel edge. */
+  apex_cname?: boolean;
 }
 
 export interface Zone {
@@ -94,6 +101,7 @@ export interface RemediationStep {
 export interface Remediation {
   steps?: RemediationStep[];
   sudoers_line?: string;
+  sudoers_file?: string;
 }
 
 /**
@@ -170,17 +178,55 @@ export interface ProxyCapabilities {
   path_routes?: boolean;
   /** True when the backend replaces ${NAME} in header values at config load (Apache). */
   header_config_vars?: boolean;
+  /** Absent on agents that predate custom error pages. */
+  error_page?: boolean;
+  /**
+   * The proxy takes the visitor's address from CF-Connecting-IP behind
+   * Cloudflare or a tunnel. False or absent: older agent, Caddy before 2.7,
+   * nginx without the realip module.
+   */
+  client_ip_header?: boolean;
+  /** Renders maintenance mode. Absent on agents that predate it. */
+  maintenance?: boolean;
+  /** Version of the proxy the agent drives (built-in Caddy). Absent on older agents. */
+  engine_version?: string;
+}
+
+/** The agent's live stream to the orchestrator; every time is the orchestrator's clock. */
+export interface AgentConnection {
+  stream_connected: boolean;
+  /** Connected: when the stream came up. Not connected: when it went down, or when the orchestrator started. */
+  since: string;
+  /** When the agent last showed it runs its desired routes. */
+  last_ack_at?: string;
+  reconnects_24h: number;
+  /** Set while the orchestrator runs for less than 24 h: reconnects_24h counts since then. */
+  reconnects_since?: string;
+  family?: 'ipv4' | 'ipv6';
+  /** The stream reaches the orchestrator through a reverse proxy (display only). */
+  via_proxy: boolean;
 }
 
 export interface Agent {
   id: string;
   name: string;
   fqdn: string;
-  api_url: string;
   zones?: Zone[];
-  dns_mode: 'static' | 'ddns';
+  /** 'tunnel': the agent is a tunnel edge (GET/PUT/DELETE /agents/{id}/tunnel); it has no anchor records. */
+  dns_mode: 'static' | 'ddns' | 'tunnel';
   ddns_interval: number;
+  /** Which records the anchor gets: A and AAAA, A only, AAAA only. Absent on older orchestrators (both). */
+  anchor_families?: 'both' | 'v4' | 'v6';
   public_ip?: string;
+  /** The agent's public IPv6 address, when it has one (AAAA record). */
+  public_ip6?: string;
+  /** Provider record ids of the anchor's A and AAAA record; absent while there is none. */
+  dns_record_id?: string;
+  dns_record_id6?: string;
+  /** false: the A record existed before and NurProxy only uses it. Absent on older orchestrators. */
+  dns_record_owned?: boolean;
+  /** The same for the AAAA record. */
+  dns_record_owned6?: boolean;
   status: 'pending' | 'adopted' | 'offline' | 'error';
   last_seen?: string;
   version?: string;
@@ -198,6 +244,17 @@ export interface Agent {
    * instead of assuming built-in. Defaults to 'built-in'.
    */
   proxy_mode?: 'built-in' | 'existing';
+  /** The agent's instance name when several agents share one host; absent for the default instance. */
+  instance?: string;
+  /**
+   * True when the agent's latest heartbeat named its instance, so an absent
+   * `instance` really is the default instance. False or absent: an older
+   * agent, an invalid name, or no beat since the orchestrator started, and an
+   * absent `instance` says nothing.
+   */
+  instance_reported?: boolean;
+  /** The directory the agent's proxy loads pushed certificates from; absent for older agents. */
+  cert_dir?: string;
   last_error?: string;
   dns_error?: string;
   proxy_detection?: ProxyDetection;
@@ -215,10 +272,30 @@ export interface Agent {
   recovery_capability?: RecoveryCapability;
   /** Per-agent opt-in: upgrade to the orchestrator's version automatically. Off by default. */
   auto_upgrade?: boolean;
+  /** Per-agent opt-in: overwrite config changed on the host instead of holding it as drift. */
+  auto_reconcile_config?: boolean;
   /** The agent's own report whether it can replace its binary on its host. Absent for older agents. */
   self_update?: AgentSelfUpdate;
   /** The latest upgrade attempt for this agent, if any. */
   upgrade?: AgentUpgrade;
+  /** Unresolved error/critical recovery diagnostics (GET /agents only). */
+  open_issues?: number;
+  /** State of a tunnel edge's tunnel (GET /agents only); down: no domain of the agent is reachable. */
+  tunnel?: { status: string; status_detail?: string; down: boolean };
+  /** Set while the agent's configuration is too large to send, so it gets no change (GET /agents only). */
+  config_too_large?: { bytes: number; limit: number; since: string };
+  /** Set while the agent keeps retrying to start its built-in proxy. */
+  proxy_retry?: { attempts: number; next_at?: string; last_error?: string } | null;
+  /** What the agent announced it can do ("backend_probes", "proxy_restart"); absent for older agents. */
+  features?: string[];
+  /**
+   * Set for some days after the agent restarted while the orchestrator was
+   * unreachable and served its last applied state until it got through
+   * (GET /agents only; absent for older agents and orchestrators).
+   */
+  offline_start?: { since: string; served_seconds: number; reported_at: string };
+  /** The agent's stream as the orchestrator sees it (GET /agents only; absent for pending agents and older orchestrators). */
+  connection?: AgentConnection;
   created_at: string;
   updated_at: string;
   servers?: Server[];
@@ -433,6 +510,30 @@ export interface Server {
   external_id?: string;
   /** Set while the source no longer reports the machine. */
   discovery_missing_since?: string;
+  /** List response only: a cascade delete of this server is in progress. */
+  removing?: boolean;
+  /**
+   * The agent's latest TCP reachability check per backend port in use. Absent
+   * when unknown (older agent, agent not reporting, not checked yet); an empty
+   * list when nothing sends traffic to the server.
+   */
+  probes?: { port: number; ok: boolean; since?: string; checked_at: string; error?: string }[];
+  /**
+   * What the discovery source last saw of the machine behind an imported
+   * server. Absent when the server is not imported, the machine is not in the
+   * stored result, or the orchestrator is older.
+   */
+  discovery?: ServerDiscovery;
+}
+
+export interface ServerDiscovery {
+  /** As the source reports it ("running", "stopped", "paused", ...); empty when unknown. */
+  status: string;
+  /** Reachable addresses only; empty for a stopped guest. */
+  addresses: string[];
+  suggested_address?: string;
+  /** The last successful run of the source. */
+  seen_at?: string;
 }
 
 export interface DiscoveryType {
@@ -459,6 +560,8 @@ export interface DiscoverySource {
   candidates: number;
   imported: number;
   missing: number;
+  /** Warnings of the stored result ("node pve2 is offline"). Absent on older orchestrators. */
+  warnings?: string[];
 }
 
 export type DiscoveredAddressKind = 'private' | 'shared' | 'public' | 'container-bridge' | 'link-local' | 'loopback';
@@ -484,6 +587,8 @@ export interface DiscoveryCandidate {
   server_id?: string;
   server_name?: string;
   agent_id?: string;
+  /** Every server imported from the machine, one per agent at most. */
+  imports?: { server_id: string; server_name: string; agent_id: string }[];
 }
 
 export interface DiscoveryView {
@@ -509,6 +614,8 @@ export interface Domain {
   port: number;
   proxy_config: ProxyConfig;
   manual_config: boolean;
+  /** Response-only: the domain's config artifact is pinned manual on the Config page. */
+  manual_artifact?: boolean;
   websocket: boolean;
   force_https: boolean;
   ssl_mode: 'auto' | 'manual' | 'off';
@@ -527,6 +634,11 @@ export interface Domain {
   /** true: NurProxy created or took over the record and deletes it with the
    *  domain; false with a record id: an existing record it uses but leaves. */
   dns_managed?: boolean;
+  /** The A/AAAA records of an apex domain on a DNS provider without CNAME
+   *  flattening, which gets its agent's addresses instead of a CNAME. */
+  apex_records?: { type: 'A' | 'AAAA'; record_id: string; managed: boolean }[];
+  /** Maintenance mode; absent from orchestrators that predate it. */
+  maintenance?: DomainMaintenance;
   status: 'pending' | 'active' | 'error' | 'deleting' | 'degraded';
   error_msg?: string;
   /** Why the last DNS pass could not create, adopt or correct the record. */
@@ -560,8 +672,6 @@ export interface DomainFailoverStatus {
   all_down: boolean;
   switched_at?: string;
   switches: number;
-  evaluated_at?: string;
-  settle_since?: string;
   /** A down target is held while agents report in after a restart or outage. */
   settling: boolean;
   candidates: FailoverCandidate[];
@@ -581,6 +691,9 @@ export interface DNSTakeoverPlan {
   fqdn: string;
   target: string;
   action: 'adopt' | 'replace' | 'create';
+  /** The takeover leaves A/AAAA records with the agent's addresses (listed
+   *  in target) instead of a CNAME: an apex domain without CNAME flattening. */
+  address?: boolean;
   delete: DNSRecordInfo[];
   proxied: boolean;
 }
@@ -603,6 +716,34 @@ export interface ProxyConfig {
   error_log_level?: string;
   /** Extra path-routed upstreams; everything else goes to the domain's server and port. */
   routes?: PathRoute[];
+  /**
+   * HTTP basic auth. Responses carry password_set instead of the hash; a
+   * request sends the plaintext password, or leaves it out to keep the
+   * stored one.
+   */
+  basic_auth?: BasicAuth | null;
+  /** Only these IPs / CIDR ranges may connect; empty allows everyone. */
+  ip_allowlist?: string[];
+  /** These IPs / CIDR ranges get 403; checked before the allowlist. */
+  ip_blocklist?: string[];
+  /** Requests per second per client; 0 or unset is off. */
+  rate_limit?: number;
+  /** Upstream timeouts in seconds; 0 or unset keeps the proxy default. */
+  timeout_read?: number;
+  timeout_write?: number;
+  timeout_idle?: number;
+  /** @deprecated API-only; use a path route with strip_prefix. Shown when set, never edited. */
+  path_strip?: string;
+  /** @deprecated API-only, like path_strip. */
+  path_rewrite?: string;
+}
+
+export interface BasicAuth {
+  username: string;
+  /** Set by the API when a password is stored; never the hash itself. */
+  password_set?: boolean;
+  /** Write-only: the new plaintext password. */
+  password?: string;
 }
 
 /**
@@ -630,6 +771,12 @@ export interface AuditLogEntry {
   source?: string;
   details?: string;
   created_at: string;
+  /** Derived from the action: info, warn or error. */
+  severity?: 'info' | 'warn' | 'error';
+  /** Readable subject (FQDN, agent or server name), resolved server-side. */
+  entity_name?: string;
+  /** The subject no longer exists: show its name without a link. */
+  entity_gone?: boolean;
 }
 
 export interface Setting {
@@ -674,7 +821,7 @@ export interface AdminOpView {
 }
 
 export type ArtifactSource = 'generated' | 'manual';
-export type ArtifactApplyState = 'live' | 'drifted' | 'apply_failed';
+export type ArtifactApplyState = 'live' | 'applying' | 'drifted' | 'apply_failed';
 export type TargetKind = 'file' | 'caddy-route';
 
 export interface ArtifactTarget {
@@ -754,4 +901,67 @@ export interface ConfigArtifactVersion {
   actor?: string;
   note?: string;
   created_at: string;
+}
+
+/** Lifecycle state of a certificate (F4). 'expiring' = under 14 days left;
+ *  'none' = the domain gets no certificate from NurProxy (proxy TLS / TLS off). */
+export type CertificateState = 'valid' | 'expiring' | 'expired' | 'failed' | 'backoff' | 'pending' | 'missing' | 'none';
+
+/** One certificate host as GET /certificates and /domains/{id}/certificate report it. */
+export interface CertificateInfo {
+  host: string;
+  domain_ids: number[];
+  domains: string[];
+  names: string[];
+  is_wildcard: boolean;
+  source: 'acme' | 'imported' | 'adopted' | 'dryrun' | '';
+  issuer: string;
+  staging: boolean;
+  issued_at?: string;
+  expires_at?: string;
+  renew_after?: string;
+  state: CertificateState;
+  last_error?: string;
+  last_error_at?: string;
+  next_attempt_at?: string;
+  /** Cert-only domains: where the agent installs the bundle (default data dir). */
+  cert_path?: string;
+  key_path?: string;
+  /** Agent the adopted certificate came from, with its path on that host. */
+  adopted_from?: string;
+  /** Issuance waits for a possible adoption from disk until this instant. */
+  adoption_hold_until?: string;
+}
+
+/** Verdict of a reachability check on one family and port (REQ-769). */
+export type ReachState = 'reachable' | 'unreachable' | 'unknown';
+
+/** The latest verdict for one agent, family and port, seen from one vantage point. */
+export interface AgentReachability {
+  agent_id: string;
+  family: 'v4' | 'v6';
+  port: number;
+  state: ReachState;
+  /** Why: ok, hairpin, cgnat, ds_lite, refused, timeout, ... (models.ReachCause*). */
+  cause: string;
+  /** Where the probe ran from: "orchestrator", another agent, or "external:<service>". */
+  vantage: string;
+  /** Name of the agent or external service of the vantage point. */
+  vantage_name?: string;
+  detail?: string;
+  checked_at: string;
+}
+
+/** GET /agents/{id}/reachability */
+export interface AgentReachabilityReport {
+  agent_id: string;
+  /** A check is due or running. */
+  checking: boolean;
+  /** The agent's heartbeat comes from a private address: the orchestrator sits in its network. */
+  hairpin: boolean;
+  results: AgentReachability[] | null;
+  /** The external check service behind the "check from outside" button; absent when switched off. */
+  external?: { name: string; vantage: string; families: ('v4' | 'v6')[] } | null;
+  /** An external check of this agent is running. */
+  external_checking?: boolean;
 }

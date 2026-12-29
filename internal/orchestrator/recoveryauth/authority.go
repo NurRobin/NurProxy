@@ -34,7 +34,17 @@ func New(seed []byte) (*Authority, error) {
 	}, nil
 }
 
-func LoadOrGenerate(file *os.File, created bool) (*Authority, error) {
+// GenerateSeed returns a new random Ed25519 seed for the authority key file.
+func GenerateSeed() ([]byte, error) {
+	seed := make([]byte, ed25519.SeedSize)
+	if _, err := io.ReadFull(rand.Reader, seed); err != nil {
+		return nil, fmt.Errorf("generate recovery authority seed: %w", err)
+	}
+	return seed, nil
+}
+
+// Load reads the authority seed from an already opened key file.
+func Load(file *os.File) (*Authority, error) {
 	if file == nil {
 		return nil, fmt.Errorf("recovery authority key descriptor is required")
 	}
@@ -42,31 +52,16 @@ func LoadOrGenerate(file *os.File, created bool) (*Authority, error) {
 		return nil, fmt.Errorf("restrict recovery authority key: %w", err)
 	}
 	seed := make([]byte, ed25519.SeedSize)
-	if created {
-		if _, err := io.ReadFull(rand.Reader, seed); err != nil {
-			return nil, fmt.Errorf("generate recovery authority seed: %w", err)
-		}
-		if _, err := file.WriteAt(seed, 0); err != nil {
-			return nil, fmt.Errorf("persist recovery authority seed: %w", err)
-		}
-		if err := file.Truncate(ed25519.SeedSize); err != nil {
-			return nil, fmt.Errorf("truncate recovery authority key: %w", err)
-		}
-		if err := file.Sync(); err != nil {
-			return nil, fmt.Errorf("sync recovery authority key: %w", err)
-		}
-	} else {
-		n, err := file.ReadAt(seed, 0)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("load recovery authority seed: %w", err)
-		}
-		info, statErr := file.Stat()
-		if statErr != nil {
-			return nil, fmt.Errorf("stat recovery authority key: %w", statErr)
-		}
-		if n != ed25519.SeedSize || info.Size() != ed25519.SeedSize {
-			return nil, fmt.Errorf("recovery authority key has invalid size")
-		}
+	n, err := file.ReadAt(seed, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("load recovery authority seed: %w", err)
+	}
+	info, statErr := file.Stat()
+	if statErr != nil {
+		return nil, fmt.Errorf("stat recovery authority key: %w", statErr)
+	}
+	if n != ed25519.SeedSize || info.Size() != ed25519.SeedSize {
+		return nil, fmt.Errorf("recovery authority key has invalid size")
 	}
 	return New(seed)
 }

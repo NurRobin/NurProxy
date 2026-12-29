@@ -83,3 +83,37 @@ func TestRenderDomainPreview_builtinAgentRendersCaddyJSON(t *testing.T) {
 		t.Errorf("caddy preview should be a JSON object, got a string")
 	}
 }
+
+// The preview follows the pushed route's client IP source: the tunnel's while
+// an agent that left tunnel mode still has its tunnel, then none.
+func TestRenderDomainPreview_keptTunnelClientIP(t *testing.T) {
+	srv, _ := testServer(t)
+	dom := makePreviewDomain(t, srv, "existing", "nginx")
+	server, _ := srv.db.GetServer(dom.ServerID)
+	if err := srv.db.UpdateAgentCapabilities("a1", &models.ProxyCapabilities{ReverseProxy: true, ClientIPHeader: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.db.CreateTunnelProvider(&models.TunnelProvider{ID: "tp-1", Type: "cloudflare", Name: "CF", Config: "{}"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.db.UpsertAgentTunnel(&models.AgentTunnel{AgentID: "a1", TunnelProviderID: "tp-1", ExternalID: "x", Target: "x.example.org", Token: "tok", Status: models.AgentTunnelDown}); err != nil {
+		t.Fatal(err)
+	}
+	trustsLoopback := func() bool {
+		t.Helper()
+		_, cfg, err := srv.renderDomainPreview(dom, server, "app.example.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Contains(cfg.(string), "set_real_ip_from 127.0.0.1")
+	}
+	if !trustsLoopback() {
+		t.Fatal("tunnel kept: the preview does not take the visitor's address from the connector")
+	}
+	if err := srv.db.DeleteAgentTunnel("a1"); err != nil {
+		t.Fatal(err)
+	}
+	if trustsLoopback() {
+		t.Fatal("tunnel gone: the preview still trusts the connector's header")
+	}
+}

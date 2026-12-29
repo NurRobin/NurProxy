@@ -104,4 +104,40 @@ func TestLatestReceiptedManagedApplySurvivesExecutionPruning(t *testing.T) {
 		latest.SignedReceipt.Envelope.Payload.State != helperprotocol.JournalRollbackFailed {
 		t.Fatalf("latest receipted apply = %#v, err=%v", latest, err)
 	}
+	if n := countManagedApplyExecutions(t, d, agent.ID); n != maxManagedApplyExecutionsPerAgent {
+		t.Errorf("stored executions = %d, want %d", n, maxManagedApplyExecutionsPerAgent)
+	}
+}
+
+func countManagedApplyExecutions(t *testing.T, d *DB, agentID string) int {
+	t.Helper()
+	var n int
+	if err := d.read.QueryRow(`SELECT COUNT(*) FROM managed_apply_executions WHERE agent_id = ?`, agentID).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// Rows stored under an earlier, higher limit are trimmed by the next intent.
+func TestManagedApplyExecutionsShrinkToLoweredLimit(t *testing.T) {
+	d := testDB(t)
+	agent := createTestAgent(t, d)
+	enrollRecoveryPlanHelper(t, d, agent.ID)
+	template, _, _ := managedApplyFixture(t, agent.ID)
+	for i := 0; i < 3*maxManagedApplyExecutionsPerAgent; i++ {
+		if _, err := d.sql.Exec(`INSERT INTO managed_apply_executions (agent_id, operation_id, helper_instance_id,
+			desired_state_revision, signed_intent, intent_digest, intent_received_at, intent_expires_at, is_current)
+			VALUES (?, ?, ?, 'r', '{}', 'd', ?, 0, 0)`, agent.ID, fmt.Sprintf("old-%d", i), template.Envelope.Payload.HelperInstanceID, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.StoreManagedApplyIntent(agent.ID, template, time.Date(2026, 8, 29, 16, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	if n := countManagedApplyExecutions(t, d, agent.ID); n != maxManagedApplyExecutionsPerAgent {
+		t.Errorf("stored executions = %d, want %d", n, maxManagedApplyExecutionsPerAgent)
+	}
+	if current, err := d.GetCurrentManagedApply(agent.ID); err != nil || current.OperationID != template.Envelope.Payload.OperationID {
+		t.Errorf("current execution = %+v, %v", current, err)
+	}
 }

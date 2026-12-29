@@ -7,12 +7,20 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
+	"net"
 	"net/http"
+	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/reconciler"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/tls"
 	"github.com/NurRobin/NurProxy/internal/shared/apachegen"
 	"github.com/NurRobin/NurProxy/internal/shared/caddygen"
@@ -40,7 +48,63 @@ func (s *Server) handleListDomains(w http.ResponseWriter, r *http.Request) {
 		domains = []models.Domain{}
 	}
 	s.fillFailover(domains)
-	writeJSON(w, http.StatusOK, domains)
+	s.fillManualArtifacts(domains)
+	s.fillConfirmedSync(domains)
+	s.fillErrorPages(domains)
+	writeJSON(w, http.StatusOK, redactDomains(domains))
+}
+
+// fillConfirmedSync moves an active domain's last_synced up to when its agent
+// last confirmed it runs its desired state. Such an agent is no longer pushed
+// (and so no longer ACKs) while nothing changes; its heartbeat confirms it
+// instead, and that is not written to the database.
+func (s *Server) fillConfirmedSync(doms []models.Domain) {
+	t, ok := s.pusher.(routeSyncTracker)
+	if !ok || len(doms) == 0 {
+		return
+	}
+	agents, err := s.db.ServerAgentIDs()
+	if err != nil {
+		log.Printf("domains: cannot map servers to agents: %v", err)
+		return
+	}
+	confirmed := map[string]time.Time{}
+	for i := range doms {
+		d := &doms[i]
+		if d.Status != models.DomainStatusActive || d.LastSynced == nil {
+			continue
+		}
+		agentID := agents[d.ServerID]
+		at, seen := confirmed[agentID]
+		if !seen {
+			at = t.RoutesConfirmedAt(agentID)
+			confirmed[agentID] = at
+		}
+		if at.After(*d.LastSynced) {
+			v := at.UTC()
+			d.LastSynced = &v
+		}
+	}
+}
+
+// fillManualArtifacts marks domains whose config artifact is pinned manual, so
+// the list shows the same "manual" answer as GET /domains/{id}/config.
+func (s *Server) fillManualArtifacts(doms []models.Domain) {
+	if len(doms) == 0 {
+		return
+	}
+	arts, err := s.db.ListConfigArtifacts(db.ConfigArtifactFilter{Source: models.ArtifactSourceManual})
+	if err != nil {
+		log.Printf("domains: cannot read manual artifacts: %v", err)
+		return
+	}
+	pinned := make(map[string]bool, len(arts))
+	for _, a := range arts {
+		pinned[a.ID] = true
+	}
+	for i := range doms {
+		doms[i].ManualArtifact = pinned[artifactIDForDomainID(doms[i].ID)]
+	}
 }
 
 // validateProxyOptions checks the proxy settings that renderers interpolate
@@ -49,6 +113,151 @@ func (s *Server) handleListDomains(w http.ResponseWriter, r *http.Request) {
 // refuse is rejected when it is saved.
 func validateProxyOptions(dom models.Domain) error {
 	return caddygen.ConfigFromDomain(dom, "", "", nil).ValidateOptions()
+}
+
+// Limits for the access settings of a domain. Timeouts beyond a day and rate
+// limits beyond what one proxy can serve are typos, not configurations.
+const (
+	maxIPListEntries     = 512
+	maxTimeoutSeconds    = 86400
+	maxRateLimit         = 100000
+	maxBasicAuthUsername = 128
+	// bcrypt only reads the first 72 bytes of a password; a longer one would
+	// be cut silently, so it is refused instead.
+	maxBasicAuthPassword = 72
+	// basicAuthHashCost is lower than the admin password's cost because the
+	// proxy checks the hash on every request that carries credentials.
+	basicAuthHashCost = bcrypt.DefaultCost
+)
+
+// bcryptHashRe recognizes a value that already is a bcrypt hash, which API
+// clients written against the older contract (password = bcrypt hash) send.
+var bcryptHashRe = regexp.MustCompile(`^\$2[aby]\$[0-9]{2}\$`)
+
+// headerNameRe matches the header names every renderer accepts.
+var headerNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// fieldError is a 400 that names the proxy_config field it is about, so the
+// dashboard can show the message next to that field.
+type fieldError struct {
+	Field   string
+	Message string
+}
+
+func (e *fieldError) Error() string { return e.Message }
+
+// writeBadRequest writes a 400 and adds "field" when err is a fieldError.
+func writeBadRequest(w http.ResponseWriter, err error) {
+	var fe *fieldError
+	if errors.As(err, &fe) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fe.Message, "field": fe.Field})
+		return
+	}
+	writeError(w, http.StatusBadRequest, err.Error())
+}
+
+// prepareAccess normalizes and checks the access settings of a proxy config
+// before it is stored: IP lists are trimmed and must hold IPs or CIDR ranges,
+// header names, timeouts and the rate limit must be in range, and a plaintext
+// basic-auth password is replaced by its bcrypt hash. stored is the basic auth
+// the domain had before the request; a request without a password keeps its
+// hash. Header values and the rest are left to validateProxyOptions.
+func prepareAccess(pc *models.ProxyConfig, stored *models.BasicAuthConfig) error {
+	for _, l := range []struct {
+		field, label string
+		list         *[]string
+	}{{"ip_allowlist", "IP allowlist", &pc.IPAllowlist}, {"ip_blocklist", "IP blocklist", &pc.IPBlocklist}} {
+		var clean []string
+		for _, entry := range *l.list {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			if net.ParseIP(entry) == nil {
+				if _, _, err := net.ParseCIDR(entry); err != nil {
+					return &fieldError{l.field, fmt.Sprintf("%s: %q is not an IP address or CIDR range like 192.168.1.0/24", l.label, entry)}
+				}
+			}
+			clean = append(clean, entry)
+		}
+		if len(clean) > maxIPListEntries {
+			return &fieldError{l.field, fmt.Sprintf("%s: at most %d entries", l.label, maxIPListEntries)}
+		}
+		*l.list = clean
+	}
+	for _, h := range []struct {
+		field, label string
+		headers      map[string]string
+	}{{"custom_response_headers", "Response header", pc.CustomResponseHeaders}, {"custom_request_headers", "Request header", pc.CustomRequestHeaders}} {
+		for name := range h.headers {
+			if !headerNameRe.MatchString(name) {
+				return &fieldError{h.field, fmt.Sprintf("%s name %q may only contain letters, digits, '-' and '_'", h.label, name)}
+			}
+		}
+	}
+	if math.IsNaN(pc.RateLimit) || pc.RateLimit < 0 || pc.RateLimit > maxRateLimit {
+		return &fieldError{"rate_limit", fmt.Sprintf("Rate limit must be between 0 (off) and %d requests per second", maxRateLimit)}
+	}
+	for _, t := range []struct {
+		field, label string
+		value        int
+	}{{"timeout_read", "Read timeout", pc.TimeoutRead}, {"timeout_write", "Write timeout", pc.TimeoutWrite}, {"timeout_idle", "Idle timeout", pc.TimeoutIdle}} {
+		if t.value < 0 || t.value > maxTimeoutSeconds {
+			return &fieldError{t.field, fmt.Sprintf("%s must be between 0 (proxy default) and %d seconds", t.label, maxTimeoutSeconds)}
+		}
+	}
+	return prepareBasicAuth(pc, stored)
+}
+
+func prepareBasicAuth(pc *models.ProxyConfig, stored *models.BasicAuthConfig) error {
+	ba := pc.BasicAuth
+	if ba == nil {
+		return nil
+	}
+	// password_set is a response-only marker; never store a client's echo.
+	ba.PasswordSet = false
+	ba.Username = strings.TrimSpace(ba.Username)
+	switch {
+	case ba.Username == "":
+		return &fieldError{"basic_auth.username", "Basic auth needs a username"}
+	case len(ba.Username) > maxBasicAuthUsername:
+		return &fieldError{"basic_auth.username", fmt.Sprintf("Basic auth username is longer than %d characters", maxBasicAuthUsername)}
+	case strings.Contains(ba.Username, ":") || strings.IndexFunc(ba.Username, unicode.IsControl) >= 0:
+		return &fieldError{"basic_auth.username", "Basic auth username must not contain ':' or control characters"}
+	}
+	keep := stored != nil && stored.Password != ""
+	switch {
+	case ba.Password == "" && keep:
+		ba.Password = stored.Password
+	case ba.Password == "":
+		return &fieldError{"basic_auth.password", "Basic auth needs a password"}
+	case keep && ba.Password == stored.Password, bcryptHashRe.MatchString(ba.Password):
+		// Already a hash: the stored one carried over by the merge, or one
+		// an API client hashed itself.
+	case len(ba.Password) > maxBasicAuthPassword:
+		return &fieldError{"basic_auth.password", fmt.Sprintf("Basic auth password is longer than %d bytes", maxBasicAuthPassword)}
+	default:
+		hash, err := bcrypt.GenerateFromPassword([]byte(ba.Password), basicAuthHashCost)
+		if err != nil {
+			return &fieldError{"basic_auth.password", "Basic auth password cannot be hashed: " + err.Error()}
+		}
+		ba.Password = string(hash)
+	}
+	return nil
+}
+
+// redactDomain returns the domain as API responses show it; see
+// models.Domain.Redacted.
+func redactDomain(d models.Domain) models.Domain {
+	return d.Redacted()
+}
+
+func redactDomains(doms []models.Domain) []models.Domain {
+	out := make([]models.Domain, len(doms))
+	for i, d := range doms {
+		out[i] = redactDomain(d)
+	}
+	return out
 }
 
 // POST /api/v1/domains
@@ -112,6 +321,10 @@ func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := s.db.ValidateDomainApex(req.ZoneID, req.Subdomain, req.ServerID, req.CertOnly); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	// Check subdomain uniqueness within zone
 	existing, _ := s.db.ListDomains(db.DomainFilter{})
@@ -142,6 +355,10 @@ func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 
 	if req.ProxyConfig != nil {
 		dom.ProxyConfig = *req.ProxyConfig
+		if err := prepareAccess(&dom.ProxyConfig, nil); err != nil {
+			writeBadRequest(w, err)
+			return
+		}
 		if err := validateProxyOptions(*dom); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -163,6 +380,11 @@ func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// A domain on a tunnel edge must be in a zone the tunnel can route.
+	tunnelWarnings, ok := s.checkDomainForTunnel(w, r, dom, true)
+	if !ok {
+		return
+	}
 
 	if err := s.db.CreateDomain(dom); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to create domain")
@@ -178,11 +400,16 @@ func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	s.triggerAgentPush(dom.ServerID)
 	s.triggerCertIssuance(dom)
+	s.triggerTunnelRoutes(dom.ServerID)
 	if !dom.CertOnly {
 		s.triggerDNSReconcile(dom.ID)
 	}
 
-	writeJSON(w, http.StatusCreated, dom)
+	if tunnelWarnings != nil {
+		writeJSON(w, http.StatusCreated, domainTunnelResponse{Domain: redactDomain(*dom), Warnings: tunnelWarnings})
+		return
+	}
+	writeJSON(w, http.StatusCreated, redactDomain(*dom))
 }
 
 // triggerCertIssuance kicks central TLS first-issuance for a freshly created
@@ -226,14 +453,32 @@ type dnsReconciler interface {
 // triggerDNSReconcile runs a DNS pass for the domain in the background after a
 // create, rename or zone move, so the name gets its record (and an old one its
 // cleanup) right away instead of up to a reconcile interval later, while the
-// agent already serves the vhost. Best-effort: the pass is skipped while a
-// cycle runs, and the periodic cycle is the backstop.
+// agent already serves the vhost. Best-effort: while another DNS pass holds
+// the lock it retries for a few seconds, and the periodic cycle is the
+// backstop.
 func (s *Server) triggerDNSReconcile(domainID int64) {
 	rec, ok := s.takeover.(dnsReconciler)
 	if !ok {
 		return
 	}
 	go rec.ReconcileDomainDNSNow(domainID)
+}
+
+// domainTeardowner is implemented by the reconciler wired in as DNS takeover:
+// it tears one domain marked for deletion down on demand.
+type domainTeardowner interface {
+	TeardownDomainNow(domainID int64)
+}
+
+// triggerDomainTeardown tears a deleted domain down in the background, so its
+// DNS record and row go within seconds instead of up to a reconcile interval
+// later. Best-effort: the periodic cycle is the backstop.
+func (s *Server) triggerDomainTeardown(domainID int64) {
+	rec, ok := s.takeover.(domainTeardowner)
+	if !ok {
+		return
+	}
+	go rec.TeardownDomainNow(domainID)
 }
 
 // GET /api/v1/domains/{id}
@@ -251,8 +496,30 @@ func (s *Server) handleGetDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	one := []models.Domain{*dom}
 	s.fillFailover(one)
+	s.fillConfirmedSync(one)
+	s.fillErrorPages(one)
 
-	writeJSON(w, http.StatusOK, one[0])
+	writeJSON(w, http.StatusOK, redactDomain(one[0]))
+}
+
+// refuseDeletingDomain answers 409 and returns true when dom is being
+// deleted: its teardown is final, no change may bring it back.
+func refuseDeletingDomain(w http.ResponseWriter, dom *models.Domain) bool {
+	if dom.Status != models.DomainStatusDeleting {
+		return false
+	}
+	writeError(w, http.StatusConflict, "domain is being deleted")
+	return true
+}
+
+// writeDomainUpdateError answers a failed db.UpdateDomain: 409 when the
+// domain was deleted since it was read, else 500 with msg.
+func writeDomainUpdateError(w http.ResponseWriter, err error, msg string) {
+	if errors.Is(err, db.ErrDomainDeleting) {
+		writeError(w, http.StatusConflict, "domain is being deleted")
+		return
+	}
+	writeError(w, http.StatusInternalServerError, msg)
 }
 
 // PUT /api/v1/domains/{id}
@@ -266,6 +533,9 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	dom, err := s.db.GetDomain(id)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+	if refuseDeletingDomain(w, dom) {
 		return
 	}
 	// Snapshot the stored domain before any requested field is applied: a move
@@ -291,11 +561,20 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 		ErrorLogLevel *string `json:"error_log_level"`
 		// TLSWildcard is the shortcut for proxy_config.tls_wildcard.
 		TLSWildcard *bool `json:"tls_wildcard"`
+		// BasicAuthFrom names another domain whose stored password a
+		// proxy_config.basic_auth without a password takes over ("copy access
+		// from domain"). The hash never leaves the server.
+		BasicAuthFrom *int64 `json:"basic_auth_from"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Everything except the DNS proxied flag ends up in the rendered route.
+	proxyTouched := req.Subdomain != nil || req.ZoneID != nil || req.ServerID != nil ||
+		req.Port != nil || req.WebSocket != nil || req.ForceHTTPS != nil || req.SSLMode != nil ||
+		(len(req.ProxyConfig) > 0 && !isJSONNull(req.ProxyConfig)) ||
+		req.AccessLog != nil || req.ErrorLogLevel != nil || req.TLSWildcard != nil
 
 	if req.Subdomain != nil {
 		if err := dnsname.ValidateSubdomainOrApex(*req.Subdomain); err != nil {
@@ -311,6 +590,17 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 		}
 		dom.ZoneID = *req.ZoneID
 	}
+	// A rename onto a name another domain already has in that zone is a
+	// conflict, not a failed write.
+	if dom.Subdomain != before.Subdomain || dom.ZoneID != before.ZoneID {
+		existing, _ := s.db.ListDomains(db.DomainFilter{})
+		for _, d := range existing {
+			if d.ID != dom.ID && strings.EqualFold(d.Subdomain, dom.Subdomain) && d.ZoneID == dom.ZoneID {
+				writeError(w, http.StatusConflict, "subdomain already exists for this zone")
+				return
+			}
+		}
+	}
 	if req.ServerID != nil {
 		if _, err := s.db.GetServer(*req.ServerID); err != nil {
 			writeError(w, http.StatusBadRequest, "server not found")
@@ -323,6 +613,10 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 		dom.ServerID = *req.ServerID
 	}
 	if req.Port != nil {
+		if !dom.CertOnly && (*req.Port <= 0 || *req.Port > 65535) {
+			writeError(w, http.StatusBadRequest, "port must be between 1 and 65535")
+			return
+		}
 		dom.Port = *req.Port
 	}
 	if req.WebSocket != nil {
@@ -338,6 +632,19 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 		merged, err := mergeProxyConfig(dom.ProxyConfig, req.ProxyConfig)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		storedAuth := before.ProxyConfig.BasicAuth
+		if req.BasicAuthFrom != nil {
+			src, err := s.db.GetDomain(*req.BasicAuthFrom)
+			if err != nil || src.ProxyConfig.BasicAuth == nil || src.ProxyConfig.BasicAuth.Password == "" {
+				writeBadRequest(w, &fieldError{"basic_auth.password", "The domain to copy the password from has no password"})
+				return
+			}
+			storedAuth = src.ProxyConfig.BasicAuth
+		}
+		if err := prepareAccess(&merged, storedAuth); err != nil {
+			writeBadRequest(w, err)
 			return
 		}
 		dom.ProxyConfig = merged
@@ -357,6 +664,12 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// A rename onto "@", a move into a zone without CNAME flattening or onto
+	// a tunnel edge.
+	if err := s.db.ValidateDomainApex(dom.ZoneID, dom.Subdomain, dom.ServerID, dom.CertOnly); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	applyLoggingPatch(&dom.ProxyConfig, req.AccessLog, req.ErrorLogLevel)
 	if err := s.db.CheckDomainBackendOptions(dom); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -373,6 +686,13 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.db.CheckDomainRoutes(dom); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// On a tunnel edge the settings must work through the tunnel; a new
+	// name, zone or agent also needs a zone the tunnel can route.
+	tunnelWarnings, ok := s.checkDomainForTunnel(w, r, dom,
+		dom.Subdomain != before.Subdomain || dom.ZoneID != before.ZoneID || dom.ServerID != before.ServerID)
+	if !ok {
 		return
 	}
 
@@ -404,7 +724,7 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	if err := s.db.UpdateDomain(dom); err != nil {
 		s.db.AbortDomainMove(move)
 		s.db.AbortDomainRename(rename)
-		writeError(w, http.StatusInternalServerError, "failed to update domain")
+		writeDomainUpdateError(w, err, "failed to update domain")
 		return
 	}
 
@@ -450,8 +770,51 @@ func (s *Server) handleUpdateDomain(w http.ResponseWriter, r *http.Request) {
 	if rename != nil {
 		s.triggerDNSReconcile(dom.ID)
 	}
+	// A tunnel edge's routes follow its domains' names and TLS settings.
+	s.triggerTunnelRoutes(before.ServerID, dom.ServerID)
+	if before.ServerID != dom.ServerID && rename == nil {
+		// A move between an anchored edge and a tunnel edge changes the
+		// record's target.
+		s.triggerDNSReconcile(dom.ID)
+	}
 
-	writeJSON(w, http.StatusOK, dom)
+	// A hand-configured domain is served from its manual config, so the proxy
+	// settings just saved are stored but do not reach the host. Say so instead
+	// of a plain success; the dashboard shows the warning and offers the reset.
+	shown := redactDomain(*dom)
+	if proxyTouched && s.domainServedManually(dom) {
+		writeJSON(w, http.StatusOK, domainUpdateResponse{
+			Domain:         &shown,
+			ManualOverride: true,
+			Warning:        "saved, but this domain is served from a manual config, so these settings have no effect until it is reset to generated",
+		})
+		return
+	}
+
+	if tunnelWarnings != nil {
+		writeJSON(w, http.StatusOK, domainTunnelResponse{Domain: shown, Warnings: tunnelWarnings})
+		return
+	}
+	writeJSON(w, http.StatusOK, shown)
+}
+
+// domainUpdateResponse is the domain PUT reply when the change does not reach
+// the host: the domain's fields plus the flag and warning.
+type domainUpdateResponse struct {
+	*models.Domain
+	ManualOverride bool   `json:"manual_override"`
+	Warning        string `json:"warning"`
+}
+
+// domainServedManually reports whether the reconciler pushes a manual config
+// for this domain instead of rendering its settings: the row's own raw override
+// or a manual "dom-<id>" artifact.
+func (s *Server) domainServedManually(dom *models.Domain) bool {
+	if dom.ManualConfig && !dom.ProxyConfig.RawConfig.IsZero() {
+		return true
+	}
+	art, err := s.db.GetConfigArtifact(artifactIDForDomainID(dom.ID))
+	return err == nil && art.Source == models.ArtifactSourceManual
 }
 
 // mergeProxyConfig applies a PUT request's proxy_config onto the stored one,
@@ -618,11 +981,14 @@ func (s *Server) handleDeleteDomain(w http.ResponseWriter, r *http.Request) {
 
 	s.audit(r, "domain", strconv.FormatInt(id, 10), "delete", "")
 	// A full-sync push now excludes the deleting domain, so a connected agent
-	// drops the route at once; DNS record + row cleanup follow in the reconciler.
+	// drops the route at once; DNS record + row cleanup follow right after in
+	// the background teardown.
 	s.triggerAgentPush(dom.ServerID)
+	s.triggerTunnelRoutes(dom.ServerID)
 	for _, agentID := range standbyAgents {
 		s.pushAgent(agentID)
 	}
+	s.triggerDomainTeardown(id)
 
 	writeJSON(w, http.StatusOK, map[string]string{"message": "domain marked for deletion"})
 }
@@ -650,7 +1016,7 @@ func (s *Server) handleGetDomainConfig(w http.ResponseWriter, r *http.Request) {
 		if backend == "" {
 			backend = "caddy"
 		}
-		out := map[string]interface{}{"manual": true, "backend": backend}
+		out := map[string]interface{}{"manual": true, "backend": backend, "manual_source": "domain"}
 		if backend == "caddy" {
 			var raw json.RawMessage
 			if err := json.Unmarshal([]byte(rc.Content), &raw); err == nil {
@@ -665,13 +1031,35 @@ func (s *Server) handleGetDomainConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	art, aErr := s.db.GetConfigArtifact(artifactIDForDomainID(id))
+
+	// A manual artifact (raw edit on the Config page, kept host change, pinned
+	// rollback) is pushed verbatim by the reconciler, so the domain's settings no
+	// longer apply. Report it as manual here too: one answer to "is this domain
+	// hand-configured?", whichever mechanism made it so. POST .../config/reset
+	// clears both.
+	if aErr == nil && art.Source == models.ArtifactSourceManual {
+		out := map[string]interface{}{
+			"manual": true, "backend": art.Backend, "applied": true,
+			"manual_source": "artifact", "artifact_id": art.ID, "version": art.LiveVersion,
+		}
+		var raw json.RawMessage
+		if art.Backend == "caddy" && json.Unmarshal([]byte(art.Content), &raw) == nil {
+			out["config"] = raw
+		} else {
+			out["config"] = art.Content
+		}
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+
 	// Prefer the applied artifact: the agent round-trips the config it actually
 	// rendered and applied (real cert-store paths, real listener set) into the
 	// store via its apply-ACK (§3/B1). Showing those bytes means an operator who
 	// edits "the generated config" starts from what is genuinely on disk — a
 	// fresh re-render here would have to guess agent-local paths and has already
 	// produced manual configs pointing at cert files that do not exist.
-	if art, aErr := s.db.GetConfigArtifact(artifactIDForDomainID(id)); aErr == nil && art.Content != "" {
+	if aErr == nil && art.Content != "" {
 		out := map[string]interface{}{"manual": false, "backend": art.Backend, "applied": true}
 		var raw json.RawMessage
 		if art.Backend == "caddy" && json.Unmarshal([]byte(art.Content), &raw) == nil {
@@ -717,38 +1105,111 @@ func (s *Server) handleGetDomainConfig(w http.ResponseWriter, r *http.Request) {
 // backend its serving agent actually runs (§5), so the dashboard's advanced view
 // matches what the agent applies instead of always showing Caddy JSON. It returns
 // the backend name plus the config: a JSON route object for built-in Caddy, or
-// the native config text (a string) for nginx/apache. The cert/key paths are the
-// agent's conventional cert-store paths so a TLS route previews its real
-// listener; the operator adjusts them if their agent uses a custom cert dir.
+// the native config text (a string) for nginx/apache. The cert/key paths are in
+// the cert dir the agent reports (the default one for an agent that does not)
+// so a TLS route previews its real listener. The custom error page is chosen
+// as the reconciler chooses it, at a placeholder path.
 func (s *Server) renderDomainPreview(dom *models.Domain, srv *models.Server, fqdn string) (backend string, config interface{}, err error) {
+	agent, aErr := s.db.GetAgent(srv.AgentID)
+	if aErr != nil {
+		agent = nil
+	}
+	backend = agentBackend(agent)
 	routeAddrs, err := s.db.PathRouteAddrs(*dom)
 	if err != nil {
-		return s.backendForDomain(srv), nil, err
+		return backend, nil, err
 	}
 	route := caddygen.ConfigFromDomain(*dom, fqdn, srv.Address, routeAddrs)
-	backend = s.backendForDomain(srv)
-	certPath, keyPath := previewCertPaths(fqdn)
+	s.applyAgentClientIP(agent, dom, &route)
+	certDir := agentCertDir(agent)
+	certPath, keyPath := previewCertPaths(certDir, fqdn)
+	pagePath := ""
+	if !route.IsRaw() && reconciler.ServesErrorPages(agent) {
+		if page := s.previewErrorPage(dom.ID); page != nil {
+			route.ErrorPage = &proxymodel.ErrorPageRef{Digest: page.Digest}
+			pagePath = previewErrorPagePath(backend, certDir, page.Digest)
+		}
+	}
 
 	switch backend {
 	case "nginx":
-		res, rErr := nginxgen.Render(nginxgen.Input{Route: route, CertPath: certPath, KeyPath: keyPath})
+		res, rErr := nginxgen.Render(nginxgen.Input{Route: route, CertPath: certPath, KeyPath: keyPath, ErrorPagePath: pagePath})
 		if rErr != nil {
 			return backend, nil, rErr
 		}
 		return backend, joinNginx(res.HTTPPreamble, res.Server), nil
 	case "apache":
-		res, rErr := apachegen.Render(apachegen.Input{Route: route, CertPath: certPath, KeyPath: keyPath})
+		res, rErr := apachegen.Render(apachegen.Input{Route: route, CertPath: certPath, KeyPath: keyPath, ErrorPagePath: pagePath})
 		if rErr != nil {
 			return backend, nil, rErr
 		}
 		return backend, joinBlocks(res.Preamble, res.VHost), nil
 	default:
-		caddyRoute, rErr := caddygen.GenerateRoute(route)
+		caddyRoute, rErr := caddygen.GenerateRouteWith(route, caddygen.RouteOptions{ErrorPagePath: pagePath})
 		if rErr != nil {
 			return "caddy", nil, rErr
 		}
 		return "caddy", caddyRoute, nil
 	}
+}
+
+// previewErrorPage is the page the reconciler would give domainID's route:
+// the domain's own page, else the global one, else nil. The per-agent size
+// budget is not applied; a domain whose own page does not fit the push shows
+// the global page on the agent but its own page here.
+func (s *Server) previewErrorPage(domainID int64) *proxymodel.ErrorPage {
+	own, _, err := s.db.DomainErrorPage(domainID)
+	if err == nil {
+		return own
+	}
+	if !errors.Is(err, db.ErrNoDomainErrorPage) {
+		log.Printf("config preview: domain %d: reading its error page: %v", domainID, err)
+	}
+	global, err := s.db.GlobalErrorPage()
+	if err != nil {
+		log.Printf("config preview: reading the global error page: %v", err)
+		return nil
+	}
+	return global
+}
+
+// previewErrorPagePath is a placeholder path for the error page file in the
+// preview, next to the cert dir as on a default install: errorpages-caddy for
+// the built-in Caddy, errorpages for the root helper. An existing proxy applied
+// without the helper keeps its pages under its own config dir instead.
+func previewErrorPagePath(backend, certDir, digest string) string {
+	dirName := "errorpages"
+	if backend == "caddy" {
+		dirName = "errorpages-caddy"
+	}
+	name := proxymodel.ErrorPageFileName(digest)
+	if p := path.Join(path.Dir(certDir), dirName, name); proxymodel.ValidateErrorPagePath(p) == nil {
+		return p
+	}
+	return path.Join(path.Dir(defaultAgentCertDir), dirName, name)
+}
+
+// applyAgentClientIP sets the ClientIP of dom's route on agent (nil: unknown)
+// exactly as the reconciler does (reconciler.ApplyAgentClientIP), so the preview
+// and the pushed route agree.
+func (s *Server) applyAgentClientIP(agent *models.Agent, dom *models.Domain, route *proxymodel.Route) {
+	target := ""
+	if agent != nil {
+		var err error
+		if target, err = s.db.AgentTunnelTarget(agent.ID); err != nil {
+			log.Printf("config preview: domain %d: %v", dom.ID, err)
+		}
+	}
+	reconciler.ApplyAgentClientIP(agent, target, dom, route)
+}
+
+// applyServerClientIP is applyAgentClientIP for the agent of srv.
+func (s *Server) applyServerClientIP(srv *models.Server, dom *models.Domain, route *proxymodel.Route) {
+	agent, err := s.db.GetAgent(srv.AgentID)
+	if err != nil {
+		agent = nil
+	}
+	s.applyAgentClientIP(agent, dom, route)
 }
 
 // backendForDomain reports the proxy backend the domain's serving agent renders
@@ -759,22 +1220,18 @@ func (s *Server) backendForDomain(srv *models.Server) string {
 	if err != nil {
 		return "caddy"
 	}
-	if agent.ProxyMode == "existing" && agent.ProxyDetection != nil && agent.ProxyDetection.Kind != "" {
+	return agentBackend(agent)
+}
+
+// agentBackend is backendForDomain for a known agent; nil renders Caddy.
+func agentBackend(agent *models.Agent) string {
+	if agent != nil && agent.ProxyMode == "existing" && agent.ProxyDetection != nil && agent.ProxyDetection.Kind != "" {
 		return agent.ProxyDetection.Kind
 	}
 	return "caddy"
 }
 
-// previewCertDir is the conventional agent cert-store directory used to render
-// cert paths in the advanced preview, matching the agent's default data dir
-// (<data-dir>/certs with data-dir /var/lib/nurproxy-agent — NOT the
-// orchestrator's /var/lib/nurproxy). The agent's real directory is derived from
-// its own data dir; this default only seeds the preview for a domain that has
-// never been applied (once it has, the handler returns the applied artifact
-// with the agent's real paths instead).
-const previewCertDir = "/var/lib/nurproxy-agent/certs"
-
-// previewCertPaths returns the conventional cert/key paths for a host, matching
+// previewCertPaths returns the cert/key paths for a host in certDir, matching
 // the agent cert store's file-naming: <host>.crt for the leaf+chain and
 // <host>.key.plain for the proxy-readable key. That is the common case — an
 // agent with an at-rest key encrypts the stored key as <host>.key.enc and
@@ -782,9 +1239,9 @@ const previewCertDir = "/var/lib/nurproxy-agent/certs"
 // without an at-rest key stores the key as plaintext <host>.key and serves
 // that path instead; the preview assumes the encrypted layout since it cannot
 // know the agent's key configuration (the operator adjusts if needed).
-func previewCertPaths(fqdn string) (certPath, keyPath string) {
+func previewCertPaths(certDir, fqdn string) (certPath, keyPath string) {
 	base := sanitizeHostForPreview(fqdn)
-	return previewCertDir + "/" + base + ".crt", previewCertDir + "/" + base + ".key.plain"
+	return certDir + "/" + base + ".crt", certDir + "/" + base + ".key.plain"
 }
 
 // sanitizeHostForPreview mirrors certstore.SanitizeHost for preview file names
@@ -824,7 +1281,12 @@ func joinBlocks(preamble, vhost string) string {
 	return preamble + "\n" + vhost
 }
 
-// PUT /api/v1/domains/{id}/config
+// PUT /api/v1/domains/{id}/config — pin a hand-written config for the domain.
+// It goes through the same check as a raw edit on the Config page and, once the
+// agent has reported the domain's "dom-<id>" artifact, lands as a manual
+// version of that artifact: one pinned model, so the Domains and Config pages
+// show the same state and history. Before the first apply there is no artifact
+// yet, so the override is kept on the domain row until the agent reports one.
 func (s *Server) handleUpdateDomainConfig(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(pathParam(r, "id"), 10, 64)
 	if err != nil {
@@ -835,6 +1297,10 @@ func (s *Server) handleUpdateDomainConfig(w http.ResponseWriter, r *http.Request
 	dom, err := s.db.GetDomain(id)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+
+	if refuseDeletingDomain(w, dom) {
 		return
 	}
 
@@ -852,9 +1318,8 @@ func (s *Server) handleUpdateDomainConfig(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Store the manual override tagged with the serving agent's backend, so the
-	// agent's matching renderer uses it verbatim. Built-in Caddy carries route
-	// JSON; nginx/apache carry their native config text (sent as a JSON string).
+	// Built-in Caddy carries route JSON; nginx/apache carry their native config
+	// text (sent as a JSON string).
 	backend := s.backendForDomain(srv)
 	var content string
 	switch backend {
@@ -865,11 +1330,32 @@ func (s *Server) handleUpdateDomainConfig(w http.ResponseWriter, r *http.Request
 		}
 	default:
 		backend = "caddy"
-		if !json.Valid(req.Config) {
-			writeError(w, http.StatusBadRequest, "invalid JSON config")
+		if len(bytes.TrimSpace(req.Config)) == 0 {
+			writeError(w, http.StatusBadRequest, "config is empty")
 			return
 		}
 		content = string(req.Config)
+	}
+
+	// The agent's current backend decides the format, not the artifact's stored
+	// label: an artifact first applied before the agent reported its proxy kind
+	// can still carry "caddy" on an nginx/apache host, and the reconciler pushes
+	// pinned bytes with the agent's backend too.
+	art, artErr := s.db.GetConfigArtifact(artifactIDForDomainID(id))
+	// Refuse what the agent could never apply before it is pushed and takes
+	// the domain down, with the Config page's rules and messages.
+	if vErr := validateArtifactContent(backend, content); vErr != nil {
+		writeError(w, http.StatusBadRequest, vErr.Error())
+		return
+	}
+
+	if artErr == nil {
+		s.pinDomainArtifact(w, r, dom, art, content)
+		return
+	}
+	if !errors.Is(artErr, db.ErrArtifactNotFound) {
+		writeError(w, http.StatusInternalServerError, "failed to read the domain's config artifact")
+		return
 	}
 
 	dom.ManualConfig = true
@@ -877,18 +1363,50 @@ func (s *Server) handleUpdateDomainConfig(w http.ResponseWriter, r *http.Request
 	dom.Status = models.DomainStatusPending
 
 	if err := s.db.UpdateDomain(dom); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to update domain config")
+		writeDomainUpdateError(w, err, "failed to update domain config")
 		return
 	}
 
 	s.audit(r, "domain", strconv.FormatInt(id, 10), "update_config", "manual config set")
-	// Same trap as reset: a drift-accepted (manual) artifact outranks the row in
-	// the reconciler, so the OLD manual bytes would keep deploying instead of the
-	// config just stored. Remove it so the push below carries the new override.
-	s.resetDomainArtifact(r, id)
 	s.triggerAgentPush(dom.ServerID)
 
-	writeJSON(w, http.StatusOK, map[string]string{"message": "manual config set"})
+	writeJSON(w, http.StatusOK, map[string]any{"message": "manual config set", "pinned": true})
+}
+
+// pinDomainArtifact stores content as a manual version of the domain's
+// artifact, the same way a raw edit on the Config page does, and clears a raw
+// override left on the domain row so only the artifact decides what is served.
+func (s *Server) pinDomainArtifact(w http.ResponseWriter, r *http.Request, dom *models.Domain, art *models.ConfigArtifact, content string) {
+	wasGenerated := art.Source == models.ArtifactSourceGenerated
+	note := versionNote(noteRawEdit, nil, wasGenerated)
+	ver, changed, err := s.db.StageConfigArtifactVersion(art.ID, content, models.ArtifactSourceManual, actorFromCtx(r), note)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to save the config")
+		return
+	}
+	if dom.ManualConfig || !dom.ProxyConfig.RawConfig.IsZero() {
+		dom.ManualConfig = false
+		dom.ProxyConfig.RawConfig = models.RawConfig{}
+		if err := s.db.UpdateDomain(dom); err != nil {
+			writeDomainUpdateError(w, err, "failed to update domain config")
+			return
+		}
+		changed = true
+	}
+	if changed {
+		detail := "raw edit from the domain dialog"
+		if wasGenerated {
+			detail += " (generated → manual)"
+		}
+		s.audit(r, "config_artifact", art.ID, "edit", detail)
+		s.audit(r, "domain", strconv.FormatInt(dom.ID, 10), "update_config", "manual config pinned as "+art.ID)
+		s.pushAgent(art.AgentID)
+	}
+	resp := map[string]any{"message": "manual config set", "pinned": true, "artifact_id": art.ID}
+	if ver != nil {
+		resp["version"] = ver.Version
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // resetDomainArtifact returns the domain's current "dom-<id>" artifact to model
@@ -929,12 +1447,16 @@ func (s *Server) handleResetDomainConfig(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if refuseDeletingDomain(w, dom) {
+		return
+	}
+
 	dom.ManualConfig = false
 	dom.ProxyConfig.RawConfig = models.RawConfig{}
 	dom.Status = models.DomainStatusPending
 
 	if err := s.db.UpdateDomain(dom); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to reset domain config")
+		writeDomainUpdateError(w, err, "failed to reset domain config")
 		return
 	}
 
@@ -1039,19 +1561,25 @@ func (s *Server) handleDomainDNSTakeover(w http.ResponseWriter, r *http.Request)
 // takeoverPlanSummary is a one-line description of a takeover plan, as it
 // would happen (preview) or as it happened.
 func takeoverPlanSummary(plan *models.DNSTakeoverPlan, preview bool) string {
+	// At the apex of a provider without CNAME flattening the takeover leaves
+	// A/AAAA records with the agent's addresses, never a CNAME.
+	kind := "CNAME"
+	if plan.Address {
+		kind = "A/AAAA records"
+	}
 	var b strings.Builder
 	switch plan.Action {
 	case models.DNSTakeoverAdopt:
 		if preview {
-			fmt.Fprintf(&b, "would take ownership of the existing CNAME %s -> %s; nothing is deleted", plan.FQDN, plan.Target)
+			fmt.Fprintf(&b, "would take ownership of the existing %s %s -> %s; nothing is deleted", kind, plan.FQDN, plan.Target)
 		} else {
-			fmt.Fprintf(&b, "took ownership of the existing CNAME %s -> %s", plan.FQDN, plan.Target)
+			fmt.Fprintf(&b, "took ownership of the existing %s %s -> %s", kind, plan.FQDN, plan.Target)
 		}
 	case models.DNSTakeoverCreate:
 		if preview {
-			fmt.Fprintf(&b, "%s is free; would create CNAME -> %s; nothing is deleted", plan.FQDN, plan.Target)
+			fmt.Fprintf(&b, "%s is free; would create %s -> %s; nothing is deleted", plan.FQDN, kind, plan.Target)
 		} else {
-			fmt.Fprintf(&b, "created CNAME %s -> %s", plan.FQDN, plan.Target)
+			fmt.Fprintf(&b, "created %s %s -> %s", kind, plan.FQDN, plan.Target)
 		}
 	default:
 		recs := make([]string, len(plan.Delete))
@@ -1062,7 +1590,7 @@ func takeoverPlanSummary(plan *models.DNSTakeoverPlan, preview bool) string {
 		if preview {
 			verb = "would delete"
 		}
-		fmt.Fprintf(&b, "%s %d record(s) at %s (%s) and create CNAME -> %s", verb, len(plan.Delete), plan.FQDN, strings.Join(recs, ", "), plan.Target)
+		fmt.Fprintf(&b, "%s %d record(s) at %s (%s) and create %s -> %s", verb, len(plan.Delete), plan.FQDN, strings.Join(recs, ", "), kind, plan.Target)
 	}
 	return b.String()
 }
@@ -1120,4 +1648,86 @@ func (s *Server) cascadeDeleteParent(w http.ResponseWriter, r *http.Request, ent
 		"message": fmt.Sprintf("%s deletion deferred: %d domain(s) marked for deletion; the %s is removed once their teardown finishes", entityType, marked, entityType),
 		"domains": marked,
 	})
+}
+
+// domainRetryResponse tells the dashboard what a retry set in motion, so it can
+// say plainly when nothing can happen until an agent comes back.
+type domainRetryResponse struct {
+	Message string `json:"message"`
+	// Pushed lists the agents whose routes were pushed again.
+	Pushed []string `json:"pushed"`
+	// Offline lists the agents that will only get the change when they reconnect.
+	Offline []string `json:"offline,omitempty"`
+	// DNS is true when a DNS pass for the domain was started.
+	DNS bool `json:"dns"`
+	// Certificate is true when central TLS issuance was asked for.
+	Certificate bool `json:"certificate"`
+}
+
+// POST /api/v1/domains/{id}/retry runs the work for one domain again now
+// instead of at the next reconcile cycle: the route push to its agent(s), its
+// DNS pass and, for central TLS, certificate issuance. Errors recorded on the
+// domain are replaced by the outcome of those passes as they finish.
+func (s *Server) handleRetryDomain(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(pathParam(r, "id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid domain ID")
+		return
+	}
+	dom, err := s.db.GetDomain(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+	if dom.Status == models.DomainStatusDeleting {
+		writeError(w, http.StatusConflict, "domain is being deleted")
+		return
+	}
+	one := []models.Domain{*dom}
+	s.fillFailover(one)
+	*dom = one[0]
+
+	resp := domainRetryResponse{Pushed: []string{}}
+	seen := map[string]bool{}
+	serverIDs := append([]string{dom.ServerID}, dom.BackupServerIDs...)
+	for _, sid := range serverIDs {
+		srv, err := s.db.GetServer(sid)
+		if err != nil || seen[srv.AgentID] {
+			continue
+		}
+		seen[srv.AgentID] = true
+		agent, err := s.db.GetAgent(srv.AgentID)
+		if err != nil {
+			continue
+		}
+		if agent.Status == models.AgentStatusOffline {
+			resp.Offline = append(resp.Offline, agent.Name)
+			continue
+		}
+		s.pushAgent(agent.ID)
+		resp.Pushed = append(resp.Pushed, agent.Name)
+	}
+	if !dom.CertOnly {
+		if _, ok := s.takeover.(dnsReconciler); ok {
+			s.triggerDNSReconcile(dom.ID)
+			resp.DNS = true
+		}
+	}
+	if s.issuer != nil && caddygen.TLSPolicyForDomain(*dom) == proxymodel.TLSPolicyCentral {
+		s.triggerCertIssuance(dom)
+		resp.Certificate = true
+	}
+
+	switch {
+	case len(resp.Pushed) == 0 && len(resp.Offline) > 0:
+		resp.Message = "agent offline: the change is applied when " + strings.Join(resp.Offline, ", ") + " reconnects"
+	default:
+		resp.Message = "retry started"
+	}
+	detail := dom.Subdomain
+	if len(resp.Offline) > 0 {
+		detail += "; offline: " + strings.Join(resp.Offline, ", ")
+	}
+	s.audit(r, "domain", strconv.FormatInt(dom.ID, 10), "retry", detail)
+	writeJSON(w, http.StatusOK, resp)
 }

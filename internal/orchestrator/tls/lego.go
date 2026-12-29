@@ -8,10 +8,14 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/go-acme/lego/v4/certificate"
+	"github.com/go-acme/lego/v4/challenge/dns01"
 	"github.com/go-acme/lego/v4/lego"
 	"github.com/go-acme/lego/v4/registration"
+
+	"github.com/NurRobin/NurProxy/internal/provider"
 )
 
 // LEDirectoryProduction and LEStaging mirror lego's directory URLs so callers can
@@ -77,6 +81,23 @@ func (p legoChallengeProvider) Present(domain, token, keyAuth string) error {
 
 func (p legoChallengeProvider) CleanUp(domain, token, keyAuth string) error {
 	return p.solver.legoCleanUp(domain, token, keyAuth)
+}
+
+// Timeout implements lego's challenge.ProviderTimeout: a provider that names a
+// PropagationTimeout (a hidden primary, an API that publishes slowly) gets
+// that long; every other provider keeps lego's defaults.
+func (p legoChallengeProvider) Timeout() (timeout, interval time.Duration) {
+	return propagationTimeout(p.solver.provider)
+}
+
+func propagationTimeout(prov provider.Provider) (timeout, interval time.Duration) {
+	timeout, interval = dns01.DefaultPropagationTimeout, dns01.DefaultPollingInterval
+	if prov != nil {
+		if t := prov.Info().PropagationTimeout; t > 0 {
+			timeout = t
+		}
+	}
+	return timeout, interval
 }
 
 func (c *legoClient) ObtainViaDNS01(ctx context.Context, names []string, solver DNSSolver) (*CertResult, error) {

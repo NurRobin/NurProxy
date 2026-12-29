@@ -37,7 +37,10 @@ make dev-sandbox                 # orchestrator + 1 agent, seeded topology, dash
 make dev-sandbox AGENTS=3        # multiple agents on one box (no port conflicts)
 PORT=9000 make dev-sandbox       # orchestrator on :9000
 KEEP=0 make dev-sandbox          # seed then tear down (smoke check)
+WIZARD=1 make dev-sandbox        # leave first-run setup open (dashboard shows the setup wizard)
+PPROF=1 make dev-sandbox         # pprof on 127.0.0.1:6060 (orch) and 6060+n (agent n); PPROF_PORT moves it
 PROFILE=live make dev-sandbox    # agents run a REAL Caddy on 127.0.0.1:18080/18443 (needs caddy)
+TUNNEL=0 make dev-sandbox        # skip the extra tunnel edge (tunnel1, dry Cloudflare Tunnel) the dry profile seeds
 ```
 This builds both binaries, starts a dry orchestrator + N dry agents, and seeds a
 provider (dummy token), zone, adopted agents, servers and central-TLS domains —
@@ -51,6 +54,12 @@ NP_DNS_DRY_RUN=true ./nurproxy             # mock DNS, real ACME (see caveat bel
 NP_ACME_DRY_RUN=true ./nurproxy            # real DNS, mock ACME
 NP_ACME_DRY_RUN=true NP_DRY_RUN_FAIL=ratelimit ./nurproxy   # inject ACME failure:
                                            #   ratelimit | challenge | propagation
+NP_DRY_RUN=true NP_DRY_RUN_TUNNEL_EVENT_DELAY=3s ./nurproxy
+                                           # tunnel_down / tunnel_recovered after 3 s
+                                           # instead of 60 s (tunnel sandbox only)
+NP_TUNNEL_DRY_RUN=true ./nurproxy          # mock tunnel providers (on with NP_DRY_RUN);
+                                           #   NP_DRY_RUN_FAIL=tunnel_account: every zone
+                                           #   looks like it is in another account
 
 # Agent — proxy simulated in-memory (no Caddy process, no :80/:443, unprivileged):
 NP_DRY_RUN=true ./nurproxy-agent -orchestrator http://localhost:8080 -fqdn edge1.example.com
@@ -59,6 +68,42 @@ NP_DRY_RUN=true ./nurproxy-agent -orchestrator http://localhost:8080 -fqdn edge1
 NP_DRY_RUN=true NP_DRY_RUN_DISK_CERTS=legacy.example.com ./nurproxy-agent ...
                                            # also report a simulated on-disk certbot bundle
                                            # for those names, to exercise cert adoption (#80)
+NP_DRY_RUN=true NP_DRY_RUN_PROBE_DOWN=10.0.0.5:9000 ./nurproxy-agent ...
+                                           # backend checks: dry-run reports every backend as
+                                           # reachable, except the "host[:port]" listed here;
+                                           # loopback targets are really dialed
+NP_DRY_RUN=true NP_DRY_RUN_PROXY_FAIL=3 ./nurproxy-agent ...
+                                           # the simulated proxy starts stopped and its first 3
+                                           # start attempts fail (exercises the auto-restart)
+NP_DRY_RUN=true NP_DRY_RUN_TUNNEL_FAIL=2 ./nurproxy-agent ...
+                                           # tunnel edge: the connector is simulated (no
+                                           # cloudflared, no network); its first 2 starts fail,
+                                           # then it connects. "down" starts it but it never
+                                           # connects. Unset: connects at once
+NP_DRY_RUN=true NP_DRY_RUN_HEARTBEAT_INTERVAL=3s ./nurproxy-agent ...
+                                           # heartbeat every 3 s instead of 30 s
+NP_DRY_RUN=true NP_DRY_RUN_DROP_PUSH_FILE=/tmp/drop ./nurproxy-agent ...
+                                           # while /tmp/drop exists, drop the next
+                                           # desired-state push and delete the file
+NP_DRY_RUN=true NP_DRY_RUN_PUBLIC_IP_FILE=/tmp/ip ./nurproxy-agent ...
+                                           # public addresses come from /tmp/ip instead of
+                                           # the lookup services, re-read on every lookup:
+                                           # lines v4=203.0.113.10 / v6=2001:db8::10, or
+                                           # "none"; editing the file triggers a heartbeat
+                                           # (simulated DDNS address change, no network)
+NP_AGENT_FEATURES_DISABLE=desired_revision ./nurproxy-agent ...
+                                           # act as an agent that predates a feature
+                                           # (here: gets a push every cycle)
+NP_DRY_RUN=true NP_DRY_RUN_REACH=v4:down,v6:up ./nurproxy-agent ...
+                                           # reachability check (REQ-769): the dry orchestrator
+                                           # dials no address outside loopback and takes this
+                                           # simulated outcome per family (up, down, refused,
+                                           # timeout, foreign); a reported 127.0.0.1 is really
+                                           # dialed on the agent's -caddy-http/https-port.
+                                           # Every dry agent also checks other agents as a
+                                           # peer (reach_prober): it dials only loopback and
+                                           # passes the simulation on for any other target;
+                                           # NP_NO_REACH_PROBER=true keeps an agent out of it
 ```
 Provider setup (validate + list-zones) is mocked too, so a Cloudflare provider
 created with a dummy token works end-to-end.
@@ -83,6 +128,21 @@ created with a dummy token works end-to-end.
    `make test-sandbox` — it boots the whole dry stack and asserts convergence
    with zero external deps. It also runs in CI on every push/PR targeting
    `main`, `dev`, or a `release/**` branch.
+
+### Profiling and footprint measurement
+Both binaries serve `net/http/pprof` when `NP_PPROF_ADDR` is set (off by
+default; loopback only — `127.0.0.1:…`, `[::1]:…`, `localhost:…` — anything
+else aborts startup; code in `internal/shared/pprofserver`). `PPROF=1 make
+dev-sandbox` sets it for every process. `/metrics` carries the Go runtime and
+process collectors. To compare a change before and after:
+```bash
+PPROF=1 AGENTS=3 make dev-sandbox
+python3 scripts/footprint/scale.py 500           # grow to 500 domains
+python3 scripts/footprint/sample.py idle500 600  # CPU, RSS, heap, alloc rate, requests per route
+go tool pprof http://127.0.0.1:6060/debug/pprof/profile?seconds=30
+```
+`scripts/footprint/README.md` lists the other scripts (`ops.py`, `epbench.py`,
+`measure.sh` for real hosts) and their environment variables.
 
 ### Live profile: real traffic through a real Caddy
 `PROFILE=live make dev-sandbox` keeps the orchestrator dry (no external DNS or
@@ -131,10 +191,11 @@ these run on every push/PR.
   non-standard ports; nginx/apache existing-mode reload and serving are not
   exercised (the existing-mode agent's nginx is a fixture, only `nginx -t` is
   real), and Apache output is not validated by the sandbox (the
-  `-tags=integration` tests cover it against `httpd:alpine`).
+  `-tags=integration` tests cover it against `httpd:2.4-alpine`; they run in
+  the separate Integration workflow, `.github/workflows/integration.yml`).
 
 ## Conventions
-- Go 1.25+, standard library preferred
+- Go 1.26+, standard library preferred
 - Table-driven tests, `_test.go` beside source
 - No test frameworks — use `testing` package only
 - Conventional commits: `feat:`, `fix:`, `chore:`, `docs:`, `test:`

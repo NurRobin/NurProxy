@@ -1,0 +1,22 @@
+----
+server {
+    listen 80;
+    listen [::]:80;
+    server_name app.example.com;
+
+    error_page 502 503 504 /__nurproxy_error.html;
+
+    location = /__nurproxy_error.html {
+        internal;
+        alias /etc/nginx/nurproxy-auth/errorpage-app.example.com.html;
+        add_header Cache-Control "no-store" always;
+    }
+
+    location / {
+        proxy_pass http://10.0.0.4:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}

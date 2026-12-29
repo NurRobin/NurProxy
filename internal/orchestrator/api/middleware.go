@@ -18,11 +18,13 @@ const (
 	ctxActor   contextKey = "actor"
 	ctxAgentID contextKey = "agent_id"
 	ctxSource  contextKey = "source"
+	// ctxCredential is the dashCredential key of a requireAuth caller.
+	ctxCredential contextKey = "credential"
 )
 
 // requireAuth wraps an operator-only (admin) handler. It accepts EXACTLY two
-// credentials: 1) a valid admin session cookie (dashboard) or 2) the admin API
-// key as a Bearer token (REST API).
+// credentials: 1) a valid admin session cookie (dashboard) or 2) one of the
+// named admin API keys as a Bearer token (REST API).
 //
 // It deliberately does NOT accept agent bearer tokens. Every route guarded by
 // requireAuth is operator-only (providers, zones, domains, servers, settings,
@@ -33,45 +35,50 @@ const (
 // plane — a privilege escalation to full admin (H1).
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// 1) Session cookie → dashboard (UI)
-		if cookie, err := r.Cookie("nurproxy_session"); err == nil {
-			if _, err := s.sessions.Verify(cookie.Value); err == nil {
-				if !cookieMutationOriginAllowed(r) {
-					writeError(w, http.StatusForbidden, "cross-site cookie-authenticated mutation rejected")
-					return
-				}
-				ctx := context.WithValue(r.Context(), ctxActor, "admin")
-				ctx = context.WithValue(ctx, ctxSource, models.AuditSourceUI)
-				next.ServeHTTP(w, r.WithContext(ctx))
-				return
-			}
+		cred, ok := s.authenticate(r)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
 		}
-
-		// 2) Bearer token — admin API key only → REST API. An agent token is NOT
-		// a substitute here (see the doc comment above); it is rejected so a
-		// leaked agent credential cannot reach admin routes.
-		if token := bearerToken(r); token != "" {
-			apiKey, err := s.db.GetSetting("admin_api_key")
-			if err == nil && apiKey != "" {
-				// The setting holds the key's SHA-256 (never the plaintext, so a
-				// leaked DB cannot mint admin access); legacy pre-hashing rows hold
-				// the plaintext and are upgraded in place on first use.
-				if ok, legacy := auth.MatchesStoredAPIKey(apiKey, token); ok {
-					if legacy {
-						if err := s.db.SetSetting("admin_api_key", auth.HashToken(token)); err != nil {
-							log.Printf("api-key: failed to upgrade legacy plaintext key to hash: %v", err)
-						}
-					}
-					ctx := context.WithValue(r.Context(), ctxActor, "api_key")
-					ctx = context.WithValue(ctx, ctxSource, models.AuditSourceAPI)
-					next.ServeHTTP(w, r.WithContext(ctx))
-					return
-				}
-			}
+		if cred.session && !cookieMutationOriginAllowed(r) {
+			writeError(w, http.StatusForbidden, "cross-site cookie-authenticated mutation rejected")
+			return
 		}
-
-		writeError(w, http.StatusUnauthorized, "authentication required")
+		if cred.apiKeyID != 0 {
+			s.noteAPIKeyUse(cred.apiKeyID)
+		}
+		ctx := context.WithValue(r.Context(), ctxActor, cred.actor)
+		ctx = context.WithValue(ctx, ctxSource, cred.source)
+		ctx = context.WithValue(ctx, ctxCredential, cred.key)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	}
+}
+
+// dashCredential is an accepted operator credential.
+type dashCredential struct {
+	actor, source string
+	// key identifies the session or API key (sessionCredential,
+	// apiKeyCredential), for the event-stream limit and logout.
+	key      string
+	session  bool
+	apiKeyID int64
+}
+
+// authenticate checks the operator credentials requireAuth accepts: 1) a
+// valid admin session cookie (dashboard), 2) a named admin API key as a
+// Bearer token. An agent token is NOT a substitute (see requireAuth).
+func (s *Server) authenticate(r *http.Request) (dashCredential, bool) {
+	if cookie, err := r.Cookie("nurproxy_session"); err == nil {
+		if token, err := s.sessions.Verify(cookie.Value); err == nil {
+			return dashCredential{actor: "admin", source: models.AuditSourceUI, key: sessionCredential(token), session: true}, true
+		}
+	}
+	if token := bearerToken(r); token != "" {
+		if key, err := s.db.MatchAPIKey(token); err == nil {
+			return dashCredential{actor: "api_key:" + key.Name, source: models.AuditSourceAPI, key: apiKeyCredential(key.ID), apiKeyID: key.ID}, true
+		}
+	}
+	return dashCredential{}, false
 }
 
 func cookieMutationOriginAllowed(r *http.Request) bool {
@@ -106,8 +113,37 @@ func cookieMutationOriginAllowed(r *http.Request) bool {
 	return strings.EqualFold(parsed.Scheme, expectedScheme) && strings.EqualFold(parsed.Host, r.Host)
 }
 
-// requireAgentAuth wraps a handler to require agent-specific auth.
+// apiKeyTouchInterval limits how often a key's last_used_at is written, so a
+// busy CLI or CI job does not turn every request into a database write.
+const apiKeyTouchInterval = time.Minute
+
+// noteAPIKeyUse records the key's last use, at most once per interval.
+func (s *Server) noteAPIKeyUse(id int64) {
+	now := time.Now()
+	if prev, ok := s.apiKeyTouched.Load(id); ok && now.Sub(prev.(time.Time)) < apiKeyTouchInterval {
+		return
+	}
+	s.apiKeyTouched.Store(id, now)
+	if err := s.db.TouchAPIKey(id, now); err != nil {
+		log.Printf("api-key: failed to record last use: %v", err)
+	}
+}
+
+// requireAgentAuth wraps a handler to require the token of an approved agent.
+// Registration is open and the caller picks its own token, so a pending
+// agent's token proves nothing: it gets 403 here.
 func (s *Server) requireAgentAuth(next http.HandlerFunc) http.HandlerFunc {
+	return s.agentAuth(next, false)
+}
+
+// requireAnyAgentAuth is requireAgentAuth that also accepts a pending agent.
+// Only for what an agent needs before its approval, and never for a handler
+// that stores what a pending agent sends without a tight bound.
+func (s *Server) requireAnyAgentAuth(next http.HandlerFunc) http.HandlerFunc {
+	return s.agentAuth(next, true)
+}
+
+func (s *Server) agentAuth(next http.HandlerFunc, allowPending bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token := bearerToken(r)
 		if token == "" {
@@ -124,6 +160,10 @@ func (s *Server) requireAgentAuth(next http.HandlerFunc) http.HandlerFunc {
 		tokenHash := auth.HashToken(token)
 		for _, a := range agents {
 			if a.TokenHash == tokenHash {
+				if a.Status == models.AgentStatusPending && !allowPending {
+					writeError(w, http.StatusForbidden, "agent is not approved yet")
+					return
+				}
 				// Backfill the encrypted-at-rest token for rows that predate it
 				// (migration 19 leaves token_enc empty): the verified plaintext is in
 				// hand right now, and the reconciler's inbound fallback needs it. Once
@@ -181,14 +221,45 @@ func corsMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// loggingMiddleware logs requests.
-func loggingMiddleware(next http.Handler) http.Handler {
+// loggingMiddleware logs requests. Requests agents make on a timer are logged
+// only when they fail or are slow, unless logAll is set (NP_LOG_REQUESTS=all).
+func loggingMiddleware(next http.Handler, logAll bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rw := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 		next.ServeHTTP(rw, r)
-		log.Printf("%s %s %d %s", r.Method, r.URL.Path, rw.statusCode, time.Since(start))
+		d := time.Since(start)
+		if logAll || !routineAgentRequest(r.Method, r.URL.Path) || rw.statusCode >= 400 || d > slowRequest {
+			log.Printf("%s %s %d %s", r.Method, r.URL.Path, rw.statusCode, d)
+		}
 	})
+}
+
+// slowRequest is the duration above which a routine agent request is logged.
+const slowRequest = time.Second
+
+// routineAgentRequest reports whether the request is one an agent repeats on a
+// timer or after every route push: heartbeat, adoption status, recovery plan
+// poll, recovery report, route ACK, stream, and the managed apply plan and
+// receipt the helper sends for every privileged apply.
+func routineAgentRequest(method, path string) bool {
+	rest, ok := strings.CutPrefix(path, "/api/v1/agents/")
+	if !ok {
+		return false
+	}
+	_, tail, ok := strings.Cut(rest, "/")
+	if !ok {
+		return false
+	}
+	switch method + " " + tail {
+	case "POST heartbeat", "GET status", "GET recovery/plans", "POST recovery/report", "POST routes/ack", "GET stream":
+		return true
+	}
+	if op, ok := strings.CutPrefix(tail, "recovery/applies/"); ok && method == http.MethodPost {
+		id, step, ok := strings.Cut(op, "/")
+		return ok && id != "" && (step == "plan" || step == "receipt")
+	}
+	return false
 }
 
 // bearerToken extracts the token from the Authorization header.

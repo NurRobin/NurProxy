@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -304,6 +305,16 @@ func TestProbePermissions(t *testing.T) {
 	}
 	if rem == nil || len(rem.Steps) == 0 {
 		t.Error("a failing probe should carry remediation steps for the missing grant")
+	}
+
+	// A named instance's remediation names its own group, not the shared one.
+	h3 := proxy.NewHolder(seedBackend{}, "built-in").WithInstance("edge2")
+	h3.Reconfigure(context.Background(), proxy.ReconfigureRequest{
+		Mode: "existing", Type: "nginx", ConfigDir: "/nonexistent/nurproxy/bogus", TestCmd: allowedReloadStub(t),
+	}, deps)
+	_, rem, _, _ = h3.ProbePermissions(context.Background(), runtimeenv.Env{User: "agentuser"})
+	if rem == nil || len(rem.Steps) == 0 || !slices.Contains(rem.Steps[0].Commands, "sudo groupadd -f nurproxy-edge2") {
+		t.Errorf("named instance remediation = %+v, want the group nurproxy-edge2", rem)
 	}
 }
 

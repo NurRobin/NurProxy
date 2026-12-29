@@ -33,6 +33,7 @@ import (
 	nginxproxy "github.com/NurRobin/NurProxy/internal/agent/proxy/nginx"
 	"github.com/NurRobin/NurProxy/internal/agent/recovery"
 	"github.com/NurRobin/NurProxy/internal/agent/recoverycontrol"
+	"github.com/NurRobin/NurProxy/internal/shared/caddygen"
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
@@ -43,7 +44,7 @@ import (
 const (
 	maxBackoff = 30 * time.Second
 	// maxLine bounds a single SSE data line; route snapshots can be large.
-	maxLine = 4 << 20 // 4 MiB
+	maxLine = proxymodel.MaxStreamLineBytes
 	// suppressionTTL bounds how long an unchanged push may skip the apply phase.
 	// Suppression works off the agent's in-memory record of its last clean apply,
 	// so out-of-band divergence it cannot see (a proxy restarted empty, a managed
@@ -143,6 +144,54 @@ type Client struct {
 	lastApplyFP    string
 	lastApplyClean bool
 	lastFullApply  time.Time
+	// lastSet is the most recent route set the orchestrator pushed, kept so it
+	// can be applied again after the built-in proxy was restarted (Reapply).
+	// lastRev is its revision.
+	lastSet *proxymodel.IntentSet
+	lastRev string
+	// lastStored: lastSet came from the state file (ApplyStored), not from
+	// the orchestrator, so Reapply must apply it the stored way too.
+	lastStored bool
+	// state persists each cleanly applied set for the offline start; nil
+	// keeps nothing on disk. savedRev and savedFP name what it holds.
+	state    StateStore
+	savedRev string
+	savedFP  string
+	// applyMu serializes applies: one runs per pushed set on the stream's read
+	// loop, and Reapply may ask for another from the proxy supervisor.
+	applyMu sync.Mutex
+	// proxyRestart is called for a "proxy_restart" event (operator asked to
+	// restart the built-in proxy). Nil ignores the event.
+	proxyRestart func()
+	// recoveryWake is called for a "recovery_wake" event, detectNow for a
+	// "detect_now" event and onConnect after each successful connect. Nil
+	// ignores them.
+	recoveryWake func()
+	detectNow    func()
+	// ipRefresh is called for an "ip_refresh" event: the orchestrator saw
+	// this agent from another address. Nil ignores it.
+	ipRefresh func()
+	// reachProbe is called for a "reach_probe" event; afterRoutes after the
+	// built-in Caddy's routes were cleared and added again. Nil ignores them.
+	reachProbe  func(models.ReachProbeRequest)
+	afterRoutes func(context.Context)
+	// reachProbeRun is called for a "reach_probe_run" event: check another
+	// agent for the orchestrator. Nil ignores it.
+	reachProbeRun func(models.ReachProbeRun)
+	// tunnel is called for a "tunnel" event: run, change or stop the
+	// tunnel connector. Nil ignores the event.
+	tunnel    func(models.TunnelAssignment)
+	onConnect []func()
+
+	// live is the current connection, for the heartbeat's stream report and
+	// for DropStream.
+	live liveness
+	// idleTimeout overrides defaultIdleTimeout (tests). jitter and sleepFn
+	// replace the random jitter and the reconnect wait (tests); nil uses the
+	// real ones.
+	idleTimeout time.Duration
+	jitter      func() float64
+	sleepFn     func(context.Context, time.Duration) bool
 
 	// logPaths is the operator-configured proxy_log_paths allowlist (§9). An
 	// on-demand tail (§15) is refused unless its path is within this set, so a
@@ -159,6 +208,114 @@ type Client struct {
 	managedApply   ManagedApplier
 	certLoader     CertLoader
 	upgrades       UpgradeHandler
+
+	// dropPushFile: see WithDropPushFile.
+	dropPushFile string
+	// revisions enables the desired_revision feature: the SSE "id:" line of a
+	// push is its revision, echoed in the ACK and, once applied cleanly,
+	// reported by SyncState.
+	revisions bool
+	// syncMu guards the revision state reported in each heartbeat.
+	syncMu       sync.Mutex
+	appliedRev   string
+	resync       bool
+	resyncReason string
+	// certHosts are the cert hosts the last clean direct apply installed,
+	// checked by SyncState.
+	certHosts []string
+
+	// fileSums caches ManagedChecksums' reads of managed files, so an
+	// unchanged file is stat'ed, not read, on each beat.
+	fileSumsMu sync.Mutex
+	fileSums   map[string]fileSum
+}
+
+// fileSum is a managed file's checksum and content as read when the file
+// looked like info.
+type fileSum struct {
+	info    os.FileInfo
+	readAt  time.Time
+	applied string // the applied checksum it was compared against
+	sum     string
+	content string
+}
+
+// fileSumMaxAge bounds how long a cached read is trusted: a same-size edit
+// on a file system with coarse timestamps leaves stat unchanged.
+const fileSumMaxAge = 10 * time.Minute
+
+// WithProxyRestart wires the handler of the operator's "restart the proxy
+// now" request. It must not block the stream.
+func (c *Client) WithProxyRestart(fn func()) *Client {
+	c.proxyRestart = fn
+	return c
+}
+
+// WithRecoveryWake wires the handler of the "recovery_wake" event. It must
+// not block the stream.
+func (c *Client) WithRecoveryWake(fn func()) *Client {
+	c.recoveryWake = fn
+	return c
+}
+
+// WithDetectNow wires the handler of the "detect_now" event. It must not
+// block the stream.
+func (c *Client) WithDetectNow(fn func()) *Client {
+	c.detectNow = fn
+	return c
+}
+
+// WithIPRefresh wires the handler of the "ip_refresh" event. It must not
+// block the stream.
+func (c *Client) WithIPRefresh(fn func()) *Client {
+	c.ipRefresh = fn
+	return c
+}
+
+// WithReachProbe wires the handler of the "reach_probe" event and the hook
+// that runs after each route apply on the built-in Caddy (which clears every
+// route, the probe route included). fn must not block the stream.
+func (c *Client) WithReachProbe(fn func(models.ReachProbeRequest), afterRoutes func(context.Context)) *Client {
+	c.reachProbe = fn
+	c.afterRoutes = afterRoutes
+	return c
+}
+
+// WithReachProbeRun wires the handler of the "reach_probe_run" event. fn
+// must not block the stream.
+func (c *Client) WithReachProbeRun(fn func(models.ReachProbeRun)) *Client {
+	c.reachProbeRun = fn
+	return c
+}
+
+// WithTunnel wires the handler of the "tunnel" event (the tunnel this edge
+// runs; an empty type withdraws it). fn must not block the stream.
+func (c *Client) WithTunnel(fn func(models.TunnelAssignment)) *Client {
+	c.tunnel = fn
+	return c
+}
+
+// OnConnect adds fn to run after every successful (re)connect. Events may
+// have been missed while the stream was down. It must not block.
+func (c *Client) OnConnect(fn func()) *Client {
+	c.onConnect = append(c.onConnect, fn)
+	return c
+}
+
+// Reapply applies the last pushed route set again, whether or not it changed.
+// A restarted built-in proxy starts without routes, and the change
+// suppression would otherwise skip an identical set. It reports false when
+// the orchestrator has not pushed a set yet (its next push fills the proxy).
+func (c *Client) Reapply(ctx context.Context) bool {
+	c.applyStateMu.Lock()
+	set, rev, stored := c.lastSet, c.lastRev, c.lastStored
+	c.lastApplyClean = false
+	c.applyStateMu.Unlock()
+	if set == nil {
+		return false
+	}
+	c.apply(ctx, *set, rev, stored)
+	return true
 }
 
 // UpgradeHandler acts on an operator-requested self-update pushed down the
@@ -236,6 +393,14 @@ func (c *Client) WithManagedApply(applier ManagedApplier) *Client {
 	return c
 }
 
+// ManagedApplyActive reports whether a verified root helper is wired as the
+// writer for managed desired state (see WithManagedApply).
+func (c *Client) ManagedApplyActive() bool {
+	c.managedApplyMu.RLock()
+	defer c.managedApplyMu.RUnlock()
+	return c.managedApply != nil
+}
+
 // New creates a stream Client. backend is the bundled-Caddy proxy backend the
 // agent reconciles routes through.
 func New(orchestratorURL, agentID, token string, backend caddyBackend, hs *health.State) *Client {
@@ -292,20 +457,70 @@ func (c *Client) ManagedChecksums() []proxymodel.ArtifactChecksum {
 		// admin-API built-in Caddy keeps its in-memory checksum: the rendered route
 		// content is itself the live state, with no file to read.
 		if m.targetKind == string(proxy.TargetKindFile) && m.targetPath != "" {
-			if data, err := os.ReadFile(m.targetPath); err == nil {
-				sum = checksum(string(data))
-				// Ship the on-disk bytes ONLY when they diverge from the last-applied
-				// state, so the orchestrator can capture the drifted content for the
-				// accepted-vs-on-disk diff and persist it on Accept (§11). A matching
-				// beat carries no content.
-				if sum != m.checksum {
-					content = string(data)
-				}
+			if fs, ok := c.readManagedFile(m); ok {
+				sum, content = fs.sum, fs.content
 			}
 		}
 		out = append(out, proxymodel.ArtifactChecksum{ArtifactID: id, Checksum: sum, Content: content})
 	}
+	c.pruneFileSums(snapshot)
 	return out
+}
+
+// readManagedFile returns the checksum of m's file, and its bytes when they
+// diverge from the applied state (so the orchestrator can capture the drifted
+// content for the accepted-vs-on-disk diff, §11). The file is read again only
+// when stat shows it changed since the last read.
+func (c *Client) readManagedFile(m managedArtifact) (fileSum, bool) {
+	info, err := os.Stat(m.targetPath)
+	if err != nil {
+		return fileSum{}, false
+	}
+	c.fileSumsMu.Lock()
+	cached, ok := c.fileSums[m.targetPath]
+	c.fileSumsMu.Unlock()
+	if ok && cached.applied == m.checksum && sameStat(cached.info, info) && time.Since(cached.readAt) < fileSumMaxAge {
+		return cached, true
+	}
+	data, err := os.ReadFile(m.targetPath)
+	if err != nil {
+		return fileSum{}, false
+	}
+	fs := fileSum{info: info, readAt: time.Now(), applied: m.checksum, sum: checksum(string(data))}
+	if fs.sum != m.checksum {
+		fs.content = string(data)
+		// The host changed a file the last apply wrote: the next push must
+		// apply in full instead of being suppressed as unchanged.
+		c.applyStateMu.Lock()
+		c.lastApplyClean = false
+		c.applyStateMu.Unlock()
+	}
+	c.fileSumsMu.Lock()
+	if c.fileSums == nil {
+		c.fileSums = map[string]fileSum{}
+	}
+	c.fileSums[m.targetPath] = fs
+	c.fileSumsMu.Unlock()
+	return fs, true
+}
+
+// pruneFileSums drops cached reads of files no longer managed.
+func (c *Client) pruneFileSums(managed map[string]managedArtifact) {
+	paths := make(map[string]struct{}, len(managed))
+	for _, m := range managed {
+		paths[m.targetPath] = struct{}{}
+	}
+	c.fileSumsMu.Lock()
+	for p := range c.fileSums {
+		if _, ok := paths[p]; !ok {
+			delete(c.fileSums, p)
+		}
+	}
+	c.fileSumsMu.Unlock()
+}
+
+func sameStat(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 // setManaged replaces the managed-artifact snapshot atomically after an apply, so
@@ -317,80 +532,132 @@ func (c *Client) setManaged(m map[string]managedArtifact) {
 	c.managedMu.Unlock()
 }
 
-// Run connects to the orchestrator and keeps the stream open, reconnecting with
-// exponential backoff until ctx is canceled. It blocks, so callers typically
-// run it in a goroutine.
+// Run connects to the orchestrator and keeps the stream open, reconnecting
+// until ctx is canceled. After a drop the first attempts follow quickly
+// (firstRetries), later ones back off up to maxBackoff, each with jitter. It
+// blocks, so callers typically run it in a goroutine.
 func (c *Client) Run(ctx context.Context) {
-	backoff := time.Second
+	attempt := 0
 	for ctx.Err() == nil {
-		err := c.connect(ctx)
+		established, err := c.connect(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		if err != nil {
-			log.Printf("Stream: disconnected (%v); reconnecting in %s", err, backoff)
-			if !sleep(ctx, backoff) {
-				return
-			}
-			if backoff *= 2; backoff > maxBackoff {
-				backoff = maxBackoff
-			}
-			continue
+		if established {
+			// The stream was up: start over with the quick retries.
+			attempt = 0
 		}
-		// Clean end (server closed) — reconnect promptly.
-		backoff = time.Second
+		delay := c.retryDelay(attempt)
+		if err != nil {
+			log.Printf("Stream: disconnected (%v); reconnecting in %s", err, delay.Round(time.Millisecond))
+		}
+		if !c.wait(ctx, delay) {
+			return
+		}
+		attempt++
 	}
 }
 
-// connect opens one stream and reads events until it ends or errors.
-func (c *Client) connect(ctx context.Context) error {
+// connect opens one stream and reads events until it ends or errors. It
+// reports whether the stream was established. A stream that sends nothing,
+// not even a keepalive, for the idle timeout is closed.
+func (c *Client) connect(ctx context.Context) (bool, error) {
+	connCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
 	url := fmt.Sprintf("%s/api/v1/agents/%s/stream", c.orchestratorURL, c.agentID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(connCtx, http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "text/event-stream")
+	if rev := c.resumeRevision(); rev != "" {
+		req.Header.Set(models.LastEventIDHeader, rev)
+	}
+
+	// The idle timer covers the wait for the response headers too: a
+	// middlebox that accepts the connection and then stays silent must not
+	// hold the agent forever.
+	idle := time.AfterFunc(c.idleLimit(), func() { cancel(errStreamIdle) })
+	defer idle.Stop()
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return false, streamErr(connCtx, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("stream returned status %d", resp.StatusCode)
+		return false, fmt.Errorf("stream returned status %d", resp.StatusCode)
 	}
+	idle.Reset(c.idleLimit())
+	c.live.up(resp.Header.Get(models.StreamIDHeader), time.Now(), cancel)
+	defer c.live.down()
 	log.Printf("Stream: connected to orchestrator")
+	for _, fn := range c.onConnect {
+		fn()
+	}
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLine)
 
-	var eventType string
+	var eventType, eventID string
 	var data strings.Builder
 	for scanner.Scan() {
+		idle.Reset(c.idleLimit())
 		line := scanner.Text()
 		switch {
 		case line == "":
-			// Blank line dispatches the accumulated event.
+			// Blank line dispatches the accumulated event. The id belongs to
+			// this event only: a push without one has no revision. Applying
+			// a set can take a while; that is not silence on the stream.
 			if eventType != "" {
-				c.handleEvent(ctx, eventType, data.String())
+				idle.Stop()
+				c.handleEventID(ctx, eventType, data.String(), eventID)
+				idle.Reset(c.idleLimit())
 			}
-			eventType = ""
+			eventType, eventID = "", ""
 			data.Reset()
 		case strings.HasPrefix(line, ":"):
-			// Comment / keepalive — ignore.
+			// Comment / keepalive: only resets the idle timer.
 		case strings.HasPrefix(line, "event:"):
 			eventType = strings.TrimSpace(line[len("event:"):])
+		case strings.HasPrefix(line, "id:"):
+			eventID = strings.TrimSpace(line[len("id:"):])
 		case strings.HasPrefix(line, "data:"):
 			data.WriteString(strings.TrimSpace(line[len("data:"):]))
 		}
 	}
-	return scanner.Err()
+	return true, streamErr(connCtx, scanner.Err())
 }
 
-// handleEvent dispatches a single parsed SSE event.
+// streamErr names why a connection ended when this side closed it (idle
+// timeout, DropStream) instead of the bare "context canceled".
+func streamErr(connCtx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if cause := context.Cause(connCtx); cause != nil && (errors.Is(cause, errStreamIdle) || errors.Is(cause, errStreamDropped)) {
+		return cause
+	}
+	return err
+}
+
+// handleEvent dispatches a single parsed SSE event without an id.
 func (c *Client) handleEvent(ctx context.Context, eventType, data string) {
+	c.handleEventID(ctx, eventType, data, "")
+}
+
+// handleEventID dispatches a single parsed SSE event. id is the event's "id:"
+// line: for a desired-state push, the revision of that state.
+func (c *Client) handleEventID(ctx context.Context, eventType, data, id string) {
+	if !c.revisions {
+		id = ""
+	}
+	if (eventType == "routes" || eventType == "managed_routes") && c.dropPush() {
+		return
+	}
 	switch eventType {
 	case "routes":
 		var set proxymodel.IntentSet
@@ -398,14 +665,14 @@ func (c *Client) handleEvent(ctx context.Context, eventType, data string) {
 			log.Printf("Stream: bad intent payload: %v", err)
 			return
 		}
-		c.applyIntents(ctx, set)
+		c.applyIntentsRev(ctx, set, id)
 	case "managed_routes":
 		envelope, err := helperprotocol.Decode[helperprotocol.ManagedIntentSetEnvelope]([]byte(data))
 		if err != nil || envelope.Validate() != nil || envelope.Intent.Envelope.Payload.AgentID != c.agentID {
 			log.Printf("Stream: bad managed intent payload")
 			return
 		}
-		c.applyManagedIntents(ctx, envelope)
+		c.applyManagedIntentsRev(ctx, envelope, id)
 	case "cert_upload_request":
 		var req proxymodel.CertUploadRequest
 		if err := json.Unmarshal([]byte(data), &req); err != nil || req.RequestID == "" {
@@ -456,6 +723,56 @@ func (c *Client) handleEvent(ctx context.Context, eventType, data string) {
 			log.Printf("Stream: rejected repair request %q: %v", envelope.Request.OperationID, err)
 		}
 		c.syncRecoveryHealth()
+	case "proxy_restart":
+		if c.proxyRestart == nil {
+			log.Printf("Stream: ignoring proxy_restart (no built-in proxy to restart)")
+			return
+		}
+		c.proxyRestart()
+	case "recovery_wake":
+		if c.recoveryWake != nil {
+			c.recoveryWake()
+		}
+	case "detect_now":
+		if c.detectNow != nil {
+			c.detectNow()
+		}
+	case "ip_refresh":
+		if c.ipRefresh != nil {
+			c.ipRefresh()
+		}
+	case "reach_probe":
+		if c.reachProbe == nil {
+			return
+		}
+		var req models.ReachProbeRequest
+		if err := json.Unmarshal([]byte(data), &req); err != nil {
+			log.Printf("Stream: bad reach_probe payload")
+			return
+		}
+		c.reachProbe(req)
+	case "reach_probe_run":
+		if c.reachProbeRun == nil {
+			return
+		}
+		var run models.ReachProbeRun
+		if err := json.Unmarshal([]byte(data), &run); err != nil {
+			log.Printf("Stream: bad reach_probe_run payload")
+			return
+		}
+		c.reachProbeRun(run)
+	case "tunnel":
+		if c.tunnel == nil {
+			log.Printf("Stream: ignoring tunnel assignment (no tunnel connector on this agent)")
+			return
+		}
+		var a models.TunnelAssignment
+		if err := json.Unmarshal([]byte(data), &a); err != nil {
+			// The payload carries the connector token: never log it.
+			log.Printf("Stream: bad tunnel payload")
+			return
+		}
+		c.tunnel(a)
 	case "upgrade":
 		if c.upgrades == nil {
 			log.Printf("Stream: ignoring upgrade request (self-update not wired)")
@@ -473,9 +790,16 @@ func (c *Client) handleEvent(ctx context.Context, eventType, data string) {
 }
 
 func (c *Client) applyManagedIntents(ctx context.Context, envelope helperprotocol.ManagedIntentSetEnvelope) {
+	c.applyManagedIntentsRev(ctx, envelope, "")
+}
+
+// applyManagedIntentsRev applies a signed managed desired state through the
+// root helper; rev is its revision (empty without one).
+func (c *Client) applyManagedIntentsRev(ctx context.Context, envelope helperprotocol.ManagedIntentSetEnvelope, rev string) {
 	c.managedApplyMu.RLock()
 	applier := c.managedApply
 	c.managedApplyMu.RUnlock()
+	c.setApplied("", nil, false)
 	if applier == nil {
 		log.Printf("Stream: managed desired state pending verified root helper")
 		if c.health != nil {
@@ -498,7 +822,7 @@ func (c *Client) applyManagedIntents(ctx context.Context, envelope helperprotoco
 		if c.health != nil {
 			c.health.SetError(message)
 		}
-		c.sendManagedAck(ctx, envelope.IntentSet, message, nil)
+		c.sendManagedAck(ctx, envelope.IntentSet, message, nil, rev)
 		return
 	}
 	if receipt.Envelope.Payload.State != helperprotocol.JournalSucceeded {
@@ -510,13 +834,20 @@ func (c *Client) applyManagedIntents(ctx context.Context, envelope helperprotoco
 		}
 		reports, _ := c.managedAckReports(ctx, envelope.IntentSet, message)
 		attributeManagedFailure(reports, envelope.IntentSet, c.caddy.Info().Kind, message, receipt.Envelope.Payload.SanitizedResult)
-		c.sendAck(ctx, reports)
+		c.sendAckRev(ctx, reports, rev)
 		return
 	}
 	if c.health != nil {
 		c.health.SetError("")
 	}
-	c.sendManagedAck(ctx, envelope.IntentSet, "", receipt.Envelope.Payload.ManagedArtifacts)
+	if c.recovery != nil {
+		// No inspection here: the helper's certificate directory is root-only
+		// and the coordinator holds no desired state for managed files, so an
+		// inspection would fail or take every managed vhost for an orphan.
+		c.recovery.ApplySucceeded()
+		c.syncRecoveryHealth()
+	}
+	c.sendManagedAckResult(ctx, envelope.IntentSet, "", receipt.Envelope.Payload.ManagedArtifacts, receipt.Envelope.Payload.SanitizedResult, rev)
 }
 
 // maxManagedRefusalBytes bounds the helper's refusal reason in an artifact
@@ -533,12 +864,31 @@ func managedApplyFailureMessage(err error) string {
 	if !errors.As(err, &refusal) {
 		return message
 	}
-	reason := strings.Map(func(r rune) rune {
+	return withRefusalReason(message, refusal.RefusalReason())
+}
+
+// managedWithheldMessage is the artifact error of a raw config the root
+// helper held back while it applied the agent's other routes. known is false
+// when the receipt had no room for the route's details.
+func managedWithheldMessage(route helperprotocol.WithheldRoute, known bool) string {
+	switch {
+	case !known:
+		return "this config was not applied"
+	case route.NoFile:
+		return withRefusalReason("this config was not applied, and the host has no config file for this domain, so it does not serve it", route.Reason)
+	default:
+		return withRefusalReason("this config was not applied, the host keeps its previous one", route.Reason)
+	}
+}
+
+// withRefusalReason appends the helper's bounded refusal reason to message.
+func withRefusalReason(message, reason string) string {
+	reason = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
-	}, strings.ToValidUTF8(refusal.RefusalReason(), ""))
+	}, strings.ToValidUTF8(reason, ""))
 	if len(reason) > maxManagedRefusalBytes {
 		reason = strings.ToValidUTF8(reason[:maxManagedRefusalBytes], "")
 	}
@@ -548,11 +898,17 @@ func managedApplyFailureMessage(err error) string {
 	return message + ": " + reason
 }
 
-func (c *Client) sendManagedAck(ctx context.Context, set proxymodel.IntentSet, applyError string, attested []helperprotocol.ManagedArtifactReceipt) {
+func (c *Client) sendManagedAck(ctx context.Context, set proxymodel.IntentSet, applyError string, attested []helperprotocol.ManagedArtifactReceipt, rev string) {
+	c.sendManagedAckResult(ctx, set, applyError, attested, "", rev)
+}
+
+// sendManagedAckResult is sendManagedAck with the receipt's result message,
+// which names the raw routes the helper held back.
+func (c *Client) sendManagedAckResult(ctx context.Context, set proxymodel.IntentSet, applyError string, attested []helperprotocol.ManagedArtifactReceipt, result, rev string) {
 	var reports []proxymodel.ArtifactReport
 	var managed map[string]managedArtifact
 	if applyError == "" {
-		reports, managed = c.managedAckReportsFromReceipt(set, attested)
+		reports, managed = c.managedAckReportsFromReceipt(set, attested, result)
 	} else {
 		reports, managed = c.managedAckReports(ctx, set, applyError)
 	}
@@ -562,15 +918,25 @@ func (c *Client) sendManagedAck(ctx context.Context, set proxymodel.IntentSet, a
 		c.applyStateMu.Lock()
 		c.lastApplyClean = false
 		c.applyStateMu.Unlock()
+		// The helper's certificate directory is root-only: its files are
+		// checked by the orchestrator's periodic full sync, not here.
+		c.setApplied(rev, nil, reportsClean(reports))
+		if reportsClean(reports) {
+			c.persist(set, rev, setFingerprint(reports, set))
+		}
 	}
-	c.sendAck(ctx, reports)
+	c.sendAckRev(ctx, reports, rev)
 }
 
-func (c *Client) managedAckReportsFromReceipt(set proxymodel.IntentSet, attested []helperprotocol.ManagedArtifactReceipt) ([]proxymodel.ArtifactReport, map[string]managedArtifact) {
+// managedAckReportsFromReceipt builds one report per intent from the helper's
+// attested artifacts. A route the helper held back is reported with its
+// refusal; the others stand.
+func (c *Client) managedAckReportsFromReceipt(set proxymodel.IntentSet, attested []helperprotocol.ManagedArtifactReceipt, result string) ([]proxymodel.ArtifactReport, map[string]managedArtifact) {
 	reports := make([]proxymodel.ArtifactReport, 0, len(set.Intents))
 	managed := make(map[string]managedArtifact, len(set.Intents))
 	byID := make(map[string]helperprotocol.ManagedArtifactReceipt, len(attested))
-	invalidSet := len(attested) != len(set.Intents)
+	withheld, anyWithheld := helperprotocol.ParseManagedWithheldRoutes(result)
+	invalidSet := len(attested) > len(set.Intents) || (!anyWithheld && len(attested) != len(set.Intents))
 	for _, artifact := range attested {
 		if artifact.Validate() != nil {
 			invalidSet = true
@@ -584,9 +950,15 @@ func (c *Client) managedAckReportsFromReceipt(set proxymodel.IntentSet, attested
 	for _, intent := range set.Intents {
 		report := proxymodel.ArtifactReport{ArtifactID: intent.ArtifactID, Host: intent.Route.Host, Backend: intent.Backend}
 		artifact, found := byID[intent.ArtifactID]
+		if !invalidSet && !found && anyWithheld && intent.Route.IsRaw() {
+			route, known := withheld[intent.ArtifactID]
+			report.Error = managedWithheldMessage(route, known)
+			reports = append(reports, report)
+			continue
+		}
 		target, targetErr := managedFileTarget(info, intent)
 		if invalidSet || !found || targetErr != nil || artifact.Backend != intent.Backend || artifact.TargetKind != string(proxy.TargetKindFile) ||
-			artifact.TargetPath != target.Path || !artifact.Enabled {
+			(artifact.TargetPath != target.Path && artifact.TargetPath != keptRawPath(info, intent)) || !artifact.Enabled {
 			report.Error = "post-apply attested artifact verification failed"
 			reports = append(reports, report)
 			continue
@@ -690,7 +1062,8 @@ func attributeManagedFailure(reports []proxymodel.ArtifactReport, set proxymodel
 		default:
 			return
 		}
-		if strings.Contains(result, "/"+name+":") {
+		kept := keptRawPath(proxy.Info{Kind: kind}, intent)
+		if strings.Contains(result, "/"+name+":") || (kept != "" && strings.Contains(result, "/"+filepath.Base(kept)+":")) {
 			blamed[i] = true
 			culprits = append(culprits, intent.Route.Host)
 		}
@@ -705,6 +1078,20 @@ func attributeManagedFailure(reports []proxymodel.ArtifactReport, set proxymodel
 			reports[i].Error = base + ": the proxy rejected the config of " + strings.Join(culprits, ", ") + ", so no domain on this agent was applied"
 		}
 	}
+}
+
+// keptRawPath returns the path where the root helper may have kept the raw
+// config of intent under the name its file had before the Apache wildcard
+// rename, or "" when the host has no such name.
+func keptRawPath(info proxy.Info, intent proxymodel.RouteIntent) string {
+	if info.Kind != proxy.KindApache || !intent.Route.IsRaw() {
+		return ""
+	}
+	name := apacheproxy.LegacyManagedFileName(intent.Route.Host)
+	if name == "" {
+		return ""
+	}
+	return filepath.Join(info.ConfigDir, name)
 }
 
 func managedFileTarget(info proxy.Info, intent proxymodel.RouteIntent) (proxy.Target, error) {
@@ -827,6 +1214,28 @@ func (c *Client) sendLogChunk(ctx context.Context, sessionID, path string, ch lo
 // (which can self-ACME as a fallback, §7); file backends that hard-require the
 // cert will fail their own validate, attributed per-artifact.
 func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
+	c.applyIntentsRev(ctx, set, "")
+}
+
+// applyIntentsRev is applyIntents for a set with revision rev (empty without
+// one).
+func (c *Client) applyIntentsRev(ctx context.Context, set proxymodel.IntentSet, rev string) {
+	c.apply(ctx, set, rev, false)
+}
+
+// apply puts set with revision rev live. stored marks a set read from the
+// state file at an offline start (ApplyStored): it carries no private keys,
+// so the certificates already in the cert store are used and none is
+// installed or pruned; nothing is pruned, no recovery runs, file artifacts
+// are left alone, and no ACK is sent.
+func (c *Client) apply(ctx context.Context, set proxymodel.IntentSet, rev string, stored bool) {
+	c.applyMu.Lock()
+	defer c.applyMu.Unlock()
+	c.applyStateMu.Lock()
+	kept := set
+	c.lastSet, c.lastRev, c.lastStored = &kept, rev, stored
+	c.applyStateMu.Unlock()
+	c.setApplied("", nil, false)
 	desired := recovery.DesiredState{Recovery: proxy.RecoveryDesired{KeepCertHosts: append([]string(nil), set.CertKeep...)}, Bundles: recoveryBundles(set.Certs)}
 	if infoProvider, ok := c.caddy.(interface{ Info() proxy.Info }); ok {
 		desired.Classification.ProxyInfo = infoProvider.Info()
@@ -846,7 +1255,7 @@ func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
 			desired.Classification.DesiredResources = append(desired.Classification.DesiredResources, recovery.DesiredResource{ArtifactID: intent.ArtifactID, Host: intent.Route.Host, Target: target, Source: models.ArtifactSourceGenerated, ApplyState: models.ArtifactStateLive, ValidBundle: validBundle})
 		}
 	}
-	if c.recovery != nil {
+	if c.recovery != nil && !stored {
 		initialDesired := desired
 		c.recovery.SetDesired(func() recovery.DesiredState { return initialDesired })
 		diagnostics, err := c.recovery.Inspect(ctx)
@@ -867,14 +1276,14 @@ func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
 		}
 		c.syncRecoveryHealth()
 	}
-	certsOK := c.installCerts(ctx, set.Certs)
+	certsOK := stored || c.installCerts(ctx, set.Certs)
 
 	// On a full push, scrub cert-store entries for hosts no longer managed (§7) —
 	// notably a deleted cert-only host, which has no vhost to drive cleanup. Only
 	// runs when the orchestrator marked this a complete cert set (both the instant
 	// push and the periodic tick do). Runs BEFORE the change-suppression gate so a
 	// suppressed re-apply still converges the cert store.
-	if set.PruneCerts && c.certStore != nil {
+	if set.PruneCerts && c.certStore != nil && !stored {
 		if n, err := c.certStore.Prune(set.CertKeep); err != nil {
 			log.Printf("Stream: cert prune failed: %v", err)
 		} else if n > 0 {
@@ -908,6 +1317,16 @@ func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
 		reportIdx int
 	}
 	var caddyArts []caddyArtifact
+
+	// Hand the backend the push's error pages before rendering: Render writes
+	// the page file a route refers to, and drops those of removed hosts.
+	if r, ok := c.caddy.(proxy.ErrorPageReceiver); ok {
+		hosts := make([]string, 0, len(intents))
+		for _, in := range intents {
+			hosts = append(hosts, in.Route.Host)
+		}
+		r.SetErrorPages(set.ErrorPages, hosts)
+	}
 
 	// Render every intent first. Rendering is read-only with respect to the live
 	// proxy (it produces the artifact bytes), so it can run before any mutation —
@@ -961,7 +1380,7 @@ func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
 	// Inspect the backend's owned artifacts after the desired set has been fully
 	// rendered, but before the route apply. A successful safe repair is followed
 	// by this same invocation's normal reconcile; no recursive apply is scheduled.
-	if c.recovery != nil {
+	if c.recovery != nil && !stored {
 		for _, fa := range fileArts {
 			desired.Recovery.KeepTargets = append(desired.Recovery.KeepTargets, fa.art.Target)
 		}
@@ -980,7 +1399,7 @@ func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
 	// a retry on the next push.
 	fp := setFingerprint(reports, set)
 	c.applyStateMu.Lock()
-	suppress := certsOK && c.lastApplyClean && fp == c.lastApplyFP && time.Since(c.lastFullApply) < suppressionTTL
+	suppress := !stored && certsOK && c.lastApplyClean && fp == c.lastApplyFP && time.Since(c.lastFullApply) < suppressionTTL
 	c.applyStateMu.Unlock()
 	if suppress {
 		for _, ca := range caddyArts {
@@ -997,8 +1416,12 @@ func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
 		}
 		c.carryKeepManaged(set.Keep, managed)
 		c.setManaged(managed)
+		c.setApplied(rev, c.stampCerts(set.Certs), reportsClean(reports))
+		if reportsClean(reports) {
+			c.persist(set, rev, fp)
+		}
 		log.Printf("Stream: set unchanged since last apply, suppressed re-apply of %d intent(s)", len(intents))
-		c.sendAck(ctx, reports)
+		c.sendAckRev(ctx, reports, rev)
 		return
 	}
 
@@ -1006,6 +1429,13 @@ func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
 	// included); only a clean apply may seed the suppression gate (a failed one
 	// must retry on the next push, even an identical one).
 	clean := certsOK
+	// failedSteps names the agent-level steps that failed. Their errors are
+	// in no artifact report, so the ACK carries them as ApplyError: the
+	// orchestrator must not take this apply for a clean one.
+	var failedSteps []string
+	if !certsOK {
+		failedSteps = append(failedSteps, "certificate install")
+	}
 
 	// Ensure the server exists first (creates the config path), then clear, then
 	// add — so clearing doesn't hit a not-yet-created path on a fresh Caddy. These
@@ -1015,6 +1445,7 @@ func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
 		log.Printf("Stream: failed to ensure server: %v", err)
 		c.observeRecovery(ctx, err)
 		clean = false
+		failedSteps = append(failedSteps, "ensure server")
 		if c.health != nil {
 			c.health.SetCaddyRunning(false)
 			c.health.SetError(fmt.Sprintf("Caddy could not start its HTTP server (ports 80/443 in use?): %v", err))
@@ -1028,6 +1459,7 @@ func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
 		log.Printf("Stream: failed to clear routes: %v", err)
 		c.observeRecovery(ctx, err)
 		clean = false
+		failedSteps = append(failedSteps, "clear routes")
 	}
 
 	// Configure the server's TLS strategy from each host's policy (§7): central
@@ -1037,8 +1469,13 @@ func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
 	// applied. A failure is logged + surfaced via health but never aborts the
 	// apply (invariant #1: the running Caddy path keeps serving; self-ACME still
 	// covers TLS).
-	if !c.applyServerTLS(ctx, intents) {
+	if !c.applyServerTLS(ctx, intents, set.Certs) {
 		clean = false
+		failedSteps = append(failedSteps, "server TLS")
+	}
+	if !c.applyServerClientIP(ctx, intents) {
+		clean = false
+		failedSteps = append(failedSteps, "server client IP")
 	}
 
 	// caddyKept collects the targets of successfully-applied built-in-Caddy routes so
@@ -1048,6 +1485,11 @@ func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
 	// (the cert is written on the issuing apply, then deleted on the next one).
 	var caddyKept []proxy.Target
 
+	// Caddy serves a request with the first matching route, so a catch-all
+	// must not come before the single hosts it also matches.
+	sort.SliceStable(caddyArts, func(i, j int) bool {
+		return !caddygen.IsWildcardHost(caddyArts[i].intent.Route.Host) && caddygen.IsWildcardHost(caddyArts[j].intent.Route.Host)
+	})
 	for _, ca := range caddyArts {
 		if err := c.caddy.AddRoute(ctx, json.RawMessage(ca.art.Content)); err != nil {
 			log.Printf("Stream: failed to apply route for %s: %v", ca.intent.Route.Host, err)
@@ -1068,11 +1510,15 @@ func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
 			}
 		}
 	}
+	if c.afterRoutes != nil {
+		c.afterRoutes(ctx)
+	}
 
 	// Prune file-backed orphans before validating the desired batch. A deleted
 	// TLS vhost can otherwise keep referencing a certificate that deletion has
 	// already scrubbed; nginx -t then fails before the post-apply prune can remove
-	// that same vhost, leaving the agent permanently wedged.
+	// that same vhost, leaving the agent permanently wedged. A wanted host's file
+	// under a previous name is not an orphan; Apply replaces it in its batch.
 	fileKeep := make([]proxy.Target, 0, len(fileArts)+len(set.Keep))
 	for _, fa := range fileArts {
 		fileKeep = append(fileKeep, fa.art.Target)
@@ -1080,11 +1526,19 @@ func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
 	for _, p := range set.Keep {
 		fileKeep = append(fileKeep, proxy.Target{Kind: proxy.TargetKindFile, Path: p})
 	}
+	if stored && len(fileArts) > 0 {
+		// The stored state never rewrites a host proxy's files: they still
+		// hold what the last confirmed apply wrote.
+		log.Printf("Stream: stored state has %d file artifact(s); leaving the host proxy's files as they are", len(fileArts))
+		clean = false
+		fileArts = nil
+	}
 	if len(fileArts) > 0 {
 		if n, err := c.caddy.Prune(ctx, fileKeep); err != nil {
 			log.Printf("Stream: prune of orphaned vhosts failed: %v", err)
 			c.observeRecovery(ctx, err)
 			clean = false
+			failedSteps = append(failedSteps, "prune")
 		} else if n > 0 {
 			log.Printf("Stream: pruned %d orphaned vhost(s)", n)
 		}
@@ -1132,7 +1586,7 @@ func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
 	// The built-in Caddy path still prunes after AddRoute, because its live route
 	// targets are only known once the additions above have succeeded. File-backed
 	// agents were already pruned before batch validation.
-	if len(fileArts) == 0 && fileApplyOK {
+	if len(fileArts) == 0 && fileApplyOK && !stored {
 		keep := append([]proxy.Target(nil), fileKeep...)
 		// Built-in-Caddy routes applied above are admin-API targets, not files; include
 		// them so Prune retains their (still-wanted) cert material instead of scrubbing it.
@@ -1141,8 +1595,16 @@ func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
 			log.Printf("Stream: prune of orphaned vhosts failed: %v", err)
 			c.observeRecovery(ctx, err)
 			clean = false
+			failedSteps = append(failedSteps, "prune")
 		} else if n > 0 {
 			log.Printf("Stream: pruned %d orphaned vhost(s)", n)
+		}
+	}
+
+	// Once everything is live, no config names a page this push lacks.
+	if p, ok := c.caddy.(proxy.ErrorPagePruner); ok && clean && !stored {
+		if err := p.PruneErrorPages(); err != nil {
+			log.Printf("Stream: removing unused error pages failed: %v", err)
 		}
 	}
 
@@ -1156,18 +1618,48 @@ func (c *Client) applyIntents(ctx context.Context, set proxymodel.IntentSet) {
 	// skip its apply phase — but only because this one completed cleanly.
 	c.applyStateMu.Lock()
 	c.lastApplyFP = fp
-	c.lastApplyClean = clean
+	// A stored set lacks the private keys, so the first push must apply in
+	// full (and install them) whatever it fingerprints to.
+	c.lastApplyClean = clean && !stored
 	c.lastFullApply = time.Now()
 	c.applyStateMu.Unlock()
-	if clean && c.recovery != nil {
-		if err := c.recovery.ReconcileSucceeded(ctx); err != nil {
-			log.Printf("Stream: post-reconcile recovery inspection failed: %v", err)
+	if clean && c.recovery != nil && !stored {
+		if err := c.recovery.ReconcileSucceeded(ctx, reportsClean(reports)); err != nil {
+			log.Printf("Stream: post-reconcile recovery inspection failed, reported the apply's own outcome instead: %v", err)
 		}
 		c.syncRecoveryHealth()
 	}
 
+	var certHosts []string
+	if clean {
+		certHosts = c.stampCerts(set.Certs)
+	}
+	c.setApplied(rev, certHosts, clean && reportsClean(reports))
+
+	if stored {
+		log.Printf("Stream: applied %d/%d intents of the stored state (revision %q)", applied, len(intents), rev)
+		if !clean || !reportsClean(reports) {
+			log.Printf("WARNING: the stored state did not apply cleanly (failed steps: %s; failed artifacts: %d)",
+				strings.Join(failedSteps, ", "), failedReports(reports))
+		}
+		return
+	}
+	if clean && reportsClean(reports) {
+		c.persist(set, rev, fp)
+	}
 	log.Printf("Stream: applied %d/%d intents", applied, len(intents))
-	c.sendAck(ctx, reports)
+	c.sendAckErr(ctx, reports, rev, stepsError(failedSteps, reports))
+}
+
+// stepsError is the ApplyError of an apply whose agent-level steps failed
+// while every artifact report is clean; empty otherwise (a report error
+// already marks the apply failed). It names only the steps, so the same
+// failure always gives the same text.
+func stepsError(steps []string, reports []proxymodel.ArtifactReport) string {
+	if len(steps) == 0 || !reportsClean(reports) {
+		return ""
+	}
+	return "proxy apply step failed: " + strings.Join(steps, ", ")
 }
 
 func desiredTarget(info proxy.Info, host string) proxy.Target {
@@ -1237,7 +1729,8 @@ func (c *Client) carryKeepManaged(keep []string, managed map[string]managedArtif
 
 // setFingerprint condenses everything a push would make live — the rendered
 // artifacts (content checksums and per-artifact render errors), the pushed cert
-// material, the keep paths, and each host's TLS policy — into one hash for the
+// material, the keep paths, and each host's TLS policy and client address
+// source — into one hash for the
 // change-suppression gate. Components are sorted first: intents arrive in map
 // order from the orchestrator, so the same set must fingerprint identically
 // regardless of ordering.
@@ -1253,13 +1746,17 @@ func setFingerprint(reports []proxymodel.ArtifactReport, set proxymodel.IntentSe
 	for _, p := range set.Keep {
 		lines = append(lines, "keep|"+p)
 	}
-	// TLS policies feed EnsureServerTLS but not the rendered route content, so
-	// they need their own component (a policy flip must defeat suppression).
+	// The TLS policy feeds EnsureServerTLS and the client address source feeds
+	// EnsureServerClientIP; neither shows in the rendered route content, so
+	// they need their own components (a change must defeat suppression).
 	for _, in := range set.Intents {
-		if in.Route.IsRaw() || in.Route.Host == "" {
+		if in.Route.Host == "" {
 			continue
 		}
 		lines = append(lines, "tls|"+in.Route.Host+"|"+string(in.Route.TLS.Policy))
+		if in.Route.ClientIP != nil {
+			lines = append(lines, "clientip|"+in.Route.Host+"|"+string(in.Route.ClientIP.Source))
+		}
 	}
 	sort.Strings(lines)
 	return checksum(strings.Join(lines, "\n"))
@@ -1295,7 +1792,7 @@ func (c *Client) installCerts(ctx context.Context, certs []proxymodel.CertBundle
 		}
 		return false
 	}
-	log.Printf("Stream: installed %d cert bundle(s) before apply", len(bundles))
+	log.Printf("Stream: %d cert bundle(s) in place before apply", len(bundles))
 	return true
 }
 
@@ -1303,21 +1800,30 @@ func (c *Client) installCerts(ctx context.Context, certs []proxymodel.CertBundle
 // the backend to configure the bundled Caddy's TLS strategy (§7). The default
 // policy is central provided certs (automatic_https disabled, the installed
 // bundle fed in); a host whose Route.TLS.Policy is self-acme keeps Caddy's own
-// ACME as the explicit fallback. Raw-escape-hatch routes carry no structured TLS
-// policy, so they are left out (the operator's raw config owns its own TLS).
+// ACME as the explicit fallback. A raw route is included too: a Caddy route cannot
+// configure TLS itself, so without an entry here its host has no certificate. An
+// older orchestrator sends raw routes without a policy; such a host counts as
+// central when certs has a bundle for it and is left out otherwise.
 //
 // A failure is logged and surfaced via health but never aborts the apply: the
 // already-running Caddy keeps serving and self-ACME still covers TLS, preserving
 // invariant #1. The returned ok feeds the suppression gate — a failed TLS
 // configure must not count as a clean apply.
-func (c *Client) applyServerTLS(ctx context.Context, intents []proxymodel.RouteIntent) bool {
+func (c *Client) applyServerTLS(ctx context.Context, intents []proxymodel.RouteIntent, certs []proxymodel.CertBundle) bool {
+	hasCert := make(map[string]bool, len(certs))
+	for _, cb := range certs {
+		hasCert[cb.Host] = true
+	}
 	tlsIntents := make([]proxy.TLSIntent, 0, len(intents))
 	for _, in := range intents {
-		if in.Route.IsRaw() || in.Route.Host == "" {
+		if in.Route.Host == "" {
 			continue
 		}
 		policy := in.Route.TLS.Policy
 		if policy == "" {
+			if in.Route.IsRaw() && !hasCert[in.Route.Host] {
+				continue
+			}
 			policy = proxymodel.TLSPolicyCentral
 		}
 		tlsIntents = append(tlsIntents, proxy.TLSIntent{Host: in.Route.Host, Policy: policy})
@@ -1333,6 +1839,31 @@ func (c *Client) applyServerTLS(ctx context.Context, intents []proxymodel.RouteI
 	return true
 }
 
+// applyServerClientIP sets the server-level client address settings of a
+// backend that keeps them there (the built-in Caddy) from every
+// route of the push; other backends render them per route. A failure is
+// logged and surfaced like a TLS strategy failure: routes with ClientIP then
+// fall back to the TCP peer until the next push.
+func (c *Client) applyServerClientIP(ctx context.Context, intents []proxymodel.RouteIntent) bool {
+	cfg, ok := c.caddy.(proxy.ServerClientIPConfigurer)
+	if !ok {
+		return true
+	}
+	routes := make([]proxymodel.Route, 0, len(intents))
+	for _, in := range intents {
+		routes = append(routes, in.Route)
+	}
+	if err := cfg.EnsureServerClientIP(ctx, routes); err != nil {
+		log.Printf("Stream: failed to configure the client address settings: %v", err)
+		c.observeRecovery(ctx, err)
+		if c.health != nil {
+			c.health.SetError(fmt.Sprintf("failed to configure the client address settings: %v", err))
+		}
+		return false
+	}
+	return true
+}
+
 // checksum returns the hex-encoded SHA-256 of the rendered content. It matches
 // db.ChecksumContent on the orchestrator so the round-tripped checksum agrees
 // across the wire.
@@ -1341,10 +1872,17 @@ func checksum(content string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// sendAck reports the rendered artifacts (content + checksum) and per-artifact
-// errors to the orchestrator in one atomic apply-ACK (§3/B1).
-func (c *Client) sendAck(ctx context.Context, reports []proxymodel.ArtifactReport) {
-	body, err := json.Marshal(proxymodel.ApplyAck{Reports: reports})
+// sendAckRev reports the rendered artifacts (content + checksum) and
+// per-artifact errors of the push with revision rev to the orchestrator in
+// one atomic apply-ACK (§3/B1).
+func (c *Client) sendAckRev(ctx context.Context, reports []proxymodel.ArtifactReport, rev string) {
+	c.sendAckErr(ctx, reports, rev, "")
+}
+
+// sendAckErr is sendAckRev with an apply-level error outside the reports
+// (proxymodel.ApplyAck.ApplyError).
+func (c *Client) sendAckErr(ctx context.Context, reports []proxymodel.ArtifactReport, rev, applyErr string) {
+	body, err := json.Marshal(proxymodel.ApplyAck{Reports: reports, Revision: rev, ApplyError: applyErr})
 	if err != nil {
 		return
 	}

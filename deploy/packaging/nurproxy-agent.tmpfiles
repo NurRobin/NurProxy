@@ -1,0 +1,7 @@
+# NurProxy agent: lock directory for the proxy config dir each agent manages.
+# The group nurproxy-locks owns nothing but this directory; every agent unit
+# adds it as a supplementary group. Never use the group nurproxy here: it opens
+# the default agent's root helper socket and secrets. setgid keeps lock files
+# in nurproxy-locks so every agent can open them, sticky keeps one agent from
+# removing another's lock.
+d /run/nurproxy-agent-locks 3770 root nurproxy-locks -

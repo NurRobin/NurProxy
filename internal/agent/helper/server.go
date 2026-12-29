@@ -8,6 +8,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/NurRobin/NurProxy/internal/agent/helper/idleaccept"
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
 )
 
@@ -15,6 +16,11 @@ const (
 	requestTimeout       = 30 * time.Second
 	maxConcurrentClients = 4
 )
+
+// ErrIdleExit is returned by Serve when the helper stopped because nothing
+// used it for the configured idle period. systemd starts it again on the next
+// connection.
+var ErrIdleExit = idleaccept.ErrIdleExit
 
 type requestHeader struct {
 	ProtocolVersion uint16                     `json:"protocol_version"`
@@ -35,6 +41,8 @@ type Server struct {
 	peerCredentials      func(net.Conn) (Credentials, error)
 	verifyPeerExecutable func(int32) error
 	requestTimeout       time.Duration
+	idleExit             time.Duration
+	activity             *idleaccept.Tracker
 }
 
 func NewServer(engine *Engine) *Server {
@@ -43,7 +51,20 @@ func NewServer(engine *Engine) *Server {
 		peerCredentials:      PeerCredentials,
 		verifyPeerExecutable: VerifyPeerExecutable,
 		requestTimeout:       requestTimeout,
+		activity:             idleaccept.NewTracker(),
 	}
+}
+
+// SetIdleExit makes Serve return ErrIdleExit after idle without requests or
+// other tracked work. Zero keeps the helper running until it is stopped.
+func (s *Server) SetIdleExit(idle time.Duration) {
+	s.idleExit = idle
+}
+
+// Hold marks work outside a request, such as startup maintenance, that must
+// finish before the helper may exit for idleness. Call the result when done.
+func (s *Server) Hold() func() {
+	return s.activity.Begin()
 }
 
 func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
@@ -51,26 +72,11 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 		return fmt.Errorf("helper server is not initialized")
 	}
 	semaphore := make(chan struct{}, maxConcurrentClients)
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = listener.Close()
-		case <-done:
-		}
-	}()
-	defer close(done)
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return err
-		}
+	return idleaccept.Serve(ctx, listener, s.idleExit, s.activity, func(conn net.Conn, done func()) {
 		select {
 		case semaphore <- struct{}{}:
 			go func() {
+				defer done()
 				defer func() { <-semaphore }()
 				s.serveConn(ctx, conn)
 			}()
@@ -78,8 +84,9 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 			s.writeError(conn, "unknown", protocolFailure(helperprotocol.ErrorOutcomeIndeterminate, "helper concurrency limit reached", true))
 			_ = conn.Close()
+			done()
 		}
-	}
+	})
 }
 
 func (s *Server) serveConn(parent context.Context, conn net.Conn) {

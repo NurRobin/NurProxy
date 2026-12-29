@@ -19,7 +19,10 @@
 - For the brute-force/lockout cases you want a *fresh* limiter: the limiter is per-process in-memory (`internal/shared/ratelimit/ratelimit.go`), so **restart the orchestrator** to clear all lockouts (there is no reset endpoint).
 - First-run setup must be done before login tests:
   ```bash
-  curl -s -X POST localhost:8080/api/v1/auth/setup -d '{"password":"correcthorse"}'
+  # the one-time setup token is in <data-dir>/setup-token and in the orchestrator log
+  curl -s -X POST localhost:8080/api/v1/auth/setup -H 'Content-Type: application/json' \
+    -d "{\"password\":\"correcthorse\",\"setup_token\":\"$(cat <data-dir>/setup-token)\"}"
+  # or, on the orchestrator host: ./nurproxy auth setup --password correcthorse --data-dir <data-dir>
   ```
 
 ## Features covered
@@ -32,7 +35,8 @@
 - [ ] Session-secret model — persistent per-install HMAC key, forge resistance (`server.go` `loadOrCreateSessionKey`).
 - [ ] Agent/admin token separation — agent bearer on admin route vs its own agent route (`middleware.go`).
 - [ ] **Secure cookie scheme (`Secure` only on HTTPS; plain-HTTP keeps working)** — claimed by §2.8; **NOT IMPLEMENTED** in code (`auth.go` cookies set no `Secure` flag at all).
-- [ ] `clientIP` anti-spoof — keyed on `RemoteAddr`, not `X-Forwarded-For` (`helpers.go`, `mcp/server.go`).
+- [ ] Limiter key anti-spoof — keyed on `RemoteAddr`, not `X-Forwarded-For`; IPv6 per /64 (`ratelimit.ClientKey`).
+- [ ] Pending agent — only `status`, `heartbeat`, `recovery/authority` and `admin-ops` claim/ack; every other agent route `403` (`middleware.go`).
 - [ ] Crypto parameters — bcrypt cost 12, AES-256-GCM, token prefixes `np_ag_`/`np_ak_`, HMAC-SHA256 sessions, constant-time compares.
 
 ## Tests
@@ -61,7 +65,7 @@
   ```
 - **Pass:** attempts 1–5 return `401`; the 6th returns `429` with `Retry-After: 901` (≥900). Verified pattern matches `login_ratelimit_test.go:29-33`.
 - **Coverage:** D.
-- **Pitfalls:** Per-IP and in-memory — run on a dry instance, never prod (locks the real login 15 min). `clientIP` keys on `RemoteAddr`, so all loopback curls share one key. To re-test, **restart the process** (no reset API). The window only resets the *count* on a fresh attempt after the window elapses (`ratelimit.go:87-90`); to simulate time passing in unit tests use the injectable `now` clock (`ratelimit_test.go:9`), but over HTTP you must wait or restart.
+- **Pitfalls:** Per-IP and in-memory — run on a dry instance, never prod (locks the real login 15 min). The key is `ratelimit.ClientKey(RemoteAddr)`, so all loopback curls share one key, and so does a whole IPv6 /64. To re-test, **restart the process** (no reset API). The window only resets the *count* on a fresh attempt after the window elapses (`ratelimit.go:87-90`); to simulate time passing in unit tests use the injectable `now` clock (`ratelimit_test.go:9`), but over HTTP you must wait or restart.
 
 ### MCP admin-API-key brute-force lockout
 - **Must:** When MCP is enabled, **10** failed `Authorization: Bearer` attempts from one IP within **15 minutes** lock that IP out for **15 minutes** → `429` + `Retry-After` (≈`int(secs)+1`). A successful auth resets it.
@@ -71,7 +75,7 @@
   - Auth uses `subtle.ConstantTimeCompare` against `admin_api_key` (`mcp/server.go:67`); empty/missing key ⇒ unauthorized (`:57-60`).
 - **Access:**
   - REST/JSON-RPC: `POST /mcp` (and `/mcp/`), `Authorization: Bearer <admin_api_key>`, body is JSON-RPC 2.0 (`mcp/server.go:30,79`).
-  - Enable: `PUT /api/v1/settings/mcp_enabled` value `true`; generate the key via `POST /api/v1/api-key`.
+  - Enable: `PUT /api/v1/settings/mcp_enabled` value `true`; generate a key via `POST /api/v1/api-keys` with `{"name":"qa"}`.
 - **Prerequisites:** `mcp_enabled=true`; an admin API key generated (otherwise every request is `401` regardless of token, `mcp/server.go:57-60`).
 - **Steps:**
   ```bash
@@ -80,7 +84,7 @@
   COOKIE=$(curl -s -i -X POST $base/api/v1/auth/login -d '{"password":"correcthorse"}' \
     | awk -F'[=;]' '/nurproxy_session/{print $2}')
   curl -s -X PUT  $base/api/v1/settings/mcp_enabled -b "nurproxy_session=$COOKIE" -d '{"value":"true"}'
-  curl -s -X POST $base/api/v1/api-key             -b "nurproxy_session=$COOKIE"
+  curl -s -X POST $base/api/v1/api-keys -d '{"name":"qa"}' -b "nurproxy_session=$COOKIE"
   # hammer with a WRONG bearer 10x, then look for 429:
   for i in $(seq 1 10); do
     curl -s -o /dev/null -w "fail $i -> %{http_code}\n" \
@@ -139,7 +143,7 @@
   curl -s -o /dev/null -w "%{http_code}\n" -X POST $base/api/v1/auth/setup \
     --data-binary @/tmp/huge.json
   ```
-- **Pass / observation:** The server accepts and decodes the full body (no `400` due to size; you'll get a normal `200/409/400-for-content` based on handler logic, not a size rejection). This confirms the cap is absent. **Record as a discrepancy.** A `400` may still occur from malformed JSON — distinguish "invalid JSON" (handler-level, `helpers.go:25`) from a true size cap (which does not exist).
+- **Pass / observation:** The server accepts and decodes the full body (no `400` due to size; you'll get a normal `200/403/409/400-for-content` based on handler logic, not a size rejection; before setup a body without `setup_token` answers `403 setup_token_required`). This confirms the cap is absent. **Record as a discrepancy.** A `400` may still occur from malformed JSON — distinguish "invalid JSON" (handler-level, `helpers.go:25`) from a true size cap (which does not exist).
 - **Coverage:** D.
 - **Pitfalls:** Run against the unauthenticated `setup`/`login` endpoints so you don't need a session. Note that a `400 invalid JSON` is NOT evidence of a body cap.
 
@@ -226,10 +230,9 @@
 - **Coverage:** D.
 - **Pitfalls:** Don't expect `Secure` to appear over HTTPS — it won't in this code. The regression to guard against is the *opposite*: a `Secure` cookie over plain HTTP would silently never be sent back, locking out the dashboard. Confirm login over plain HTTP by IP works end to end.
 
-### clientIP anti-spoof
+### Limiter key anti-spoof
 - **Must:** Rate-limit keys derive from the transport-level `RemoteAddr` (host part), **never** from the client-controllable `X-Forwarded-For` header — otherwise an attacker rotates XFF to dodge per-IP lockout.
-  - REST: `clientIP` uses `net.SplitHostPort(r.RemoteAddr)` only (`helpers.go:43-52`), with the explanatory comment at `helpers.go:43-46`.
-  - MCP: `mcpClientIP` is identical, same rationale (`mcp/server.go:70-77`).
+  - REST and MCP: `ratelimit.ClientKey(r.RemoteAddr)` (`internal/shared/ratelimit/clientkey.go`), the IPv4 address or the /64 of an IPv6 address.
 - **Access:** Internal; observable via the login limiter ignoring XFF.
 - **Steps:**
   ```bash
@@ -253,21 +256,21 @@
   - **Token prefixes:** agent tokens `np_ag_`, admin API keys `np_ak_`, both 32 random bytes hex; session tokens 32 random bytes hex, no prefix (`auth/token.go:11-27`). Tokens are stored only as SHA-256 hex digests (`HashToken`, `auth/token.go:37-41`); the plaintext is shown once at generation.
   - **Sessions:** HMAC-SHA256 over the token, `token.signature` format, base64url signature, compared with `hmac.Equal` (constant-time) (`auth/session.go:23-51`).
   - **Constant-time compares:** admin API key (`middleware.go:40` `subtle.ConstantTimeCompare`), MCP key (`mcp/server.go:67`), session signature (`hmac.Equal`).
-  - **Credential-store write guard:** the generic `PUT /api/v1/settings/{key}` refuses the three sensitive keys with `403` — `admin_password_hash` ("cannot update password via settings endpoint"), `admin_api_key` ("use the /api/v1/api-key endpoint"), and `session_secret` ("managed internally") (`system.go:143-154`). The password is changeable only via `change-password`, the API key only via the `/api-key` endpoints.
+  - **Credential-store write guard:** the generic `PUT /api/v1/settings/{key}` refuses the three sensitive keys with `403` — `admin_password_hash` ("cannot update password via settings endpoint"), `admin_api_key` ("use the /api/v1/api-keys endpoints to manage API keys"), and `session_secret` ("managed internally") (`system.go:143-154`). The password is changeable only via `change-password`, API keys only via the `/api-keys` endpoints (the single-key `/api-key` endpoints are deprecated).
 - **Access:** Internal; partly observable.
 - **Steps:**
   ```bash
   base=localhost:8080
   # token prefixes — agent token starts np_ag_ (from a register payload you control),
   # admin API key starts np_ak_:
-  curl -s -X POST $base/api/v1/api-key -b "nurproxy_session=$C" | jq -r '.key // .api_key' | head -c 6; echo
+  curl -s -X POST $base/api/v1/api-keys -d '{"name":"qa"}' -b "nurproxy_session=$C" | jq -r '.api_key' | head -c 6; echo
   # password is bcrypt cost 12 — inspect the stored hash prefix ($2a$12$ / $2b$12$):
   # (read it from settings if exposed, or from the DB on a dry instance)
   ```
   Source-level verification (no run needed): open the files above and confirm the constants.
 - **Pass:** Generated admin API key begins `np_ak_`; agent tokens begin `np_ag_`; stored password hash uses `$2?$12$` (cost 12); these match the constants in source. Unit coverage exists in `internal/shared/auth/auth_test.go` and `internal/shared/crypto/crypto_test.go` — `make test` passes.
 - **Coverage:** D.
-- **Pitfalls:** The plaintext admin API key is returned **only once**, by `POST /api/v1/api-key` (`{"api_key":"np_ak_..."}`, `201`, `system.go:86-98`). `GET /api/v1/api-key` does **NOT** return the key — only `{"exists":true,"masked":"np_a…last4"}` (`system.go:69-82`); the full key is never re-derivable from the stored value. `DELETE /api/v1/api-key` revokes it (sets the setting to `""`, `system.go:100-108`). Never log plaintext tokens.
+- **Pitfalls:** A key's plaintext is returned **only once**, by `POST /api/v1/api-keys` (`{"api_key":"np_ak_...", "name": …, "hint": …}`, `201`, `api_keys.go`). `GET /api/v1/api-keys` does **NOT** return keys — only name, preview (`hint`), creation and last use; only the SHA-256 is stored. `DELETE /api/v1/api-keys/{id}` revokes one key. The deprecated single-key endpoints (`GET/POST/DELETE /api/v1/api-key`) act on the key named `default` and carry `Deprecation: true`. Never log plaintext tokens.
 
 ## Acceptance checklist
 

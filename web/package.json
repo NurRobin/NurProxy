@@ -7,12 +7,35 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "test": "npm run test:recovery && npm run test:proxy-config && npm run test:discovery && npm run test:upgrade",
+    "test": "npm run test:recovery && npm run test:proxy-config && npm run test:discovery && npm run test:upgrade && npm run test:diff && npm run test:install && npm run test:attention && npm run test:activity && npm run test:status && npm run test:certificates && npm run test:access && npm run test:reasons && npm run test:navigation-guard && npm run test:latest && npm run test:settings-timing && npm run test:chunk-reload && npm run test:follow-up && npm run test:error-page && npm run test:provider-form && npm run test:reachability && npm run test:offline-start && npm run test:events && npm run test:tunnel && npm run test:i18n && npm run test:maintenance && npm run test:wiki && npm run test:dialogs",
+    "test:tunnel": "node --experimental-strip-types --test test/tunnel.test.ts",
+    "test:dialogs": "node --experimental-strip-types --test test/dialogs.test.ts",
+    "test:wiki": "node --experimental-strip-types --test test/wiki.test.ts",
+    "test:maintenance": "node --experimental-strip-types --test test/maintenance.test.ts",
+    "test:i18n": "node --experimental-strip-types --test test/i18n-parity.test.ts",
+    "test:latest": "node --experimental-strip-types --test test/latest.test.ts",
+    "test:follow-up": "node --experimental-strip-types --test test/followUp.test.ts",
+    "test:error-page": "node --experimental-strip-types --test test/error-page.test.ts",
+    "test:chunk-reload": "node --experimental-strip-types --test test/chunk-reload.test.ts",
+    "test:settings-timing": "node --experimental-strip-types --test test/settings-timing.test.ts",
+    "test:reasons": "node --experimental-strip-types --test test/reasons.test.ts",
+    "test:navigation-guard": "node --experimental-strip-types --test test/navigation-guard.test.ts",
+    "test:attention": "node --experimental-strip-types --test test/attention.test.ts",
+    "test:activity": "node --experimental-strip-types --test test/activity.test.ts",
+    "test:status": "node --experimental-strip-types --test test/status.test.ts",
+    "test:certificates": "node --experimental-strip-types --test test/certificates.test.ts",
     "test:recovery": "node --experimental-strip-types --test test/recovery-ui.test.ts",
     "test:proxy-config": "node --experimental-strip-types --test test/proxy-config.test.ts",
     "test:upgrade": "node --experimental-strip-types --test test/upgrade.test.ts",
     "test:discovery": "node --experimental-strip-types --test test/discovery.test.ts",
-    "preview": "vite preview"
+    "test:diff": "node --experimental-strip-types --test test/diff.test.ts",
+    "test:install": "node --experimental-strip-types --test test/install.test.ts",
+    "test:access": "node --experimental-strip-types --test test/access.test.ts",
+    "preview": "vite preview",
+    "test:provider-form": "node --experimental-strip-types --test test/provider-form.test.ts",
+    "test:reachability": "node --experimental-strip-types --test test/reachability.test.ts",
+    "test:offline-start": "node --experimental-strip-types --test test/offline-start.test.ts",
+    "test:events": "node --experimental-strip-types --test test/events.test.ts"
   },
   "dependencies": {
     "i18next": "^26.3.0",
@@ -21,7 +44,8 @@
     "react": "^19.2.6",
     "react-dom": "^19.2.6",
     "react-i18next": "^17.0.8",
-    "react-router-dom": "^7.18.3"
+    "react-router-dom": "^7.18.3",
+    "tailwind-merge": "^3.7.1"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
@@ -38,5 +62,8 @@
     "typescript": "~6.0.2",
     "typescript-eslint": "^8.59.2",
     "vite": "^8.2.2"
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.1"
   }
 }

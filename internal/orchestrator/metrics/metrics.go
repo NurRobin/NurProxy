@@ -13,10 +13,10 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
-	"github.com/NurRobin/NurProxy/internal/shared/auth"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
 )
 
@@ -101,7 +101,7 @@ func (c *collector) Describe(ch chan<- *prometheus.Desc) {
 func (c *collector) Collect(ch chan<- prometheus.Metric) {
 	scrapeErrs := 0
 
-	if agents, err := c.db.ListAgents(); err == nil {
+	if agents, err := c.db.ListAgentsBrief(); err == nil {
 		counts := map[string]int{}
 		for i := range agents {
 			counts[string(agents[i].Status)]++
@@ -215,17 +215,22 @@ func (c *collector) collectFailover(ch chan<- prometheus.Metric, domains []model
 }
 
 // Handler returns the /metrics HTTP handler: a dedicated Prometheus registry
-// (only NurProxy metrics — no Go runtime noise unless wanted later) behind
-// admin-API-key Bearer auth. Without a generated key every request is 401 —
-// metrics never default to open.
+// with the NurProxy fleet metrics plus the standard Go runtime (go_*) and
+// process (process_*) collectors, so heap, goroutines, GC and RSS of the
+// orchestrator are readable in production. It sits behind admin-API-key Bearer
+// auth. Without a generated key every request is 401 — metrics never default
+// to open.
 func Handler(database *db.DB) http.Handler {
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(&collector{db: database})
+	reg.MustRegister(
+		&collector{db: database},
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+	)
 	promHandler := promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		stored, err := database.GetSetting("admin_api_key")
-		if err != nil || stored == "" {
+		if has, err := database.HasAPIKeys(); err != nil || !has {
 			http.Error(w, "metrics require an admin API key", http.StatusUnauthorized)
 			return
 		}
@@ -235,8 +240,7 @@ func Handler(database *db.DB) http.Handler {
 			http.Error(w, "authentication required", http.StatusUnauthorized)
 			return
 		}
-		ok, _ := auth.MatchesStoredAPIKey(stored, strings.TrimSpace(authz[len(prefix):]))
-		if !ok {
+		if _, err := database.MatchAPIKey(strings.TrimSpace(authz[len(prefix):])); err != nil {
 			http.Error(w, "authentication required", http.StatusUnauthorized)
 			return
 		}

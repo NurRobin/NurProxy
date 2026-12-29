@@ -142,3 +142,27 @@ func TestSaveRoundTrip(t *testing.T) {
 		t.Errorf("round-trip mismatch: %+v", got)
 	}
 }
+
+func TestSaveReplacesALinkInsteadOfFollowingIt(t *testing.T) {
+	base := t.TempDir()
+	target, dir := filepath.Join(base, "target"), filepath.Join(base, "data")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir, "agent.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Save(&Config{FQDN: "edge1.example.com"}, dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Errorf("the link's target was created (%v)", err)
+	}
+	fi, err := os.Lstat(filepath.Join(dir, "agent.yaml"))
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o600 {
+		t.Errorf("agent.yaml = %v, %v, want a regular file with 0600", fi, err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Errorf("entries = %v, %v, want only agent.yaml", entries, err)
+	}
+}

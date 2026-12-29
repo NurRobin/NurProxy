@@ -22,6 +22,7 @@ type fakeTakeover struct {
 	takeovers int
 	err       error
 	dnsNow    chan int64
+	teardown  chan int64
 	expect    []string
 }
 
@@ -56,6 +57,53 @@ func (f *fakeTakeover) PreviewDomainDNSTakeover(_ context.Context, id int64) (*m
 func (f *fakeTakeover) ReconcileDomainDNSNow(id int64) {
 	if f.dnsNow != nil {
 		f.dnsNow <- id
+	}
+}
+
+func (f *fakeTakeover) TeardownDomainNow(id int64) {
+	if f.teardown != nil {
+		f.teardown <- id
+	}
+}
+
+// A delete marks the domain and starts its teardown at once, instead of
+// leaving it to the next reconcile cycle.
+func TestDeleteDomainStartsTeardown(t *testing.T) {
+	srv, database := testServer(t)
+	fake := &fakeTakeover{teardown: make(chan int64, 1)}
+	srv.SetDNSTakeover(fake)
+	handler := srv.Handler()
+	cookie := setupAdmin(t, handler)
+	proxiedFixture(t, database)
+	dom := &models.Domain{Subdomain: "app", ZoneID: "zone-cf", ServerID: "srv-1", Port: 80, SSLMode: models.SSLModeAuto, Status: models.DomainStatusActive}
+	if err := database.CreateDomain(dom); err != nil {
+		t.Fatal(err)
+	}
+
+	w := doRequest(t, handler, "DELETE", "/api/v1/domains/"+strconv.FormatInt(dom.ID, 10), nil, cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+	}
+	if got, _ := database.GetDomain(dom.ID); got.Status != models.DomainStatusDeleting {
+		t.Errorf("status = %q, want deleting", got.Status)
+	}
+	select {
+	case id := <-fake.teardown:
+		if id != dom.ID {
+			t.Errorf("teardown of domain %d, want %d", id, dom.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no teardown started")
+	}
+
+	w = doRequest(t, handler, "DELETE", "/api/v1/domains/9999", nil, cookie)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("unknown domain: status = %d", w.Code)
+	}
+	select {
+	case id := <-fake.teardown:
+		t.Errorf("teardown started for unknown domain (%d)", id)
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 
@@ -214,5 +262,36 @@ func TestCreateDomain_triggersDNSPass(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestTakeoverPlanSummary_address: an address takeover at the apex says it
+// leaves A/AAAA records, never a CNAME, in the preview and afterwards.
+func TestTakeoverPlanSummary_address(t *testing.T) {
+	base := models.DNSTakeoverPlan{FQDN: "example.com", Target: "203.0.113.41, 2001:db8::1", Address: true}
+	tests := []struct {
+		action  models.DNSTakeoverAction
+		preview bool
+		want    string
+	}{
+		{models.DNSTakeoverAdopt, true, "would take ownership of the existing A/AAAA records example.com -> 203.0.113.41, 2001:db8::1; nothing is deleted"},
+		{models.DNSTakeoverAdopt, false, "took ownership of the existing A/AAAA records example.com -> 203.0.113.41, 2001:db8::1"},
+		{models.DNSTakeoverCreate, true, "example.com is free; would create A/AAAA records -> 203.0.113.41, 2001:db8::1; nothing is deleted"},
+		{models.DNSTakeoverCreate, false, "created A/AAAA records example.com -> 203.0.113.41, 2001:db8::1"},
+		{models.DNSTakeoverReplace, false, "deleted 1 record(s) at example.com (A 198.51.100.7) and create A/AAAA records -> 203.0.113.41, 2001:db8::1"},
+	}
+	for _, tc := range tests {
+		plan := base
+		plan.Action = tc.action
+		if tc.action == models.DNSTakeoverReplace {
+			plan.Delete = []models.DNSRecordInfo{{Type: "A", Content: "198.51.100.7"}}
+		}
+		if got := takeoverPlanSummary(&plan, tc.preview); got != tc.want {
+			t.Errorf("%s preview=%v:\n got %q\nwant %q", tc.action, tc.preview, got, tc.want)
+		}
+	}
+	cname := models.DNSTakeoverPlan{FQDN: "app.example.com", Target: "edge.example.com", Action: models.DNSTakeoverCreate}
+	if got := takeoverPlanSummary(&cname, false); got != "created CNAME app.example.com -> edge.example.com" {
+		t.Errorf("cname summary = %q", got)
 	}
 }

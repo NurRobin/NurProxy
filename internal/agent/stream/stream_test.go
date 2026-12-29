@@ -25,6 +25,7 @@ import (
 	"github.com/NurRobin/NurProxy/internal/agent/recovery"
 	"github.com/NurRobin/NurProxy/internal/agent/recoverycontrol"
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
+	"github.com/NurRobin/NurProxy/internal/shared/models"
 	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 	"github.com/NurRobin/NurProxy/internal/shared/recoverymodel"
 )
@@ -642,6 +643,7 @@ type fileBackend struct {
 	prunedPaths     []string
 	pruneKeep       []proxy.Target // records the keep set Prune was last called with
 	pruneHit        bool
+	pruneErr        error
 }
 
 func (f *fileBackend) Info() proxy.Info                       { return proxy.Info{Kind: proxy.KindNginx} }
@@ -715,6 +717,9 @@ func (f *fileBackend) EnsureServerTLS(ctx context.Context, intents []proxy.TLSIn
 func (f *fileBackend) Prune(ctx context.Context, keep []proxy.Target) (int, error) {
 	f.pruneHit = true
 	f.pruneKeep = keep
+	if f.pruneErr != nil {
+		return 0, f.pruneErr
+	}
 	wanted := make(map[string]bool, len(keep))
 	for _, target := range keep {
 		wanted[target.Path] = true
@@ -867,7 +872,7 @@ func TestManagedAckUsesAttestedHelperArtifactWhenAgentCannotReadRootOwnedConfig(
 		Content: live, Checksum: checksum(live), Enabled: true,
 	}}
 
-	reports, managed := client.managedAckReportsFromReceipt(set, attested)
+	reports, managed := client.managedAckReportsFromReceipt(set, attested, "")
 	if len(reports) != 1 || reports[0].Error != "" || reports[0].Content != live || reports[0].Checksum != checksum(live) {
 		t.Fatalf("reports = %#v", reports)
 	}
@@ -1175,5 +1180,149 @@ func TestApplyIntents_uncleanApplyDefeatsSuppression(t *testing.T) {
 	c.applyIntents(context.Background(), set)
 	if !be.applyHit {
 		t.Error("a push after a failed apply must not be suppressed")
+	}
+}
+
+// A restarted built-in proxy starts without routes. Reapply puts the last
+// pushed set on it again although it is identical to the last clean apply,
+// which the change suppression would otherwise skip.
+func TestReapply_bypassesSuppression(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/agents/{id}/routes/ack", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	be := &fileBackend{path: t.TempDir() + "/app.conf", content: "server { listen 80; }"}
+	c := New(srv.URL, "agent-1", "tok", be, health.New())
+
+	if c.Reapply(context.Background()) {
+		t.Fatal("Reapply before any push must report that there is nothing to apply")
+	}
+	set := proxymodel.IntentSet{
+		Intents: []proxymodel.RouteIntent{{
+			ArtifactID: "dom-1", Backend: "nginx",
+			Route: proxymodel.Route{Host: "app.example.com", Upstream: proxymodel.Upstream{Addr: "10.0.0.1", Port: 80}},
+		}},
+	}
+	c.applyIntents(context.Background(), set)
+	be.applyHit = false
+	c.applyIntents(context.Background(), set)
+	if be.applyHit {
+		t.Fatal("precondition: an identical push is suppressed")
+	}
+	if !c.Reapply(context.Background()) || !be.applyHit {
+		t.Fatal("Reapply must apply the last set again")
+	}
+}
+
+func TestHandleEvent_proxyRestart(t *testing.T) {
+	c := New("http://unused", "agent-1", "tok", &fileBackend{}, health.New())
+	c.handleEvent(context.Background(), "proxy_restart", "") // no handler wired: ignored
+	called := 0
+	c.WithProxyRestart(func() { called++ })
+	c.handleEvent(context.Background(), "proxy_restart", "")
+	if called != 1 {
+		t.Fatalf("restart handler ran %d times, want once", called)
+	}
+}
+
+// recovery_wake and detect_now reach their handlers, OnConnect runs per
+// connect, and an event the agent does not know is skipped without ending
+// the stream. That last part is what keeps an older agent working when a
+// newer orchestrator sends it an event it predates.
+func TestStreamWakeAndDetectEvents(t *testing.T) {
+	tests := []struct {
+		name       string
+		events     []string
+		wantWake   int32
+		wantDetect int32
+		wantIP     int32
+	}{
+		{"both events", []string{"recovery_wake", "detect_now"}, 1, 1, 0},
+		{"unknown event is skipped", []string{"some_future_event", "detect_now", "recovery_wake", "recovery_wake"}, 2, 1, 0},
+		{"only unknown events", []string{"some_future_event", "another_one"}, 0, 0, 0},
+		{"ip refresh", []string{"ip_refresh", "detect_now", "ip_refresh"}, 0, 1, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/v1/agents/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				for _, ev := range tt.events {
+					_, _ = fmt.Fprintf(w, "event: %s\ndata: {}\n\n", ev)
+				}
+				// A marker event: once it is handled, every event before it was.
+				_, _ = fmt.Fprint(w, "event: proxy_restart\ndata: {}\n\n")
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			})
+			ts := httptest.NewServer(mux)
+			defer ts.Close()
+
+			var wakes, detects, ips, connects atomic.Int32
+			marker := make(chan struct{}, 1)
+			c := New(ts.URL, "agent-1", "tok", caddybackend.New(caddy.NewMockClient()), health.New()).
+				WithRecoveryWake(func() { wakes.Add(1) }).
+				WithDetectNow(func() { detects.Add(1) }).
+				WithIPRefresh(func() { ips.Add(1) }).
+				OnConnect(func() { connects.Add(1) }).
+				WithProxyRestart(func() { marker <- struct{}{} })
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go c.Run(ctx)
+
+			select {
+			case <-marker:
+			case <-time.After(5 * time.Second):
+				t.Fatal("stream stopped before the marker event")
+			}
+			if wakes.Load() != tt.wantWake || detects.Load() != tt.wantDetect || ips.Load() != tt.wantIP || connects.Load() != 1 {
+				t.Fatalf("wakes=%d detects=%d ip=%d connects=%d, want %d %d %d 1", wakes.Load(), detects.Load(), ips.Load(), connects.Load(), tt.wantWake, tt.wantDetect, tt.wantIP)
+			}
+		})
+	}
+}
+
+// Without handlers the new events are ignored.
+func TestStreamWakeEventsWithoutHandlers(t *testing.T) {
+	c := New("http://unused", "agent-1", "tok", caddybackend.New(caddy.NewMockClient()), health.New())
+	for _, ev := range []string{"recovery_wake", "detect_now", "ip_refresh", "some_future_event"} {
+		c.handleEvent(context.Background(), ev, "{}")
+	}
+}
+
+// reach_probe_run reaches its handler with the decoded run; a payload that
+// does not decode and an agent without a prober ignore the event.
+func TestStreamReachProbeRunEvent(t *testing.T) {
+	c := New("http://unused", "agent-1", "tok", caddybackend.New(caddy.NewMockClient()), health.New())
+	c.handleEvent(context.Background(), "reach_probe_run", `{"run":"x"}`)
+
+	var got []models.ReachProbeRun
+	c.WithReachProbeRun(func(r models.ReachProbeRun) { got = append(got, r) })
+	c.handleEvent(context.Background(), "reach_probe_run", `{"run":"00112233445566778899aabbccddeeff","target":"203.0.113.9","family":"v4","ports":[{"port":443}]}`)
+	c.handleEvent(context.Background(), "reach_probe_run", `not json`)
+	if len(got) != 1 || got[0].Target != "203.0.113.9" || got[0].Ports[0].Port != 443 {
+		t.Fatalf("handled %+v", got)
+	}
+}
+
+// tunnel reaches its handler with the decoded assignment, an empty type
+// included (a withdrawal); a payload that does not decode and an agent
+// without a connector ignore the event.
+func TestStreamTunnelEvent(t *testing.T) {
+	c := New("http://unused", "agent-1", "tok", caddybackend.New(caddy.NewMockClient()), health.New())
+	c.handleEvent(context.Background(), "tunnel", `{"type":"cloudflare","tunnel_id":"t1","token":"connector-secret"}`)
+
+	var got []models.TunnelAssignment
+	c.WithTunnel(func(a models.TunnelAssignment) { got = append(got, a) })
+	c.handleEvent(context.Background(), "tunnel", `{"type":"cloudflare","tunnel_id":"t1","token":"connector-secret"}`)
+	c.handleEvent(context.Background(), "tunnel", `{"type":""}`)
+	c.handleEvent(context.Background(), "tunnel", `not json`)
+	want := []models.TunnelAssignment{{Type: "cloudflare", TunnelID: "t1", Token: "connector-secret"}, {}}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("handled %+v, want %+v", got, want)
 	}
 }

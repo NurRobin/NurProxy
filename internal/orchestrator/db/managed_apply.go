@@ -9,7 +9,9 @@ import (
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
 )
 
-const maxManagedApplyExecutionsPerAgent = 256
+// maxManagedApplyExecutionsPerAgent bounds the stored executions of one agent;
+// each row carries the full signed intent (tens of kB).
+const maxManagedApplyExecutionsPerAgent = 32
 
 var (
 	ErrManagedApplyMismatch   = errors.New("managed apply does not match durable desired state")
@@ -94,18 +96,20 @@ func (d *DB) StoreManagedApplyIntent(agentID string, signed helperprotocol.Signe
 		return fmt.Errorf("count managed apply executions: %w", err)
 	}
 	if count >= maxManagedApplyExecutionsPerAgent {
-		result, deleteErr := tx.Exec(`DELETE FROM managed_apply_executions WHERE rowid = (
+		// More than one row goes when the limit was lowered since they were stored.
+		excess := count - maxManagedApplyExecutionsPerAgent + 1
+		result, deleteErr := tx.Exec(`DELETE FROM managed_apply_executions WHERE rowid IN (
 			SELECT rowid FROM managed_apply_executions WHERE agent_id = ? AND is_current = 0
 				AND rowid IS NOT (
 					SELECT rowid FROM managed_apply_executions WHERE agent_id = ? AND signed_receipt != ''
 					ORDER BY receipt_received_at DESC LIMIT 1
 				)
-			ORDER BY intent_received_at ASC LIMIT 1
-		)`, agentID, agentID)
+			ORDER BY intent_received_at ASC LIMIT ?
+		)`, agentID, agentID, excess)
 		if deleteErr != nil {
 			return fmt.Errorf("prune managed apply execution: %w", deleteErr)
 		}
-		if rows, _ := result.RowsAffected(); rows != 1 {
+		if rows, _ := result.RowsAffected(); rows < 1 {
 			return fmt.Errorf("managed apply execution capacity exceeded")
 		}
 	}

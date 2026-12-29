@@ -231,7 +231,8 @@ func TestRejectDrift_clearsDriftPreservesAcceptedContent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RejectConfigArtifactDrift: %v", err)
 	}
-	if art.Drifted || art.ApplyState != models.ArtifactStateLive {
+	// Applying until the agent confirms the re-apply of the accepted content.
+	if art.Drifted || art.ApplyState != models.ArtifactStateApplying {
 		t.Errorf("reject did not clear drift: %+v", art)
 	}
 	if art.Content != `{"handle":[]}` {
@@ -264,7 +265,7 @@ func TestRollback_promotesPriorVersionToLive(t *testing.T) {
 		t.Fatalf("append v2: %v", err)
 	}
 
-	ver, err := d.RollbackConfigArtifact("art-1", 1, "operator", "rollback to v1")
+	ver, err := d.RollbackConfigArtifact("art-1", 1, nil, "operator", "rollback to v1")
 	if err != nil {
 		t.Fatalf("RollbackConfigArtifact: %v", err)
 	}
@@ -287,7 +288,7 @@ func TestRollback_toCurrentLiveIsNoOp(t *testing.T) {
 	createTestAgentRow(t, d, "agent-1")
 	createTestArtifact(t, d, "art-1", "agent-1") // v1: {"handle":[]}
 
-	ver, err := d.RollbackConfigArtifact("art-1", 1, "operator", "rollback to v1 (no-op)")
+	ver, err := d.RollbackConfigArtifact("art-1", 1, nil, "operator", "rollback to v1 (no-op)")
 	if err != nil {
 		t.Fatalf("RollbackConfigArtifact: %v", err)
 	}
@@ -300,7 +301,7 @@ func TestRollback_missingVersion(t *testing.T) {
 	d := testDB(t)
 	createTestAgentRow(t, d, "agent-1")
 	createTestArtifact(t, d, "art-1", "agent-1")
-	if _, err := d.RollbackConfigArtifact("art-1", 99, "op", "nope"); err == nil {
+	if _, err := d.RollbackConfigArtifact("art-1", 99, nil, "op", "nope"); err == nil {
 		t.Fatal("expected not-found error for missing version")
 	}
 }

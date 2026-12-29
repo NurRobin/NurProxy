@@ -13,11 +13,12 @@ import (
 // ErrDiscoverySourceNotFound is returned when no source has the given ID.
 var ErrDiscoverySourceNotFound = errors.New("discovery source not found")
 
-const discoverySourceColumns = `id, type, name, config, sync_interval, last_run_at, last_error, created_at`
+const discoverySourceColumns = `id, type, name, config, sync_interval, last_run_at, last_result_at, last_error, created_at`
 
 // CreateDiscoverySource inserts a source. Config is encrypted before it is
 // stored.
 func (d *DB) CreateDiscoverySource(s *models.DiscoverySource) error {
+	defer d.flushCritical("discovery source")
 	enc, err := crypto.EncryptString(d.cryptoKey, s.Config)
 	if err != nil {
 		return fmt.Errorf("encrypting discovery config: %w", err)
@@ -35,14 +36,19 @@ func (d *DB) CreateDiscoverySource(s *models.DiscoverySource) error {
 
 func (d *DB) scanDiscoverySource(sc interface{ Scan(...any) error }) (*models.DiscoverySource, error) {
 	var s models.DiscoverySource
-	var enc, lastRun, createdAt string
-	if err := sc.Scan(&s.ID, &s.Type, &s.Name, &enc, &s.SyncInterval, &lastRun, &s.LastError, &createdAt); err != nil {
+	var enc, lastRun, lastResult, createdAt string
+	if err := sc.Scan(&s.ID, &s.Type, &s.Name, &enc, &s.SyncInterval, &lastRun, &lastResult, &s.LastError, &createdAt); err != nil {
 		return nil, err
 	}
 	s.CreatedAt, _ = time.Parse(time.RFC3339, createdAt)
 	if lastRun != "" {
 		if t, err := time.Parse(time.RFC3339, lastRun); err == nil {
 			s.LastRunAt = &t
+		}
+	}
+	if lastResult != "" {
+		if t, err := time.Parse(time.RFC3339, lastResult); err == nil {
+			s.LastResultAt = &t
 		}
 	}
 	cfg, err := crypto.DecryptString(d.cryptoKey, enc)
@@ -86,6 +92,7 @@ func (d *DB) ListDiscoverySources() ([]models.DiscoverySource, error) {
 
 // UpdateDiscoverySource stores name, config (re-encrypted) and sync interval.
 func (d *DB) UpdateDiscoverySource(s *models.DiscoverySource) error {
+	defer d.flushCritical("discovery source")
 	enc, err := crypto.EncryptString(d.cryptoKey, s.Config)
 	if err != nil {
 		return fmt.Errorf("encrypting discovery config: %w", err)
@@ -123,8 +130,8 @@ func (d *DB) DeleteDiscoverySource(id string) error {
 	return tx.Commit()
 }
 
-// RecordDiscoveryFailure stores a failed run. The last successful result is
-// kept.
+// RecordDiscoveryFailure stores a failed run. The last successful result and
+// its time (last_result_at) are kept.
 func (d *DB) RecordDiscoveryFailure(id string, at time.Time, msg string) error {
 	_, err := d.sql.Exec(`UPDATE discovery_sources SET last_run_at = ?, last_error = ? WHERE id = ?`,
 		at.UTC().Format(time.RFC3339), msg, id)
@@ -147,8 +154,9 @@ func (d *DB) RecordDiscoveryRun(id string, at time.Time, resultJSON string, upda
 		return fmt.Errorf("beginning transaction: %w", err)
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`UPDATE discovery_sources SET last_run_at = ?, last_error = '', last_result = ? WHERE id = ?`,
-		at.UTC().Format(time.RFC3339), resultJSON, id)
+	stamp := at.UTC().Format(time.RFC3339)
+	res, err := tx.Exec(`UPDATE discovery_sources SET last_run_at = ?, last_result_at = ?, last_error = '', last_result = ? WHERE id = ?`,
+		stamp, stamp, resultJSON, id)
 	if err != nil {
 		return fmt.Errorf("storing discovery result: %w", err)
 	}

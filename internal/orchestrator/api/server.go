@@ -5,17 +5,20 @@ import (
 	"encoding/base64"
 	"log"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/orchestrator/agenthub"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/discoverysvc"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/eventhub"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/logbroker"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/tls"
 	"github.com/NurRobin/NurProxy/internal/shared/auth"
 	"github.com/NurRobin/NurProxy/internal/shared/crypto"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
+	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 	"github.com/NurRobin/NurProxy/internal/shared/ratelimit"
 )
 
@@ -34,6 +37,31 @@ const (
 // instant a domain changes.
 type RoutePusher interface {
 	PushAgentRoutes(agentID string) error
+}
+
+// routePushTracker is a RoutePusher that coalesces pushes per agent: a
+// (re)connected stream gets its push without the coalescing delay, and an
+// apply-ACK releases a change held back while the previous push was in flight.
+type routePushTracker interface {
+	PushAgentRoutesNow(agentID string) error
+	NoteRoutesAck(agentID string, ack proxymodel.ApplyAck)
+}
+
+// routeSyncTracker is a RoutePusher that pushes an agent only when its
+// desired state changed (models.AgentFeatureDesiredRevision): it takes the
+// agent's revision reports, wants to hear when an artifact's drift state
+// flips, and knows when the agent last confirmed its routes.
+type routeSyncTracker interface {
+	NoteAgentSync(agentID string, rep models.AgentSyncReport)
+	MarkAgentDirty(agentID string)
+	RoutesConfirmedAt(agentID string) time.Time
+}
+
+// streamRevisionTracker is a RoutePusher that takes the revision an agent
+// names when it opens its stream and says whether the agent already runs its
+// desired state, so the connect push can be left out.
+type streamRevisionTracker interface {
+	NoteStreamRevision(agentID, rev string) bool
 }
 
 // DNSTakeover forcibly aligns a domain's public DNS record with NurProxy's desired
@@ -65,11 +93,13 @@ type Server struct {
 	version  string
 	mux      *http.ServeMux
 	sessions *auth.SessionManager
-	hub      *agenthub.Hub
-	pusher   RoutePusher
-	takeover DNSTakeover
-	issuer   CertIssuer
-	logs     *logbroker.Broker
+	// revocations holds sessions ended individually (single-device logout).
+	revocations *sessionRevocations
+	hub         *agenthub.Hub
+	pusher      RoutePusher
+	takeover    DNSTakeover
+	issuer      CertIssuer
+	logs        *logbroker.Broker
 	// certUploads pairs operator adoption requests with the bundle the agent
 	// uploads in answer (#80).
 	certUploads *certUploadBroker
@@ -77,12 +107,39 @@ type Server struct {
 	// one IP trip a temporary lockout.
 	loginLimiter *ratelimit.Limiter
 
+	// apiKeyTouched throttles last_used_at writes per API key id.
+	apiKeyTouched sync.Map
+	// legacyAPIKeyLogged limits the deprecation log line of the single-key
+	// endpoints to the first call.
+	legacyAPIKeyLogged sync.Once
+
+	// setupToken guards first-run setup; every setup request must carry it.
+	setupToken *setupTokenState
+
+	// ipRefreshPeers holds, per DDNS agent, the public peer address its
+	// last heartbeat came from (ddnsAddressCheck).
+	ipRefreshPeers sync.Map
+	// ipGone counts, per agent, the heartbeats in a row that reported an
+	// address family as gone.
+	ipGone ipGoneCounter
+	// badAddresses keeps the log of refused agent addresses quiet
+	// (reportedAddresses).
+	badAddresses badAddressLog
+
 	// tokenBackfilled guards the once-per-agent encrypted-token backfill in
 	// requireAgentAuth (see backfillAgentToken).
 	tokenBackfilled sync.Map
 	// recoveryMu serializes report transitions and manual repair admission so
 	// two requests cannot create competing active operations from one diagnosis.
 	recoveryMu sync.Mutex
+	// zoneCreateMu serializes the duplicate check and insert of new zones.
+	// A manual zone's write test runs before it, outside the lock, so two
+	// concurrent creates of one zone can both pass the first check; the one
+	// that stores second finds the first one's row under the lock.
+	zoneCreateMu sync.Mutex
+	// unknownRecoveryActions remembers which agent+action pairs were already
+	// logged as unknown, so a newer agent is reported once, not on every beat.
+	unknownRecoveryActions unknownActionLog
 	// recoveryAuthority exposes only its public identity and typed grant signer.
 	recoveryAuthority recoveryAuthorityPublic
 
@@ -90,6 +147,8 @@ type Server struct {
 	// the dashboard to show a "dry-run — no external calls" banner (#93).
 	dnsDryRun  bool
 	acmeDryRun bool
+	// tunnelDryRun simulates every tunnel provider call (tunnelProvider).
+	tunnelDryRun bool
 
 	// caStatus reports the latest ACME-CA reachability observation (#91), wired
 	// from the tls.CAProber. Nil (never wired, or ACME dry-run) omits the check.
@@ -102,6 +161,31 @@ type Server struct {
 
 	// discovery runs server discovery sources (#25).
 	discovery *discoverysvc.Service
+
+	// live holds what agents last reported about their backends and their
+	// built-in proxy's restart attempts (memory only).
+	live liveStore
+	// backends follows the agents' backend checks to audit outages.
+	backends backendWatch
+	// tunnelWatch follows tunnel edges' connector reports to audit outages
+	// (tunnel_down / tunnel_recovered).
+	tunnelWatch tunnelWatchState
+	// tunnels is the reconciler's tunnel side (SetTunnelReconciler); nil
+	// when not wired.
+	tunnels TunnelReconciler
+	// offlineStarts holds the agents' latest offline start reports.
+	offlineStarts offlineStarts
+	// adoptionWaits wakes an agent's status long-poll when it is adopted,
+	// rejected or deleted.
+	adoptionWaits adoptionWaker
+	// reach schedules the reachability checks (agents_reach.go).
+	reach reachRunner
+	// reachExt runs the external check on request (agents_reach_external.go).
+	reachExt reachExternal
+	// events feeds the dashboard's change stream (events.go).
+	events *eventhub.Hub
+	// eventsEvery overrides eventsKeepalive (tests).
+	eventsEvery time.Duration
 }
 
 // lifetimeContext is the server's lifetime context (set by StartUpgradeLoop).
@@ -117,6 +201,12 @@ func (s *Server) lifetimeContext() context.Context {
 func (s *Server) SetDryRun(dns, acme bool) {
 	s.dnsDryRun = dns
 	s.acmeDryRun = acme
+}
+
+// SetTunnelDryRun switches the tunnel provider sandbox on: every tunnel call
+// goes to the in-memory dry provider.
+func (s *Server) SetTunnelDryRun(on bool) {
+	s.tunnelDryRun = on
 }
 
 // SetCAStatus wires the ACME-CA reachability probe into the health endpoint
@@ -162,6 +252,7 @@ func NewServer(database *db.DB, version string) *Server {
 		// 5 failed logins per IP within 15 min → locked out for 15 min.
 		loginLimiter: ratelimit.New(5, 15*time.Minute, 15*time.Minute),
 		discovery:    discoverysvc.New(database, false),
+		events:       eventhub.New(eventhub.Options{}),
 	}
 
 	// Wire the session TTL and the server-side revocation-version provider ONCE,
@@ -177,6 +268,12 @@ func NewServer(database *db.DB, version string) *Server {
 	s.upgrades = newUpgradeCoordinator(s)
 	s.sessions.WithTTLFunc(s.sessionDuration)
 	s.sessions.WithVersion(func() int { return s.currentSessionVersion() })
+	s.revocations = newSessionRevocations(
+		func() string { v, _ := database.GetSetting(revokedSessionsKey); return v },
+		func(v string) error { return database.SetSetting(revokedSessionsKey, v) },
+	)
+	s.sessions.WithRevocation(s.revocations.isRevoked)
+	s.setupToken = s.initSetupToken()
 
 	s.registerRoutes()
 	return s
@@ -246,7 +343,7 @@ func decodeSessionKey(encoded string) ([]byte, bool) {
 
 // Handler returns the mux wrapped with middleware.
 func (s *Server) Handler() http.Handler {
-	return loggingMiddleware(corsMiddleware(s.mux))
+	return loggingMiddleware(compressMiddleware(corsMiddleware(s.mux)), os.Getenv("NP_LOG_REQUESTS") == "all")
 }
 
 func (s *Server) registerRoutes() {
@@ -258,6 +355,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/setup", s.handleSetup)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+	s.mux.HandleFunc("POST /api/v1/auth/logout-all", s.requireAuth(s.handleLogoutAll))
 	s.mux.HandleFunc("POST /api/v1/auth/change-password", s.requireAuth(s.handleChangePassword))
 
 	// Agent registration (no auth — agent is registering its token)
@@ -267,10 +365,26 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/providers", s.requireAuth(s.handleListProviders))
 	s.mux.HandleFunc("POST /api/v1/providers", s.requireAuth(s.handleCreateProvider))
 	s.mux.HandleFunc("POST /api/v1/providers/test", s.requireAuth(s.handleTestProvider))
+	s.mux.HandleFunc("GET /api/v1/providers/types", s.requireAuth(s.handleListProviderTypes))
 	s.mux.HandleFunc("GET /api/v1/providers/{id}", s.requireAuth(s.handleGetProvider))
 	s.mux.HandleFunc("PUT /api/v1/providers/{id}", s.requireAuth(s.handleUpdateProvider))
 	s.mux.HandleFunc("DELETE /api/v1/providers/{id}", s.requireAuth(s.handleDeleteProvider))
 	s.mux.HandleFunc("GET /api/v1/providers/{id}/zones", s.requireAuth(s.handleListProviderZones))
+	s.mux.HandleFunc("POST /api/v1/providers/{id}/test", s.requireAuth(s.handleTestExistingProvider))
+
+	// Tunnel accesses (REQ-766), apart from the DNS providers.
+	s.mux.HandleFunc("GET /api/v1/tunnel-providers", s.requireAuth(s.handleListTunnelProviders))
+	s.mux.HandleFunc("POST /api/v1/tunnel-providers", s.requireAuth(s.handleCreateTunnelProvider))
+	s.mux.HandleFunc("POST /api/v1/tunnel-providers/test", s.requireAuth(s.handleTestTunnelProvider))
+	s.mux.HandleFunc("GET /api/v1/tunnel-providers/types", s.requireAuth(s.handleListTunnelTypes))
+	s.mux.HandleFunc("GET /api/v1/tunnel-providers/{id}", s.requireAuth(s.handleGetTunnelProvider))
+	s.mux.HandleFunc("PUT /api/v1/tunnel-providers/{id}", s.requireAuth(s.handleUpdateTunnelProvider))
+	s.mux.HandleFunc("DELETE /api/v1/tunnel-providers/{id}", s.requireAuth(s.handleDeleteTunnelProvider))
+	s.mux.HandleFunc("POST /api/v1/tunnel-providers/{id}/test", s.requireAuth(s.handleTestExistingTunnelProvider))
+	// An agent's tunnel: make it a tunnel edge, show the tunnel, switch back.
+	s.mux.HandleFunc("GET /api/v1/agents/{id}/tunnel", s.requireAuth(s.handleGetAgentTunnel))
+	s.mux.HandleFunc("PUT /api/v1/agents/{id}/tunnel", s.requireAuth(s.handlePutAgentTunnel))
+	s.mux.HandleFunc("DELETE /api/v1/agents/{id}/tunnel", s.requireAuth(s.handleDeleteAgentTunnel))
 
 	// Server discovery sources (#25)
 	s.mux.HandleFunc("GET /api/v1/discovery/types", s.requireAuth(s.handleListDiscoveryTypes))
@@ -296,17 +410,22 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}/adopt", s.requireAuth(s.handleAdoptAgent))
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}/reject", s.requireAuth(s.handleRejectAgent))
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}/auto-reconcile", s.requireAuth(s.handleSetAutoReconcile))
+	// A pending agent may only use the routes marked requireAnyAgentAuth: the
+	// status poll, a heartbeat that reports its address late, the public
+	// recovery key (helper-bootstrap) and the admin ops, which need a code the
+	// operator made.
+	//
 	// Adoption/status poll: the agent dials out to confirm its own adoption
 	// state (agent auth, scoped to itself). Not an admin route — honoring an
 	// agent token here does not re-open the H1 escalation because the handler
 	// rejects any id that is not the caller's own.
-	s.mux.HandleFunc("GET /api/v1/agents/{id}/status", s.requireAgentAuth(s.handleAgentStatus))
-	s.mux.HandleFunc("POST /api/v1/agents/{id}/heartbeat", s.requireAgentAuth(s.handleAgentHeartbeat))
+	s.mux.HandleFunc("GET /api/v1/agents/{id}/status", s.requireAnyAgentAuth(s.handleAgentStatus))
+	s.mux.HandleFunc("POST /api/v1/agents/{id}/heartbeat", s.requireAnyAgentAuth(s.handleAgentHeartbeat))
 	s.mux.HandleFunc("GET /api/v1/agents/{id}/diagnostics", s.requireAuth(s.handleListRecoveryDiagnostics))
 	s.mux.HandleFunc("GET /api/v1/agents/{id}/repairs", s.requireAuth(s.handleListRepairs))
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/repairs", s.requireAuth(s.handleCreateRepair))
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/recovery/report", s.requireAgentAuth(s.handleRecoveryReport))
-	s.mux.HandleFunc("GET /api/v1/agents/{id}/recovery/authority", s.requireAgentAuth(s.handleGetRecoveryAuthority))
+	s.mux.HandleFunc("GET /api/v1/agents/{id}/recovery/authority", s.requireAnyAgentAuth(s.handleGetRecoveryAuthority))
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}/recovery/helper", s.requireAuth(s.handleEnrollRecoveryHelper))
 	s.mux.HandleFunc("GET /api/v1/agents/{id}/recovery/helper", s.requireAgentAuth(s.handleGetRecoveryHelper))
 	s.mux.HandleFunc("GET /api/v1/agents/{id}/recovery/helper-status", s.requireAuth(s.handleGetRecoveryHelperAdmin))
@@ -322,6 +441,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/recovery/applies/{operationId}/receipt", s.requireAgentAuth(s.handleSubmitManagedApplyReceipt))
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/repairs/{opId}/ack", s.requireAgentAuth(s.handleRepairAck))
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}/safe-auto-repair", s.requireAuth(s.handleSetSafeAutoRepair))
+	s.mux.HandleFunc("POST /api/v1/agents/{id}/proxy/restart", s.requireAuth(s.handleRestartAgentProxy))
+	s.mux.HandleFunc("POST /api/v1/agents/{id}/detect", s.requireAuth(s.handleAgentDetectNow))
+	s.mux.HandleFunc("GET /api/v1/agents/{id}/reachability", s.requireAuth(s.handleGetAgentReachability))
+	s.mux.HandleFunc("POST /api/v1/agents/{id}/reachability/check", s.requireAuth(s.handleCheckAgentReachability))
+	s.mux.HandleFunc("POST /api/v1/agents/{id}/reachability/external", s.requireAuth(s.handleCheckAgentReachabilityExternal))
+	s.mux.HandleFunc("POST /api/v1/agents/{id}/reach/ready", s.requireAgentAuth(s.handleAgentReachReady))
+	s.mux.HandleFunc("POST /api/v1/agents/{id}/reach/report", s.requireAgentAuth(s.handleAgentReachReport))
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/upgrade", s.requireAuth(s.handleUpgradeAgent))
 	s.mux.HandleFunc("GET /api/v1/agents/{id}/upgrades", s.requireAuth(s.handleListAgentUpgrades))
 	s.mux.HandleFunc("PUT /api/v1/agents/{id}/auto-upgrade", s.requireAuth(s.handleSetAutoUpgrade))
@@ -349,8 +475,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/agents/{id}/admin-ops", s.requireAuth(s.handlePrepareAdminOp))
 	s.mux.HandleFunc("GET /api/v1/agents/{id}/admin-ops", s.requireAuth(s.handleListAdminOps))
 	s.mux.HandleFunc("DELETE /api/v1/agents/{id}/admin-ops/{opId}", s.requireAuth(s.handleCancelAdminOp))
-	s.mux.HandleFunc("POST /api/v1/agents/{id}/admin-ops/claim", s.requireAgentAuth(s.handleClaimAdminOp))
-	s.mux.HandleFunc("POST /api/v1/agents/{id}/admin-ops/{opId}/ack", s.requireAgentAuth(s.handleAckAdminOp))
+	s.mux.HandleFunc("POST /api/v1/agents/{id}/admin-ops/claim", s.requireAnyAgentAuth(s.handleClaimAdminOp))
+	s.mux.HandleFunc("POST /api/v1/agents/{id}/admin-ops/{opId}/ack", s.requireAnyAgentAuth(s.handleAckAdminOp))
 
 	// Servers (auth required)
 	s.mux.HandleFunc("GET /api/v1/agents/{id}/servers", s.requireAuth(s.handleListServers))
@@ -368,11 +494,24 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/domains/{id}/config", s.requireAuth(s.handleGetDomainConfig))
 	s.mux.HandleFunc("PUT /api/v1/domains/{id}/config", s.requireAuth(s.handleUpdateDomainConfig))
 	s.mux.HandleFunc("POST /api/v1/domains/{id}/config/reset", s.requireAuth(s.handleResetDomainConfig))
+	s.mux.HandleFunc("POST /api/v1/domains/{id}/retry", s.requireAuth(s.handleRetryDomain))
+	s.mux.HandleFunc("GET /api/v1/domains/{id}/error-page", s.requireAuth(s.handleGetDomainErrorPage))
+	s.mux.HandleFunc("PUT /api/v1/domains/{id}/error-page", s.requireAuth(s.handleUpdateDomainErrorPage))
+	s.mux.HandleFunc("DELETE /api/v1/domains/{id}/error-page", s.requireAuth(s.handleDeleteDomainErrorPage))
+	s.mux.HandleFunc("GET /api/v1/domains/{id}/maintenance", s.requireAuth(s.handleGetDomainMaintenance))
+	s.mux.HandleFunc("PUT /api/v1/domains/{id}/maintenance", s.requireAuth(s.handleUpdateDomainMaintenance))
 	s.mux.HandleFunc("POST /api/v1/domains/{id}/dns/takeover", s.requireAuth(s.handleDomainDNSTakeover))
 	s.mux.HandleFunc("GET /api/v1/domains/{id}/failover", s.requireAuth(s.handleGetDomainFailover))
 	s.mux.HandleFunc("PUT /api/v1/domains/{id}/backups", s.requireAuth(s.handleSetDomainBackups))
 	s.mux.HandleFunc("PUT /api/v1/domains/{id}/certificate", s.requireAuth(s.handleImportDomainCertificate))
 	s.mux.HandleFunc("GET /api/v1/domains/{id}/certificate/candidates", s.requireAuth(s.handleDomainCertificateCandidates))
+	s.mux.HandleFunc("GET /api/v1/domains/{id}/certificate", s.requireAuth(s.handleGetDomainCertificate))
+	s.mux.HandleFunc("GET /api/v1/domains/{id}/certificate/download", s.requireAuth(s.handleDownloadDomainCertificate))
+	s.mux.HandleFunc("POST /api/v1/domains/{id}/certificate/export", s.requireAuth(s.handleExportDomainCertificate))
+	s.mux.HandleFunc("PUT /api/v1/domains/{id}/certificate/keep", s.requireAuth(s.handleKeepDomainCertificate))
+	s.mux.HandleFunc("GET /api/v1/certificates", s.requireAuth(s.handleListCertificates))
+	s.mux.HandleFunc("POST /api/v1/certificates/renew", s.requireAuth(s.handleRenewCertificate))
+	s.mux.HandleFunc("POST /api/v1/certificates/reissue-staging", s.requireAuth(s.handleReissueStagingCertificates))
 	s.mux.HandleFunc("POST /api/v1/domains/{id}/certificate/adopt", s.requireAuth(s.handleAdoptDomainCertificate))
 	s.mux.HandleFunc("POST /api/v1/domains/{id}/certificate/issue-now", s.requireAuth(s.handleIssueDomainCertificateNow))
 
@@ -393,9 +532,21 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/audit-log", s.requireAuth(s.handleAuditLog))
 	s.mux.HandleFunc("GET /api/v1/settings", s.requireAuth(s.handleListSettings))
 	s.mux.HandleFunc("PUT /api/v1/settings/{key}", s.requireAuth(s.handleUpdateSetting))
+	s.mux.HandleFunc("GET /api/v1/settings/error-page", s.requireAuth(s.handleGetErrorPage))
+	s.mux.HandleFunc("PUT /api/v1/settings/error-page", s.requireAuth(s.handleUpdateErrorPage))
+	s.mux.HandleFunc("GET /api/v1/notifications/webhook", s.requireAuth(s.handleGetWebhook))
+	s.mux.HandleFunc("POST /api/v1/notifications/webhook/test", s.requireAuth(s.handleTestWebhook))
 	s.mux.HandleFunc("GET /api/v1/api-key", s.requireAuth(s.handleGetAPIKey))
 	s.mux.HandleFunc("POST /api/v1/api-key", s.requireAuth(s.handleGenerateAPIKey))
 	s.mux.HandleFunc("DELETE /api/v1/api-key", s.requireAuth(s.handleRevokeAPIKey))
+	s.mux.HandleFunc("GET /api/v1/api-keys", s.requireAuth(s.handleListAPIKeys))
+	s.mux.HandleFunc("POST /api/v1/api-keys", s.requireAuth(s.handleCreateAPIKey))
+	s.mux.HandleFunc("DELETE /api/v1/api-keys/{id}", s.requireAuth(s.handleDeleteAPIKey))
+	s.mux.HandleFunc("GET /api/v1/system", s.requireAuth(s.handleSystemInfo))
+	s.mux.HandleFunc("GET /api/v1/dns/cleanups", s.requireAuth(s.handleListDNSCleanups))
+	// Dashboard change stream (hints only; the page reloads through the
+	// endpoints above).
+	s.mux.HandleFunc("GET /api/v1/events", s.requireAuth(s.handleEvents))
 }
 
 // audit inserts an audit log entry, deriving the actor and source channel from

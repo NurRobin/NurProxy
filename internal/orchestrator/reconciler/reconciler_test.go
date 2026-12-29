@@ -36,7 +36,7 @@ type mockAgentClient struct {
 func TestBuildApplyIntentBindsDesiredRoutesToEnrolledHelper(t *testing.T) {
 	set := proxymodel.IntentSet{Intents: []proxymodel.RouteIntent{{ArtifactID: "dom-7", Backend: "nginx", Route: proxymodel.Route{Host: "app.example", Upstream: proxymodel.Upstream{Addr: "10.0.0.7", Port: 8080}}}}}
 	issued := time.Date(2026, 8, 29, 17, 0, 0, 0, time.UTC)
-	intent, err := buildApplyIntent("agent-1", "helper-1", set, issued)
+	intent, err := applyIntentFromSet("agent-1", "helper-1", set, issued)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -394,7 +394,7 @@ func setupScenario(t *testing.T, d *db.DB) (prov *models.Provider, zone *models.
 		ID:        "agent-1",
 		Name:      "Agent One",
 		FQDN:      "agent1.example.com",
-		APIURL:    "https://agent1.example.com:8443",
+		APIURL:    "http://10.0.0.20:8780",
 		TokenHash: "token-hash-1",
 		DNSMode:   models.DNSModeStatic,
 		Status:    models.AgentStatusAdopted,
@@ -408,6 +408,11 @@ func setupScenario(t *testing.T, d *db.DB) (prov *models.Provider, zone *models.
 	// plaintext, so without a stored token it skips the sync entirely.
 	if err := d.SetAgentToken(agent.ID, "plain-token-1"); err != nil {
 		t.Fatalf("SetAgentToken: %v", err)
+	}
+	// The inbound route tests below drive the fallback, which is off by
+	// default (TestReconcileRoutes_InboundFallbackGate covers that).
+	if err := d.SetSetting(InboundFallbackSetting, "true"); err != nil {
+		t.Fatalf("SetSetting: %v", err)
 	}
 
 	srv = &models.Server{
@@ -732,20 +737,47 @@ func TestReconcileRoutes_IgnoreUnmanaged(t *testing.T) {
 		t.Error("unmanaged route was deleted — it should have been left intact")
 	}
 
-	// Should have an audit log warning about the unmanaged route.
-	entries, _, err := d.ListAuditLog(10, 0)
-	if err != nil {
-		t.Fatalf("ListAuditLog: %v", err)
+	// The audit log warns about the unmanaged route: once while it stays,
+	// and again when it went away and came back.
+	reported := func() int {
+		t.Helper()
+		entries, _, err := d.ListAuditLog(50, 0)
+		if err != nil {
+			t.Fatalf("ListAuditLog: %v", err)
+		}
+		n := 0
+		for _, e := range entries {
+			if e.Action == "unmanaged_route" {
+				n++
+			}
+		}
+		return n
 	}
-	found := false
-	for _, e := range entries {
-		if e.Action == "unmanaged_route" {
-			found = true
-			break
+	pass := func() {
+		t.Helper()
+		if err := r.reconcileRoutes(context.Background(), agent); err != nil {
+			t.Fatalf("reconcileRoutes: %v", err)
 		}
 	}
-	if !found {
-		t.Error("expected audit entry with action unmanaged_route")
+	steps := []struct {
+		name   string
+		routes []json.RawMessage
+		want   int
+	}{
+		{"first pass", nil, 1}, // the pass above
+		{"still there", []json.RawMessage{unmanagedRoute}, 1},
+		{"gone", []json.RawMessage{}, 1},
+		{"back", []json.RawMessage{unmanagedRoute}, 2},
+		{"still back", []json.RawMessage{unmanagedRoute}, 2},
+	}
+	for _, st := range steps {
+		if st.routes != nil {
+			mc.setRoutes(agent.APIURL, st.routes)
+			pass()
+		}
+		if got := reported(); got != st.want {
+			t.Fatalf("%s: %d unmanaged_route entries, want %d", st.name, got, st.want)
+		}
 	}
 }
 
@@ -929,7 +961,7 @@ func TestReconcileDNS_FixDrift(t *testing.T) {
 	mp.mu.Unlock()
 
 	// Store the record ID on the domain.
-	if err := d.UpdateDomainDNSRecord(dom.ID, recordID, true); err != nil {
+	if err := d.UpdateDomainDNSRecord(dom.ID, recordID, true, ""); err != nil {
 		t.Fatalf("UpdateDomainDNSRecord: %v", err)
 	}
 
@@ -1005,7 +1037,7 @@ func TestReconcileDNS_TransientGetRecordPreservesManaged(t *testing.T) {
 				Name:    "app.example.com",
 				Content: "agent1.example.com",
 			})
-			if err := d.UpdateDomainDNSRecord(dom.ID, recordID, true); err != nil {
+			if err := d.UpdateDomainDNSRecord(dom.ID, recordID, true, ""); err != nil {
 				t.Fatalf("UpdateDomainDNSRecord: %v", err)
 			}
 
@@ -1041,7 +1073,7 @@ func TestReconcileDNS_TransientGetRecordReportedAfterLimit(t *testing.T) {
 	mp := registerMockProvider(t)
 	_, _, _, _, dom := setupScenario(t, d)
 	recordID := mp.seedRecord(provider.Record{Type: "CNAME", Name: "app.example.com", Content: "agent1.example.com"})
-	if err := d.UpdateDomainDNSRecord(dom.ID, recordID, true); err != nil {
+	if err := d.UpdateDomainDNSRecord(dom.ID, recordID, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	r := New(d, newMockAgentClient(), time.Minute)
@@ -1177,7 +1209,7 @@ func TestReconcileDeletions_RemovesRecordRouteAndRow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRecord: %v", err)
 	}
-	if err := d.UpdateDomainDNSRecord(dom.ID, recID, true); err != nil {
+	if err := d.UpdateDomainDNSRecord(dom.ID, recID, true, ""); err != nil {
 		t.Fatalf("UpdateDomainDNSRecord: %v", err)
 	}
 	if err := d.UpdateDomainStatus(dom.ID, models.DomainStatusDeleting, ""); err != nil {
@@ -1249,7 +1281,7 @@ func TestReconcileDeletions_recordAlreadyGone_completesTeardown(t *testing.T) {
 	mp := registerMockProvider(t)
 	_, _, _, _, dom := setupScenario(t, d)
 
-	if err := d.UpdateDomainDNSRecord(dom.ID, "rec-gone", true); err != nil {
+	if err := d.UpdateDomainDNSRecord(dom.ID, "rec-gone", true, ""); err != nil {
 		t.Fatalf("UpdateDomainDNSRecord: %v", err)
 	}
 	if err := d.UpdateDomainStatus(dom.ID, models.DomainStatusDeleting, ""); err != nil {
@@ -1273,7 +1305,7 @@ func TestReconcileDeletions_transientError_keepsDomainForRetry(t *testing.T) {
 	mp := registerMockProvider(t)
 	_, _, _, _, dom := setupScenario(t, d)
 
-	if err := d.UpdateDomainDNSRecord(dom.ID, "rec-x", true); err != nil {
+	if err := d.UpdateDomainDNSRecord(dom.ID, "rec-x", true, ""); err != nil {
 		t.Fatalf("UpdateDomainDNSRecord: %v", err)
 	}
 	if err := d.UpdateDomainStatus(dom.ID, models.DomainStatusDeleting, ""); err != nil {
@@ -1897,7 +1929,7 @@ func TestReconcileDeletions_KeepsAdoptedRecord(t *testing.T) {
 		t.Fatalf("CreateRecord: %v", err)
 	}
 	// Adopted, not created by NurProxy.
-	if err := d.UpdateDomainDNSRecord(dom.ID, recID, false); err != nil {
+	if err := d.UpdateDomainDNSRecord(dom.ID, recID, false, ""); err != nil {
 		t.Fatalf("UpdateDomainDNSRecord: %v", err)
 	}
 	if err := d.UpdateDomainStatus(dom.ID, models.DomainStatusDeleting, ""); err != nil {
@@ -2028,7 +2060,7 @@ func TestReconcileDeletions_unresolvableProvider(t *testing.T) {
 			if err := d.CreateDomain(dom); err != nil {
 				t.Fatalf("CreateDomain: %v", err)
 			}
-			if err := d.UpdateDomainDNSRecord(dom.ID, "rec-leak", tt.managed); err != nil {
+			if err := d.UpdateDomainDNSRecord(dom.ID, "rec-leak", tt.managed, ""); err != nil {
 				t.Fatalf("UpdateDomainDNSRecord: %v", err)
 			}
 			if err := d.UpdateDomainStatus(dom.ID, models.DomainStatusDeleting, ""); err != nil {
@@ -2551,5 +2583,49 @@ func TestFinalizePendingAgentDeletionRemovesServers(t *testing.T) {
 	}
 	if pending, _ := d.ListPendingParentDeletions(); len(pending) != 0 {
 		t.Errorf("pending intent should be cleared, got %+v", pending)
+	}
+}
+
+// TestReconcileRoutes_InboundFallbackGate: without a stream the reconciler
+// calls the agent API directly only when the operator turned the fallback on
+// and the api_url is a loopback, private or link-local address. Otherwise it
+// must not call the agent at all (the token would go out in plain HTTP to a
+// public address, and each unreachable agent cost a 10 s timeout per cycle).
+func TestReconcileRoutes_InboundFallbackGate(t *testing.T) {
+	tests := []struct {
+		name     string
+		setting  string
+		apiURL   string
+		wantCall bool
+	}{
+		{name: "default off", setting: "", apiURL: "http://127.0.0.1:8780", wantCall: false},
+		{name: "explicitly off", setting: "false", apiURL: "http://127.0.0.1:8780", wantCall: false},
+		{name: "on, public IPv4", setting: "true", apiURL: "http://203.0.113.7:8780", wantCall: false},
+		{name: "on, public IPv6", setting: "true", apiURL: "http://[2001:db8::1]:8780", wantCall: false},
+		{name: "on, CGNAT range is not private", setting: "true", apiURL: "http://100.64.0.9:8780", wantCall: false},
+		{name: "on, host name", setting: "true", apiURL: "http://edge.example.com:8780", wantCall: false},
+		{name: "on, loopback", setting: "true", apiURL: "http://127.0.0.1:8780", wantCall: true},
+		{name: "on, localhost", setting: "true", apiURL: "http://localhost:8780", wantCall: true},
+		{name: "on, RFC 1918", setting: "true", apiURL: "http://192.168.1.20:8780", wantCall: true},
+		{name: "on, IPv6 ULA", setting: "true", apiURL: "http://[fd00::20]:8780", wantCall: true},
+		{name: "on, link-local", setting: "true", apiURL: "http://169.254.10.1:8780", wantCall: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDB(t)
+			_, _, agent, _, _ := setupScenario(t, d)
+			if err := d.SetSetting(InboundFallbackSetting, tc.setting); err != nil {
+				t.Fatalf("SetSetting: %v", err)
+			}
+			agent.APIURL = tc.apiURL
+			mc := newMockAgentClient()
+			r := New(d, mc, time.Minute)
+			if err := r.reconcileRoutes(context.Background(), agent); err != nil {
+				t.Fatalf("reconcileRoutes: %v", err)
+			}
+			if got := mc.getPushCalls() > 0; got != tc.wantCall {
+				t.Errorf("agent API called = %t, want %t", got, tc.wantCall)
+			}
+		})
 	}
 }

@@ -114,8 +114,8 @@ What must already be true before any test in this file:
   # WORKDIR (default ./.dev-sandbox). Export them, then watch the DNS phase + audit:
   export BASE=http://localhost:8080
   export API_KEY=...                       # the np_ak_… key the launcher printed
-  # Reconcile cycles are visible in the orchestrator log:
-  grep -nE 'reconciler: (starting cycle|cycle complete)' ./.dev-sandbox/orch.log | tail
+  # Clean reconcile cycles are silent; failed phases show up in the orchestrator log:
+  grep -nE 'reconciler: .*failed' ./.dev-sandbox/orch.log | tail
   # The DNS ownership events live in the audit log (not the orch.log), source=dryrun:
   curl -fsS -H "Authorization: Bearer $API_KEY" "$BASE/api/v1/audit-log?limit=20" \
     | python3 -c 'import sys,json;[print(e["action"],e["source"],e["details"]) for e in json.load(sys.stdin)["entries"] if e["entity_type"]=="domain"]'
@@ -219,7 +219,9 @@ What must already be true before any test in this file:
   `active` with `dns_managed=true`), plus out-of-band write access to the provider to
   forge the drift.
 - **Steps (R):** with a managed CNAME in place, hand-edit it at the provider to point
-  elsewhere; wait a cycle.
+  elsewhere; wait a cycle. On deSEC, and on Hetzner with many records, wait for the
+  check interval instead (`ProviderInfo.IdleReadsPerDay`: all records of the account
+  share that many reads a day; 4 records on deSEC are each read about every 6 minutes).
 - **Pass:** the CNAME is restored to `agent.FQDN`; audit `dns_updated` records the
   old → new content.
 - **Coverage:** D (logic) / R (real provider write). DNS-drift correction needs write
@@ -245,7 +247,7 @@ What must already be true before any test in this file:
   - Implicit via agent register + adopt.
   - Observe: `GET /api/v1/agents` → `public_ip`, `public_ip6`, `dns_record_id`,
     `dns_record_id6` (model `internal/shared/models/models.go:234-245`). Audit actions:
-    `a_record_created` / `a_record_adopted`, `aaaa_record_created` / `aaaa_record_adopted`.
+    `a_record_created` / `a_record_adopted` / `a_record_reclaimed`, and the same with `aaaa_`.
 - **Prerequisites:** for AAAA, the agent box must have working **outbound IPv6** (the
   IPv6 detection services resolve over AAAA only — `ddns.go:271-275` — so a request
   succeeds exactly when the host has routable IPv6, which is the precondition for
@@ -272,6 +274,11 @@ What must already be true before any test in this file:
   - A blank `public_ip6` on a beat leaves the orchestrator's stored value and any AAAA
     untouched (`ddns.go:178-182`, `reconciler.go:921`); IPv6 is strictly best-effort and
     must never affect the IPv4 path.
+  - In DDNS mode an AAAA (or A) goes only after three heartbeats in a row, over at
+    least 45 s, whose lookup found no address (`ip_state` `none` with `checked`). An
+    agent restarted before its IPv6 address is there keeps its AAAA. An agent that
+    does not send `checked` repeats an old answer, so its IPv6 needs 65 minutes
+    (`api/agents_ip_state.go`).
   - The agent's `FQDN` must be **inside** an assigned zone or the A/AAAA can't be made;
     see the next test.
 

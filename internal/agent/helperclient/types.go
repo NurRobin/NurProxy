@@ -9,8 +9,6 @@ import (
 	"github.com/NurRobin/NurProxy/internal/shared/helperprotocol"
 )
 
-const DefaultSocketPath = "/run/nurproxy-agent-helper/helper.sock"
-
 type RemoteError struct {
 	Code      helperprotocol.ErrorCode
 	Message   string

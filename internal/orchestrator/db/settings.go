@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/NurRobin/NurProxy/internal/shared/errorpage"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
+	"github.com/NurRobin/NurProxy/internal/shared/proxymodel"
 )
 
 // GetSetting retrieves a single setting value by key.
@@ -23,6 +25,7 @@ func (d *DB) GetSetting(key string) (string, error) {
 
 // SetSetting upserts a setting value.
 func (d *DB) SetSetting(key, value string) error {
+	defer d.flushCritical("setting")
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, err := d.sql.Exec(`
 		INSERT INTO settings (key, value, updated_at)
@@ -42,6 +45,7 @@ func (d *DB) SetSetting(key, value string) error {
 // statement, so concurrent orchestrator requests or connections cannot both
 // initialize the password.
 func (d *DB) InitializeAdminPassword(hash string) (bool, error) {
+	defer d.flushCritical("admin password")
 	if hash == "" {
 		return false, fmt.Errorf("initializing admin password: hash is required")
 	}
@@ -70,6 +74,7 @@ func (d *DB) InitializeAdminPassword(hash string) (bool, error) {
 // The write and read-back share one transaction, so callers on different
 // database handles cannot retain different locally generated values.
 func (d *DB) CompareAndSwapSetting(key, expected, newValue string) (actual string, swapped bool, err error) {
+	defer d.flushCritical("setting")
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return "", false, fmt.Errorf("beginning setting compare-and-swap: %w", err)
@@ -123,4 +128,25 @@ func (d *DB) ListSettings() ([]models.Setting, error) {
 		settings = append(settings, s)
 	}
 	return settings, rows.Err()
+}
+
+// GlobalErrorPage returns the page every capable agent serves for the 502,
+// 503 and 504 its proxy answers itself, or nil while the setting is off.
+func (d *DB) GlobalErrorPage() (*proxymodel.ErrorPage, error) {
+	setting, err := d.ErrorPageSetting()
+	if err != nil {
+		return nil, err
+	}
+	return setting.Page(), nil
+}
+
+// ErrorPageSetting returns the stored global error page setting; a missing
+// row is the default (off).
+func (d *DB) ErrorPageSetting() (errorpage.Setting, error) {
+	var raw string
+	err := d.read.QueryRow("SELECT value FROM settings WHERE key = ?", errorpage.SettingKey).Scan(&raw)
+	if err != nil && err != sql.ErrNoRows {
+		return errorpage.Setting{}, fmt.Errorf("querying setting: %w", err)
+	}
+	return errorpage.Parse(raw)
 }

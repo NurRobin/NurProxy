@@ -101,6 +101,12 @@ func managedFileChangePending(file managedCompiledFile, ownerUID uint32) (bool, 
 			return dirPending, err
 		}
 	}
+	if file.Class == "errorpage" && !file.Delete {
+		dirPending, err := managedErrorPageDirectoryPending(filepath.Dir(file.Path), ownerUID)
+		if err != nil || dirPending {
+			return dirPending, err
+		}
+	}
 	if err := validatePrivilegedManagedDirectory(filepath.Dir(file.Path), ownerUID); err != nil {
 		return false, err
 	}
@@ -126,6 +132,24 @@ func managedAuthDirectoryPending(dir string, ownerUID, gid uint32) (bool, error)
 		return false, fmt.Errorf("managed auth directory is not owned by the configured privileged identity")
 	}
 	return stat.Gid != gid || info.Mode().Perm() != 0o750 || info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0, nil
+}
+
+// managedErrorPageDirectoryPending reports whether
+// ensureManagedErrorPageDirectory would create the error page directory or
+// repair its mode. A directory it would refuse is an error.
+func managedErrorPageDirectoryPending(dir string, ownerUID uint32) (bool, error) {
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, validatePrivilegedManagedDirectory(filepath.Dir(dir), ownerUID)
+	}
+	if err != nil {
+		return false, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || stat.Uid != ownerUID {
+		return false, fmt.Errorf("managed error page directory is not owned by the configured privileged identity")
+	}
+	return info.Mode().Perm() != 0o755 || info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0, nil
 }
 
 // managedLinkChangePending is the same decision for an activation symlink.

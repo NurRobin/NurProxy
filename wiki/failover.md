@@ -60,7 +60,12 @@ API: `PUT /api/v1/domains/{id}/backups` with `{"server_ids": [...]}`, and
 
 ## Settings
 
-Set these through the settings API (`PUT /api/v1/settings/<key>` with `{"value": "..."}`):
+**Settings → Sync** has the offline timeout (**Agent offline after**) next to
+the sync interval and, folded in below it, **Failover timings** with the other four
+values. The fold only appears when a domain has backup servers or a value
+differs from its default; its summary shows the effective time ("Switch
+after 120 s"). The same values through the settings API
+(`PUT /api/v1/settings/<key>` with `{"value": "..."}`):
 
 - `agent_offline_timeout` (default 90): seconds without a heartbeat before an
   agent counts as offline.
@@ -76,6 +81,13 @@ Set these through the settings API (`PUT /api/v1/settings/<key>` with `{"value":
 With the defaults a failover happens about two minutes after the agent's last
 heartbeat.
 
+`GET /api/v1/system` returns the built-in defaults as `setting_defaults`
+(these five and `session_expiry_hours`), as strings in the form the settings
+take. `GET /api/v1/settings` only lists what was stored, so a key that is
+missing there is at its default. Accepted ranges: `agent_offline_timeout`
+10–86400, the three failover times 0–86400, `failover_failback` `true` or
+`false`.
+
 ## Things to know
 
 - Health means "the agent talks to the orchestrator". NurProxy does not check
@@ -85,6 +97,8 @@ heartbeat.
   without it, expect up to the record's TTL (300 s with Cloudflare's "auto").
 - Failover needs a running orchestrator and a reachable DNS provider. While
   the orchestrator is down, the record stays where it is.
+- With several DNS providers, one that does not answer only affects the domains
+  in its own zones. The others fail over as usual.
 - A server that is a backup cannot be deleted until it is removed from the
   backup lists (or delete it with cascade, which does that for you).
 - The backup the record currently points at cannot be removed while no other

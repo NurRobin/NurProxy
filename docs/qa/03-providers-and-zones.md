@@ -308,10 +308,26 @@
   `400 provider not found`. Missing `provider_id`/`name` → `400`.
 - **Coverage:** D.
 - **Pitfalls:**
-  - `external_id` is the **provider-side zone ID** (CF zone id). It's optional at the
-    API layer but **required for record management** (the reconciler merges it into the
-    Cloudflare config as `zone_id`; without it, record ops fail — see the CF record
-    test). Always set `--external-id` for zones you intend to manage DNS in.
+  - `external_id` is the **provider-side zone ID** (CF zone id), **required for record
+    management** (the reconciler merges it into the Cloudflare config as `zone_id`).
+    Left out, the orchestrator resolves it by name through `ListZones`; not found, not
+    unique or not listable → `400`, nothing stored. DNS dry-run stores it empty. A
+    stored zone without an ID gets it when the same create is sent again (`200`,
+    `existing:true`).
+  - A zone counts as already connected through another provider row only when both rows
+    mean the same zone by its ID: Cloudflare IDs always, name-based IDs (Hetzner,
+    deSEC, RFC 2136, PowerDNS) only for the same server or account
+    (`db.SameZoneSource`). The answer then carries `existing`, `provider_id` and
+    `provider_name`, and the dashboard, the wizard and the CLI say where it stays.
+  - For Hetzner and deSEC the token is the whole configuration, so only the same token
+    counts as the same account: a second provider row with a new token for that account
+    adds the zone again (`201`). A token is replaced on the existing row
+    (`provider update`), not with a new one.
+  - Two assigned zones of the same name: an agent's anchor goes to the one created
+    first (`ListAgentZones` order, `matchZoneForFQDN`). Changing the assignment alone
+    does not move a stored anchor record in static mode, nor one with an opaque record
+    ID (Cloudflare) in DDNS mode; renaming the agent's FQDN does. The move to another
+    provider is described in `wiki/cli.md`.
   - `domains` uniqueness is `UNIQUE(subdomain, zone_id)` (`migrations.go:175`) — the
     same subdomain can exist once per zone, not globally.
 
@@ -378,7 +394,8 @@
     → `POST /providers`; `--type` and `--name` are required; config is read from
     `--config` or `--config-file` (`-` = stdin) (`cli_commands.go:61-79`).
   - `nurproxy provider delete <id>` → `DELETE /providers/{id}` (`cli_commands.go:81-88`).
-  - `nurproxy provider zones <id>` → `GET /providers/{id}/zones` (stored zones)
+  - `nurproxy provider zones <id>` → `GET /providers/{id}/zones` (stored zones);
+    `--available` → `POST /providers/{id}/test` (live zones with their IDs)
     (`cli_commands.go:90-97`).
   - `nurproxy zone list` → `GET /zones`; `zone add --provider <id> --name <n>
     [--external-id <id>]` → `POST /zones` (`--provider` and `--name` required);

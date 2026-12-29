@@ -10,20 +10,40 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/NurRobin/NurProxy/internal/shared/proxyenv"
 )
 
 // Process manages a Caddy subprocess.
 type Process struct {
 	adminPort int
 	cmd       *exec.Cmd
-	mu        sync.Mutex
-	mock      bool
-	running   bool
+	// exited is closed once cmd has been reaped; Stop waits for it so the
+	// ports are free before a new Caddy starts.
+	exited  chan struct{}
+	mu      sync.Mutex
+	mock    bool
+	running bool
+	// missing says why no Caddy binary was found at the last Start.
+	missing string
+	// logOut receives Caddy's stdout and stderr. Nil discards them, as exec does.
+	logOut io.Writer
+}
+
+// WithLogOutput sends the Caddy subprocess's stdout and stderr to w (the
+// agent's rotating proxy log), so the dashboard can tail Caddy without SSH.
+// Call before Start. Returns the receiver for chaining.
+func (p *Process) WithLogOutput(w io.Writer) *Process {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.logOut = w
+	return p
 }
 
 // NewProcess creates a new Caddy process manager.
@@ -39,13 +59,17 @@ func (p *Process) Start(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	caddyPath, err := exec.LookPath("caddy")
+	caddyPath, err := FindBinary()
 	if err != nil {
-		log.Printf("WARNING: caddy binary not found, running in mock mode")
+		log.Printf("WARNING: %v; no local reverse proxy until Caddy is installed", err)
 		p.mock = true
 		p.running = true
+		p.missing = err.Error()
 		return nil
 	}
+	// A binary that was missing at an earlier start has been installed since.
+	p.mock = false
+	p.missing = ""
 
 	// Build a minimal initial config with just the admin listener. Keeping the
 	// HTTP server out of the bootstrap means Caddy reliably starts (binding only
@@ -62,8 +86,11 @@ func (p *Process) Start(ctx context.Context) error {
 		return fmt.Errorf("marshaling initial config: %w", err)
 	}
 
-	p.cmd = exec.CommandContext(ctx, caddyPath, "run", "--config", "-", "--adapter", "")
-	p.cmd.Stdin = bytes.NewReader(configBytes)
+	p.cmd = caddyCommand(ctx, caddyPath, configBytes)
+	if p.logOut != nil {
+		p.cmd.Stdout = p.logOut
+		p.cmd.Stderr = p.logOut
+	}
 
 	if err := p.cmd.Start(); err != nil {
 		return fmt.Errorf("starting caddy: %w", err)
@@ -72,14 +99,21 @@ func (p *Process) Start(ctx context.Context) error {
 	p.running = true
 	log.Printf("Caddy started (PID %d, admin on localhost:%d)", p.cmd.Process.Pid, p.adminPort)
 
-	// Wait for process in background so we detect exits.
+	// Wait for process in background so we detect exits. Only this process's
+	// exit clears running: after a restart the old one is reaped while its
+	// successor already runs.
+	cmd, exited := p.cmd, make(chan struct{})
+	p.exited = exited
 	go func() {
-		if err := p.cmd.Wait(); err != nil {
+		if err := cmd.Wait(); err != nil {
 			log.Printf("Caddy process exited: %v", err)
 		}
 		p.mu.Lock()
-		p.running = false
+		if p.cmd == cmd {
+			p.running = false
+		}
 		p.mu.Unlock()
+		close(exited)
 	}()
 
 	// Wait for the admin API to accept connections before returning, so the very
@@ -88,6 +122,26 @@ func (p *Process) Start(ctx context.Context) error {
 	waitAdminReady(p.adminPort, 5*time.Second)
 
 	return nil
+}
+
+// caddyCommand builds the `caddy run` command fed the bootstrap config on stdin.
+// Caddy gets the agent's environment minus the proxy variables: --proxy is for
+// the agent's own outbound calls, but Caddy's reverse_proxy transport reads
+// HTTP(S)_PROXY too and would send every visitor request for a backend
+// through the outbound proxy instead of straight to it. This also applies to
+// Caddy's own ACME client (self-ACME hosts), which therefore connects directly;
+// a log line names the removed variables so a failing self-ACME issuance on an
+// egress-restricted host points at the cause.
+func caddyCommand(ctx context.Context, caddyPath string, config []byte) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, caddyPath, "run", "--config", "-", "--adapter", "")
+	cmd.Stdin = bytes.NewReader(config)
+	environ := os.Environ()
+	if names := proxyenv.Present(environ); len(names) > 0 {
+		log.Printf("Caddy runs without the proxy variables %s: backend traffic and Caddy's own ACME requests connect directly",
+			strings.Join(names, ", "))
+	}
+	cmd.Env = proxyenv.Strip(environ)
+	return cmd
 }
 
 // waitAdminReady blocks until Caddy's admin port accepts a TCP connection or the
@@ -115,21 +169,50 @@ func (p *Process) Stop() error {
 		return nil
 	}
 
-	if p.cmd != nil && p.cmd.Process != nil {
-		if err := p.cmd.Process.Kill(); err != nil {
-			return fmt.Errorf("killing caddy: %w", err)
-		}
+	cmd, exited := p.cmd, p.exited
+	if cmd == nil || cmd.Process == nil {
+		p.running = false
+		return nil
 	}
-
+	select {
+	case <-exited:
+		p.running = false
+		return nil // already gone
+	default:
+	}
+	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return fmt.Errorf("killing caddy: %w", err)
+	}
 	p.running = false
+	// Wait for the reaper without the lock (it takes it): until the process is
+	// gone it still holds the admin port and :80/:443, and a Caddy started
+	// right after would find them taken.
+	p.mu.Unlock()
+	select {
+	case <-exited:
+	case <-time.After(stopWait):
+		log.Printf("Caddy (PID %d) did not exit within %s after kill", cmd.Process.Pid, stopWait)
+	}
+	p.mu.Lock()
 	return nil
 }
+
+// stopWait bounds how long Stop waits for a killed Caddy to be reaped.
+const stopWait = 5 * time.Second
 
 // Running returns whether the Caddy process is alive.
 func (p *Process) Running() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.running
+}
+
+// MissingReason says why no Caddy binary was found at the last Start, or ""
+// when one was.
+func (p *Process) MissingReason() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.missing
 }
 
 // IsMock returns true if running in mock mode (no caddy binary).
@@ -158,6 +241,19 @@ type Client struct {
 	listenHost string
 	httpPort   int
 	httpsPort  int
+
+	// mockGate, when set, decides whether the mock's EnsureServer succeeds.
+	mockGate func() error
+}
+
+// WithMockGate makes a mock client's EnsureServer return gate's error, so a
+// dry-run can simulate a proxy that cannot bind its ports. It has no effect
+// on a real client. Returns the receiver for chaining.
+func (c *Client) WithMockGate(gate func() error) *Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.mockGate = gate
+	return c
 }
 
 // WithListen sets the address srv0 listens on. Zero ports keep the defaults
@@ -220,26 +316,55 @@ func (c *Client) httpAppPorts() map[string]interface{} {
 	return out
 }
 
+// newAdminHTTPClient returns the HTTP client for the Caddy admin API. Keep-alives
+// are off: a config load (PUT/POST /load, PUT on a server) makes Caddy restart
+// its admin endpoint and drop open connections, and a POST sent over such a
+// stale pooled connection fails because Go never replays a POST. A fresh
+// loopback connection per request costs next to nothing.
+func newAdminHTTPClient() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DisableKeepAlives = true
+	return &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: tr,
+	}
+}
+
 // NewClient creates a new Caddy Admin API client.
 func NewClient(adminPort int) *Client {
 	return &Client{
-		baseURL: fmt.Sprintf("http://localhost:%d", adminPort),
-		http: &http.Client{
-			Timeout: 10 * time.Second,
-		},
+		baseURL:    fmt.Sprintf("http://localhost:%d", adminPort),
+		http:       newAdminHTTPClient(),
 		mockConfig: make(map[string]interface{}),
 	}
 }
 
 // NewMockClient creates a client that operates in mock mode (no real Caddy).
+// It gets the same admin HTTP client, since UseAdmin can turn it into a real one.
 func NewMockClient() *Client {
 	return &Client{
 		mock:       true,
 		mockConfig: make(map[string]interface{}),
-		http: &http.Client{
-			Timeout: 10 * time.Second,
-		},
+		http:       newAdminHTTPClient(),
 	}
+}
+
+// UseAdmin points the client at a live Caddy admin API and leaves mock mode.
+// A client created as a mock (Caddy was not running when the agent started)
+// becomes a real one this way once the process is up.
+func (c *Client) UseAdmin(adminPort int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.baseURL = fmt.Sprintf("http://localhost:%d", adminPort)
+	c.mock = false
+}
+
+// IsMock reports whether the client records config in memory instead of
+// driving a Caddy admin API.
+func (c *Client) IsMock() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.mock
 }
 
 // SetMock enables or disables mock mode.
@@ -255,6 +380,13 @@ func (c *Client) EnsureServer(ctx context.Context) error {
 	c.mu.Lock()
 	listen, ports := c.listen(), c.httpAppPorts()
 	if c.mock {
+		gate := c.mockGate
+		if gate != nil {
+			if err := gate(); err != nil {
+				c.mu.Unlock()
+				return err
+			}
+		}
 		if c.mockConfig["server"] == nil {
 			c.mockConfig["server"] = map[string]interface{}{
 				"listen": listen,
@@ -436,6 +568,55 @@ func (c *Client) ApplyTLS(ctx context.Context, loadFiles json.RawMessage, automa
 	return nil
 }
 
+// ApplyClientIP sets srv0's trusted_proxies and client_ip_headers, which
+// resolve the client_ip routes with ClientIP match and forward. An empty value
+// removes the key, so a server without such routes looks as it did before.
+// srv0 must exist (EnsureServer runs first).
+func (c *Client) ApplyClientIP(ctx context.Context, trustedProxies, clientIPHeaders json.RawMessage) error {
+	keys := []struct {
+		name  string
+		value json.RawMessage
+	}{{"trusted_proxies", trustedProxies}, {"client_ip_headers", clientIPHeaders}}
+	c.mu.Lock()
+	if c.mock {
+		for _, k := range keys {
+			if isEmptyJSON(k.value) {
+				delete(c.mockConfig, k.name)
+			} else {
+				c.mockConfig[k.name] = k.value
+			}
+		}
+		c.mu.Unlock()
+		return nil
+	}
+	c.mu.Unlock()
+
+	for _, k := range keys {
+		path := "/config/apps/http/servers/srv0/" + k.name
+		if !isEmptyJSON(k.value) {
+			if err := c.setKey(ctx, path, k.value); err != nil {
+				return fmt.Errorf("setting %s: %w", k.name, err)
+			}
+			continue
+		}
+		// GET answers null for a key that is not set; DELETE would fail.
+		body, err := c.doRequest(ctx, http.MethodGet, path, nil)
+		if err != nil || isEmptyJSON(body) {
+			continue
+		}
+		if _, err := c.doRequest(ctx, http.MethodDelete, path, nil); err != nil {
+			return fmt.Errorf("removing %s: %w", k.name, err)
+		}
+	}
+	return nil
+}
+
+// isEmptyJSON reports whether raw is absent or JSON null.
+func isEmptyJSON(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s == "" || s == "null"
+}
+
 // AddRoute adds a route to the Caddy configuration.
 func (c *Client) AddRoute(ctx context.Context, route json.RawMessage) error {
 	c.mu.Lock()
@@ -455,6 +636,23 @@ func (c *Client) AddRoute(ctx context.Context, route json.RawMessage) error {
 	_, err := c.doRequest(ctx, http.MethodPost, "/config/apps/http/servers/srv0/routes", route)
 	if err != nil {
 		return fmt.Errorf("adding route: %w", err)
+	}
+	return nil
+}
+
+// InsertRouteFirst puts a route in front of all others, so it is matched
+// before the domain routes (which end matching). The admin API inserts on a
+// PUT to an array index.
+func (c *Client) InsertRouteFirst(ctx context.Context, route json.RawMessage) error {
+	c.mu.Lock()
+	if c.mock {
+		c.mu.Unlock()
+		return c.AddRoute(ctx, route)
+	}
+	c.mu.Unlock()
+
+	if _, err := c.doRequest(ctx, http.MethodPut, "/config/apps/http/servers/srv0/routes/0", route); err != nil {
+		return fmt.Errorf("inserting route: %w", err)
 	}
 	return nil
 }

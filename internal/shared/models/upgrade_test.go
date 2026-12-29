@@ -74,3 +74,40 @@ func TestReleaseVersions(t *testing.T) {
 		t.Error("dev compared")
 	}
 }
+
+// TestNightlyVersions pins the version scheme of nightly.yml: a nightly after
+// the 0.6.0 release is 0.7.0-nightly.<UTC date>.<run number>. It must be a valid
+// pre-release, sort above every 0.6.x and below the next RC and final, and
+// newer nights and later runs must sort higher.
+func TestNightlyVersions(t *testing.T) {
+	order := []string{
+		"0.6.0",
+		"0.6.1",
+		"0.7.0-nightly.20261201.9",
+		"0.7.0-nightly.20261201.10",
+		"0.7.0-nightly.20261202.3",
+		"0.7.0-rc.1",
+		"0.7.0",
+		"0.8.0-nightly.20270105.120",
+	}
+	for i, v := range order {
+		if !ValidReleaseVersion(v) {
+			t.Fatalf("%q rejected", v)
+		}
+		if i > 0 {
+			if got, _ := CompareReleaseVersions(order[i-1], v); got != -1 {
+				t.Errorf("compare(%s, %s) = %d, want -1", order[i-1], v, got)
+			}
+		}
+	}
+	if !IsPrereleaseVersion("v0.7.0-nightly.20261201.42") {
+		t.Error("nightly is not a pre-release")
+	}
+	// Build metadata ("+g<sha>") and 10+ digit identifiers are refused, so the
+	// scheme carries neither.
+	for _, v := range []string{"0.7.0-nightly.20261201+gabc1234", "0.7.0-nightly.202612011530"} {
+		if ValidReleaseVersion(v) {
+			t.Errorf("%q accepted", v)
+		}
+	}
+}

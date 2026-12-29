@@ -128,7 +128,7 @@
 - **Coverage:** D. Drift/config semantics → the config-artifacts feature spec.
 
 ### Settings page (`/settings`)
-- **Must:** `pages/Settings.tsx` sections: **Appearance** (variant cards + language selector), **DNS providers** (add via 2-step token→zones modal; delete provider/zone with confirm), **Reconciler** (interval seconds, min `5`, `Settings.tsx:272`), **TLS** (ACME email), **Authentication** (change password: new ≥ 8 chars and must match confirm, `Settings.tsx:167-168`), **Admin API key** (generate/regenerate/revoke; plaintext shown once with a "copy now" callout; masked thereafter), **System** (version + status from `/health`). Loads via `api.listProviders/listAllZones/getSettings/health/getAPIKey`. Add-provider is hard-wired to **Cloudflare** (`provType = 'cloudflare'`, `Settings.tsx:51`).
+- **Must:** `pages/Settings.tsx` sections: **Appearance** (variant cards + language selector), **DNS providers** (add via 2-step token→zones modal; delete provider/zone with confirm), **Reconciler** (interval seconds, min `5`, `Settings.tsx:272`), **TLS** (ACME email), **Authentication** (change password: new ≥ 8 chars and must match confirm, `Settings.tsx:167-168`), **Admin API key** (generate/regenerate/revoke; plaintext shown once with a "copy now" callout; masked thereafter), **System** (version + status from `/health`). Loads via `api.listProviders/listAllZones/getSettings/health/getAPIKey`. Add-provider offers every type the orchestrator ships (`GET /providers/types`).
 - **Access:** Nav → Settings.
 - **Steps:**
   1. Appearance: switch variant + language (see those subsections).
@@ -139,7 +139,7 @@
   6. API key: generate → plaintext shown in a success callout once; reload → masked value only, with Regenerate/Revoke.
 - **Pass:** Each section saves and surfaces a toast/inline error correctly; dry provider validation succeeds with the dummy token.
 - **Coverage:** D. Provider/TLS/auth semantics → their feature specs.
-- **Pitfalls:** The admin API key plaintext is shown **once** (`apiKeyPlaintext` state, cleared on regenerate/revoke) — confirm it is not re-displayed after reload. Provider add is Cloudflare-only by design ("more soon" chip).
+- **Pitfalls:** The admin API key plaintext is shown **once** (`apiKeyPlaintext` state, cleared on regenerate/revoke) — confirm it is not re-displayed after reload.
 
 ### Topology view (Workbench `/`, or via context)
 - **Must:** `pages/Topology.tsx` renders four columns — Internet → Agents → Upstreams(servers) → Domains — with SVG connectors; connector is "active" when the edge endpoint is healthy (agent `adopted`, domain `active`). Polls every **30s** (`Topology.tsx:61`). Clicking a node opens an **Inspector** side panel (status, key rows, "Manage in …" button). **Right-click** (or context-menu) on a node opens a context menu with: Inspect, navigation ("Open in Agents" / "Add server" / "Add domain here" / "Edit in Domains"), Approve/Reject for `pending` agents, and danger Delete/Remove actions (agent/server/domain). Domain delete from here is **undoable** (optimistic removal + Undo toast, `lib/undo.ts`). A text **filter** narrows agents/servers/domains; per-agent **collapse** (chevron) hides its children. Aggregate health line shows agent/server/domain counts and an error count. Empty state ("Connect an agent") when there are no agents.

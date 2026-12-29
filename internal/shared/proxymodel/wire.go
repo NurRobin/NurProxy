@@ -120,10 +120,18 @@ type IntentSet struct {
 	// means "remove all NurProxy certs".
 	CertKeep           []string                   `json:"cert_keep,omitempty"`
 	CertificateExports *certmodel.ExportInventory `json:"certificate_exports,omitempty"`
+	// ErrorPages carries each custom error page an intent's Route.ErrorPage
+	// refers to, and each maintenance page a Route.Maintenance names, once per
+	// push however many routes share it. Empty for agents without the error
+	// page capability.
+	ErrorPages []ErrorPage `json:"error_pages,omitempty"`
 }
 
 func (s IntentSet) Validate() error {
 	if err := validateCertificateExportWireSize(s); err != nil {
+		return err
+	}
+	if err := validateErrorPages(s.ErrorPages, s.Intents); err != nil {
 		return err
 	}
 	if len(s.Certs) > certmodel.MaxCertificateBundles {
@@ -198,7 +206,15 @@ type ArtifactReport struct {
 // in a single message (atomic apply-report, §3/B1).
 type ApplyAck struct {
 	// Reports is one entry per attempted artifact (success or per-item error).
-	Reports           []ArtifactReport                   `json:"reports"`
+	Reports []ArtifactReport `json:"reports"`
+	// Revision is the revision of the pushed desired state this ACK answers
+	// (the SSE "id:" line of its push); empty from an older agent or for a
+	// push without one.
+	Revision string `json:"revision,omitempty"`
+	// ApplyError is set when a step outside the per-artifact reports failed
+	// (server, TLS policy, prune) while every report is clean, so the apply
+	// was not clean. An orchestrator that predates it ignores it.
+	ApplyError        string                             `json:"apply_error,omitempty"`
 	ExportDeployments []certmodel.ExportDeployment       `json:"export_deployments,omitempty"`
 	ExportCleanups    []certmodel.CleanupAcknowledgement `json:"export_cleanups,omitempty"`
 }

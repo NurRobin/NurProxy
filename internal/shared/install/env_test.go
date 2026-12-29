@@ -11,7 +11,7 @@ func TestWriteEnvFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sub", "agent.env")
 	env := map[string]string{"NP_ORCHESTRATOR": "https://np.example.com", "NP_FQDN": "edge1.example.com"}
-	if err := WriteEnvFile(path, env, io.Discard); err != nil {
+	if err := WriteEnvFile(path, env, "nurproxy", io.Discard); err != nil {
 		t.Fatalf("WriteEnvFile: %v", err)
 	}
 	got, err := os.ReadFile(path)

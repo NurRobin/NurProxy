@@ -545,3 +545,33 @@ func TestClientPlanReturnsStableRemoteError(t *testing.T) {
 		t.Fatalf("error = %#v", err)
 	}
 }
+
+// TestNewDialsTheGivenInstanceSocket: a named instance's agent talks to its
+// own helper's socket, never to the default helper.sock.
+func TestNewDialsTheGivenInstanceSocket(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	// Only the instance socket listens; a client on the default name would fail.
+	path := filepath.Join(dir, "edge2.sock")
+	serveHello(t, path, "attestation-helper-1", "helper-1", "dev-build-1", privateKey, nil)
+	pin := Pin{HelperInstanceID: "helper-1", AttestationKeyID: "attestation-helper-1",
+		AttestationPublicKey: base64.RawURLEncoding.EncodeToString(publicKey)}
+	if _, err := New("", "agent-1", "dev-build-1", pin); err == nil {
+		t.Fatal("New accepted an empty socket path")
+	}
+	client, err := New(path, "agent-1", "dev-build-1", pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.socketPath != path {
+		t.Fatalf("socketPath = %q, want %q", client.socketPath, path)
+	}
+	client.expectedRootUID = uint32(os.Getuid())
+	client.verifyPeerExecutable = func(int32) error { return nil }
+	if _, err := client.Hello(context.Background()); err != nil {
+		t.Fatalf("Hello over the instance socket: %v", err)
+	}
+}

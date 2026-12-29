@@ -79,6 +79,9 @@ type Runner interface {
 // interface. It owns files under sites-available / conf.d and reloads via the
 // injected Runner.
 type Backend struct {
+	// errorPages holds the custom error pages of the latest push; Render
+	// writes a route's page into errorPageDir.
+	errorPages proxy.ErrorPageFiles
 	// layout is the resolved sites-available/sites-enabled (Debian) or conf.d
 	// (RHEL) directory layout (§9).
 	layout Layout
@@ -95,6 +98,9 @@ type Backend struct {
 	// directory is configured: TLS routes then render without a cert and apachegen
 	// drops the TLS listener with a warning (invariant #4).
 	certs *certstore.Store
+	// superseded holds the previous-name files of still wanted hosts the last
+	// Prune left for Apply to replace.
+	superseded map[string]bool
 }
 
 // New builds an apache backend from the agent's per-backend Config (§9). It
@@ -180,6 +186,12 @@ func (b *Backend) Capabilities() proxy.Capabilities {
 		// httpd substitutes ${NAME} in every config line; apachegen refuses
 		// such header values and the orchestrator checks them on save.
 		HeaderConfigVars: true,
+		ErrorPage:        true,
+		// The maintenance page travels and is stored like an error page.
+		Maintenance: true,
+		// Rendered inside <IfModule remoteip_module>, so httpd accepts it
+		// with or without the module; Render warns when it is not loaded.
+		ClientIPHeader: true,
 	}
 }
 
@@ -210,6 +222,35 @@ func (b *Backend) Render(ctx context.Context, route proxymodel.Route) (proxy.Art
 		} else {
 			in.AuthFile = authPath
 		}
+	}
+
+	// Write the route's custom error page into the page directory. A failure
+	// renders the route without the page, and the renderer reports that as a
+	// dropped option.
+	if !route.IsRaw() && route.Host != "" && route.Maintenance == nil {
+		pagePath, err := b.errorPages.Sync(b.errorPageDir(), route.ErrorPage)
+		if err != nil {
+			slog.WarnContext(ctx, "apache: could not write the custom error page; serving without it",
+				slog.String("host", route.Host), slog.Any("err", err))
+		}
+		in.ErrorPagePath = pagePath
+	}
+	// In maintenance the maintenance page takes the error page's place. It is
+	// a pushed page like an error page and shares its directory; without the
+	// file the route still answers 503.
+	if m := route.Maintenance; m != nil && !route.IsRaw() && route.Host != "" {
+		pagePath, err := b.errorPages.Sync(b.errorPageDir(), &proxymodel.ErrorPageRef{Digest: m.PageDigest})
+		if err != nil {
+			slog.WarnContext(ctx, "apache: could not write the maintenance page; answering 503 without it",
+				slog.String("host", route.Host), slog.Any("err", err))
+		}
+		in.MaintenancePagePath = pagePath
+	}
+
+	// The route's directives sit in <IfModule remoteip_module>, so httpd
+	// accepts them either way; without the module the renderer warns.
+	if route.ClientIP.Active() {
+		in.RemoteIPMissing = remoteIPMissing(filepath.Dir(b.layout.Available))
 	}
 
 	res, err := apachegen.Render(in)
@@ -322,6 +363,7 @@ func (b *Backend) Apply(ctx context.Context, arts []proxy.Artifact) error {
 	}
 
 	staged := make([]*stagedFile, 0, len(arts))
+	var aside []asideFile
 	// rollback discards every temp and restores every snapshot. It is deferred-safe
 	// and idempotent: a committed file's snapshot restore is skipped via committed.
 	rollback := func() {
@@ -331,6 +373,9 @@ func (b *Backend) Apply(ctx context.Context, arts []proxy.Artifact) error {
 				continue
 			}
 			s.restoreSnapshot()
+		}
+		for _, a := range aside {
+			a.restore()
 		}
 	}
 
@@ -375,6 +420,19 @@ func (b *Backend) Apply(ctx context.Context, arts []proxy.Artifact) error {
 		}
 	}
 
+	// A wildcard's file under its previous name loads first and would win over
+	// the new one. It goes in the same batch, so a rollback brings it back.
+	for _, art := range arts {
+		a, ok, err := b.setAsideSuperseded(art.Target.Path)
+		if err != nil {
+			rollback()
+			return fmt.Errorf("replacing the previous config of %q: %w", art.Target.Path, err)
+		}
+		if ok {
+			aside = append(aside, a)
+		}
+	}
+
 	out, err := b.runner.Test(ctx)
 	if err != nil {
 		attr := AttributeConfigtestError(out, artifactTargets(arts)...)
@@ -392,6 +450,9 @@ func (b *Backend) Apply(ctx context.Context, arts []proxy.Artifact) error {
 	for i := range staged {
 		_ = os.Remove(staged[i].tempPath)
 		staged[i].committed = true
+	}
+	for _, a := range aside {
+		_ = os.Remove(a.tempPath)
 	}
 	slog.InfoContext(ctx, "apache: applied config",
 		slog.Int("artifacts", len(arts)),
@@ -417,7 +478,7 @@ func (b *Backend) Remove(ctx context.Context, target proxy.Target) error {
 	if err := os.Remove(target.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("removing config %q: %w", target.Path, err)
 	}
-	if auth := strings.TrimSuffix(target.Path, confSuffix) + htpasswdSuffix; auth != target.Path {
+	if auth := htpasswdPath(target.Path); auth != target.Path {
 		_ = os.Remove(auth)
 	}
 	// Scrub the host's centrally-issued cert/key artifacts (incl. any decrypted
@@ -433,7 +494,7 @@ func (b *Backend) Remove(ctx context.Context, target proxy.Target) error {
 
 // removeCerts deletes the cert store artifacts for the host a managed config
 // path belongs to. Managed files are named nurproxy-<base>.conf where <base> is
-// the cert store's sanitized host; an operator-authored config (no nurproxy-
+// the cert store's sanitized host (behind a sort key for a wildcard); an operator-authored config (no nurproxy-
 // prefix) has no NurProxy-issued cert, so it is skipped. A nil cert store (no
 // CertDir configured) is a no-op. Errors are logged, not fatal: failing to
 // scrub a stale key must not block the domain removal/reload.
@@ -445,8 +506,8 @@ func (b *Backend) removeCerts(ctx context.Context, configPath string) {
 	if !IsManagedFile(name) {
 		return
 	}
-	base := strings.TrimSuffix(strings.TrimPrefix(name, managedPrefix), confSuffix)
-	if err := b.certs.Remove(base); err != nil {
+	host := managedFileHost(name)
+	if err := b.certs.Remove(host); err != nil {
 		slog.WarnContext(ctx, "apache: could not remove cert artifacts for removed vhost",
 			slog.String("config", configPath), slog.Any("err", err))
 	}
@@ -457,7 +518,8 @@ func (b *Backend) removeCerts(ctx context.Context, configPath string) {
 // (§3, no ghost vhosts on domain delete). applyIntents calls it with the full
 // desired set received over the agent's dial-out stream, so a deleted domain's
 // file is gone on the next push without an inbound probe (invariant #2). Operator
-// unproven configs are never touched.
+// unproven configs are never touched. A wanted host's file under its previous
+// name may be all that serves it, so Prune leaves that one to the next Apply.
 func (b *Backend) Prune(ctx context.Context, keep []proxy.Target) (int, error) {
 	wanted := make(map[string]bool, len(keep))
 	for _, t := range keep {
@@ -465,6 +527,8 @@ func (b *Backend) Prune(ctx context.Context, keep []proxy.Target) (int, error) {
 			wanted[t.Path] = true
 		}
 	}
+	wantedHosts := managedHosts(wanted)
+	b.superseded = make(map[string]bool)
 	entries, err := os.ReadDir(b.layout.Available)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -495,17 +559,17 @@ func (b *Backend) Prune(ctx context.Context, keep []proxy.Target) (int, error) {
 		if !marked {
 			continue
 		}
-		host := recoveryHostFromFileBase(strings.TrimSuffix(strings.TrimPrefix(name, managedPrefix), confSuffix))
-		identities := []proxy.RecoveryPathIdentity{identity}
-		if !b.layout.IsConfD() {
-			link := b.enabledLinkFor(path)
-			if linkIdentity, linkErr := proxy.CaptureRecoveryPath(link); linkErr == nil && linkIdentity.Exists && recoveryLinkTargets(linkIdentity, filepath.Dir(linkIdentity.Path), identity.Path) {
-				identities = append(identities, linkIdentity)
-			}
+		host := managedFileHost(name)
+		if wantedHosts[host] && name == LegacyManagedFileName(host) {
+			b.superseded[path] = true
+			continue
 		}
-		identities = appendExistingRecoveryPaths(identities, strings.TrimSuffix(path, confSuffix)+htpasswdSuffix)
-		if b.certs != nil {
-			identities = appendExistingRecoveryPaths(identities, b.certs.AllRecoveryPaths(host)...)
+		identities := []proxy.RecoveryPathIdentity{identity}
+		if link, ok := b.activationLink(path, identity.Path); ok {
+			identities = append(identities, link)
+		}
+		if !wantedHosts[host] {
+			identities = appendExistingRecoveryPaths(identities, b.companionPaths(path, host)...)
 		}
 		if err := proxy.RemoveRecoveryCandidatePaths(proxy.NewRecoveryCandidate(recoverymodel.ActionPruneManagedOrphan, host, identities...)); err != nil {
 			return removed, fmt.Errorf("removing orphan config %q: %w", path, err)
@@ -549,16 +613,22 @@ func (b *Backend) InstallCerts(ctx context.Context, certs []proxy.CertBundle) er
 			slog.Int("bundles", len(certs)))
 		return nil
 	}
+	changed := 0
 	for _, c := range certs {
 		paths, err := b.certs.Install(certstore.Bundle{Host: c.Host, CertPEM: c.CertPEM, KeyPEM: c.KeyPEM, MaterializePlain: c.MaterializeKey})
 		if err != nil {
 			return proxy.NewFailure(proxy.KindApache, proxy.FailurePhaseCertInstall, err.Error(), err)
 		}
+		if !paths.Changed {
+			continue
+		}
+		changed++
 		slog.InfoContext(ctx, "apache: installed central cert bundle",
 			slog.String("host", c.Host),
 			slog.String("cert_path", paths.CertPath),
 			slog.Bool("key_encrypted_at_rest", paths.Encrypted))
 	}
+	slog.InfoContext(ctx, "apache: central cert bundles checked", slog.Int("bundles", len(certs)), slog.Int("changed", changed))
 	return nil
 }
 
@@ -577,14 +647,112 @@ func (b *Backend) enabledLinkFor(availablePath string) string {
 	return filepath.Join(b.layout.Enabled, filepath.Base(availablePath))
 }
 
+// activationLink returns the sites-enabled symlink of the config file at path
+// if it points at that file, whose canonical path is target.
+func (b *Backend) activationLink(path, target string) (proxy.RecoveryPathIdentity, bool) {
+	if b.layout.IsConfD() {
+		return proxy.RecoveryPathIdentity{}, false
+	}
+	link, err := proxy.CaptureRecoveryPath(b.enabledLinkFor(path))
+	if err != nil || !link.Exists || !recoveryLinkTargets(link, filepath.Dir(link.Path), target) {
+		return proxy.RecoveryPathIdentity{}, false
+	}
+	return link, true
+}
+
+// setAsideSuperseded moves the previous-name file of the host whose config is
+// written to dest out of httpd's sight, with its activation link. ok is false
+// when Prune found no such file or it is no longer provably ours.
+func (b *Backend) setAsideSuperseded(dest string) (aside asideFile, ok bool, err error) {
+	if !IsManagedFile(filepath.Base(dest)) {
+		return asideFile{}, false, nil
+	}
+	path := filepath.Join(b.layout.Available, LegacyManagedFileName(managedFileHost(filepath.Base(dest))))
+	if !b.superseded[path] {
+		return asideFile{}, false, nil
+	}
+	identity, marked, err := proxy.CaptureManagedRecoveryPath(path)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, proxy.ErrManagedArtifactNotRegular) {
+		return asideFile{}, false, nil
+	}
+	if err != nil || !marked {
+		return asideFile{}, false, err
+	}
+	aside = asideFile{path: path, tempPath: path + tempSuffix}
+	if err := os.Rename(path, aside.tempPath); err != nil {
+		return asideFile{}, false, err
+	}
+	if link, linked := b.activationLink(path, identity.Path); linked {
+		if err := os.Remove(link.Path); err != nil {
+			aside.restore()
+			return asideFile{}, false, err
+		}
+		aside.link, aside.linkTarget = link.Path, link.SymlinkTarget
+	}
+	return aside, true, nil
+}
+
 // htpasswdSuffix names the per-vhost basic-auth file the agent maintains beside the
 // managed config (not a .conf, so Apache's Include glob never loads it and
 // ReadManaged/Prune treat it as auxiliary).
 const htpasswdSuffix = ".htpasswd"
 
+// htpasswdPath is the basic-auth file beside the managed config at configPath.
+func htpasswdPath(configPath string) string {
+	return strings.TrimSuffix(configPath, confSuffix) + htpasswdSuffix
+}
+
+// managedHosts returns the hosts whose managed configs paths names.
+func managedHosts[V any](paths map[string]V) map[string]bool {
+	hosts := make(map[string]bool, len(paths))
+	for path := range paths {
+		if name := filepath.Base(path); IsManagedFile(name) {
+			hosts[managedFileHost(name)] = true
+		}
+	}
+	return hosts
+}
+
+// companionPaths lists the files that go with the managed config of host at
+// path: its basic-auth files and its certificate files. They belong to the
+// host, not to the one config, so they stay while the host has another wanted
+// config: a wildcard's previous file name is an orphan next to its current one,
+// and a raw config may still name the basic-auth file beside the previous one.
+func (b *Backend) companionPaths(path, host string) []string {
+	paths := []string{htpasswdPath(path)}
+	if legacy := LegacyManagedFileName(host); legacy != "" {
+		paths = append(paths, htpasswdPath(filepath.Join(filepath.Dir(path), legacy)))
+	}
+	if b.certs != nil {
+		paths = append(paths, b.certs.AllRecoveryPaths(host)...)
+	}
+	return paths
+}
+
+// errorPageDir holds the custom error pages, one file per page digest, in a
+// subdirectory of the config dir: the workers can read it, no include
+// pattern loads it, and agents before the error page feature skip
+// directories when they read the config dir.
+func (b *Backend) errorPageDir() string {
+	return filepath.Join(b.layout.Available, proxy.ExistingErrorPageDirName)
+}
+
+// PruneErrorPages implements proxy.ErrorPagePruner.
+func (b *Backend) PruneErrorPages() error {
+	return b.errorPages.Prune(b.errorPageDir())
+}
+
+// SetErrorPages implements proxy.ErrorPageReceiver. It also removes the page
+// files no recent push carries.
+func (b *Backend) SetErrorPages(pages []proxymodel.ErrorPage, _ []string) {
+	if err := b.errorPages.Set(b.errorPageDir(), pages); err != nil {
+		slog.Warn("apache: could not remove error pages no route uses", slog.Any("err", err))
+	}
+}
+
 // authFilePath is the htpasswd path for a host's managed vhost.
 func (b *Backend) authFilePath(host string) string {
-	return strings.TrimSuffix(b.layout.AvailablePath(host), confSuffix) + htpasswdSuffix
+	return htpasswdPath(b.layout.AvailablePath(host))
 }
 
 // writeHtpasswd writes "user:hash" to the host's htpasswd file and returns its path.

@@ -103,6 +103,11 @@ func rank(a Address) int {
 	return -1
 }
 
+// Usable reports whether a is an address a backend can be reached on from
+// another host (private, shared or public), as opposed to one that only
+// exists inside the machine.
+func (a Address) Usable() bool { return rank(a) >= 0 }
+
 // SortAddresses de-duplicates addrs and orders them best first, keeping the
 // ones that are never suggested at the end so they stay visible.
 func SortAddresses(addrs []Address) []Address {

@@ -68,3 +68,40 @@ func TestStateDerivesLastErrorFromHighestSeverityActiveDiagnostic(t *testing.T) 
 		t.Fatalf("legacy fallback=%q", lastErr)
 	}
 }
+
+// A startup error (the agent API port was taken) must survive the proxy paths
+// clearing their own error, and step back while a newer error is active.
+func TestStateStartupErrorSurvivesClear(t *testing.T) {
+	s := New()
+	s.SetStartupError("agent API cannot listen on 127.0.0.1:8780")
+	s.SetError("")
+	if _, lastErr := s.Snapshot(); lastErr != "agent API cannot listen on 127.0.0.1:8780" {
+		t.Fatalf("after SetError(\"\"): %q, want the startup error", lastErr)
+	}
+	s.SetError("Caddy could not bind :80/:443")
+	if _, lastErr := s.Snapshot(); lastErr != "Caddy could not bind :80/:443" {
+		t.Fatalf("active error hidden by the startup error: %q", lastErr)
+	}
+	s.SetError("")
+	if _, lastErr := s.Snapshot(); lastErr != "agent API cannot listen on 127.0.0.1:8780" {
+		t.Fatalf("startup error lost after the active one cleared: %q", lastErr)
+	}
+}
+
+func TestStateProxyRefusalOutlastsSetErrorUntilCleared(t *testing.T) {
+	s := New()
+	s.SetStartupError("api port taken")
+	s.SetProxyRefusal("switch refused")
+	s.SetError("transient")
+	if _, msg := s.Snapshot(); msg != "transient" {
+		t.Fatalf("snapshot = %q, want the active error first", msg)
+	}
+	s.SetError("")
+	if _, msg := s.Snapshot(); msg != "switch refused" {
+		t.Fatalf("snapshot after SetError(\"\") = %q, want the refusal", msg)
+	}
+	s.SetProxyRefusal("")
+	if _, msg := s.Snapshot(); msg != "api port taken" {
+		t.Fatalf("snapshot after clearing the refusal = %q, want the startup error", msg)
+	}
+}

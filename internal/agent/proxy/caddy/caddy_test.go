@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	agentcaddy "github.com/NurRobin/NurProxy/internal/agent/caddy"
@@ -868,5 +869,94 @@ func TestHostFromRoute(t *testing.T) {
 				t.Errorf("hostFromRoute(%s) = %q, want %q", tt.raw, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestBackend_Capabilities_clientIP: a live Caddy advertises ClientIPHeader
+// only with the client_ip matcher (Caddy 2.7+); the in-memory Caddy of a
+// dry-run agent always does.
+func TestBackend_Capabilities_clientIP(t *testing.T) {
+	withMatcher := func(context.Context) ([]string, error) { return []string{clientIPMatcherModule}, nil }
+	without := func(context.Context) ([]string, error) { return []string{"http.matchers.remote_ip"}, nil }
+
+	live := New(&agentcaddy.Client{})
+	live.listModules = withMatcher
+	if !live.Capabilities().ClientIPHeader {
+		t.Error("live caddy with client_ip matcher: ClientIPHeader false")
+	}
+	live.listModules = without
+	if live.Capabilities().ClientIPHeader {
+		t.Error("live caddy without client_ip matcher: ClientIPHeader true")
+	}
+	mock := New(agentcaddy.NewMockClient())
+	mock.listModules = without
+	if !mock.Capabilities().ClientIPHeader {
+		t.Error("mock caddy: ClientIPHeader false")
+	}
+}
+
+// TestBackend_EnsureServerClientIP sets srv0's keys from the routes with
+// ClientIP and removes them once no route has one.
+func TestBackend_EnsureServerClientIP(t *testing.T) {
+	client := agentcaddy.NewMockClient()
+	b := New(client)
+	ctx := context.Background()
+	routes := []proxymodel.Route{
+		{Host: "a.example.com"},
+		{Host: "b.example.com", ClientIP: &proxymodel.ClientIP{Source: proxymodel.ClientIPSourceTunnel}},
+	}
+	if err := b.EnsureServerClientIP(ctx, routes); err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]json.RawMessage
+	raw, _ := client.GetConfig(ctx)
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if string(cfg["client_ip_headers"]) != `["CF-Connecting-IP"]` || !strings.Contains(string(cfg["trusted_proxies"]), `"127.0.0.1/32"`) {
+		t.Fatalf("server config = %s", raw)
+	}
+	if err := b.EnsureServerClientIP(ctx, routes[:1]); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = client.GetConfig(ctx)
+	if strings.Contains(string(raw), "trusted_proxies") || strings.Contains(string(raw), "client_ip_headers") {
+		t.Fatalf("keys left after the last ClientIP route went: %s", raw)
+	}
+}
+
+func TestCapabilitiesEngineVersion(t *testing.T) {
+	calls := 0
+	b := New(agentcaddy.NewClient(2019))
+	b.listModules = func(context.Context) ([]string, error) { return nil, nil }
+	b.readVersion = func(context.Context) (string, error) { calls++; return "2.6.2", nil }
+	if got := b.Capabilities().EngineVersion; got != "2.6.2" {
+		t.Fatalf("EngineVersion = %q", got)
+	}
+	_ = b.Capabilities()
+	if calls != 1 {
+		t.Fatalf("version read %d times, want once", calls)
+	}
+	if got := New(agentcaddy.NewMockClient()).Capabilities().EngineVersion; got != "" {
+		t.Fatalf("mock client reported version %q", got)
+	}
+}
+
+func TestEngineVersionRetriesAfterFailedRead(t *testing.T) {
+	fail := true
+	b := New(agentcaddy.NewClient(2019))
+	b.listModules = func(context.Context) ([]string, error) { return nil, nil }
+	b.readVersion = func(context.Context) (string, error) {
+		if fail {
+			return "", context.DeadlineExceeded
+		}
+		return "2.8.4", nil
+	}
+	if got := b.Capabilities().EngineVersion; got != "" {
+		t.Fatalf("failed read reported %q", got)
+	}
+	fail = false
+	if got := b.Capabilities().EngineVersion; got != "2.8.4" {
+		t.Fatalf("version after a failed read = %q, want a retry", got)
 	}
 }

@@ -130,7 +130,11 @@ func (s *Server) handleSubmitManagedApplyPlan(w http.ResponseWriter, r *http.Req
 			writeError(w, http.StatusInternalServerError, "failed to read managed apply grant")
 			return
 		}
-		s.auditAs(r, models.AuditSourceAgent, "managed_apply", operationID, "grant_issued", "agent="+agentID+" revision="+intent.DesiredStateRevision)
+		// A stored-convergence grant is the routine re-apply of what the
+		// orchestrator already pushed; managed_apply_executions keeps it.
+		if intent.AuthorizationKind != helperprotocol.AuthorizationStoredConvergence {
+			s.auditAs(r, models.AuditSourceAgent, "managed_apply", operationID, "grant_issued", "agent="+agentID+" revision="+intent.DesiredStateRevision)
+		}
 	}
 	status := http.StatusOK
 	if created {
@@ -195,9 +199,22 @@ func (s *Server) handleSubmitManagedApplyReceipt(w http.ResponseWriter, r *http.
 			writeError(w, http.StatusInternalServerError, "failed to finalize managed route deletions")
 			return
 		}
+		if execution.SignedIntent.Envelope.Payload.AuthorizationKind == helperprotocol.AuthorizationStoredConvergence &&
+			managedReceiptUnchanged(signed.Envelope.Payload) {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 	}
 	s.auditAs(r, models.AuditSourceAgent, "managed_apply", operationID, string(signed.Envelope.Payload.State), "agent="+agentID)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// managedReceiptUnchanged reports a receipt for a host that already matched the
+// intent: the helper's convergence check answers with rollback coverage none
+// and no snapshot, while every apply that writes takes a snapshot first.
+func managedReceiptUnchanged(receipt helperprotocol.HelperReceipt) bool {
+	return receipt.State == helperprotocol.JournalSucceeded &&
+		receipt.RollbackCoverage == helperprotocol.RollbackCoverageNone && receipt.SnapshotDigest == ""
 }
 
 func deterministicManagedApplyGrantID(agentID, operationID, helperPlanID string) string {

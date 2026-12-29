@@ -207,6 +207,20 @@ type Capabilities struct {
 	// values with an environment variable or Define value when it loads the
 	// config (Apache). The orchestrator then refuses such header values.
 	HeaderConfigVars bool `json:"header_config_vars"`
+	// ErrorPage reports that the backend writes a pushed error page to a file
+	// and serves it for the upstream failures the proxy answers itself.
+	ErrorPage bool `json:"error_page"`
+	// ClientIPHeader reports that the backend renders Route.ClientIP: the
+	// visitor address from a trusted proxy's header (Caddy trusted_proxies,
+	// nginx realip, Apache mod_remoteip).
+	ClientIPHeader bool `json:"client_ip_header"`
+	// Maintenance reports that the backend renders Route.Maintenance: 503
+	// with the pushed maintenance page and Retry-After for every client
+	// outside its allow list.
+	Maintenance bool `json:"maintenance"`
+	// EngineVersion is the version of the proxy the agent drives, e.g. the
+	// built-in Caddy's "2.6.2". Empty when unknown.
+	EngineVersion string `json:"engine_version,omitempty"`
 }
 
 // ToModel converts the agent-side Capabilities into the shared wire/storage
@@ -228,6 +242,10 @@ func (c Capabilities) ToModel() *models.ProxyCapabilities {
 		ErrorLogLevel:    c.ErrorLogLevel,
 		HeaderConfigVars: c.HeaderConfigVars,
 		PathRoutes:       c.PathRoutes,
+		ErrorPage:        c.ErrorPage,
+		ClientIPHeader:   c.ClientIPHeader,
+		Maintenance:      c.Maintenance,
+		EngineVersion:    c.EngineVersion,
 	}
 }
 

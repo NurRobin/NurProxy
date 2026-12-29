@@ -94,9 +94,17 @@ func Wrap(p provider.Provider, logger *slog.Logger) provider.Provider {
 func (d *dryProvider) Info() provider.ProviderInfo   { return d.inner.Info() }
 func (d *dryProvider) ConfigSchema() json.RawMessage { return d.inner.ConfigSchema() }
 
+// offline is implemented by providers that make no network calls at all (the
+// sandbox's fake DNS). Their own validation runs in dry-run too, so its
+// failure cases can be tried.
+type offline interface{ Offline() }
+
 // ValidateConfig accepts any syntactically valid JSON config without a network
 // round trip — the point of dry-run is to need no live credentials.
-func (d *dryProvider) ValidateConfig(_ context.Context, config json.RawMessage) error {
+func (d *dryProvider) ValidateConfig(ctx context.Context, config json.RawMessage) error {
+	if _, ok := d.inner.(offline); ok {
+		return d.inner.ValidateConfig(ctx, config)
+	}
 	if len(config) == 0 {
 		return nil
 	}
@@ -189,6 +197,9 @@ func (d *dryProvider) PatchRecord(ctx context.Context, config json.RawMessage, r
 	if patch.Proxied != nil {
 		rec.Proxied = *patch.Proxied
 	}
+	if patch.TTL != nil {
+		rec.TTL = *patch.TTL
+	}
 	if err := validateRecord(rec); err != nil {
 		shared.mu.Unlock()
 		return err
@@ -204,6 +215,7 @@ func (d *dryProvider) PatchRecord(ctx context.Context, config json.RawMessage, r
 		slog.String("name", rec.Name),
 		slog.String("content", rec.Content),
 		slog.Bool("proxied", rec.Proxied),
+		slog.Int("ttl", rec.TTL),
 	)
 	return nil
 }

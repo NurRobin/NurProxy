@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/NurRobin/NurProxy/internal/shared/proxyenv"
 )
 
 // Client talks to remote NurProxy agents over their HTTP API.
@@ -17,10 +19,14 @@ type Client struct {
 	http *http.Client
 }
 
-// New creates a Client with sensible defaults.
+// New creates a Client with sensible defaults. It never uses a proxy from the
+// environment (such as the one `nurproxy install --proxy` sets): the reconciler
+// only calls agents on loopback, private or link-local addresses, over plain
+// HTTP with the agent's bearer token, which must not pass through an outbound
+// proxy that could not reach the target anyway.
 func New() *Client {
 	return &Client{
-		http: &http.Client{Timeout: 10 * time.Second},
+		http: proxyenv.DirectClient(10 * time.Second),
 	}
 }
 

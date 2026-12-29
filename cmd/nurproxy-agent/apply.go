@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -51,6 +52,7 @@ type reconfigureResult struct {
 type remediationPayload struct {
 	Steps       []remediationStepPayload `json:"steps"`
 	SudoersLine string                   `json:"sudoers_line"`
+	SudoersFile string                   `json:"sudoers_file"`
 }
 
 type remediationStepPayload struct {
@@ -68,11 +70,12 @@ var errCodeNotFound = errors.New("code not found")
 // remediation, and acks the result (§19).
 func cmdApply(args []string) {
 	fs := flag.NewFlagSet("apply", flag.ExitOnError)
-	dataDir := fs.String("data-dir", "/var/lib/nurproxy-agent", "Data directory")
+	dataDir := fs.String("data-dir", "", "Data directory of the agent (default: NP_DATA_DIR, else found from the installed service)")
+	instanceName := fs.String("instance", "", "Name of the agent instance to apply the change to (default: the default agent)")
 	orchestrator := fs.String("orchestrator", "", "Orchestrator URL (overrides runtime.json/agent.yaml)")
 	apiPort := fs.Int("api-port", 0, "Agent API port (overrides runtime.json/agent.yaml)")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Usage: nurproxy-agent apply <CODE> [--data-dir DIR] [--orchestrator URL] [--api-port N]")
+		fmt.Fprintln(os.Stderr, "Usage: nurproxy-agent apply <CODE> [--instance NAME] [--data-dir DIR] [--orchestrator URL] [--api-port N]")
 		fs.PrintDefaults()
 	}
 	// Separate the positional <CODE> from the flags. Go's flag package stops
@@ -95,12 +98,26 @@ func cmdApply(args []string) {
 	}
 	code = normalizeCode(code)
 
-	if err := runApply(*dataDir, *orchestrator, *apiPort, code); err != nil {
+	asRoot := os.Geteuid() == 0
+	dir, err := applyDataDir(*dataDir, *instanceName, hostApplyDirs(inContainer()))
+	if err == nil {
+		// From here on nothing in the data directory is read or written as
+		// root when the agent is not root itself.
+		err = enterDataDirOwner(dir)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	if err := runApply(dir, *orchestrator, *apiPort, code); err != nil {
 		if errors.Is(err, errCodeNotFound) {
 			fmt.Fprintln(os.Stderr, "error: no matching pending change — wrong, expired, or already-used code")
 			os.Exit(1)
 		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		if !asRoot && errors.Is(err, os.ErrPermission) {
+			fmt.Fprintln(os.Stderr, "run this command as root: sudo nurproxy-agent apply <CODE>")
+		}
 		os.Exit(1)
 	}
 }
@@ -157,6 +174,13 @@ func runApply(dataDir, orchestratorFlag string, apiPortFlag int, code string) er
 	}
 	if agentID == "" {
 		return fmt.Errorf("could not resolve agent id (no %s and no runtime.json)", filepath.Join(dataDir, "agent-id"))
+	}
+
+	// Checked before the claim, because a claimed code cannot be used again.
+	if _, err := agentconfig.LoadRaw(dataDir); errors.Is(err, fs.ErrPermission) {
+		file := filepath.Join(dataDir, "agent.yaml")
+		return fmt.Errorf("%w; the agent cannot read it either (an older `sudo nurproxy-agent apply` left it to root). "+
+			"Fix it with `sudo chown -h %d:%d %s` and run this command again", err, os.Getuid(), os.Getgid(), file)
 	}
 
 	client := &http.Client{Timeout: 30 * time.Second}
@@ -216,7 +240,7 @@ func runApply(dataDir, orchestratorFlag string, apiPortFlag int, code string) er
 		ackResult = "saved to agent.yaml; live reconfigure failed: " + err.Error()
 	} else {
 		// Step 6: print the human result + any remediation.
-		printReconfigureResult(res)
+		fmt.Print(formatReconfigureResult(res))
 		ackOK = res.OK
 		if res.OK && res.Remediation == nil {
 			ackResult = "applied; permissions OK"
@@ -333,33 +357,50 @@ func reconfigureLocal(ctx context.Context, apiPort int, token string, p setProxy
 	return res, true, nil
 }
 
-// printReconfigureResult prints the human-readable outcome of a hot-switch: the
-// message and, if permissions are missing, the copy-paste remediation (§19 hard
-// requirement).
-func printReconfigureResult(res reconfigureResult) {
+// formatReconfigureResult renders the human-readable outcome of a hot-switch:
+// the message and, if permissions are missing, the copy-paste remediation (§19
+// hard requirement).
+func formatReconfigureResult(res reconfigureResult) string {
+	var b strings.Builder
+	line := func(format string, args ...any) {
+		_, _ = fmt.Fprintf(&b, format, args...) // a strings.Builder never fails
+		b.WriteByte('\n')
+	}
 	if res.Message != "" {
-		fmt.Println(res.Message)
+		line("%s", res.Message)
 	}
 	if res.Remediation == nil {
-		return
+		return b.String()
 	}
-	fmt.Println()
-	fmt.Println("To grant the agent the required permissions, run:")
+	line("")
+	line("To grant the agent the required permissions, run:")
 	for _, step := range res.Remediation.Steps {
-		fmt.Println()
+		line("")
 		if step.Title != "" {
-			fmt.Printf("  %s\n", step.Title)
+			line("  %s", step.Title)
 		}
 		for _, cmd := range step.Commands {
-			fmt.Printf("    %s\n", cmd)
+			line("    %s", cmd)
 		}
 	}
 	if res.Remediation.SudoersLine != "" {
-		fmt.Println()
-		fmt.Println("  Scoped sudoers line (/etc/sudoers.d/nurproxy-agent):")
-		fmt.Printf("    echo '%s' | sudo tee /etc/sudoers.d/nurproxy-agent && sudo visudo -c\n", res.Remediation.SudoersLine)
+		// A named instance has its own drop-in; writing its line into the default
+		// file would replace the default agent's grant. The install itself is in
+		// the steps above (visudo-checked), so only the line and its file are shown.
+		// An agent too old to send the file only knows the default one.
+		file := res.Remediation.SudoersFile
+		if file == "" {
+			file = defaultSudoersFile
+		}
+		line("")
+		line("  Scoped sudoers line (%s):", file)
+		line("    %s", res.Remediation.SudoersLine)
 	}
+	return b.String()
 }
+
+// defaultSudoersFile is the default instance's sudoers drop-in.
+const defaultSudoersFile = "/etc/sudoers.d/nurproxy-agent"
 
 // readDataFile reads and trims a single-line file (token, agent-id) from the
 // data dir. A missing file is an error for the token/id (the host isn't adopted).

@@ -49,14 +49,14 @@ func (d *DB) CreateDomain(dom *models.Domain) error {
 		INSERT INTO domains (subdomain, zone_id, server_id, port, proxy_config,
 			manual_config, websocket, force_https, ssl_mode, dns_record_id,
 			status, error_msg, last_synced, created_at, updated_at, dns_managed,
-			cert_only, proxied)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			cert_only, proxied, dns_record_content)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		dom.Subdomain, dom.ZoneID, dom.ServerID, dom.Port, string(pcJSON),
 		boolToInt(dom.ManualConfig), boolToInt(dom.WebSocket), boolToInt(dom.ForceHTTPS),
 		string(dom.SSLMode), dom.DNSRecordID,
 		string(dom.Status), dom.ErrorMsg, lastSynced,
 		now.Format(time.RFC3339), now.Format(time.RFC3339), boolToInt(dom.DNSManaged),
-		boolToInt(dom.CertOnly), nullableBool(dom.Proxied),
+		boolToInt(dom.CertOnly), nullableBool(dom.Proxied), CanonicalRecordContent(dom.DNSRecordContent),
 	)
 	if err != nil {
 		return fmt.Errorf("inserting domain: %w", err)
@@ -67,6 +67,7 @@ func (d *DB) CreateDomain(dom *models.Domain) error {
 		return fmt.Errorf("getting domain id: %w", err)
 	}
 	dom.ID = id
+	d.domainChanged(id)
 
 	return nil
 }
@@ -80,13 +81,15 @@ func scanDomain(sc interface {
 	var proxied sql.NullInt64
 	var lastSynced sql.NullString
 	var createdAt, updatedAt string
+	var maintenanceEnabled int
+	var maintenanceUntil, maintenanceAllow string
 
 	err := sc.Scan(
 		&dom.ID, &dom.Subdomain, &dom.ZoneID, &dom.ServerID, &dom.Port,
 		&pcJSON, &manualConfig, &websocket, &forceHTTPS,
 		&dom.SSLMode, &dom.DNSRecordID, &dom.Status, &dom.ErrorMsg,
 		&lastSynced, &createdAt, &updatedAt, &dnsManaged, &certOnly, &proxied,
-		&dom.DNSError,
+		&dom.DNSError, &maintenanceEnabled, &maintenanceUntil, &maintenanceAllow, &dom.DNSRecordContent,
 	)
 	if err != nil {
 		return nil, err
@@ -111,6 +114,7 @@ func scanDomain(sc interface {
 	if err := json.Unmarshal([]byte(pcJSON), &dom.ProxyConfig); err != nil {
 		return nil, fmt.Errorf("unmarshaling proxy config: %w", err)
 	}
+	dom.Maintenance = scanMaintenance(dom.ID, maintenanceEnabled, maintenanceUntil, maintenanceAllow)
 
 	return &dom, nil
 }
@@ -118,7 +122,7 @@ func scanDomain(sc interface {
 const domainColumns = `id, subdomain, zone_id, server_id, port, proxy_config,
 	manual_config, websocket, force_https, ssl_mode, dns_record_id, status,
 	error_msg, last_synced, created_at, updated_at, dns_managed, cert_only, proxied,
-	dns_error`
+	dns_error, maintenance_enabled, maintenance_until, maintenance_allow, dns_record_content`
 
 // GetDomain retrieves a domain by its auto-incremented ID.
 func (d *DB) GetDomain(id int64) (*models.Domain, error) {
@@ -197,10 +201,14 @@ func (d *DB) ListDomains(filter DomainFilter) ([]models.Domain, error) {
 // When the update changes the domain's name (subdomain or zone), the DNS record
 // stored for the old name is released in the same transaction: it is queued in
 // domain_dns_cleanups (snapshotting the old zone's provider) and the domain's
-// dns_record_id / dns_managed are cleared, so the reconciler resolves the new
+// dns_record_id / dns_managed / dns_record_content are cleared, so the reconciler resolves the new
 // name from scratch and deletes the old record only if NurProxy created it
 // (#151). Otherwise dns_record_id / dns_managed are never written here; dom's
 // copies are refreshed from the row.
+//
+// A domain being deleted is left unchanged and ErrDomainDeleting returned:
+// writing another status would pull it out of the teardown (see
+// UpdateDomainStatus).
 func (d *DB) UpdateDomain(dom *models.Domain) error {
 	dom.UpdatedAt = time.Now().UTC()
 
@@ -243,13 +251,14 @@ func (d *DB) UpdateDomain(dom *models.Domain) error {
 			manual_config = ?, websocket = ?, force_https = ?, ssl_mode = ?,
 			dns_record_id = CASE WHEN ? THEN '' ELSE dns_record_id END,
 			status = ?, error_msg = ?, last_synced = ?, updated_at = ?,
-			dns_managed = CASE WHEN ? THEN 0 ELSE dns_managed END, proxied = ?
-		WHERE id = ?`,
+			dns_managed = CASE WHEN ? THEN 0 ELSE dns_managed END,
+			dns_record_content = CASE WHEN ? THEN '' ELSE dns_record_content END, proxied = ?
+		WHERE id = ? AND status <> ?`,
 		dom.Subdomain, dom.ZoneID, dom.ServerID, dom.Port, string(pcJSON),
 		boolToInt(dom.ManualConfig), boolToInt(dom.WebSocket), boolToInt(dom.ForceHTTPS),
 		string(dom.SSLMode), boolToInt(released), string(dom.Status), dom.ErrorMsg,
-		lastSynced, dom.UpdatedAt.Format(time.RFC3339), boolToInt(released),
-		nullableBool(dom.Proxied), dom.ID,
+		lastSynced, dom.UpdatedAt.Format(time.RFC3339), boolToInt(released), boolToInt(released),
+		nullableBool(dom.Proxied), dom.ID, string(models.DomainStatusDeleting),
 	)
 	if err != nil {
 		return fmt.Errorf("updating domain: %w", err)
@@ -257,17 +266,22 @@ func (d *DB) UpdateDomain(dom *models.Domain) error {
 
 	n, _ := res.RowsAffected()
 	if n == 0 {
+		var exists int
+		if err := tx.QueryRow(`SELECT 1 FROM domains WHERE id = ?`, dom.ID).Scan(&exists); err == nil {
+			return ErrDomainDeleting
+		}
 		return fmt.Errorf("domain not found: %d", dom.ID)
 	}
 	var managed int
-	if err := tx.QueryRow(`SELECT dns_record_id, dns_managed FROM domains WHERE id = ?`, dom.ID).
-		Scan(&dom.DNSRecordID, &managed); err != nil {
+	if err := tx.QueryRow(`SELECT dns_record_id, dns_managed, dns_record_content FROM domains WHERE id = ?`, dom.ID).
+		Scan(&dom.DNSRecordID, &managed, &dom.DNSRecordContent); err != nil {
 		return fmt.Errorf("reading stored DNS record of domain %d: %w", dom.ID, err)
 	}
 	dom.DNSManaged = managed != 0
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("committing domain update: %w", err)
 	}
+	d.domainChanged(dom.ID)
 	return nil
 }
 
@@ -293,6 +307,7 @@ func (d *DB) DeleteDomain(id int64) error {
 	if n == 0 {
 		return fmt.Errorf("domain not found: %d", id)
 	}
+	d.domainChanged(id)
 	return nil
 }
 
@@ -301,12 +316,7 @@ func (d *DB) DeleteDomain(id int64) error {
 // or sync result read before the delete cannot pull the domain out of the
 // reconciler teardown.
 func (d *DB) UpdateDomainStatus(id int64, status models.DomainStatus, errMsg string) error {
-	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := d.sql.Exec(`
-		UPDATE domains SET status = ?, error_msg = ?, updated_at = ?
-		WHERE id = ? AND (? = 'deleting' OR status != 'deleting')`,
-		string(status), errMsg, now, id, string(status),
-	)
+	res, err := updateDomainStatus(d.sql, id, status, errMsg, time.Now().UTC())
 	if err != nil {
 		return fmt.Errorf("updating domain status: %w", err)
 	}
@@ -317,6 +327,7 @@ func (d *DB) UpdateDomainStatus(id int64, status models.DomainStatus, errMsg str
 // the domain exists and was skipped because it is being deleted.
 func (d *DB) domainStatusWritten(res sql.Result, id int64) error {
 	if n, _ := res.RowsAffected(); n > 0 {
+		d.domainChanged(id)
 		return nil
 	}
 	var exists int
@@ -336,14 +347,7 @@ func (d *DB) domainStatusWritten(res sql.Result, id int64) error {
 // stays in error with that reason, since the route alone does not make it
 // reachable. A deleting domain is left unchanged.
 func (d *DB) MarkDomainSynced(id int64) error {
-	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := d.sql.Exec(`
-		UPDATE domains SET
-			status = CASE WHEN dns_error != '' THEN ? ELSE ? END,
-			error_msg = dns_error, last_synced = ?, updated_at = ?
-		WHERE id = ? AND status != 'deleting'`,
-		string(models.DomainStatusError), string(models.DomainStatusActive), now, now, id,
-	)
+	res, err := markDomainSynced(d.sql, id, time.Now().UTC())
 	if err != nil {
 		return fmt.Errorf("marking domain synced: %w", err)
 	}
@@ -373,17 +377,7 @@ func (d *DB) MarkDomainApplied(id int64, fqdn string, wantsCentralTLS bool, fall
 		).Scan(&dummy)
 		switch {
 		case err == sql.ErrNoRows:
-			now := time.Now().UTC().Format(time.RFC3339)
-			res, xErr := d.sql.Exec(`
-				UPDATE domains SET
-					status = CASE WHEN dns_error != '' THEN ? ELSE ? END,
-					error_msg = CASE WHEN dns_error != '' THEN dns_error ELSE ? END,
-					last_synced = ?, updated_at = ?
-				WHERE id = ? AND status != 'deleting'`,
-				string(models.DomainStatusError), string(models.DomainStatusDegraded),
-				"served over plaintext HTTP — no TLS certificate issued yet; force_https not enforced",
-				now, now, id,
-			)
+			res, xErr := markDomainDegraded(d.sql, id, time.Now().UTC())
 			if xErr != nil {
 				return fmt.Errorf("marking domain degraded: %w", xErr)
 			}
@@ -395,17 +389,55 @@ func (d *DB) MarkDomainApplied(id int64, fqdn string, wantsCentralTLS bool, fall
 	return d.MarkDomainSynced(id)
 }
 
+// DegradedPlaintextMessage is the error a central-TLS domain shows while its
+// route is applied without a certificate (MarkDomainApplied).
+const DegradedPlaintextMessage = "served over plaintext HTTP — no TLS certificate issued yet; force_https not enforced"
+
+func markDomainSynced(x sqlExecer, id int64, at time.Time) (sql.Result, error) {
+	now := at.Format(time.RFC3339)
+	return x.Exec(`
+		UPDATE domains SET
+			status = CASE WHEN dns_error != '' THEN ? ELSE ? END,
+			error_msg = dns_error, last_synced = ?, updated_at = ?
+		WHERE id = ? AND status != 'deleting'`,
+		string(models.DomainStatusError), string(models.DomainStatusActive), now, now, id,
+	)
+}
+
+func markDomainDegraded(x sqlExecer, id int64, at time.Time) (sql.Result, error) {
+	now := at.Format(time.RFC3339)
+	return x.Exec(`
+		UPDATE domains SET
+			status = CASE WHEN dns_error != '' THEN ? ELSE ? END,
+			error_msg = CASE WHEN dns_error != '' THEN dns_error ELSE ? END,
+			last_synced = ?, updated_at = ?
+		WHERE id = ? AND status != 'deleting'`,
+		string(models.DomainStatusError), string(models.DomainStatusDegraded),
+		DegradedPlaintextMessage, now, now, id,
+	)
+}
+
+func updateDomainStatus(x sqlExecer, id int64, status models.DomainStatus, errMsg string, at time.Time) (sql.Result, error) {
+	return x.Exec(`
+		UPDATE domains SET status = ?, error_msg = ?, updated_at = ?
+		WHERE id = ? AND (? = 'deleting' OR status != 'deleting')`,
+		string(status), errMsg, at.Format(time.RFC3339), id, string(status),
+	)
+}
+
 // ResetDomainPending sets the domain back to pending with no error, so the
 // next route apply reports its real state. A domain marked for deletion
 // meanwhile keeps that status.
 func (d *DB) ResetDomainPending(id int64) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	if _, err := d.sql.Exec(`
+	if res, err := d.sql.Exec(`
 		UPDATE domains SET status = ?, error_msg = '', updated_at = ?
 		WHERE id = ? AND status != ?`,
 		string(models.DomainStatusPending), now, id, string(models.DomainStatusDeleting),
 	); err != nil {
 		return fmt.Errorf("resetting status of domain %d: %w", id, err)
+	} else if rowsChanged(res) {
+		d.domainChanged(id)
 	}
 	return nil
 }
@@ -415,12 +447,14 @@ func (d *DB) ResetDomainPending(id int64) error {
 // deleted is left alone.
 func (d *DB) SetDomainDNSError(id int64, msg string) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	if _, err := d.sql.Exec(`
+	if res, err := d.sql.Exec(`
 		UPDATE domains SET dns_error = ?, status = ?, error_msg = ?, updated_at = ?
 		WHERE id = ? AND status != ?`,
 		msg, string(models.DomainStatusError), msg, now, id, string(models.DomainStatusDeleting),
 	); err != nil {
 		return fmt.Errorf("recording DNS error for domain %d: %w", id, err)
+	} else if rowsChanged(res) {
+		d.domainChanged(id)
 	}
 	return nil
 }
@@ -431,7 +465,7 @@ func (d *DB) SetDomainDNSError(id int64, msg string) error {
 // message (a route error, say) is kept.
 func (d *DB) ClearDomainDNSError(id int64) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	if _, err := d.sql.Exec(`
+	if res, err := d.sql.Exec(`
 		UPDATE domains SET
 			status = CASE WHEN status = ? AND error_msg = dns_error THEN ? ELSE status END,
 			error_msg = CASE WHEN error_msg = dns_error THEN '' ELSE error_msg END,
@@ -440,6 +474,8 @@ func (d *DB) ClearDomainDNSError(id int64) error {
 		string(models.DomainStatusError), string(models.DomainStatusPending), now, id,
 	); err != nil {
 		return fmt.Errorf("clearing DNS error for domain %d: %w", id, err)
+	} else if rowsChanged(res) {
+		d.domainChanged(id)
 	}
 	return nil
 }
@@ -447,15 +483,16 @@ func (d *DB) ClearDomainDNSError(id int64) error {
 // UpdateDomainDNSRecord stores the provider record id for a domain and records
 // whether NurProxy created that record (managed=true) or adopted a pre-existing
 // matching one (managed=false). Only created records are deleted on teardown.
-func (d *DB) UpdateDomainDNSRecord(id int64, recordID string, managed bool) error {
+// content is what the record holds.
+func (d *DB) UpdateDomainDNSRecord(id int64, recordID string, managed bool, content string) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	managedInt := 0
 	if managed {
 		managedInt = 1
 	}
 	res, err := d.sql.Exec(`
-		UPDATE domains SET dns_record_id = ?, dns_managed = ?, updated_at = ? WHERE id = ?`,
-		recordID, managedInt, now, id,
+		UPDATE domains SET dns_record_id = ?, dns_managed = ?, dns_record_content = ?, updated_at = ? WHERE id = ?`,
+		recordID, managedInt, CanonicalRecordContent(content), now, id,
 	)
 	if err != nil {
 		return fmt.Errorf("updating domain DNS record: %w", err)
@@ -468,16 +505,17 @@ func (d *DB) UpdateDomainDNSRecord(id int64, recordID string, managed bool) erro
 	return nil
 }
 
+// qualifiedDomainColumns is domainColumns for a query that joins domains as
+// "d" with tables that share column names.
+const qualifiedDomainColumns = `d.id, d.subdomain, d.zone_id, d.server_id, d.port, d.proxy_config,
+	d.manual_config, d.websocket, d.force_https, d.ssl_mode, d.dns_record_id, d.status,
+	d.error_msg, d.last_synced, d.created_at, d.updated_at, d.dns_managed, d.cert_only, d.proxied,
+	d.dns_error, d.maintenance_enabled, d.maintenance_until, d.maintenance_allow, d.dns_record_content`
+
 // ListDomainsByAgent returns all domains whose server belongs to the given agent.
 func (d *DB) ListDomainsByAgent(agentID string) ([]models.Domain, error) {
-	// Qualify all column references with d. to avoid ambiguity with the servers join.
-	qualifiedColumns := `d.id, d.subdomain, d.zone_id, d.server_id, d.port, d.proxy_config,
-		d.manual_config, d.websocket, d.force_https, d.ssl_mode, d.dns_record_id, d.status,
-		d.error_msg, d.last_synced, d.created_at, d.updated_at, d.dns_managed, d.cert_only, d.proxied,
-		d.dns_error`
-
 	rows, err := d.read.Query(`
-		SELECT `+qualifiedColumns+`
+		SELECT `+qualifiedDomainColumns+`
 		FROM domains d
 		JOIN servers s ON d.server_id = s.id
 		WHERE s.agent_id = ?

@@ -974,6 +974,234 @@ var migrations = []string{
 	ALTER TABLE domains ADD COLUMN cert_adoption_skipped INTEGER NOT NULL DEFAULT 0
 		CHECK (cert_adoption_skipped IN (0, 1));
 	`,
+
+	// Migration 42: cert_status keeps the outcome of the last issuance or
+	// renewal per certificate host (F4), so the dashboard can show why a host
+	// has no current certificate instead of only an audit line. last_error and
+	// attempts are set on every failed order and cleared by the next success.
+	// adopted_from names the agent and path an adopted certificate came from;
+	// the certificates row only knows it was imported.
+	`
+	CREATE TABLE IF NOT EXISTS cert_status (
+		host          TEXT PRIMARY KEY,
+		last_error    TEXT NOT NULL DEFAULT '',
+		last_error_at TEXT NOT NULL DEFAULT '',
+		attempts      INTEGER NOT NULL DEFAULT 0,
+		adopted_from  TEXT NOT NULL DEFAULT '',
+		updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+	);
+	`,
+
+	// Migration 43: a discovered machine can be imported once per agent
+	// instead of once overall, so a failover agent gets its own server for the
+	// same VM (discovery "lock per agent and guest").
+	`
+	DROP INDEX IF EXISTS idx_servers_discovery_external;
+	CREATE UNIQUE INDEX idx_servers_discovery_external_agent
+		ON servers(discovery_source_id, external_id, agent_id) WHERE external_id <> '';
+	`,
+
+	// Migration 44: keep_imported marks an uploaded or adopted certificate the
+	// operator wants to keep. Central renewal then leaves it alone instead of
+	// replacing it with an ACME certificate once it enters the renew window.
+	// Storing any non-imported certificate for the host resets it.
+	`
+	ALTER TABLE certificates ADD COLUMN keep_imported INTEGER NOT NULL DEFAULT 0
+		CHECK (keep_imported IN (0, 1));
+	`,
+
+	// Migration 45: named admin API keys. Creates api_keys and moves the single
+	// admin_api_key setting into it as "default" (Go step, see api_keys.go).
+	migrationNamedAPIKeys,
+
+	// Migration 46: the notifiers table was created by the first migration for a
+	// per-channel notification model that was never built; notifications are
+	// one webhook stored in settings. Nothing ever read or wrote it.
+	`
+	DROP TABLE IF EXISTS notifiers;
+	`,
+
+	// Migration 47: discovery_sources.last_result_at is when last_result was stored,
+	// i.e. the last successful run. last_run_at also moves on a failed run,
+	// so it cannot say how old the stored view of the source is.
+	`
+	ALTER TABLE discovery_sources ADD COLUMN last_result_at TEXT NOT NULL DEFAULT '';
+	UPDATE discovery_sources SET last_result_at = last_run_at WHERE last_error = '' AND last_result <> '';
+	`,
+
+	// Migration 48: audit retention. One-time cleanup of the routine rows that
+	// are no longer written: every managed apply grant and success (the
+	// execution itself stays in managed_apply_executions), and repeated
+	// apply_failed rows, of which the first and last per artifact and error
+	// text remain. managed_apply_executions keeps at most 32 rows per agent
+	// (maxManagedApplyExecutionsPerAgent), always with the current one and the
+	// newest receipted one. The indexes serve the activity page's order and
+	// count and the per-object lookups of the audit log.
+	`
+	DELETE FROM audit_log WHERE entity_type = 'managed_apply' AND action IN ('grant_issued', 'succeeded');
+	DELETE FROM audit_log WHERE entity_type = 'config_artifact' AND action = 'apply_failed' AND id NOT IN (
+		SELECT MIN(id) FROM audit_log WHERE entity_type = 'config_artifact' AND action = 'apply_failed' GROUP BY entity_id, details
+		UNION ALL
+		SELECT MAX(id) FROM audit_log WHERE entity_type = 'config_artifact' AND action = 'apply_failed' GROUP BY entity_id, details);
+	DELETE FROM managed_apply_executions WHERE is_current = 0
+		AND rowid IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (
+			PARTITION BY agent_id ORDER BY intent_received_at DESC) AS n FROM managed_apply_executions) WHERE n > 32)
+		AND rowid NOT IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (
+			PARTITION BY agent_id ORDER BY receipt_received_at DESC) AS n FROM managed_apply_executions WHERE signed_receipt != '') WHERE n = 1);
+	CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at, id);
+	CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity_type, entity_id, id);
+	`,
+
+	// Migration 49: anchor_families picks the address records of the agent's
+	// anchor: both (every reported family, the behavior so far), v4 (A only)
+	// or v6 (AAAA only, for IPv6-only and DS-Lite hosts).
+	`
+	ALTER TABLE agents ADD COLUMN anchor_families TEXT NOT NULL DEFAULT 'both'
+		CHECK (anchor_families IN ('both', 'v4', 'v6'));
+	`,
+
+	// Migration 50: a domain's own custom error page (REQ-768). Kept out of
+	// domains.proxy_config, which every domain list carries, so a 64 KiB page
+	// never rides along there. digest is the SHA-256 of html and lets the
+	// reconciler send a page shared by several domains once.
+	`
+	CREATE TABLE IF NOT EXISTS domain_error_pages (
+		domain_id  INTEGER PRIMARY KEY REFERENCES domains(id) ON DELETE CASCADE,
+		html       TEXT NOT NULL,
+		digest     TEXT NOT NULL,
+		size       INTEGER NOT NULL,
+		updated_at TEXT NOT NULL
+	);
+	`,
+
+	// Migration 51: agent_reachability is the latest outside check of each
+	// agent per address family and port, one row per vantage point (the
+	// orchestrator, later other agents). It never gates a domain.
+	`
+	CREATE TABLE IF NOT EXISTS agent_reachability (
+		agent_id   TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+		family     TEXT NOT NULL CHECK (family IN ('v4', 'v6')),
+		port       INTEGER NOT NULL CHECK (port IN (80, 443)),
+		state      TEXT NOT NULL CHECK (state IN ('reachable', 'unreachable', 'unknown')),
+		cause      TEXT NOT NULL DEFAULT '',
+		vantage    TEXT NOT NULL,
+		detail     TEXT NOT NULL DEFAULT '',
+		checked_at TEXT NOT NULL,
+		PRIMARY KEY (agent_id, vantage, family, port)
+	);
+	`,
+
+	// Migration 52: tunnel edges (REQ-766). tunnel_providers holds the
+	// tunnel accesses, kept apart from the DNS providers, with their config
+	// encrypted like a provider config. agent_tunnels is the tunnel of one
+	// tunnel edge; token is its connector token, encrypted. Both foreign keys
+	// RESTRICT: the tunnel has to be deleted at the provider before its agent
+	// or access can go, or the connector token keeps working.
+	`
+	CREATE TABLE IF NOT EXISTS tunnel_providers (
+		id         TEXT PRIMARY KEY,
+		type       TEXT NOT NULL,
+		name       TEXT NOT NULL,
+		config     TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS agent_tunnels (
+		agent_id           TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE RESTRICT,
+		tunnel_provider_id TEXT NOT NULL REFERENCES tunnel_providers(id) ON DELETE RESTRICT,
+		external_id        TEXT NOT NULL DEFAULT '',
+		target             TEXT NOT NULL DEFAULT '',
+		token              TEXT NOT NULL DEFAULT '',
+		status             TEXT NOT NULL DEFAULT 'pending'
+			CHECK (status IN ('pending', 'active', 'degraded', 'down', 'error')),
+		status_detail      TEXT NOT NULL DEFAULT '',
+		connections        INTEGER NOT NULL DEFAULT 0,
+		status_at          TEXT NOT NULL DEFAULT '',
+		created_at         TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_agent_tunnels_provider ON agent_tunnels(tunnel_provider_id);
+	`,
+
+	// Migration 53: what the agent reports about itself each heartbeat.
+	// cert_dir is the directory its proxy loads pushed certificates from, shown
+	// in cert-only paths and the config preview; never used to write anything.
+	// instance is its validated instance name, '' for the default instance.
+	`
+	ALTER TABLE agents ADD COLUMN cert_dir TEXT NOT NULL DEFAULT '';
+	ALTER TABLE agents ADD COLUMN instance TEXT NOT NULL DEFAULT '';
+	`,
+
+	// Migration 54: a domain's maintenance mode (REQ-775). maintenance_until
+	// is RFC 3339 in UTC with whole seconds ('' = no end time), so the
+	// reconciler's switch-off compares it as text. maintenance_allow is a JSON
+	// list of IPs and CIDR ranges. The domain's own maintenance page is kept
+	// out of the domains row for the same reason as its error page
+	// (migration 50); without one the domain shows the standard page.
+	`
+	ALTER TABLE domains ADD COLUMN maintenance_enabled INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE domains ADD COLUMN maintenance_until TEXT NOT NULL DEFAULT '';
+	ALTER TABLE domains ADD COLUMN maintenance_allow TEXT NOT NULL DEFAULT '[]';
+	CREATE TABLE IF NOT EXISTS domain_maintenance_pages (
+		domain_id  INTEGER PRIMARY KEY REFERENCES domains(id) ON DELETE CASCADE,
+		html       TEXT NOT NULL,
+		digest     TEXT NOT NULL,
+		size       INTEGER NOT NULL,
+		updated_at TEXT NOT NULL
+	);
+	`,
+
+	// Migration 55: the A/AAAA records of an apex domain on a DNS provider
+	// without CNAME flattening (REQ-778). Such a domain gets a copy of its
+	// active agent's addresses instead of a CNAME, one record per family,
+	// so it cannot live in the single dns_record_id of the domains row.
+	// managed has the meaning of domains.dns_managed. agent_id is the agent
+	// whose address NurProxy last wrote or adopted ('' = unknown) and content
+	// that address: only a DDNS agent's own new address moves a record
+	// written for it, and a record that no longer holds content was changed
+	// at the provider.
+	`
+	CREATE TABLE IF NOT EXISTS domain_apex_records (
+		domain_id INTEGER NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+		type      TEXT NOT NULL CHECK (type IN ('A', 'AAAA')),
+		record_id TEXT NOT NULL,
+		managed   INTEGER NOT NULL DEFAULT 0,
+		agent_id  TEXT NOT NULL DEFAULT '',
+		content   TEXT NOT NULL DEFAULT '',
+		PRIMARY KEY (domain_id, type)
+	);
+	`,
+
+	// Migration 56: the content NurProxy last wrote to (or adopted at) an
+	// agent's anchor records and a domain's CNAME, next to id and ownership,
+	// also while an anchor waits for cleanup (domain_dns_cleanups and
+	// domain_apex_records already have it). On providers with record sets the
+	// id changes with the content, so a record whose stored id went stale is
+	// found again by it. '' = not known: such a record set value is never
+	// deleted, and providers with stable ids do not need it.
+	`
+	ALTER TABLE agents ADD COLUMN dns_record_content TEXT NOT NULL DEFAULT '';
+	ALTER TABLE agents ADD COLUMN dns_record_content6 TEXT NOT NULL DEFAULT '';
+	ALTER TABLE domains ADD COLUMN dns_record_content TEXT NOT NULL DEFAULT '';
+	ALTER TABLE agent_anchor_cleanups ADD COLUMN content TEXT NOT NULL DEFAULT '';
+	`,
+
+	// Migration 57: the address an agent outside DDNS mode had at its name when
+	// it was last read at the provider, one row per family, when it is not the
+	// one NurProxy wrote (agents.dns_record_content, which proves ownership and
+	// so must not take over a value the operator put there). An apex domain
+	// keeps it while the name cannot be read. record_id and written are the
+	// agent's anchor id and content at that time and fqdn its name: the row
+	// counts only while they are unchanged.
+	`
+	CREATE TABLE IF NOT EXISTS agent_anchor_seen (
+		agent_id  TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+		type      TEXT NOT NULL CHECK (type IN ('A', 'AAAA')),
+		fqdn      TEXT NOT NULL,
+		record_id TEXT NOT NULL,
+		written   TEXT NOT NULL,
+		content   TEXT NOT NULL,
+		PRIMARY KEY (agent_id, type)
+	);
+	`,
 }
 
 // migrationRestrictParentFKs is the placeholder text of the migration that
@@ -987,6 +1215,7 @@ const migrationRestrictParentFKs = "-- migration 36: rebuildParentFKsRestrict (G
 // cannot attach a step to the wrong migration.
 var goMigrations = map[string]func(ctx context.Context, tx *sql.Tx) error{
 	migrationRestrictParentFKs: rebuildParentFKsRestrict,
+	migrationNamedAPIKeys:      migrateNamedAPIKeys,
 }
 
 // migrate applies any outstanding migrations. It uses a simple
@@ -1028,8 +1257,13 @@ func (d *DB) migrate() error {
 		return fmt.Errorf("reading schema version: %w", err)
 	}
 
+	// A newer NurProxy already migrated this database: its tables and data
+	// may mean things this binary does not know, so it must not run on it.
+	if current > len(migrations) {
+		return &SchemaTooNewError{Current: current, Known: len(migrations)}
+	}
 	// Nothing pending — no transaction, no work.
-	if current >= len(migrations) {
+	if current == len(migrations) {
 		return nil
 	}
 
@@ -1049,6 +1283,19 @@ func (d *DB) migrate() error {
 		migErr = err
 	}
 	return migErr
+}
+
+// SchemaTooNewError means the database was migrated by a newer NurProxy than
+// this binary. Migrations are not reversible, so the only way back to an
+// older release is a backup taken before the upgrade.
+type SchemaTooNewError struct {
+	Current, Known int
+}
+
+func (e *SchemaTooNewError) Error() string {
+	return fmt.Sprintf("database schema version %d is newer than this NurProxy knows (%d): "+
+		"it was upgraded by a newer release. Run that release again, or restore a backup taken before the upgrade; "+
+		"downgrading a migrated database is not supported", e.Current, e.Known)
 }
 
 // applyMigrations runs every migration after version current in one

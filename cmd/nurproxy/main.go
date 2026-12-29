@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -24,15 +25,21 @@ import (
 	"github.com/NurRobin/NurProxy/internal/orchestrator/dataperms"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/db"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/discoverysvc"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/eventhub"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/mcp"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/metrics"
+	"github.com/NurRobin/NurProxy/internal/orchestrator/reachext"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/reconciler"
 	"github.com/NurRobin/NurProxy/internal/orchestrator/recoveryauth"
 	orchtls "github.com/NurRobin/NurProxy/internal/orchestrator/tls"
-	_ "github.com/NurRobin/NurProxy/internal/provider/cloudflare"
+	_ "github.com/NurRobin/NurProxy/internal/provider/all"
+	"github.com/NurRobin/NurProxy/internal/provider/fakedns"
 	"github.com/NurRobin/NurProxy/internal/shared/crypto"
 	"github.com/NurRobin/NurProxy/internal/shared/logging"
 	"github.com/NurRobin/NurProxy/internal/shared/models"
+	"github.com/NurRobin/NurProxy/internal/shared/pprofserver"
+	_ "github.com/NurRobin/NurProxy/internal/tunnel/all"
+	tunneldry "github.com/NurRobin/NurProxy/internal/tunnel/dryrun"
 	"github.com/NurRobin/NurProxy/web"
 )
 
@@ -56,6 +63,9 @@ func main() {
 			return
 		case "version":
 			fmt.Printf("nurproxy %s\n", version)
+			return
+		case "help", "-h", "-help", "--help":
+			fmt.Print(usageText)
 			return
 		case "backup":
 			cmdBackup(os.Args[2:])
@@ -82,6 +92,7 @@ func main() {
 	}
 
 	port := flag.Int("port", 8080, "HTTP port")
+	listenFlag := flag.String("listen", "", "Comma-separated listen addresses, e.g. 127.0.0.1,100.64.0.5 or 10.0.0.1:9000 (env NP_LISTEN; default every address on -port)")
 	dataDir := flag.String("data-dir", "./data", "Data directory")
 	dryRunFlag := flag.Bool("dry-run", false, "Sandbox mode: simulate all DNS and ACME calls (no external requests)")
 	flag.Parse()
@@ -95,6 +106,18 @@ func main() {
 	if envDataDir := os.Getenv("NP_DATA_DIR"); envDataDir != "" {
 		*dataDir = envDataDir
 	}
+	listenSpec := *listenFlag
+	if listenSpec == "" {
+		listenSpec = os.Getenv("NP_LISTEN")
+	}
+	addrs, err := listenAddrs(listenSpec, *port)
+	if err != nil {
+		log.Fatalf("listen: %v", err)
+	}
+	wait, err := listenWait(os.Getenv("NP_LISTEN_WAIT"))
+	if err != nil {
+		log.Fatalf("listen: %v", err)
+	}
 
 	// Dry-run / sandbox mode (#93). NP_DRY_RUN (or -dry-run) turns on both the DNS
 	// and ACME sandboxes; the per-subsystem vars override it for partial testing
@@ -107,8 +130,26 @@ func main() {
 	// Server discovery sources (#25) return a fixed sandbox set instead of
 	// contacting Proxmox.
 	discoveryDryRun := envBoolDefault("NP_DISCOVERY_DRY_RUN", dryRunAll)
-	if dnsDryRun || acmeDryRun || discoveryDryRun {
-		log.Printf("DRY-RUN MODE: dns=%v acme=%v discovery=%v fail=%q — no external DNS/ACME/discovery calls will be made", dnsDryRun, acmeDryRun, discoveryDryRun, acmeFailMode)
+	// Tunnel providers (REQ-766) answer from memory; NP_DRY_RUN_FAIL=tunnel_account
+	// makes every zone look like it belongs to another account.
+	tunnelDryRun := envBoolDefault("NP_TUNNEL_DRY_RUN", dryRunAll)
+	if tunnelDryRun {
+		tunneldry.SetFailMode(acmeFailMode)
+	}
+	if dnsDryRun || acmeDryRun || discoveryDryRun || tunnelDryRun {
+		log.Printf("DRY-RUN MODE: dns=%v acme=%v discovery=%v tunnel=%v fail=%q — no external DNS/ACME/discovery/tunnel calls will be made", dnsDryRun, acmeDryRun, discoveryDryRun, tunnelDryRun, acmeFailMode)
+	}
+	// The fake DNS provider (no zone listing, no apex CNAME, no proxy mode)
+	// exists only in the DNS sandbox, so a provider other than Cloudflare can be
+	// tried without credentials.
+	if dnsDryRun {
+		fakedns.Register()
+	}
+
+	// Optional loopback-only pprof endpoint (NP_PPROF_ADDR, off by default). It
+	// has its own listener and mux; the API port never serves /debug/pprof.
+	if _, err := pprofserver.StartFromEnv(os.Getenv); err != nil {
+		log.Fatalf("pprof: %v", err)
 	}
 
 	// Ensure data dir exists
@@ -122,32 +163,17 @@ func main() {
 	}
 
 	// Load or generate encryption key
-	encryptionFile, encryptionCreated, err := dataRoot.OpenOrCreateRegular("encryption.key")
+	encryptionFile, _, err := dataRoot.OpenOrCreateRegularWith("encryption.key", crypto.GenerateKey)
 	if err != nil {
 		log.Fatalf("failed to securely open encryption key: %v", err)
 	}
 	defer encryptionFile.Close()
-	cryptoKey, err := crypto.LoadOrGenerateKeyFile(encryptionFile, encryptionCreated)
+	cryptoKey, err := crypto.LoadKeyFile(encryptionFile)
 	if err != nil {
 		log.Fatalf("failed to load encryption key: %v", err)
 	}
 	if same, err := dataRoot.SameFile("encryption.key", encryptionFile); err != nil || !same {
 		log.Fatalf("encryption key name changed during startup")
-	}
-
-	// The helper grant authority is distinct from both database encryption and
-	// session signing. Only its public key is provisioned onto agent hosts.
-	recoveryAuthorityFile, recoveryAuthorityCreated, err := dataRoot.OpenOrCreateRegular("recovery-authority.key")
-	if err != nil {
-		log.Fatalf("failed to securely open recovery authority key: %v", err)
-	}
-	defer recoveryAuthorityFile.Close()
-	recoveryAuthority, err := recoveryauth.LoadOrGenerate(recoveryAuthorityFile, recoveryAuthorityCreated)
-	if err != nil {
-		log.Fatalf("failed to load recovery authority: %v", err)
-	}
-	if same, err := dataRoot.SameFile("recovery-authority.key", recoveryAuthorityFile); err != nil || !same {
-		log.Fatalf("recovery authority key name changed during startup")
 	}
 
 	// Open database
@@ -169,8 +195,37 @@ func main() {
 		_ = database.Close()
 		log.Fatalf("database name changed during startup")
 	}
+
+	// The helper grant authority is distinct from both database encryption and
+	// session signing. Only its public key is provisioned onto agent hosts.
+	// It is created only once the database is open, so the start that creates it
+	// is also the one that can warn about helpers trusting an older key.
+	recoveryAuthorityFile, authorityCreated, err := dataRoot.OpenOrCreateRegularWith(recoveryAuthorityName, recoveryauth.GenerateSeed)
+	if err != nil {
+		log.Fatalf("failed to securely open recovery authority key: %v", err)
+	}
+	defer recoveryAuthorityFile.Close()
+	if warning := newAuthorityWarning(authorityCreated, database.CountRecoveryHelpers); warning != "" {
+		log.Printf("WARNING: %s", warning)
+	}
+	recoveryAuthority, err := recoveryauth.Load(recoveryAuthorityFile)
+	if err != nil {
+		log.Fatalf("failed to load recovery authority: %v", err)
+	}
+	if same, err := dataRoot.SameFile(recoveryAuthorityName, recoveryAuthorityFile); err != nil || !same {
+		log.Fatalf("recovery authority key name changed during startup")
+	}
+
 	if _, err := dataRoot.Harden(); err != nil {
 		log.Fatalf("failed to harden runtime data files: %v", err)
+	}
+	// After a large prune (the audit cleanup of migration 48) most of the file
+	// is free pages; give them back once. A failure (disk space) is not fatal.
+	if res, err := database.VacuumIfSparse(); err != nil {
+		log.Printf("database vacuum skipped: %v", err)
+	} else if res.Ran {
+		log.Printf("database vacuumed: %.1f MB -> %.1f MB in %s",
+			float64(res.BeforeBytes)/(1<<20), float64(res.AfterBytes)/(1<<20), res.Took.Round(time.Millisecond))
 	}
 
 	// Root context canceled on shutdown signal.
@@ -180,7 +235,7 @@ func main() {
 	// Webhook notifier (#72 MVP): mirror a curated subset of audit events to an
 	// operator-configured webhook. Config lives in settings (webhook_url,
 	// optional webhook_secret for HMAC signing, optional webhook_events filter
-	// as comma-separated actions) and is resolved per delivery, so setting a
+	// as comma-separated actions, optional webhook_format for chat services) and is resolved per delivery, so setting a
 	// URL post-boot enables delivery without restart. The dispatcher consumes
 	// the audit insert — the one choke point every subsystem's lifecycle events
 	// already flow through — asynchronously and best-effort.
@@ -188,6 +243,9 @@ func main() {
 		url, _ := database.GetSetting("webhook_url")
 		secret, _ := database.GetSetting("webhook_secret")
 		return url, secret
+	}).WithFormat(func() string {
+		format, _ := database.GetSetting("webhook_format")
+		return format
 	})
 	dispatcher := notifier.New(webhookSink, func() []string {
 		raw, _ := database.GetSetting("webhook_events")
@@ -195,13 +253,25 @@ func main() {
 			return nil // dispatcher falls back to its curated defaults
 		}
 		return strings.Split(raw, ",")
-	}, nil)
+	}, nil).WithEnrich(api.NotificationEnricher(database)).
+		// Remember whether deliveries get through, so the dashboard can say
+		// when they stop.
+		WithResult(api.WebhookDeliveryRecorder(database))
 	dispatcher.Start(rootCtx)
+	// Dashboard change stream (GET /api/v1/events): audit entries and the
+	// database's state writes become hints that make open dashboards reload.
+	events := eventhub.New(eventhub.Options{})
 	database.SetAuditNotify(func(e models.AuditLogEntry) {
 		dispatcher.Publish(notifier.Event{
 			Action: e.Action, EntityType: e.EntityType, EntityID: e.EntityID,
 			Actor: e.Actor, Source: e.Source, Details: e.Details, Time: e.CreatedAt,
 		})
+		for _, ev := range eventhub.FromAudit(e.EntityType, e.EntityID) {
+			events.Publish(ev)
+		}
+	})
+	database.SetChangeNotify(func(topic, id string) {
+		events.Publish(eventhub.Event{Topic: topic, ID: id})
 	})
 
 	// Live agent connection hub: agents dial out and hold a stream open, and the
@@ -214,6 +284,7 @@ func main() {
 	rec.SetApplyAuthority(recoveryAuthority)
 	rec.SetHub(hub)
 	rec.SetDryRunDNS(dnsDryRun)
+	rec.SetDryRunTunnel(tunnelDryRun)
 	rec.Start(rootCtx)
 	defer rec.Stop()
 
@@ -223,7 +294,7 @@ func main() {
 	// inbound; certs ride the agent-initiated stream (§7). Started only when an
 	// ACME account can be constructed; failures here are non-fatal (the built-in
 	// Caddy self-ACME fallback keeps hosts served).
-	accountFile, accountCreated, accountErr := dataRoot.OpenOrCreateRegular("acme-account.key")
+	accountFile, _, accountErr := dataRoot.OpenOrCreateRegularWith("acme-account.key", orchtls.GenerateAccountKeyPEM)
 	if accountErr != nil {
 		log.Printf("tls: renewal disabled: securely opening account key: %v", accountErr)
 	}
@@ -232,7 +303,7 @@ func main() {
 	}
 	var accountKey any
 	if accountFile != nil {
-		accountKey, accountErr = orchtls.LoadOrGenerateAccountKeyFile(accountFile, accountCreated)
+		accountKey, accountErr = orchtls.LoadAccountKeyFile(accountFile)
 		if accountErr == nil {
 			if same, err := dataRoot.SameFile("acme-account.key", accountFile); err != nil || !same {
 				accountErr = fmt.Errorf("account key name changed during startup")
@@ -248,16 +319,40 @@ func main() {
 	// Create API server, wiring in the hub + reconciler so the stream endpoint
 	// works and domain changes push to connected agents immediately.
 	srv := api.NewServer(database, version)
+	srv.SetEventHub(events)
 	srv.SetRecoveryAuthority(recoveryAuthority)
 	srv.SetAgentHub(hub, rec)
 	// Agent self-update (#73): fail stalled upgrades, run opt-in auto-upgrades.
 	srv.StartUpgradeLoop(rootCtx)
+	srv.StartReachLoop(rootCtx)
+	// The external reachability check (check-host.net) runs only when an
+	// operator presses its button; NP_REACH_EXTERNAL=false removes the button.
+	// A dry-run orchestrator simulates it and never calls the service.
+	if envBoolDefault("NP_REACH_EXTERNAL", true) {
+		srv.SetExternalReach(reachext.NewCheckHost())
+	} else {
+		log.Printf("external reachability check switched off (NP_REACH_EXTERNAL)")
+	}
 	// Wire the DNS-takeover override so an operator can migrate an existing domain
 	// whose public DNS predates NurProxy (overwrite a conflicting foreign record
 	// with the desired CNAME, using the provider's own stored credentials).
 	srv.SetDNSTakeover(rec)
 	// Surface sandbox state so the dashboard can show a "dry-run" banner (#93).
 	srv.SetDryRun(dnsDryRun, acmeDryRun)
+	srv.SetTunnelDryRun(tunnelDryRun)
+	// NP_DRY_RUN_TUNNEL_EVENT_DELAY (a duration such as "3s") shortens the
+	// 60 s debounce of tunnel_down / tunnel_recovered for sandbox tests.
+	if tunnelDryRun {
+		if raw := strings.TrimSpace(os.Getenv("NP_DRY_RUN_TUNNEL_EVENT_DELAY")); raw != "" {
+			if d, err := time.ParseDuration(raw); err == nil && d >= time.Second {
+				srv.SetTunnelEventDelay(d)
+				log.Printf("dry-run: tunnel events after %s instead of 60s (NP_DRY_RUN_TUNNEL_EVENT_DELAY)", d)
+			} else {
+				log.Printf("dry-run: ignoring NP_DRY_RUN_TUNNEL_EVENT_DELAY=%q (want a duration of at least 1s)", raw)
+			}
+		}
+	}
+	srv.SetTunnelReconciler(rec)
 	// Server discovery (#25): on-demand runs through the API plus a periodic
 	// re-sync for sources with a sync interval.
 	discoverySvc := discoverysvc.New(database, discoveryDryRun)
@@ -286,6 +381,8 @@ func main() {
 	// Sweep abandoned on-demand log tails (§15): a dashboard view that vanished
 	// without a clean close is reaped and its agent told to stop tailing.
 	srv.StartLogReaper(rootCtx)
+	// Audit retention (audit_retention_days): first run 5 min after start, then daily.
+	go database.RunAuditRetention(rootCtx, 5*time.Minute, 24*time.Hour)
 
 	// Serve embedded dashboard + API
 	mux := http.NewServeMux()
@@ -294,6 +391,8 @@ func main() {
 	// Opt-in MCP endpoint (off by default; 404s unless mcp_enabled=true). Mounted
 	// at the root so it lives outside the dashboard's /api/ surface.
 	mcpHandler := mcp.New(database, version)
+	// The domain tools run the REST API's tunnel check (dry-run aware).
+	mcpHandler.SetDomainChecker(srv)
 	mux.Handle("/mcp", mcpHandler)
 	mux.Handle("/mcp/", mcpHandler)
 
@@ -310,25 +409,12 @@ func main() {
 			_ = database.Close()
 			log.Fatalf("failed to load embedded assets: %v", err)
 		}
-		fileServer := http.FileServer(http.FS(distFS))
-		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			// Try to serve the file directly
-			if r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/api/") {
-				f, err := distFS.Open(strings.TrimPrefix(r.URL.Path, "/"))
-				if err == nil {
-					f.Close()
-					fileServer.ServeHTTP(w, r)
-					return
-				}
-			}
-			// SPA fallback: serve index.html for all non-file routes
-			if r.URL.Path == "/" || !strings.Contains(r.URL.Path, ".") {
-				r.URL.Path = "/"
-				fileServer.ServeHTTP(w, r)
-				return
-			}
-			fileServer.ServeHTTP(w, r)
-		})
+		dashboard, err := web.NewHandler(distFS)
+		if err != nil {
+			_ = database.Close()
+			log.Fatalf("failed to index embedded assets: %v", err)
+		}
+		mux.Handle("/", dashboard)
 	} else {
 		// Headless build: no embedded dashboard. The API (/api/v1) and MCP (/mcp)
 		// endpoints above are the entire surface.
@@ -343,7 +429,7 @@ func main() {
 	// client may dribble request headers, IdleTimeout reaps idle keep-alive conns,
 	// and MaxHeaderBytes bounds header size. WriteTimeout is deliberately left
 	// unset — the agent SSE stream and on-demand log-tail responses are long-lived.
-	httpSrv := newHTTPServer(fmt.Sprintf(":%d", *port), mux)
+	httpSrv := newHTTPServer(addrs[0], mux)
 
 	// Graceful shutdown
 	go func() {
@@ -358,25 +444,53 @@ func main() {
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("NurProxy %s listening on :%d", version, *port)
-	if err := httpSrv.ListenAndServe(); err != http.ErrServerClosed {
-		log.Fatalf("HTTP server error: %v", err)
+	listeners, err := bindAll(rootCtx, addrs, wait, 2*time.Second, func(addr string) (net.Listener, error) {
+		return net.Listen("tcp", addr)
+	})
+	if err != nil {
+		if rootCtx.Err() != nil {
+			return
+		}
+		log.Fatalf("HTTP server: %v", err)
+	}
+	log.Printf("NurProxy %s listening on %s", version, strings.Join(addrs, ", "))
+	serveErr := make(chan error, len(listeners))
+	for _, ln := range listeners {
+		go func(ln net.Listener) { serveErr <- httpSrv.Serve(ln) }(ln)
+	}
+	for range listeners {
+		if err := <-serveErr; err != http.ErrServerClosed {
+			log.Fatalf("HTTP server error: %v", err)
+		}
 	}
 }
 
-// usageText is the brief command overview printed for a typo'd subcommand.
+// usageText is the command overview printed by `nurproxy help` and for a
+// typo'd subcommand.
 const usageText = `usage: nurproxy [command] [flags]
 
-Commands:
-  install, uninstall                                manage the system service
-  backup, restore                                   back up / restore the data directory
-  permissions                                       safely restrict orchestrator data files
-  version                                           print the version
-  provider, zone, agent, server, domain, apikey, auth
-                                                    management CLI (each supports -h)
+Run on the orchestrator host (no running server needed):
+  install, uninstall      manage the system service
+  backup, restore         back up / restore the data directory
+  auth reset-password     set a new admin password (forgotten password)
+  db version              show the database schema version
+  db vacuum               give the space of deleted rows back to the file system
+  permissions             safely restrict orchestrator data files
+  version                 print the version
+
+Talk to a running orchestrator (--url, --key or --password; each supports -h):
+  agent      list, status, adopt, update, upgrade, delete agents
+  server     list, add, update, delete backend servers
+  domain     list, get, add, update, delete domains, certificates, routes
+  cert       list certificates with expiry and state
+  provider   DNS providers; zone: their zones
+  discovery  server discovery sources
+  audit      what happened, who did it (filters: --problems, --entity, --since)
+  apikey     list, create, revoke admin API keys
+  auth       setup, status
 
 Running nurproxy without a command starts the orchestrator
-(flags: -port, -data-dir, -dry-run).
+(flags: -port, -listen, -data-dir, -dry-run).
 `
 
 // failUnknownCommand exits non-zero for a typo'd subcommand. A first argument

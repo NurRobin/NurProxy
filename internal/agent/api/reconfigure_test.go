@@ -66,6 +66,7 @@ func TestHandleReconfigureHappyPath(t *testing.T) {
 					Commands: []string{"sudo groupadd -f nurproxy"},
 				}},
 				SudoersLine: "agent ALL=(root) NOPASSWD: /usr/sbin/nginx -t, /usr/sbin/nginx -s reload",
+				SudoersFile: "/etc/sudoers.d/nurproxy-agent-edge2",
 			},
 		},
 	}
@@ -97,6 +98,7 @@ func TestHandleReconfigureHappyPath(t *testing.T) {
 				Commands []string `json:"commands"`
 			} `json:"steps"`
 			SudoersLine string `json:"sudoers_line"`
+			SudoersFile string `json:"sudoers_file"`
 		} `json:"remediation"`
 	}
 	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
@@ -116,6 +118,11 @@ func TestHandleReconfigureHappyPath(t *testing.T) {
 	}
 	if resp.Remediation.SudoersLine == "" {
 		t.Error("expected a sudoers_line in the remediation")
+	}
+	// The CLI prints this path; dropping it would point a named instance's line
+	// at the default instance's drop-in.
+	if resp.Remediation.SudoersFile != "/etc/sudoers.d/nurproxy-agent-edge2" {
+		t.Errorf("sudoers_file = %q, want the instance's drop-in", resp.Remediation.SudoersFile)
 	}
 }
 

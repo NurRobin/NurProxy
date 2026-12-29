@@ -3,14 +3,17 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"text/tabwriter"
 	"time"
 
 	"github.com/NurRobin/NurProxy/internal/shared/models"
@@ -33,7 +36,55 @@ func parseClient(name string, args []string, positional string, setup func(*flag
 	if err != nil {
 		fatalf("%s: %v", name, err)
 	}
-	return newClient(*u, *k, *p, *j), fs, arg
+	return clientFromFlags(*u, *k, *p, *j), fs, arg
+}
+
+// parseClientArgs is parseClient for commands with several positional
+// arguments, named in order by positionals; all of them are required.
+func parseClientArgs(name string, args []string, positionals []string, setup func(*flag.FlagSet)) (*client, *flag.FlagSet, []string) {
+	fs := flag.NewFlagSet(name, flag.ExitOnError)
+	u, k, p, j := registerClientFlags(fs)
+	if setup != nil {
+		setup(fs)
+	}
+	pos, err := parseInterspersed(fs, args)
+	if err == nil {
+		err = checkPositionals(pos, positionals)
+	}
+	if err != nil {
+		fatalf("%s: %v", name, err)
+	}
+	return clientFromFlags(*u, *k, *p, *j), fs, pos
+}
+
+// checkPositionals reports a missing or surplus positional argument.
+func checkPositionals(pos, names []string) error {
+	if len(pos) < len(names) {
+		return fmt.Errorf("missing %s", names[len(pos)])
+	}
+	if len(pos) > len(names) {
+		return fmt.Errorf("unexpected argument %q", pos[len(names)])
+	}
+	return nil
+}
+
+// flagSet reports whether the flag name was given on the command line.
+func flagSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+// day shortens an RFC 3339 time from the API to its local date.
+func day(s string) string {
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.Local().Format("2006-01-02")
+	}
+	return s
 }
 
 // parseArgs parses args with interspersed flags and checks that exactly the
@@ -122,6 +173,31 @@ func cmdProvider(args []string) {
 		}
 		c.emit(raw, "provider created: "+gjson(raw, "id"))
 
+	case "update":
+		var name, config, configFile string
+		c, fs, id := parseClient("provider update", rest, "provider id", func(fs *flag.FlagSet) {
+			fs.StringVar(&name, "name", "", "New display name")
+			fs.StringVar(&config, "config", "", "New provider config as JSON (e.g. a rotated token); checked before it is saved")
+			fs.StringVar(&configFile, "config-file", "", "Path to a JSON config file (or - for stdin)")
+		})
+		body := map[string]interface{}{}
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "name" {
+				body["name"] = name
+			}
+		})
+		if config != "" || configFile != "" {
+			body["config"] = json.RawMessage(readConfigArg(config, configFile))
+		}
+		if len(body) == 0 {
+			fatalf("provider update: nothing to change (use --name and/or --config)")
+		}
+		raw, err := c.do(http.MethodPut, "/api/v1/providers/"+id, body)
+		if err != nil {
+			fatalf("%v", err)
+		}
+		c.emit(raw, "provider updated: "+id)
+
 	case "delete":
 		c, _, id := parseClient("provider delete", rest, "provider id", nil)
 		raw, err := c.del("/api/v1/providers/" + id)
@@ -131,7 +207,26 @@ func cmdProvider(args []string) {
 		c.emit(raw, "provider deleted: "+id)
 
 	case "zones":
-		c, _, id := parseClient("provider zones", rest, "provider id", nil)
+		var available bool
+		c, _, id := parseClient("provider zones", rest, "provider id", func(fs *flag.FlagSet) {
+			fs.BoolVar(&available, "available", false, "Ask the provider which zones its credentials can manage, with their IDs")
+		})
+		if available {
+			raw, zones, err := availableZones(c, id)
+			if err != nil {
+				fatalf("%v", err)
+			}
+			if c.asJSON {
+				c.emit(raw, "")
+				return
+			}
+			rows := make([][]string, len(zones))
+			for i, z := range zones {
+				rows[i] = []string{z.ID, z.Name, boolStr(z.Added)}
+			}
+			printTable([]string{"EXTERNAL_ID", "NAME", "ADDED"}, rows)
+			return
+		}
 		var zones []models.Zone
 		if err := c.getInto("/api/v1/providers/"+id+"/zones", &zones); err != nil {
 			fatalf("%v", err)
@@ -139,7 +234,88 @@ func cmdProvider(args []string) {
 		printZones(c, zones)
 
 	default:
-		usage("provider", "list", "add", "delete <id>", "zones <id>")
+		usage("provider", "list", "add", "update <id> [--name] [--config]", "delete <id>", "zones <id> [--available]")
+	}
+}
+
+// findAgent picks one agent by exact ID, then by name or FQDN
+// (case-insensitive). An ambiguous name is an error rather than a guess.
+func findAgent(agents []models.Agent, ref string) (models.Agent, error) {
+	for _, a := range agents {
+		if a.ID == ref {
+			return a, nil
+		}
+	}
+	var matches []models.Agent
+	for _, a := range agents {
+		if strings.EqualFold(a.Name, ref) || strings.EqualFold(a.FQDN, ref) {
+			matches = append(matches, a)
+		}
+	}
+	switch len(matches) {
+	case 1:
+		return matches[0], nil
+	case 0:
+		return models.Agent{}, fmt.Errorf("no agent with id, name or FQDN %q", ref)
+	}
+	return models.Agent{}, fmt.Errorf("%d agents are called %q; use the agent id", len(matches), ref)
+}
+
+// formatAgentStatus renders the fields an operator checks first.
+func formatAgentStatus(a models.Agent) string {
+	lastSeen := "-"
+	if a.LastSeen != nil && !a.LastSeen.IsZero() {
+		lastSeen = a.LastSeen.Local().Format(time.RFC3339)
+	}
+	rows := [][2]string{
+		{"ID", a.ID},
+		{"Name", dash(a.Name)},
+		{"FQDN", dash(a.FQDN)},
+		{"Status", string(a.Status)},
+		{"Last seen", lastSeen},
+		{"Public IP", dash(a.PublicIP)},
+		{"Version", dash(a.Version)},
+		{"Proxy mode", dash(string(a.ProxyMode))},
+		{"Proxy", agentProxyState(a)},
+		{"Last error", dash(a.LastError)},
+	}
+	var b strings.Builder
+	for _, r := range rows {
+		fmt.Fprintf(&b, "%-14s %s\n", r[0]+":", r[1])
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// agentListRow is one row of `agent list`, matching its column headers.
+func agentListRow(a models.Agent) []string {
+	return []string{a.ID, a.Name, a.FQDN, string(a.Status), dash(a.Version), agentProxyState(a)}
+}
+
+// agentProxyState says what the agent's proxy is doing, the way the dashboard
+// reads it (web/src/lib/status.ts): CaddyRunning describes only the built-in
+// Caddy, so an existing-mode agent is judged by the detected host proxy and
+// its permission self-test instead.
+func agentProxyState(a models.Agent) string {
+	if a.ProxyMode != "existing" {
+		if a.CaddyRunning {
+			return "built-in (running)"
+		}
+		return "built-in (stopped)"
+	}
+	kind := "existing"
+	if a.ProxyDetection != nil && a.ProxyDetection.Kind != "" {
+		kind = a.ProxyDetection.Kind
+	}
+	p := a.ProxyPermissions
+	switch {
+	case p == nil || !p.Checked:
+		return kind + " (not checked)"
+	case !p.CanReload:
+		return kind + " (cannot reload)"
+	case !p.CanWrite:
+		return kind + " (cannot write config)"
+	default:
+		return kind + " (ok)"
 	}
 }
 
@@ -161,7 +337,7 @@ func cmdZone(args []string) {
 		c, _, _ := parseClient("zone add", rest, "", func(fs *flag.FlagSet) {
 			fs.StringVar(&provider, "provider", "", "Provider ID")
 			fs.StringVar(&name, "name", "", "Zone name (e.g. example.com)")
-			fs.StringVar(&externalID, "external-id", "", "Provider-side zone ID (optional)")
+			fs.StringVar(&externalID, "external-id", "", "Provider-side zone ID (default: looked up by name)")
 		})
 		if provider == "" || name == "" {
 			fatalf("--provider and --name are required")
@@ -172,7 +348,12 @@ func cmdZone(args []string) {
 		if err != nil {
 			fatalf("%v", err)
 		}
-		c.emit(raw, "zone created: "+gjson(raw, "id"))
+		msg, elsewhere := zoneAddMessage(raw)
+		c.emit(raw, msg)
+		if elsewhere && c.asJSON {
+			// The JSON answer looks like success to a script that reads the id.
+			fmt.Fprintln(os.Stderr, msg)
+		}
 
 	case "delete":
 		var cascade *bool
@@ -194,6 +375,61 @@ func cmdZone(args []string) {
 	}
 }
 
+// zoneAddMessage says what a zone create did. elsewhere is true when the zone
+// was not added because another provider has it.
+func zoneAddMessage(raw []byte) (msg string, elsewhere bool) {
+	var z struct {
+		ID           string `json:"id"`
+		Name         string `json:"name"`
+		Existing     bool   `json:"existing"`
+		ProviderID   string `json:"provider_id"`
+		ProviderName string `json:"provider_name"`
+	}
+	_ = json.Unmarshal(raw, &z)
+	switch {
+	case z.ProviderID != "":
+		return fmt.Sprintf("zone not added: %s is already connected through provider %q (%s) and stays there: %s", z.Name, z.ProviderName, z.ProviderID, z.ID), true
+	case z.Existing:
+		return "zone already exists: " + z.ID, false
+	}
+	return "zone created: " + z.ID, false
+}
+
+// availableZone is a zone the provider's credentials reach.
+type availableZone struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Added bool   `json:"added"`
+}
+
+// availableZones asks the provider for the zones its stored credentials reach.
+func availableZones(c *client, providerID string) (json.RawMessage, []availableZone, error) {
+	raw, err := c.do(http.MethodPost, "/api/v1/providers/"+providerID+"/test", nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var res struct {
+		Valid      bool             `json:"valid"`
+		Message    string           `json:"message"`
+		ListsZones *bool            `json:"lists_zones"`
+		Zones      *json.RawMessage `json:"zones"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, nil, fmt.Errorf("unexpected answer: %w", err)
+	}
+	if res.ListsZones != nil && !*res.ListsZones {
+		return nil, nil, fmt.Errorf("this provider cannot list its zones; add one by name with: nurproxy zone add --provider %s --name <zone>", providerID)
+	}
+	if !res.Valid || res.Zones == nil {
+		return nil, nil, fmt.Errorf("the provider's zones could not be listed: %s", res.Message)
+	}
+	var zones []availableZone
+	if err := json.Unmarshal(*res.Zones, &zones); err != nil {
+		return nil, nil, fmt.Errorf("unexpected answer: %w", err)
+	}
+	return *res.Zones, zones, nil
+}
+
 // --- agent ---------------------------------------------------------------
 
 func cmdAgent(args []string) {
@@ -211,20 +447,27 @@ func cmdAgent(args []string) {
 		}
 		rows := make([][]string, len(agents))
 		for i, a := range agents {
-			rows[i] = []string{a.ID, a.Name, a.FQDN, string(a.Status), dash(a.Version), boolStr(a.CaddyRunning)}
+			rows[i] = agentListRow(a)
 		}
 		printTable([]string{"ID", "NAME", "FQDN", "STATUS", "VERSION", "PROXY"}, rows)
 
 	case "status":
-		c, _, id := parseClient("agent status", rest, "agent id", nil)
-		raw, err := c.get("/api/v1/agents/" + id + "/status")
+		// GET /agents/{id}/status is the agent's own endpoint (agent token
+		// only), so the admin CLI reads the agent list and picks one out. That
+		// also lets the operator name the agent instead of pasting its UUID.
+		c, _, ref := parseClient("agent status", rest, "agent id, name or FQDN", nil)
+		var agents []models.Agent
+		if err := c.getInto("/api/v1/agents", &agents); err != nil {
+			fatalf("%v", err)
+		}
+		a, err := findAgent(agents, ref)
 		if err != nil {
 			fatalf("%v", err)
 		}
-		c.emit(raw, prettyJSON(raw))
+		c.emit(mustJSON(a), formatAgentStatus(a))
 
 	case "adopt":
-		var name, fqdn, zones, dnsMode string
+		var name, fqdn, zones, dnsMode, families string
 		var ddns int
 		c, _, id := parseClient("agent adopt", rest, "agent id", func(fs *flag.FlagSet) {
 			fs.StringVar(&name, "name", "", "Friendly name")
@@ -232,11 +475,13 @@ func cmdAgent(args []string) {
 			fs.StringVar(&zones, "zones", "", "Comma-separated zone IDs")
 			fs.StringVar(&dnsMode, "dns-mode", "", "DNS mode")
 			fs.IntVar(&ddns, "ddns-interval", 0, "DDNS interval (seconds)")
+			fs.StringVar(&families, "anchor-families", "", "Anchor records: both, v4 (A only) or v6 (AAAA only; visitors without IPv6 cannot reach the domains)")
 		})
 		body := map[string]interface{}{}
 		putStr(body, "name", name)
 		putStr(body, "fqdn", fqdn)
 		putStr(body, "dns_mode", dnsMode)
+		putStr(body, "anchor_families", families)
 		if ddns > 0 {
 			body["ddns_interval"] = ddns
 		}
@@ -250,7 +495,7 @@ func cmdAgent(args []string) {
 		c.emit(raw, "agent adopted: "+id)
 
 	case "update":
-		var name, fqdn, zones, dnsMode string
+		var name, fqdn, zones, dnsMode, families string
 		var ddns int
 		c, _, id := parseClient("agent update", rest, "agent id", func(fs *flag.FlagSet) {
 			fs.StringVar(&name, "name", "", "Friendly name")
@@ -258,11 +503,13 @@ func cmdAgent(args []string) {
 			fs.StringVar(&zones, "zones", "", "Comma-separated zone IDs")
 			fs.StringVar(&dnsMode, "dns-mode", "", "DNS mode")
 			fs.IntVar(&ddns, "ddns-interval", 0, "DDNS interval (seconds)")
+			fs.StringVar(&families, "anchor-families", "", "Anchor records: both, v4 (A only) or v6 (AAAA only; visitors without IPv6 cannot reach the domains)")
 		})
 		body := map[string]interface{}{}
 		putStr(body, "name", name)
 		putStr(body, "fqdn", fqdn)
 		putStr(body, "dns_mode", dnsMode)
+		putStr(body, "anchor_families", families)
 		if ddns > 0 {
 			body["ddns_interval"] = ddns
 		}
@@ -463,7 +710,7 @@ func cmdServer(args []string) {
 		var name, address, notes string
 		c, _, agentID := parseClient("server add", rest, "agent id", func(fs *flag.FlagSet) {
 			fs.StringVar(&name, "name", "", "Server name")
-			fs.StringVar(&address, "address", "", "Backend address (host:port from the agent's view)")
+			fs.StringVar(&address, "address", "", "Backend IP address or hostname as the agent reaches it, without a port (the port is set per domain)")
 			fs.StringVar(&notes, "notes", "", "Notes (optional)")
 		})
 		if name == "" || address == "" {
@@ -504,6 +751,14 @@ func cmdServer(args []string) {
 			url += "?cascade=true"
 		}
 		raw, err := c.del(url)
+		var conflict *apiStatusError
+		if errors.As(err, &conflict) && conflict.Status == http.StatusConflict {
+			if c.asJSON {
+				fmt.Println(strings.TrimSpace(string(conflict.Body)))
+				os.Exit(1)
+			}
+			fatalf("%s", serverDeleteConflict(conflict.Body, id))
+		}
 		if err != nil {
 			fatalf("%v", err)
 		}
@@ -553,14 +808,23 @@ func cmdDomain(args []string) {
 			c.emit(mustJSON(domains), "")
 			return
 		}
+		servers, zones := serverNames(c), zoneNames(c)
 		rows := make([][]string, len(domains))
 		for i, d := range domains {
+			name := d.Subdomain
+			if z, ok := zones[d.ZoneID]; ok {
+				name = d.FQDN(z)
+			}
+			server := d.ServerID
+			if n, ok := servers[d.ServerID]; ok {
+				server = n
+			}
 			rows[i] = []string{
-				strconv.FormatInt(d.ID, 10), d.Subdomain, d.ServerID,
+				strconv.FormatInt(d.ID, 10), name, server,
 				strconv.Itoa(d.Port), proxiedCell(d.Proxied), dnsCell(d), string(d.Status), dash(d.ErrorMsg),
 			}
 		}
-		printTable([]string{"ID", "SUBDOMAIN", "SERVER", "PORT", "PROXIED", "DNS", "STATUS", "REASON"}, rows)
+		printTable([]string{"ID", "DOMAIN", "SERVER", "PORT", "PROXIED", "DNS", "STATUS", "REASON"}, rows)
 
 	case "get":
 		c, _, id := parseClient("domain get", rest, "domain id", nil)
@@ -581,7 +845,7 @@ func cmdDomain(args []string) {
 			{"cert_only", strconv.FormatBool(d.CertOnly)},
 			{"proxied", proxiedCell(d.Proxied)},
 			{"dns", dnsCell(d)},
-			{"dns_record_id", dash(d.DNSRecordID)},
+			{"dns_record_id", dnsRecordIDCell(d)},
 			{"status", string(d.Status)},
 			{"reason", dash(d.ErrorMsg)},
 			{"dns_error", dash(d.DNSError)},
@@ -709,21 +973,34 @@ func cmdDomain(args []string) {
 
 	case "set-cert":
 		var certFile, keyFile string
-		c, _, id := parseClient("domain set-cert", rest, "domain id", func(fs *flag.FlagSet) {
+		var keep bool
+		c, fs, id := parseClient("domain set-cert", rest, "domain id", func(fs *flag.FlagSet) {
 			fs.StringVar(&certFile, "cert", "", "PEM file with the certificate, leaf first, chain optional (e.g. fullchain.pem)")
-			fs.StringVar(&keyFile, "key", "", "PEM file with the unencrypted private key (e.g. privkey.pem)")
+			// --key is the API key (shared client flag), so the key file has its own name.
+			fs.StringVar(&keyFile, "key-file", "", "PEM file with the unencrypted private key (e.g. privkey.pem)")
+			fs.StringVar(&keyFile, "privkey", "", "Alias for --key-file")
+			fs.BoolVar(&keep, "keep", false, "Keep this certificate: automatic renewal does not replace it with a Let's Encrypt one (--keep=false hands it back)")
 		})
 		if certFile == "" || keyFile == "" {
-			fatalf("domain set-cert: --cert and --key are required")
+			fatalf("domain set-cert: --cert and --key-file are required")
 		}
-		raw, err := c.do(http.MethodPut, "/api/v1/domains/"+id+"/certificate", map[string]string{
+		body := map[string]any{
 			"cert_pem": string(readFileArg(certFile)),
 			"key_pem":  string(readFileArg(keyFile)),
-		})
+		}
+		if flagSet(fs, "keep") {
+			body["keep"] = keep
+		}
+		raw, err := c.do(http.MethodPut, "/api/v1/domains/"+id+"/certificate", body)
 		if err != nil {
 			fatalf("%v", err)
 		}
-		msg := "certificate imported for domain " + id + ", expires " + gjson(raw, "expires_at")
+		msg := "certificate imported for domain " + id + ", expires " + day(gjson(raw, "expires_at"))
+		if gjson(raw, "keep") == "true" {
+			msg += "; kept, automatic renewal will not replace it"
+		} else if after := gjson(raw, "renewal_after"); after != "" {
+			msg += "; Let's Encrypt replaces it from " + day(after) + "\nto keep it instead: nurproxy cert keep " + gjson(raw, "host")
+		}
 		if warning := gjson(raw, "warning"); warning != "" {
 			msg += "\nwarning: " + warning
 		}
@@ -822,15 +1099,151 @@ func cmdDomain(args []string) {
 		c, _, id := parseClient("domain failover", rest, "domain id", nil)
 		printFailover(c, id)
 
+	case "maintenance":
+		var mf maintenanceFlags
+		c, fs, id := parseClient("domain maintenance", rest, "domain id", mf.register)
+		body, err := mf.body(fs, time.Now())
+		if err != nil {
+			fatalf("domain maintenance: %v", err)
+		}
+		path := "/api/v1/domains/" + id + "/maintenance"
+		var raw []byte
+		if len(body) == 0 {
+			raw, err = c.get(path)
+		} else {
+			raw, err = c.do(http.MethodPut, path, body)
+		}
+		if err != nil {
+			fatalf("%v", err)
+		}
+		c.emit(raw, maintenanceText(raw))
+
 	case "route":
 		cmdDomainRoute(rest)
 
 	default:
-		usage("domain", "list", "get <id>", "add", "update <id>", "delete <id>", "dns-takeover [--dry-run] <id>", "set-cert <id> --cert FILE --key FILE",
+		usage("domain", "list", "get <id>", "add", "update <id>", "delete <id>", "dns-takeover [--dry-run] <id>", "set-cert <id> --cert FILE --key-file FILE [--keep]",
 			"route list <id>", "route add <id> --path P --server S --port N [--match prefix|exact]", "route remove <id> --path P [--match prefix|exact]",
 			"backups <id> [--set srv-a,srv-b | --clear]", "failover <id>",
+			"maintenance <id> [--on | --off] [--until TIME | --for DURATION | --no-end] [--allow IP,CIDR | --allow none] [--page-file FILE | --standard-page]",
 			"cert-candidates <id>", "adopt-cert <id> [--fingerprint FP [--from-agent ID]]", "issue-cert <id>")
 	}
+}
+
+// maintenanceFlags are the flags of `domain maintenance`.
+type maintenanceFlags struct {
+	on, off, noEnd, standardPage bool
+	until, allow, pageFile       string
+	forDur                       time.Duration
+}
+
+func (m *maintenanceFlags) register(fs *flag.FlagSet) {
+	fs.BoolVar(&m.on, "on", false, "Switch maintenance on: 503 with the maintenance page for everyone not allowed")
+	fs.BoolVar(&m.off, "off", false, "Switch maintenance off")
+	fs.StringVar(&m.until, "until", "", "End time, RFC 3339 (e.g. 2026-12-24T18:00:00Z); maintenance switches off then and Retry-After names it")
+	fs.DurationVar(&m.forDur, "for", 0, "End time as a duration from now (e.g. 2h)")
+	fs.BoolVar(&m.noEnd, "no-end", false, "Remove the end time")
+	fs.StringVar(&m.allow, "allow", "", "Comma-separated IPs or CIDR ranges that still reach the backend (replaces the list; \"none\" empties it)")
+	fs.StringVar(&m.pageFile, "page-file", "", "HTML file with the domain's own maintenance page")
+	fs.BoolVar(&m.standardPage, "standard-page", false, "Remove the own page; the domain shows the standard maintenance page")
+}
+
+// body is the PUT body for the flags given; empty when only the state is
+// asked for.
+func (m *maintenanceFlags) body(fs *flag.FlagSet, now time.Time) (map[string]any, error) {
+	given := func(name string) bool { return flagSet(fs, name) }
+	exclusive := func(names ...string) error {
+		var set []string
+		for _, n := range names {
+			if given(n) {
+				set = append(set, "--"+n)
+			}
+		}
+		if len(set) > 1 {
+			return fmt.Errorf("use only one of %s", strings.Join(set, ", "))
+		}
+		return nil
+	}
+	for _, group := range [][]string{{"on", "off"}, {"until", "for", "no-end"}, {"page-file", "standard-page"}} {
+		if err := exclusive(group...); err != nil {
+			return nil, err
+		}
+	}
+	body := map[string]any{}
+	if given("on") {
+		body["enabled"] = m.on
+	}
+	if given("off") {
+		body["enabled"] = !m.off
+	}
+	switch {
+	case given("until"):
+		body["until"] = m.until
+	case given("for"):
+		if m.forDur <= 0 {
+			return nil, fmt.Errorf("--for must be a positive duration like 2h")
+		}
+		body["until"] = now.Add(m.forDur).UTC().Truncate(time.Second).Format(time.RFC3339)
+	case given("no-end") && m.noEnd:
+		body["until"] = nil
+	}
+	if given("allow") {
+		allow := splitCSV(m.allow)
+		if len(allow) == 1 && strings.EqualFold(allow[0], "none") {
+			allow = []string{}
+		}
+		if allow == nil {
+			allow = []string{}
+		}
+		body["allow"] = allow
+	}
+	switch {
+	case given("page-file"):
+		body["html"] = string(readFileArg(m.pageFile))
+	case given("standard-page") && m.standardPage:
+		body["html"] = nil
+	}
+	return body, nil
+}
+
+// maintenanceText is the human summary of a GET/PUT .../maintenance answer.
+func maintenanceText(raw []byte) string {
+	var v struct {
+		Enabled           bool               `json:"enabled"`
+		Active            bool               `json:"active"`
+		Until             *time.Time         `json:"until"`
+		Allow             []string           `json:"allow"`
+		Page              struct{ Set bool } `json:"page"`
+		UnsupportedAgents []string           `json:"unsupported_agents"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return prettyJSON(raw)
+	}
+	state := "off"
+	switch {
+	case v.Active:
+		state = "on"
+	case v.Enabled:
+		state = "on, end time reached (switching off)"
+	}
+	lines := []string{"maintenance: " + state}
+	if v.Until != nil {
+		lines = append(lines, "until:       "+v.Until.Local().Format("2006-01-02 15:04:05 MST"))
+	}
+	allow := "none"
+	if len(v.Allow) > 0 {
+		allow = strings.Join(v.Allow, ", ")
+	}
+	lines = append(lines, "allowed:     "+allow)
+	page := "standard"
+	if v.Page.Set {
+		page = "own"
+	}
+	lines = append(lines, "page:        "+page)
+	if len(v.UnsupportedAgents) > 0 {
+		lines = append(lines, "warning: these agents cannot serve maintenance and keep proxying the domain: "+strings.Join(v.UnsupportedAgents, ", "))
+	}
+	return strings.Join(lines, "\n")
 }
 
 // certCandidateRow mirrors one entry of GET /api/v1/domains/{id}/certificate/candidates.
@@ -1055,33 +1468,258 @@ func removePathRoute(routes []models.PathRoute, match, path string) ([]models.Pa
 func cmdAPIKey(args []string) {
 	action, rest := shift(args)
 	switch action {
+	case "list":
+		c, _, _ := parseClient("apikey list", rest, "", nil)
+		raw, human, err := apiKeyList(c)
+		if err != nil {
+			fatalf("%v", err)
+		}
+		c.emit(raw, human)
+
 	case "show":
 		c, _, _ := parseClient("apikey show", rest, "", nil)
-		raw, err := c.get("/api/v1/api-key")
+		raw, human, err := apiKeyShow(c)
 		if err != nil {
 			fatalf("%v", err)
 		}
-		c.emit(raw, prettyJSON(raw))
+		c.emit(raw, human)
 
 	case "create":
-		c, _, _ := parseClient("apikey create", rest, "", nil)
-		raw, err := c.do(http.MethodPost, "/api/v1/api-key", nil)
+		var name string
+		c, fs, _ := parseClient("apikey create", rest, "", func(fs *flag.FlagSet) {
+			fs.StringVar(&name, "name", defaultAPIKeyName, "Name of the key; creating \"default\" again replaces its secret")
+		})
+		raw, human, err := apiKeyCreate(c, name, flagSet(fs, "name"))
 		if err != nil {
 			fatalf("%v", err)
 		}
-		c.emit(raw, "API key (shown once): "+gjson(raw, "api_key"))
+		c.emit(raw, human)
 
 	case "revoke":
-		c, _, _ := parseClient("apikey revoke", rest, "", nil)
-		raw, err := c.del("/api/v1/api-key")
+		c, name := parseAPIKeyRevoke(rest)
+		raw, human, err := apiKeyRevoke(c, name)
 		if err != nil {
 			fatalf("%v", err)
 		}
-		c.emit(raw, "API key revoked")
+		c.emit(raw, human)
 
 	default:
-		usage("apikey", "show", "create", "revoke")
+		usage("apikey", "list", "create [--name <name>]", "revoke [<name>]", "show")
 	}
+}
+
+// defaultAPIKeyName is the key the commands act on when no name is given: the
+// one key older orchestrators had.
+const defaultAPIKeyName = "default"
+
+// parseAPIKeyRevoke parses "apikey revoke [<name>]": the name is optional.
+func parseAPIKeyRevoke(args []string) (*client, string) {
+	fs := flag.NewFlagSet("apikey revoke", flag.ExitOnError)
+	u, k, p, j := registerClientFlags(fs)
+	pos, err := parseInterspersed(fs, args)
+	if err == nil && len(pos) > 1 {
+		err = fmt.Errorf("unexpected argument %q (only one key name expected)", pos[1])
+	}
+	if err != nil {
+		fatalf("apikey revoke: %v", err)
+	}
+	name := ""
+	if len(pos) == 1 {
+		name = pos[0]
+	}
+	return clientFromFlags(*u, *k, *p, *j), name
+}
+
+// apiKeyRow is one key as GET /api/v1/api-keys lists it.
+type apiKeyRow struct {
+	ID         int64      `json:"id"`
+	Name       string     `json:"name"`
+	Hint       string     `json:"hint"`
+	CreatedAt  time.Time  `json:"created_at"`
+	LastUsedAt *time.Time `json:"last_used_at"`
+}
+
+// errNoNamedKeys says the orchestrator predates named API keys (0.6 and
+// older): it has no /api/v1/api-keys, only the single-key /api/v1/api-key.
+var errNoNamedKeys = errors.New("this orchestrator has no named API keys")
+
+// listAPIKeys fetches the named keys, or errNoNamedKeys from an orchestrator
+// without them.
+func listAPIKeys(c *client) ([]byte, []apiKeyRow, error) {
+	raw, err := c.get("/api/v1/api-keys")
+	if isHTTPStatus(err, http.StatusNotFound) {
+		return nil, nil, errNoNamedKeys
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	var keys []apiKeyRow
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return nil, nil, fmt.Errorf("reading the key list: %w", err)
+	}
+	return raw, keys, nil
+}
+
+func isHTTPStatus(err error, status int) bool {
+	var se *apiStatusError
+	return errors.As(err, &se) && se.Status == status
+}
+
+// apiKeyList returns the keys as the API lists them and as a table. Against an
+// orchestrator without named keys it shows that one key instead.
+func apiKeyList(c *client) (raw []byte, human string, err error) {
+	raw, keys, err := listAPIKeys(c)
+	if errors.Is(err, errNoNamedKeys) {
+		return legacyAPIKeyList(c)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if len(keys) == 0 {
+		return raw, noAPIKeys, nil
+	}
+	rows := make([][]string, 0, len(keys))
+	for _, k := range keys {
+		used := "never"
+		if k.LastUsedAt != nil {
+			used = k.LastUsedAt.Local().Format("2006-01-02 15:04")
+		}
+		rows = append(rows, []string{k.Name, k.Hint, k.CreatedAt.Local().Format("2006-01-02 15:04"), used})
+	}
+	return raw, apiKeyTable(rows), nil
+}
+
+const noAPIKeys = "No API keys. Create one with: nurproxy apikey create"
+
+// legacyAPIKeyList shows the single key of an orchestrator without named keys
+// (0.6 and older) in the same table; --json keeps that endpoint's shape. It
+// does not report when the key was created or last used.
+func legacyAPIKeyList(c *client) (raw []byte, human string, err error) {
+	raw, err = c.get(legacyAPIKeyPath)
+	if err != nil {
+		return nil, "", err
+	}
+	var key struct {
+		Exists bool   `json:"exists"`
+		Masked string `json:"masked"`
+	}
+	if err := json.Unmarshal(raw, &key); err != nil {
+		return nil, "", fmt.Errorf("reading the key: %w", err)
+	}
+	if !key.Exists {
+		return raw, noAPIKeys, nil
+	}
+	return raw, apiKeyTable([][]string{{defaultAPIKeyName, dash(key.Masked), "-", "-"}}), nil
+}
+
+func apiKeyTable(rows [][]string) string {
+	var b strings.Builder
+	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "NAME\tKEY\tCREATED\tLAST USED")
+	for _, r := range rows {
+		_, _ = fmt.Fprintln(tw, strings.Join(r, "\t"))
+	}
+	_ = tw.Flush()
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// apiKeyShow reports the "default" key in the shape "apikey show --json" has
+// always printed, {"exists": bool, "masked": "<preview>"}, so scripts reading
+// it keep working. key_count, the number of named keys, is added when the
+// orchestrator has them.
+func apiKeyShow(c *client) (raw []byte, human string, err error) {
+	raw, err = c.get(legacyAPIKeyPath)
+	if err != nil {
+		return nil, "", err
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, "", fmt.Errorf("reading the key: %w", err)
+	}
+	if _, keys, err := listAPIKeys(c); err == nil {
+		out["key_count"] = len(keys)
+	} else if !errors.Is(err, errNoNamedKeys) {
+		return nil, "", err
+	}
+	if raw, err = json.Marshal(out); err != nil {
+		return nil, "", err
+	}
+	return raw, prettyJSON(raw), nil
+}
+
+// legacyAPIKeyPath is the single-key endpoint of orchestrators up to 0.6. It
+// is only used when /api/v1/api-keys answers 404.
+const legacyAPIKeyPath = "/api/v1/api-key"
+
+// apiKeyCreate creates the named key and returns it once. "default" is the
+// key scripts have always used: creating it again replaces its secret in one
+// step, so the old one works until the new one exists. Any other name must be
+// free. named says whether --name was given, which an orchestrator without
+// named keys cannot honor.
+func apiKeyCreate(c *client, name string, named bool) (raw []byte, human string, err error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, "", errors.New("--name must not be empty")
+	}
+	body := map[string]any{"name": name}
+	if name == defaultAPIKeyName {
+		body["replace"] = true
+	}
+	raw, err = c.do(http.MethodPost, "/api/v1/api-keys", body)
+	switch {
+	case isHTTPStatus(err, http.StatusNotFound):
+		if named {
+			return nil, "", errors.New("this orchestrator does not support named API keys (it predates them); upgrade it, or run the command without --name")
+		}
+		if raw, err = c.do(http.MethodPost, legacyAPIKeyPath, nil); err != nil {
+			return nil, "", err
+		}
+	case isHTTPStatus(err, http.StatusConflict):
+		return nil, "", fmt.Errorf("an API key named %q already exists; revoke it first (nurproxy apikey revoke %s) or pick another name", name, name)
+	case err != nil:
+		return nil, "", err
+	}
+	human = "API key (shown once): " + gjson(raw, "api_key")
+	if name != defaultAPIKeyName {
+		human = fmt.Sprintf("API key %q (shown once): %s", name, gjson(raw, "api_key"))
+	}
+	return raw, human, nil
+}
+
+// apiKeyRevoke revokes the key with that name ("" = "default"). Revoking a
+// default key that does not exist is not an error, as it never was; a name
+// that was typed and matches nothing is.
+func apiKeyRevoke(c *client, name string) (raw []byte, human string, err error) {
+	named := name != ""
+	if !named {
+		name = defaultAPIKeyName
+	}
+	_, keys, err := listAPIKeys(c)
+	if errors.Is(err, errNoNamedKeys) {
+		if name != defaultAPIKeyName {
+			return nil, "", errors.New("this orchestrator does not support named API keys (it predates them); it has one key, revoke it with: nurproxy apikey revoke")
+		}
+		if raw, err = c.del(legacyAPIKeyPath); err != nil {
+			return nil, "", err
+		}
+		return raw, "API key revoked", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	for _, k := range keys {
+		if k.Name != name {
+			continue
+		}
+		if raw, err = c.del(fmt.Sprintf("/api/v1/api-keys/%d", k.ID)); err != nil {
+			return nil, "", err
+		}
+		return raw, fmt.Sprintf("API key %q revoked", name), nil
+	}
+	if named {
+		return nil, "", fmt.Errorf("no API key named %q (see: nurproxy apikey list)", name)
+	}
+	return []byte(`{"message":"no default API key"}`), "No default API key to revoke", nil
 }
 
 // --- auth ----------------------------------------------------------------
@@ -1092,12 +1730,21 @@ func cmdAuth(args []string) {
 	case "setup":
 		// Bootstrap: sets the admin password on a fresh install. Needs no
 		// credentials, so it bypasses the client's auth flow. The password comes
-		// from the shared --password / NP_API_PASSWORD flag.
-		c, _, _ := parseClient("auth setup", rest, "", nil)
+		// from the shared --password / NP_API_PASSWORD flag. The orchestrator
+		// asks every setup request for its one-time setup token.
+		var token, dataDir *string
+		c, _, _ := parseClient("auth setup", rest, "", func(fs *flag.FlagSet) {
+			token = fs.String("setup-token", "", "Setup token from the orchestrator log "+envHint("NP_SETUP_TOKEN")+"; left out, it is read from <data-dir>/setup-token")
+			dataDir = fs.String("data-dir", "", "Orchestrator data directory to read the setup token from (default: $NP_DATA_DIR or ./data)")
+		})
 		if c.password == "" {
 			fatalf("--password (or NP_API_PASSWORD) is required")
 		}
-		raw, err := c.postNoAuth("/api/v1/auth/setup", map[string]string{"password": c.password})
+		tok, err := resolveSetupToken(*token, os.Getenv("NP_SETUP_TOKEN"), resolveDataDir(*dataDir))
+		if err != nil {
+			fatalf("auth setup: %v", err)
+		}
+		raw, err := c.postNoAuth("/api/v1/auth/setup", setupBody(c.password, tok))
 		if err != nil {
 			fatalf("%v", err)
 		}
@@ -1105,15 +1752,56 @@ func cmdAuth(args []string) {
 
 	case "status":
 		c, _, _ := parseClient("auth status", rest, "", nil)
-		raw, err := c.postNoAuthGet("/api/v1/auth/status")
+		st, err := authStatus(c)
 		if err != nil {
 			fatalf("%v", err)
 		}
-		c.emit(raw, prettyJSON(raw))
+		printAuthStatus(c, st)
+
+	case "reset-password":
+		cmdResetPassword(rest)
 
 	default:
-		usage("auth", "setup", "status")
+		usage("auth", "setup [--setup-token T | --data-dir DIR]   first-run admin password; the token is read from <data-dir>/setup-token when left out", "status", "reset-password [--data-dir DIR] [--password-stdin]   on the orchestrator host: set a new admin password (asked for when no flag is given)")
 	}
+}
+
+// setupTokenFileName is the file the orchestrator writes its one-time setup
+// token to, inside its data directory.
+const setupTokenFileName = "setup-token"
+
+// resolveSetupToken picks the setup token for auth setup: the flag, then
+// NP_SETUP_TOKEN, then <dataDir>/setup-token. That file is there when the
+// command runs on the orchestrator's host as a user who may read it, which is
+// what keeps first-run setup on the host a single command. No token at all is
+// not an error here: an orchestrator that is already set up answers 409
+// either way, and one that wants a token says where to find it.
+func resolveSetupToken(flagVal, envVal, dataDir string) (string, error) {
+	if v := strings.TrimSpace(flagVal); v != "" {
+		return v, nil
+	}
+	if v := strings.TrimSpace(envVal); v != "" {
+		return v, nil
+	}
+	path := filepath.Join(dataDir, setupTokenFileName)
+	raw, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		return strings.TrimSpace(string(raw)), nil
+	case errors.Is(err, os.ErrNotExist):
+		return "", nil
+	default:
+		return "", fmt.Errorf("reading %s: %w (pass --setup-token or NP_SETUP_TOKEN instead)", path, err)
+	}
+}
+
+// setupBody is the auth setup request; setup_token is left out when empty.
+func setupBody(password, token string) map[string]string {
+	body := map[string]string{"password": password}
+	if token != "" {
+		body["setup_token"] = token
+	}
+	return body
 }
 
 // postNoAuth performs an unauthenticated POST (for the setup bootstrap).

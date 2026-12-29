@@ -36,9 +36,8 @@ func TestBuildRemediation_table(t *testing.T) {
 				"sudo chmod g+s /etc/nginx/sites-available",
 				"sudo chgrp -R nurproxy /etc/nginx/sites-enabled",
 				"sudo chmod g+s /etc/nginx/sites-enabled",
-				"echo 'nurproxy ALL=(root) NOPASSWD: /usr/sbin/nginx -t, /usr/sbin/nginx -s reload' | sudo tee /etc/sudoers.d/nurproxy-agent",
-				"sudo chmod 0440 /etc/sudoers.d/nurproxy-agent",
-				"sudo visudo -c",
+				"echo 'nurproxy ALL=(root) NOPASSWD: /usr/sbin/nginx -t, /usr/sbin/nginx -s reload' > \"$f\"",
+				"sudo visudo -cf \"$f\" && sudo install -m 0440 -o root -g root \"$f\" /etc/sudoers.d/nurproxy-agent",
 			},
 			wantNotContains: []string{"# note:"},
 		},
@@ -184,11 +183,12 @@ func TestBuildRemediation_sudoersInstallIsScopedAndValidated(t *testing.T) {
 	if strings.Contains(rem.SudoersLine, "ALL=(ALL)") || strings.Contains(rem.SudoersLine, "NOPASSWD: ALL") {
 		t.Fatalf("sudoers line must be scoped, not blanket: %q", rem.SudoersLine)
 	}
-	if !strings.Contains(cmds, "visudo -c") {
-		t.Fatalf("install must validate with visudo -c: %s", cmds)
+	// The file is checked before it lands in /etc/sudoers.d, never after.
+	if !strings.Contains(cmds, `sudo visudo -cf "$f" && sudo install -m 0440 -o root -g root "$f" /etc/sudoers.d/nurproxy-agent`) {
+		t.Fatalf("install must validate with visudo -cf before installing with mode 0440: %s", cmds)
 	}
-	if !strings.Contains(cmds, "chmod 0440 /etc/sudoers.d/nurproxy-agent") {
-		t.Fatalf("install must lock down the drop-in file mode: %s", cmds)
+	if strings.Contains(cmds, "tee /etc/sudoers.d") {
+		t.Fatalf("the drop-in must not be written before visudo accepts it: %s", cmds)
 	}
 }
 
@@ -268,7 +268,7 @@ func TestBuildRemediation_systemdNonRoot(t *testing.T) {
 		"mkdir -p /etc/systemd/system/nurproxy-agent.service.d", // .service appended
 		"sudo groupadd -f nurproxy",
 		"sudo chgrp -R nurproxy /etc/nginx/sites-available",
-		"sudo tee /etc/sudoers.d/nurproxy-agent",
+		"install -m 0440 -o root -g root \"$f\" /etc/sudoers.d/nurproxy-agent",
 	} {
 		if !strings.Contains(all, want) {
 			t.Errorf("non-root systemd remediation missing %q\n%s", want, all)
@@ -323,4 +323,50 @@ func allCommands(rem Remediation) string {
 		}
 	}
 	return sb.String()
+}
+
+// TestBuildRemediation_namedInstance: a named instance's grant uses its own
+// group and sudoers drop-in, so installing it never overwrites the default
+// instance's /etc/sudoers.d/nurproxy-agent or joins the shared group. The
+// default instance and an invalid name keep the shared ones.
+func TestBuildRemediation_namedInstance(t *testing.T) {
+	base := RemediationOptions{
+		Backend:   "nginx",
+		User:      "nurproxy-edge2",
+		Dirs:      []string{"/etc/nginx/nurproxy-edge2/conf.d"},
+		TestCmd:   "/usr/sbin/nginx -t",
+		ReloadCmd: "/usr/sbin/nginx -s reload",
+	}
+	for _, tt := range []struct {
+		instance, group, sudoers string
+	}{
+		{"edge2", "nurproxy-edge2", "/etc/sudoers.d/nurproxy-agent-edge2"},
+		{"", "nurproxy", "/etc/sudoers.d/nurproxy-agent"},
+		{"default", "nurproxy", "/etc/sudoers.d/nurproxy-agent"},
+		{"../evil", "nurproxy", "/etc/sudoers.d/nurproxy-agent"},
+	} {
+		opts := base
+		opts.Instance = tt.instance
+		rem := BuildRemediation(opts)
+		if rem.SudoersFile != tt.sudoers {
+			t.Errorf("instance %q: SudoersFile = %q, want %q", tt.instance, rem.SudoersFile, tt.sudoers)
+		}
+		cmds := allCommands(rem)
+		for _, want := range []string{
+			"sudo groupadd -f " + tt.group + "\n",
+			"sudo usermod -aG " + tt.group + " nurproxy-edge2",
+			"sudo chgrp -R " + tt.group + " /etc/nginx/nurproxy-edge2/conf.d",
+			`sudo install -m 0440 -o root -g root "$f" ` + tt.sudoers + "\n",
+		} {
+			if !strings.Contains(cmds+"\n", want) {
+				t.Errorf("instance %q: missing %q in:\n%s", tt.instance, want, cmds)
+			}
+		}
+	}
+	// An explicit group still wins over the instance's.
+	opts := base
+	opts.Instance, opts.Group = "edge2", "webadmins"
+	if cmds := allCommands(BuildRemediation(opts)); !strings.Contains(cmds, "sudo groupadd -f webadmins") {
+		t.Errorf("explicit group ignored:\n%s", cmds)
+	}
 }

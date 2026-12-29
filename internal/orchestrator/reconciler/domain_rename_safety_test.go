@@ -174,7 +174,7 @@ func TestDomainRenameRacingRecordResolution(t *testing.T) {
 			if !ok {
 				t.Fatal("cannot resolve DNS")
 			}
-			r.ensureDomainCNAME(ctx, stale, "app.example.com", "agent1.example.com", dnsProvider, mergeZoneIDIntoConfig(prov.Config, zone.ExternalID))
+			r.ensureDomainCNAME(ctx, stale, "app.example.com", "agent1.example.com", 0, dnsProvider, mergeZoneIDIntoConfig(prov.Config, zone.ExternalID))
 
 			got, _ := d.GetDomain(dom.ID)
 			if got.DNSRecordID != "" || got.Subdomain != "web" {

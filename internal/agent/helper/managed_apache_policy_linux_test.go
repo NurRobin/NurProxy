@@ -26,16 +26,18 @@ const boundedApacheRaw = `<VirtualHost *:80>
 // apacheApplyTest is a managed apply action for an Apache target with one
 // raw route whose content set replaces.
 type apacheApplyTest struct {
+	t      *testing.T
 	action *managedApplyAction
 	intent *helperprotocol.ApplyIntent
 }
 
 func newApacheManagedApplyTest(t *testing.T) apacheApplyTest {
 	t.Helper()
-	action, intent, _ := newManagedApplyTest(t)
+	action, intent, host := newManagedApplyTest(t)
+	host.facts.Kind = "apache"
 	action.target.Kind = "apache"
 	intent.Routes[0].Backend = "apache"
-	return apacheApplyTest{action: action, intent: &intent}
+	return apacheApplyTest{t: t, action: action, intent: &intent}
 }
 
 func (a apacheApplyTest) set(raw string) {
@@ -43,8 +45,7 @@ func (a apacheApplyTest) set(raw string) {
 }
 
 func (a apacheApplyTest) plan() error {
-	_, err := a.action.Plan(context.Background(), *a.intent)
-	return err
+	return planOrWithheld(a.t, a.action, *a.intent)
 }
 
 func (a apacheApplyTest) compile() (managedCompilation, error) { return a.action.compile(*a.intent) }

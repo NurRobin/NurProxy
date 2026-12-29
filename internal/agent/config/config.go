@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/NurRobin/NurProxy/internal/agent/instance"
 )
 
 // ProxyMode selects how the agent manages a reverse proxy on its host (§2).
@@ -28,8 +30,12 @@ const (
 type Config struct {
 	OrchestratorURL string `yaml:"orchestrator"`
 	FQDN            string `yaml:"fqdn"`
-	DataDir         string `yaml:"data_dir"`
-	APIPort         int    `yaml:"api_port"`
+	// Instance names this agent among several on one host ("" is the default
+	// instance). A named instance reports only its own config dir to its
+	// orchestrator (DEC-67).
+	Instance string `yaml:"instance"`
+	DataDir  string `yaml:"data_dir"`
+	APIPort  int    `yaml:"api_port"`
 	// APIBind is the agent API listen address. Loopback by default: the API is
 	// the local control surface (CLI reconfigure, route sync, config dump) and
 	// the production control plane is the agent-dialed stream. Widen it (e.g.
@@ -44,6 +50,9 @@ type Config struct {
 	// CaddyListenHost restricts the bundled Caddy's HTTP/HTTPS listeners to one
 	// address (e.g. "127.0.0.1"). Empty binds every interface.
 	CaddyListenHost string `yaml:"caddy_listen_host"`
+	// CaddyBinary is the Caddy executable of built-in mode. Empty tries
+	// /usr/lib/nurproxy-agent/caddy, then caddy on PATH.
+	CaddyBinary string `yaml:"caddy_binary"`
 
 	// ProxyMode selects built-in (bundled Caddy, default) vs existing (manage an
 	// installed proxy on disk), per §2/§9.
@@ -101,14 +110,28 @@ type Config struct {
 	// the release workflow's signature regardless of where they come from, so a
 	// mirror needs no trust. Must be https.
 	UpdateMirror string `yaml:"update_mirror"`
+
+	// NoReachProber keeps this agent from checking other agents' reachability
+	// for the orchestrator (feature reach_prober). By default an agent takes
+	// part: on request it sends at most a few bounded HTTP(S) requests to the
+	// public address of another edge, on 80/443 only.
+	NoReachProber bool `yaml:"no_reach_prober"`
+
+	// CloudflaredBinary is the cloudflared executable for a Cloudflare tunnel
+	// connector. Empty looks it up on PATH. Without one the agent does not
+	// announce the tunnel_cloudflared feature and cannot be a tunnel edge.
+	CloudflaredBinary string `yaml:"cloudflared_binary"`
 }
 
 // Flags carries the command-line flag values into Load. Each field mirrors a
 // flag; an empty / zero value means "flag not set", so the layered priority
-// (flags > env > config file > defaults) can skip it.
+// (flags > env > config file > defaults) can skip it. Callers must therefore
+// fill in only the flags the operator actually passed, never a flag's default:
+// a default here silently beats NP_* env and agent.yaml.
 type Flags struct {
 	Orchestrator string
 	FQDN         string
+	Instance     string
 	DataDir      string
 	APIPort      int
 	APIBind      string
@@ -117,6 +140,7 @@ type Flags struct {
 	CaddyHTTPPort   int
 	CaddyHTTPSPort  int
 	CaddyListenHost string
+	CaddyBinary     string
 
 	ProxyMode      string
 	ProxyType      string
@@ -126,6 +150,8 @@ type Flags struct {
 	ProxyTestCmd   string
 	ProxyLogPaths  string // comma-separated
 	ProxyService   string
+
+	CloudflaredBinary string
 
 	// DryRun mirrors the -dry-run flag (sandbox mode). Only ever set to true; a
 	// false value means "flag not set" so env/file can still enable it.
@@ -159,6 +185,17 @@ func Load(f Flags) (*Config, error) {
 	}
 	explicitDataDir := f.DataDir != "" || os.Getenv("NP_DATA_DIR") != ""
 
+	// A named instance (flag or env) keeps its state, and so its agent.yaml,
+	// in its own directory unless the operator names one: sharing the default
+	// instance's dir would share its identity and certificates.
+	earlyInstance := firstNonEmpty(f.Instance, os.Getenv("NP_INSTANCE"))
+	if err := instance.Validate(earlyInstance); err != nil {
+		return nil, err
+	}
+	if !instance.IsDefault(earlyInstance) && !explicitDataDir {
+		dataDir = instance.For(earlyInstance).DataDir
+	}
+
 	// Dry-run ergonomics: the default data dir is a privileged system path
 	// (/var/lib/...). When sandbox mode is requested via flag or env and the
 	// operator did not pin a data dir, relocate to a writable, per-agent temp dir
@@ -183,9 +220,12 @@ func Load(f Flags) (*Config, error) {
 	if fileCfg != nil {
 		mergeFile(&cfg, fileCfg)
 	}
+	fileDataDir := fileCfg != nil && fileCfg.DataDir != ""
 
 	// Layer 2: environment variables over config file.
-	mergeEnv(&cfg)
+	if err := mergeEnv(&cfg); err != nil {
+		return nil, err
+	}
 
 	// Layer 3: flags over everything.
 	mergeFlags(&cfg, f)
@@ -193,6 +233,10 @@ func Load(f Flags) (*Config, error) {
 	// Pin the resolved data dir: in the relocated dry-run case nothing above
 	// should drag it back to the privileged default.
 	if !explicitDataDir && (cfg.DryRun || f.DryRun) && cfg.DataDir == defaults().DataDir {
+		cfg.DataDir = dataDir
+	}
+	// The same for a named instance's own dir chosen above.
+	if !explicitDataDir && !fileDataDir && !instance.IsDefault(earlyInstance) && cfg.DataDir == defaults().DataDir {
 		cfg.DataDir = dataDir
 	}
 
@@ -221,6 +265,20 @@ func Load(f Flags) (*Config, error) {
 	if httpPort == httpsPort {
 		return nil, fmt.Errorf("caddy_http_port and caddy_https_port must differ (both %d, 0 means 80/443)", httpPort)
 	}
+	if err := instance.Validate(cfg.Instance); err != nil {
+		return nil, err
+	}
+	if instance.IsDefault(cfg.Instance) {
+		cfg.Instance = ""
+	}
+	if cfg.Instance != "" {
+		if err := checkInstanceDataDir(cfg, explicitDataDir || fileDataDir, instance.IsDefault(earlyInstance)); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.Instance != "" && cfg.ProxyMode == ProxyModeExisting && strings.TrimSpace(cfg.ProxyConfigDir) == "" {
+		return nil, fmt.Errorf("agent instance %q in existing mode needs its own proxy_config_dir (NP_PROXY_CONFIG_DIR), e.g. %s", cfg.Instance, instanceConfigDirHint(cfg.Instance, cfg.ProxyType))
+	}
 	if err := validateListenHost(cfg.CaddyListenHost); err != nil {
 		return nil, err
 	}
@@ -229,6 +287,37 @@ func Load(f Flags) (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+// checkInstanceDataDir refuses a named instance whose data dir is the
+// default instance's. explicit says the operator set the data dir (flag, env
+// or agent.yaml); namedFromFile says the name came only from agent.yaml, which
+// was then read from the default data dir. Dry-run relocation to a temp dir
+// (no explicit data dir) never trips it; an explicit default dir in dry-run
+// is still refused.
+func checkInstanceDataDir(cfg Config, explicit, namedFromFile bool) error {
+	own := instance.For(cfg.Instance).DataDir
+	dir := filepath.Clean(cfg.DataDir)
+	shared := dir == filepath.Clean(defaults().DataDir) || dir == filepath.Clean(instance.For("").DataDir)
+	if shared && (explicit || namedFromFile) {
+		return fmt.Errorf("agent instance %q cannot use the default instance's data dir %s; use its own, %s (or set NP_INSTANCE / -instance and leave the data dir unset)", cfg.Instance, cfg.DataDir, own)
+	}
+	return nil
+}
+
+// instanceConfigDirHint names the include dir a named instance's existing
+// proxy would use. Without a known proxy type it names both.
+func instanceConfigDirHint(name, proxyType string) string {
+	p := instance.For(name)
+	apache := p.ApacheIncludeDir + " (Debian) or " + p.ApacheIncludeDirRHEL + " (RHEL)"
+	switch strings.ToLower(strings.TrimSpace(proxyType)) {
+	case "nginx":
+		return p.NginxIncludeDir
+	case "apache":
+		return apache
+	default:
+		return p.NginxIncludeDir + " for nginx, " + apache + " for Apache"
+	}
 }
 
 func loadFile(path string) (*Config, error) {
@@ -253,6 +342,9 @@ func mergeFile(dst *Config, src *Config) {
 	if src.FQDN != "" {
 		dst.FQDN = src.FQDN
 	}
+	if src.Instance != "" {
+		dst.Instance = src.Instance
+	}
 	if src.DataDir != "" {
 		dst.DataDir = src.DataDir
 	}
@@ -273,6 +365,9 @@ func mergeFile(dst *Config, src *Config) {
 	}
 	if src.CaddyListenHost != "" {
 		dst.CaddyListenHost = src.CaddyListenHost
+	}
+	if src.CaddyBinary != "" {
+		dst.CaddyBinary = src.CaddyBinary
 	}
 	if src.ProxyMode != "" {
 		dst.ProxyMode = src.ProxyMode
@@ -298,6 +393,9 @@ func mergeFile(dst *Config, src *Config) {
 	if src.ProxyService != "" {
 		dst.ProxyService = src.ProxyService
 	}
+	if src.CloudflaredBinary != "" {
+		dst.CloudflaredBinary = src.CloudflaredBinary
+	}
 	if src.ProxyTemplate != "" {
 		dst.ProxyTemplate = src.ProxyTemplate
 	}
@@ -319,38 +417,51 @@ func mergeFile(dst *Config, src *Config) {
 	if src.UpdateMirror != "" {
 		dst.UpdateMirror = src.UpdateMirror
 	}
+	if src.NoReachProber {
+		dst.NoReachProber = true
+	}
 }
 
-func mergeEnv(cfg *Config) {
+func mergeEnv(cfg *Config) error {
 	if v := os.Getenv("NP_ORCHESTRATOR"); v != "" {
 		cfg.OrchestratorURL = v
 	}
 	if v := os.Getenv("NP_FQDN"); v != "" {
 		cfg.FQDN = v
 	}
+	if v := os.Getenv("NP_INSTANCE"); v != "" {
+		cfg.Instance = v
+	}
 	if v := os.Getenv("NP_DATA_DIR"); v != "" {
 		cfg.DataDir = v
 	}
-	if v := os.Getenv("NP_API_PORT"); v != "" {
-		if port, err := strconv.Atoi(v); err == nil {
-			cfg.APIPort = port
+	for _, p := range []struct {
+		key string
+		dst *int
+	}{
+		{"NP_API_PORT", &cfg.APIPort},
+		{"NP_CADDY_ADMIN_PORT", &cfg.CaddyAdminPort},
+		{"NP_CADDY_HTTP_PORT", &cfg.CaddyHTTPPort},
+		{"NP_CADDY_HTTPS_PORT", &cfg.CaddyHTTPSPort},
+	} {
+		v := strings.TrimSpace(os.Getenv(p.key))
+		if v == "" {
+			continue
 		}
+		port, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid %s %q: not a port number", p.key, v)
+		}
+		*p.dst = port
 	}
 	if v := os.Getenv("NP_API_BIND"); v != "" {
 		cfg.APIBind = v
 	}
-	if v := os.Getenv("NP_CADDY_HTTP_PORT"); v != "" {
-		if port, err := strconv.Atoi(v); err == nil {
-			cfg.CaddyHTTPPort = port
-		}
-	}
-	if v := os.Getenv("NP_CADDY_HTTPS_PORT"); v != "" {
-		if port, err := strconv.Atoi(v); err == nil {
-			cfg.CaddyHTTPSPort = port
-		}
-	}
 	if v := os.Getenv("NP_CADDY_LISTEN_HOST"); v != "" {
 		cfg.CaddyListenHost = v
+	}
+	if v := os.Getenv("NP_CADDY_BINARY"); v != "" {
+		cfg.CaddyBinary = v
 	}
 	if v := os.Getenv("NP_PROXY_MODE"); v != "" {
 		cfg.ProxyMode = ProxyMode(v)
@@ -394,9 +505,16 @@ func mergeEnv(cfg *Config) {
 	if envBool("NP_DRY_RUN") {
 		cfg.DryRun = true
 	}
+	if v := os.Getenv("NP_CLOUDFLARED_BINARY"); v != "" {
+		cfg.CloudflaredBinary = v
+	}
 	if v := os.Getenv("NP_UPDATE_MIRROR"); v != "" {
 		cfg.UpdateMirror = v
 	}
+	if envBool("NP_NO_REACH_PROBER") {
+		cfg.NoReachProber = true
+	}
+	return nil
 }
 
 // validateListenHost accepts an empty value, an IP address (IPv6 without
@@ -479,6 +597,9 @@ func mergeFlags(cfg *Config, f Flags) {
 	if f.FQDN != "" {
 		cfg.FQDN = f.FQDN
 	}
+	if f.Instance != "" {
+		cfg.Instance = f.Instance
+	}
 	if f.DataDir != "" {
 		cfg.DataDir = f.DataDir
 	}
@@ -499,6 +620,9 @@ func mergeFlags(cfg *Config, f Flags) {
 	}
 	if f.CaddyListenHost != "" {
 		cfg.CaddyListenHost = f.CaddyListenHost
+	}
+	if f.CaddyBinary != "" {
+		cfg.CaddyBinary = f.CaddyBinary
 	}
 	if f.ProxyMode != "" {
 		cfg.ProxyMode = ProxyMode(f.ProxyMode)
@@ -523,6 +647,9 @@ func mergeFlags(cfg *Config, f Flags) {
 	}
 	if f.ProxyService != "" {
 		cfg.ProxyService = f.ProxyService
+	}
+	if f.CloudflaredBinary != "" {
+		cfg.CloudflaredBinary = f.CloudflaredBinary
 	}
 	if f.DryRun {
 		cfg.DryRun = true

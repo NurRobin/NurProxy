@@ -24,6 +24,15 @@ func (d *DB) CreateZone(z *models.Zone) error {
 	return nil
 }
 
+// SetZoneExternalID stores the provider-side id of a zone that has none. A
+// zone that has one keeps it.
+func (d *DB) SetZoneExternalID(id, externalID string) error {
+	if _, err := d.sql.Exec(`UPDATE zones SET external_id = ? WHERE id = ? AND external_id = ''`, externalID, id); err != nil {
+		return fmt.Errorf("storing zone id of %s: %w", id, err)
+	}
+	return nil
+}
+
 // GetZone retrieves a zone by ID.
 func (d *DB) GetZone(id string) (*models.Zone, error) {
 	var z models.Zone
@@ -91,9 +100,18 @@ func (d *DB) ListZonesByProvider(providerID string) ([]models.Zone, error) {
 }
 
 // DeleteZone removes a zone by ID. It fails with ErrParentInUse while domains
-// still reference the zone.
+// still reference the zone. Agents' own anchor records in it are released with
+// it (releaseZoneAnchorsTx).
 func (d *DB) DeleteZone(id string) error {
-	res, err := d.sql.Exec("DELETE FROM zones WHERE id = ?", id)
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return fmt.Errorf("beginning zone delete: %w", err)
+	}
+	defer tx.Rollback()
+	if err := releaseZoneAnchorsTx(tx, id); err != nil {
+		return err
+	}
+	res, err := tx.Exec("DELETE FROM zones WHERE id = ?", id)
 	if err != nil {
 		return parentDeleteError("zone", id, err)
 	}
@@ -101,6 +119,9 @@ func (d *DB) DeleteZone(id string) error {
 	n, _ := res.RowsAffected()
 	if n == 0 {
 		return fmt.Errorf("zone not found: %s", id)
+	}
+	if err := tx.Commit(); err != nil {
+		return parentDeleteError("zone", id, err)
 	}
 	return nil
 }

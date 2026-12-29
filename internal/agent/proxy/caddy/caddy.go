@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"os/exec"
 	"strings"
+	"sync"
 
 	agentcaddy "github.com/NurRobin/NurProxy/internal/agent/caddy"
 	"github.com/NurRobin/NurProxy/internal/agent/proxy"
@@ -38,6 +39,11 @@ const backendName = "caddy"
 // list-modules` is what tells us rate limiting is actually compiled into this
 // build, rather than assuming it (§8 module probing).
 const rateLimitModule = "http.handlers.rate_limit"
+
+// clientIPMatcherModule is the client_ip request matcher. It came with Caddy
+// 2.7 together with the server's client_ip_headers; an older Caddy rejects
+// routes that match on client_ip.
+const clientIPMatcherModule = "http.matchers.client_ip"
 
 func init() {
 	proxy.Register(backendName, func(cfg proxy.Config) (proxy.Proxy, error) {
@@ -66,6 +72,16 @@ type Backend struct {
 	// real binary; the default shells out to the caddy binary (§8). An error or a
 	// missing binary yields a nil list — the probe degrades gracefully.
 	listModules func(ctx context.Context) ([]string, error)
+	// readVersion returns the live binary's version; nil or an error leaves
+	// EngineVersion empty. Read once per backend: the running Caddy process
+	// does not change version without a restart of the agent.
+	readVersion func(ctx context.Context) (string, error)
+	versionMu   sync.Mutex
+	version     string
+	// errorPageDir is where the custom error pages of routes are written,
+	// one file per page digest. Empty leaves error pages unsupported.
+	errorPageDir string
+	errorPages   proxy.ErrorPageFiles
 }
 
 // New wraps an already-constructed admin-API client (real or mock) as a Proxy
@@ -74,6 +90,7 @@ type Backend struct {
 func New(client *agentcaddy.Client) *Backend {
 	b := &Backend{client: client}
 	b.listModules = listInstalledModules
+	b.readVersion = installedVersion
 	return b
 }
 
@@ -84,6 +101,27 @@ func New(client *agentcaddy.Client) *Backend {
 func (b *Backend) WithCertStore(s *certstore.Store) *Backend {
 	b.certs = s
 	return b
+}
+
+// WithErrorPageDir enables custom error pages, written as one file per page
+// digest under dir (proxy.BuiltinErrorPageDirName in the agent's data dir,
+// which the Caddy process can read). Returns the receiver for chaining.
+func (b *Backend) WithErrorPageDir(dir string) *Backend {
+	b.errorPageDir = dir
+	return b
+}
+
+// PruneErrorPages implements proxy.ErrorPagePruner.
+func (b *Backend) PruneErrorPages() error {
+	return b.errorPages.Prune(b.errorPageDir)
+}
+
+// SetErrorPages implements proxy.ErrorPageReceiver. It also removes the page
+// files no recent push carries.
+func (b *Backend) SetErrorPages(pages []proxymodel.ErrorPage, _ []string) {
+	if err := b.errorPages.Set(b.errorPageDir, pages); err != nil {
+		slog.Warn("caddy: could not remove error pages no route uses", slog.Any("err", err))
+	}
 }
 
 // Info reports the backend's static identity. The bundled Caddy is admin-API
@@ -111,6 +149,7 @@ func (b *Backend) Detect(ctx context.Context) (bool, error) {
 // true — the dashboard greys it out and the renderer drops it with an audited
 // warning rather than emitting config the binary can't load.
 func (b *Backend) Capabilities() proxy.Capabilities {
+	mods := b.probeModules()
 	return proxy.Capabilities{
 		ReverseProxy:  true,
 		WebSocket:     true,
@@ -119,7 +158,7 @@ func (b *Backend) Capabilities() proxy.Capabilities {
 		PathRewrite:   true,
 		BasicAuth:     true,
 		IPFilter:      true,
-		RateLimit:     b.hasRateLimitModule(),
+		RateLimit:     moduleListHas(mods, rateLimitModule),
 		CentralTLS:    true,
 		// The built-in Caddy has no access log configured at all, so "off" is
 		// what every route already gets. Its error log is process-wide and has
@@ -127,21 +166,53 @@ func (b *Backend) Capabilities() proxy.Capabilities {
 		AccessLog:     true,
 		ErrorLogLevel: false,
 		PathRoutes:    true,
+		ErrorPage:     b.errorPageDir != "",
+		// The maintenance page travels and is stored like an error page.
+		Maintenance: b.errorPageDir != "",
+		// The in-memory Caddy of a dry-run agent stands for a current Caddy.
+		ClientIPHeader: b.client.IsMock() || moduleListHas(mods, clientIPMatcherModule),
+		EngineVersion:  b.engineVersion(),
 	}
 }
 
-// hasRateLimitModule probes whether the caddy-ratelimit module is compiled into
-// the live binary. It tolerates the absence of a prober or any probe error by
-// reporting false (no rate-limit support advertised).
-func (b *Backend) hasRateLimitModule() bool {
+// engineVersion reports the live Caddy's version; empty for the in-memory
+// mock, which stands for no real binary.
+func (b *Backend) engineVersion() string {
+	if b.client.IsMock() || b.readVersion == nil {
+		return ""
+	}
+	b.versionMu.Lock()
+	defer b.versionMu.Unlock()
+	// Only a successful read is kept, so a timeout under load is retried on
+	// the next capability report instead of hiding the version until restart.
+	if b.version == "" {
+		if v, err := b.readVersion(context.Background()); err == nil {
+			b.version = v
+		}
+	}
+	return b.version
+}
+
+func installedVersion(ctx context.Context) (string, error) {
+	bin, err := agentcaddy.FindBinary()
+	if err != nil {
+		return "", err
+	}
+	return agentcaddy.ReadVersion(ctx, bin)
+}
+
+// probeModules returns the module IDs compiled into the live binary. It
+// tolerates the absence of a prober or any probe error by returning nil, so no
+// optional module is advertised.
+func (b *Backend) probeModules() []string {
 	if b.listModules == nil {
-		return false
+		return nil
 	}
 	mods, err := b.listModules(context.Background())
 	if err != nil {
-		return false
+		return nil
 	}
-	return moduleListHas(mods, rateLimitModule)
+	return mods
 }
 
 // moduleListHas reports whether want is present in the module ID list. It is a
@@ -181,9 +252,9 @@ func parseListModules(out string) []string {
 // A missing binary or a command error yields a nil list (no modules probed), so
 // Capabilities degrades to "no optional modules" rather than failing.
 func listInstalledModules(ctx context.Context) ([]string, error) {
-	bin, err := exec.LookPath("caddy")
+	bin, err := agentcaddy.FindBinary()
 	if err != nil {
-		return nil, fmt.Errorf("caddy binary not found: %w", err)
+		return nil, err
 	}
 	out, err := exec.CommandContext(ctx, bin, "list-modules").CombinedOutput()
 	if err != nil {
@@ -196,11 +267,28 @@ func listInstalledModules(ctx context.Context) ([]string, error) {
 // is the Caddy route JSON produced by caddygen (the pure renderer), and the
 // target is the virtual caddy-route handle keyed by the route's admin-API @id.
 func (b *Backend) Render(ctx context.Context, route proxymodel.Route) (proxy.Artifact, error) {
-	raw, err := caddygen.GenerateRouteWith(route, caddygen.RouteOptions{HTTPSPort: b.client.HTTPSPort()})
+	opts := caddygen.RouteOptions{HTTPSPort: b.client.HTTPSPort()}
+	var warnings []string
+	if !route.IsRaw() && route.Host != "" && b.errorPageDir != "" {
+		pagePath, err := b.errorPages.Sync(b.errorPageDir, route.ErrorPage)
+		if err != nil {
+			warnings = append(warnings, "error_page: "+err.Error())
+		}
+		opts.ErrorPagePath = pagePath
+		if m := route.Maintenance; m != nil {
+			// The maintenance page is a pushed page like an error page and
+			// shares its file. Without the file the route still answers 503.
+			pagePath, err := b.errorPages.Sync(b.errorPageDir, &proxymodel.ErrorPageRef{Digest: m.PageDigest})
+			if err != nil {
+				warnings = append(warnings, "maintenance: "+err.Error()+"; answering 503 without the page")
+			}
+			opts.MaintenancePagePath = pagePath
+		}
+	}
+	raw, err := caddygen.GenerateRouteWith(route, opts)
 	if err != nil {
 		return proxy.Artifact{}, fmt.Errorf("rendering caddy route: %w", err)
 	}
-	var warnings []string
 	if !route.IsRaw() && route.ErrorLogLevel != "" {
 		warnings = append(warnings, "error_log_level: the built-in Caddy has one process-wide error log; per-domain level dropped")
 	}
@@ -281,6 +369,12 @@ func (b *Backend) ClearRoutes(ctx context.Context) error {
 // before; the wire format still pushes Caddy route JSON in this phase.
 func (b *Backend) AddRoute(ctx context.Context, route json.RawMessage) error {
 	return b.client.AddRoute(ctx, route)
+}
+
+// InsertRouteFirst puts a route in front of the domain routes. The
+// reachability probe uses it for its short-lived answer route.
+func (b *Backend) InsertRouteFirst(ctx context.Context, route json.RawMessage) error {
+	return b.client.InsertRouteFirst(ctx, route)
 }
 
 // GetConfig returns the full live Caddy config from the admin API. Exposed for
@@ -455,6 +549,7 @@ func (b *Backend) InstallCerts(ctx context.Context, certs []proxy.CertBundle) er
 			slog.Int("bundles", len(certs)))
 		return nil
 	}
+	changed := 0
 	for _, c := range certs {
 		paths, err := b.certs.Install(certstore.Bundle{
 			Host:             c.Host,
@@ -465,11 +560,16 @@ func (b *Backend) InstallCerts(ctx context.Context, certs []proxy.CertBundle) er
 		if err != nil {
 			return fmt.Errorf("installing cert for %q: %w", c.Host, err)
 		}
+		if !paths.Changed {
+			continue
+		}
+		changed++
 		slog.InfoContext(ctx, "caddy: installed central cert bundle",
 			slog.String("host", c.Host),
 			slog.String("cert_path", paths.CertPath),
 			slog.Bool("key_encrypted_at_rest", paths.Encrypted))
 	}
+	slog.InfoContext(ctx, "caddy: central cert bundles checked", slog.Int("bundles", len(certs)), slog.Int("changed", changed))
 	return nil
 }
 
@@ -560,6 +660,32 @@ func (b *Backend) EnsureServerTLS(ctx context.Context, intents []proxy.TLSIntent
 		slog.Int("provided_certs", len(strategy.LoadFiles)),
 		slog.Bool("automatic_https_disabled", strategy.AutomaticHTTPS.Disable),
 		slog.Int("automatic_https_skip", len(strategy.AutomaticHTTPS.Skip)))
+	return nil
+}
+
+// EnsureServerClientIP sets srv0's client address settings from the pushed
+// routes (caddygen.GenerateServerClientIP): Caddy reads trusted_proxies and
+// client_ip_headers per server, so the routes with ClientIP decide them for
+// the whole server. Without such routes both keys are removed. It implements
+// proxy.ServerClientIPConfigurer.
+func (b *Backend) EnsureServerClientIP(ctx context.Context, routes []proxymodel.Route) error {
+	if err := b.client.EnsureServer(ctx); err != nil {
+		return fmt.Errorf("ensuring server before client ip settings: %w", err)
+	}
+	cfg := caddygen.GenerateServerClientIP(routes)
+	var trusted, headers json.RawMessage
+	if !cfg.IsZero() {
+		var err error
+		if trusted, err = json.Marshal(cfg.TrustedProxies); err != nil {
+			return fmt.Errorf("marshaling trusted_proxies: %w", err)
+		}
+		if headers, err = json.Marshal(cfg.ClientIPHeaders); err != nil {
+			return fmt.Errorf("marshaling client_ip_headers: %w", err)
+		}
+	}
+	if err := b.client.ApplyClientIP(ctx, trusted, headers); err != nil {
+		return fmt.Errorf("applying caddy client ip settings: %w", err)
+	}
 	return nil
 }
 
